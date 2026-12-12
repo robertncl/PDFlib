@@ -12,6 +12,7 @@ Example::
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import Sequence
 
@@ -197,8 +198,8 @@ class Page:
 
 
 def _check_size(size: float) -> None:
-    if not size > 0:  # also rejects NaN
-        raise ValueError("font size must be positive")
+    if not (math.isfinite(size) and size > 0):
+        raise ValueError(f"font size must be a positive finite number, got {size!r}")
 
 
 def wrap_text(font: StandardFont, text: str, size: float, width: float) -> list[bytes]:

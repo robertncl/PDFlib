@@ -82,11 +82,11 @@ public final class Filters {
         name = ALIASES.getOrDefault(name, name);
         switch (name) {
             case "FlateDecode":
-                return applyPredictor(flate(data, maxSize), parms);
+                return applyPredictor(flate(data, maxSize, false), parms);
             case "ASCIIHexDecode":
                 return asciiHex(data);
             case "ASCII85Decode":
-                return checkSize(ascii85(data), maxSize);
+                return ascii85(data, maxSize);
             case "RunLengthDecode":
                 return runLength(data, maxSize);
             case "Crypt": // decryption has already happened in the reader (7.4.10)
@@ -107,7 +107,15 @@ public final class Filters {
         return data;
     }
 
-    private static byte[] flate(byte[] data, int maxSize) {
+    /**
+     * Inflates at most {@code length} bytes of zlib data; anything after them is
+     * ignored and never inflated.
+     */
+    static byte[] inflatePrefix(byte[] data, int length) {
+        return flate(data, length, true);
+    }
+
+    private static byte[] flate(byte[] data, int maxSize, boolean truncate) {
         Inflater inflater = new Inflater();
         inflater.setInput(data);
         Parser.ByteBuilder out = new Parser.ByteBuilder();
@@ -121,7 +129,11 @@ public final class Filters {
                     break;
                 }
                 if (out.size() + (long) count > maxSize) {
-                    throw tooLarge(maxSize);
+                    if (!truncate) {
+                        throw tooLarge(maxSize);
+                    }
+                    out.add(buffer, 0, maxSize - out.size());
+                    break;
                 }
                 out.add(buffer, 0, count);
             }
@@ -250,7 +262,7 @@ public final class Filters {
         return out.toArray();
     }
 
-    private static byte[] ascii85(byte[] data) {
+    private static byte[] ascii85(byte[] data, int maxSize) {
         Parser.ByteBuilder out = new Parser.ByteBuilder();
         int start = 0;
         while (start < data.length && Parser.isWhitespace(data[start] & 0xFF)) {
@@ -278,6 +290,9 @@ public final class Filters {
                 out.add(0);
                 out.add(0);
                 out.add(0);
+                if (out.size() > maxSize) { // checked as it goes: 'z' turns 1 byte into 4
+                    throw tooLarge(maxSize);
+                }
                 continue;
             }
             if (c < '!' || c > 'u') {
@@ -287,6 +302,9 @@ public final class Filters {
             if (group.size() == 5) {
                 ascii85Group(group, 4, out);
                 group.clear();
+                if (out.size() > maxSize) {
+                    throw tooLarge(maxSize);
+                }
             }
         }
         if (!group.isEmpty()) {
@@ -299,7 +317,7 @@ public final class Filters {
             }
             ascii85Group(group, count, out);
         }
-        return out.toArray();
+        return checkSize(out.toArray(), maxSize);
     }
 
     private static void ascii85Group(List<Integer> group, int count, Parser.ByteBuilder out) {

@@ -78,7 +78,7 @@ def _decode_one(data: bytes, name: str, parms: PdfDictionary | None, max_size: i
     if name == "ASCIIHexDecode":
         return _ascii_hex(data)
     if name == "ASCII85Decode":
-        return _check_size(_ascii85(data), max_size)
+        return _ascii85(data, max_size)
     if name == "Crypt":  # decryption has already happened in the reader (7.4.10)
         return data
     if name == "RunLengthDecode":
@@ -195,7 +195,7 @@ def _ascii_hex(data: bytes) -> bytes:
     return bytes.fromhex(digits.decode("ascii"))
 
 
-def _ascii85(data: bytes) -> bytes:
+def _ascii85(data: bytes, max_size: int) -> bytes:
     out = bytearray()
     group: list[int] = []
     start = 2 if data.lstrip(_WHITESPACE).startswith(b"<~") else 0
@@ -210,6 +210,8 @@ def _ascii85(data: bytes) -> bytes:
             if group:
                 raise PdfSyntaxError("'z' inside an ASCII85 group")
             out += b"\x00\x00\x00\x00"
+            if len(out) > max_size:  # checked as it goes: 'z' turns 1 byte into 4
+                raise _too_large(max_size)
             continue
         if not 0x21 <= c <= 0x75:
             raise PdfSyntaxError(f"invalid character {chr(c)!r} in ASCII85Decode data")
@@ -217,12 +219,14 @@ def _ascii85(data: bytes) -> bytes:
         if len(group) == 5:
             out += _a85_group(group, 4)
             group = []
+            if len(out) > max_size:
+                raise _too_large(max_size)
     if group:
         if len(group) == 1:
             raise PdfSyntaxError("ASCII85 data ends with a single character")
         count = len(group) - 1
         out += _a85_group(group + [84] * (5 - len(group)), count)
-    return bytes(out)
+    return _check_size(bytes(out), max_size)
 
 
 def _a85_group(group: list[int], count: int) -> bytes:

@@ -1,3 +1,4 @@
+import tracemalloc
 import zlib
 
 import pytest
@@ -120,6 +121,19 @@ def test_every_filter_in_a_chain_is_capped():
     assert decode_filters(chained, names, None, max_size=4096) == bytes(4096)
     with pytest.raises(PdfSyntaxError):
         decode_filters(chained, names, None, max_size=4095)
+
+
+def test_ascii85_stops_as_soon_as_it_is_too_large():
+    # 'z' turns 1 byte into 4: 4 MiB of output from 1 MiB of input, checked as it goes.
+    data = b"z" * (1 << 20)
+    tracemalloc.start()
+    try:
+        with pytest.raises(PdfSyntaxError):
+            decode_filters(data, PdfName("ASCII85Decode"), None, max_size=1000)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert peak < 64 * 1024
 
 
 def test_run_length_and_ascii85_output_is_capped():

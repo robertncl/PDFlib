@@ -123,7 +123,9 @@ inherits from its source page tree. Fonts and images shared by pages of one
 source are copied once. Links between copied pages keep working; links to pages
 left out become null. Outlines, named destinations, forms and the structure
 tree are not copied. A form field's widget annotation is copied without its
-link to the field, so the source's field tree does not come along.
+link to the field, so the source's field tree does not come along. The widget
+still shows its appearance, but it is no longer a working field: its type,
+value and anything else it inherited from the field are left behind.
 
 ## Encryption
 

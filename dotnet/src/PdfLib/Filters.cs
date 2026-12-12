@@ -70,9 +70,9 @@ public static class Filters
         name = Aliases.GetValueOrDefault(name, name);
         return name switch
         {
-            "FlateDecode" => ApplyPredictor(Flate(data, maxSize), parms),
+            "FlateDecode" => ApplyPredictor(Flate(data, maxSize, truncate: false), parms),
             "ASCIIHexDecode" => AsciiHex(data),
-            "ASCII85Decode" => CheckSize(Ascii85(data), maxSize),
+            "ASCII85Decode" => Ascii85(data, maxSize),
             "RunLengthDecode" => RunLength(data, maxSize),
             "Crypt" => data, // decryption has already happened in the reader (7.4.10)
             _ => throw new PdfUnsupportedException($"the {name} filter is not supported yet"),
@@ -85,7 +85,11 @@ public static class Filters
     private static byte[] CheckSize(byte[] data, int maxSize) =>
         data.Length > maxSize ? throw TooLarge(maxSize) : data;
 
-    private static byte[] Flate(byte[] data, int maxSize)
+    /// <summary>Inflates at most <paramref name="length"/> bytes of zlib data; anything after
+    /// them is ignored and never inflated.</summary>
+    internal static byte[] InflatePrefix(byte[] data, int length) => Flate(data, length, truncate: true);
+
+    private static byte[] Flate(byte[] data, int maxSize, bool truncate)
     {
         using var input = new MemoryStream(data);
         using var zlib = new ZLibStream(input, CompressionMode.Decompress);
@@ -98,7 +102,12 @@ public static class Filters
             {
                 if (output.Length + count > maxSize)
                 {
-                    throw TooLarge(maxSize);
+                    if (!truncate)
+                    {
+                        throw TooLarge(maxSize);
+                    }
+                    output.Write(buffer, 0, maxSize - (int)output.Length);
+                    break;
                 }
                 output.Write(buffer, 0, count);
             }
@@ -248,7 +257,7 @@ public static class Filters
         return output.ToArray();
     }
 
-    private static byte[] Ascii85(byte[] data)
+    private static byte[] Ascii85(byte[] data, int maxSize)
     {
         var output = new List<byte>();
         int start = 0;
@@ -283,6 +292,10 @@ public static class Filters
                     throw new PdfSyntaxException("'z' inside an ASCII85 group");
                 }
                 output.AddRange(new byte[4]);
+                if (output.Count > maxSize) // checked as it goes: 'z' turns 1 byte into 4
+                {
+                    throw TooLarge(maxSize);
+                }
                 continue;
             }
             if (c is < '!' or > 'u')
@@ -294,6 +307,10 @@ public static class Filters
             {
                 Ascii85Group(group, 4, output);
                 group.Clear();
+                if (output.Count > maxSize)
+                {
+                    throw TooLarge(maxSize);
+                }
             }
         }
         if (group.Count > 0)
@@ -309,7 +326,7 @@ public static class Filters
             }
             Ascii85Group(group, count, output);
         }
-        return output.ToArray();
+        return CheckSize(output.ToArray(), maxSize);
     }
 
     private static void Ascii85Group(List<int> group, int count, List<byte> output)

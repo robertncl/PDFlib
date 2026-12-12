@@ -193,8 +193,12 @@ public class ImageTests
     [Fact]
     public void PngAlphaInflationIsBoundedByItsSize()
     {
-        // 2x2 RGBA whose image data inflates to 8 MiB; 18 bytes are all it may use.
-        Assert.Throws<ImageFormatException>(() => Load("alpha-bomb.png"));
+        // 2x2 RGBA whose image data inflates to 8 MiB; only the 18 bytes the size needs
+        // are inflated and the rest is ignored, as libpng does.
+        Image image = Load("alpha-bomb.png");
+        Assert.Equal(new byte[12], Decoded(image.XObject));
+        Assert.Equal(new byte[4], Decoded(image.SMask!));
+        Assert.Equal(18, Filters.InflatePrefix(Zlib(new byte[8 << 20]), 18).Length);
     }
 
     [Fact]

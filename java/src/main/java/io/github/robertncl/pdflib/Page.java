@@ -86,8 +86,8 @@ public final class Page {
     }
 
     private static void checkSize(double size) {
-        if (!(size > 0)) { // also rejects NaN
-            throw new IllegalArgumentException("font size must be positive");
+        if (!(Double.isFinite(size) && size > 0)) {
+            throw new IllegalArgumentException("font size must be a positive finite number, got " + size);
         }
     }
 
