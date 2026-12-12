@@ -8,6 +8,7 @@ public sealed class Page
 {
     private readonly Document _document;
     private readonly List<KeyValuePair<string, string>> _fonts = new(); // resource name -> font name
+    private readonly List<KeyValuePair<string, Image>> _images = new(); // resource name -> image
 
     internal Page(Document document, double width, double height)
     {
@@ -31,6 +32,50 @@ public sealed class Page
 
     /// <summary>Resource names of the fonts this page uses, with font names, in order of first use.</summary>
     public IReadOnlyList<KeyValuePair<string, string>> Fonts => _fonts;
+
+    /// <summary>Resource names of the images this page uses, in order of first use.</summary>
+    public IReadOnlyList<KeyValuePair<string, Image>> Images => _images;
+
+    /// <summary>
+    /// Draws <paramref name="image"/> with its lower-left corner at (x, y). Without a width and
+    /// height, each pixel is one point; with only one of them, the other follows from the image's
+    /// aspect ratio. An image drawn several times, on any pages, is stored once.
+    /// </summary>
+    public void DrawImage(Image image, double x, double y, double? width = null, double? height = null)
+    {
+        double w;
+        double h;
+        if (width is null && height is null)
+        {
+            w = image.Width;
+            h = image.Height;
+        }
+        else if (width is null)
+        {
+            h = height!.Value;
+            w = h * image.Width / image.Height;
+        }
+        else if (height is null)
+        {
+            w = width.Value;
+            h = w * image.Height / image.Width;
+        }
+        else
+        {
+            w = width.Value;
+            h = height.Value;
+        }
+        if (!(w > 0 && h > 0))
+        {
+            throw new ArgumentException("image width and height must be positive");
+        }
+        string resource = _document.ImageResource(image);
+        if (!_images.Exists(i => i.Key == resource))
+        {
+            _images.Add(new(resource, image));
+        }
+        Content.SaveState().Transform(w, 0, 0, h, x, y).DrawXObject(resource).RestoreState();
+    }
 
     private string FontResource(StandardFont font)
     {
@@ -168,6 +213,7 @@ public sealed class Document
 {
     private readonly List<Page> _pages = new();
     private readonly List<string> _fonts = new(); // font names in order of first use; F1, F2, ...
+    private readonly List<Image> _images = new(); // images in order of first use; Im1, Im2, ...
 
     /// <summary>Makes an empty document of the given PDF version.</summary>
     public Document(string version = "1.7")
@@ -211,9 +257,21 @@ public sealed class Document
         return $"F{index + 1}";
     }
 
+    internal string ImageResource(Image image)
+    {
+        int index = _images.FindIndex(i => ReferenceEquals(i, image));
+        if (index < 0)
+        {
+            _images.Add(image);
+            index = _images.Count - 1;
+        }
+        return $"Im{index + 1}";
+    }
+
     /// <summary>
     /// Writes the document. The object order is fixed so every language writes the same bytes:
-    /// page tree root, fonts, then per page its content and page dictionary, then catalog and info.
+    /// page tree root, fonts, images (each soft mask before its image), then per page its content
+    /// and page dictionary, then catalog and info.
     /// </summary>
     public byte[] ToBytes()
     {
@@ -224,6 +282,22 @@ public sealed class Document
         var writer = new PdfWriter(Version);
         PdfReference pagesRef = writer.Reserve();
         var fontRefs = _fonts.ToDictionary(name => name, name => writer.Add(StandardFont.Of(name).ToDictionary()));
+        var imageRefs = new Dictionary<Image, PdfReference>(ReferenceEqualityComparer.Instance);
+        foreach (Image image in _images)
+        {
+            PdfStream xobject = image.XObject;
+            if (image.SMask is not null)
+            {
+                var dict = new PdfDictionary();
+                foreach (var (key, value) in xobject.Dictionary)
+                {
+                    dict.Set(key, value);
+                }
+                dict.Set("SMask", writer.Add(image.SMask));
+                xobject = new PdfStream(xobject.Data, dict);
+            }
+            imageRefs[image] = writer.Add(xobject);
+        }
         var kids = new PdfArray();
         foreach (Page page in _pages)
         {
@@ -237,6 +311,15 @@ public sealed class Document
                     fontDict.Set(resource, fontRefs[name]);
                 }
                 resources.Set("Font", fontDict);
+            }
+            if (page.Images.Count > 0)
+            {
+                var xobjects = new PdfDictionary();
+                foreach (var (resource, image) in page.Images)
+                {
+                    xobjects.Set(resource, imageRefs[image]);
+                }
+                resources.Set("XObject", xobjects);
             }
             kids.Add(writer.Add(new PdfDictionary()
                 .Set("Type", new PdfName("Page"))

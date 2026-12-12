@@ -19,6 +19,7 @@ public final class Page {
     private final double height;
     private final ContentBuilder content = new ContentBuilder();
     private final Map<String, String> fonts = new LinkedHashMap<>(); // resource name -> font name
+    private final Map<String, Image> images = new LinkedHashMap<>(); // resource name -> image
 
     Page(Document document, double width, double height) {
         if (!(width > 0 && height > 0)) {
@@ -44,6 +45,11 @@ public final class Page {
     /** Resource names of the fonts this page uses, mapped to font names, in order of first use. */
     public Map<String, String> getFonts() {
         return Collections.unmodifiableMap(fonts);
+    }
+
+    /** Resource names of the images this page uses, in order of first use. */
+    public Map<String, Image> getImages() {
+        return Collections.unmodifiableMap(images);
     }
 
     private String fontResource(StandardFont font) {
@@ -121,6 +127,40 @@ public final class Page {
         }
         content.endText().restoreState();
         return baseline + lead + f.getDescent() * size / 1000;
+    }
+
+    /** Draws {@code image} at (x, y), one point per pixel. */
+    public void drawImage(Image image, double x, double y) {
+        drawImage(image, x, y, null, null);
+    }
+
+    /**
+     * Draws {@code image} with its lower-left corner at (x, y). With a null width and
+     * height, each pixel is one point; with only one of them null, it follows from the
+     * image's aspect ratio. An image drawn several times, on any pages, is stored once.
+     */
+    public void drawImage(Image image, double x, double y, Double width, Double height) {
+        double w;
+        double h;
+        if (width == null && height == null) {
+            w = image.getWidth();
+            h = image.getHeight();
+        } else if (width == null) {
+            h = height;
+            w = h * image.getWidth() / image.getHeight();
+        } else if (height == null) {
+            w = width;
+            h = w * image.getHeight() / image.getWidth();
+        } else {
+            w = width;
+            h = height;
+        }
+        if (!(w > 0 && h > 0)) {
+            throw new IllegalArgumentException("image width and height must be positive");
+        }
+        String resource = document.imageResource(image);
+        images.put(resource, image);
+        content.saveState().transform(w, 0, 0, h, x, y).drawXObject(resource).restoreState();
     }
 
     /** Draws a straight line. {@code color} may be null for the current color (black). */

@@ -1,4 +1,7 @@
-"""Builds the PDF files in this directory, byte by byte.
+"""Builds the PDF and PNG files in this directory, byte by byte.
+
+The JPEG files are not made here, because Python's standard library cannot
+encode JPEG: make_jpegs.java wrote them with Java's built-in ImageIO.
 
 The files are shared by the Python, Java and .NET test suites. They are
 written by hand here (standard library only, without pdflib) so that the
@@ -122,6 +125,72 @@ def no_xref():
     return b.out[:start]
 
 
+def png_chunk(kind, data):
+    return len(data).to_bytes(4, "big") + kind + data + zlib.crc32(kind + data).to_bytes(4, "big")
+
+
+def png_filter(kind, row, previous, bpp):
+    """Apply PNG filter type ``kind`` to one row (the encoder side of the predictor)."""
+    out = bytearray([kind])
+    for i, x in enumerate(row):
+        a = row[i - bpp] if i >= bpp else 0
+        b = previous[i]
+        c = previous[i - bpp] if i >= bpp else 0
+        if kind == 0:
+            predicted = 0
+        elif kind == 1:
+            predicted = a
+        elif kind == 2:
+            predicted = b
+        elif kind == 3:
+            predicted = (a + b) >> 1
+        else:
+            p = a + b - c
+            pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+            predicted = a if pa <= pb and pa <= pc else (b if pb <= pc else c)
+        out.append((x - predicted) & 0xFF)
+    return bytes(out)
+
+
+def png(width, height, depth, color_type, rows, extra=b"", interlace=0):
+    """rows: packed sample bytes per row. Row i uses filter type i % 5."""
+    channels = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}[color_type]
+    bpp = max(1, channels * depth // 8)
+    raw = bytearray()
+    previous = bytes(len(rows[0]))
+    for i, row in enumerate(rows):
+        raw += png_filter(i % 5, row, previous, bpp)
+        previous = row
+    ihdr = width.to_bytes(4, "big") + height.to_bytes(4, "big") + bytes([depth, color_type, 0, 0, interlace])
+    return (b"\x89PNG\r\n\x1a\n" + png_chunk(b"IHDR", ihdr) + extra
+            + png_chunk(b"IDAT", zlib.compress(bytes(raw))) + png_chunk(b"IEND", b""))
+
+
+def png_files():
+    """Small PNGs whose pixels the test suites check exactly."""
+    rgb_rows = [bytes([255, 0, 0, 0, 255, 0, 0, 0, 255]),
+                bytes([10, 20, 30, 40, 50, 60, 70, 80, 90]),
+                bytes([200, 100, 50, 25, 12, 6, 3, 1, 0]),
+                bytes([0, 0, 0, 128, 128, 128, 255, 255, 255]),
+                bytes([1, 2, 3, 4, 5, 6, 7, 8, 9])]
+    gray_alpha_rows = [bytes([0, 255, 128, 0]), bytes([255, 128, 64, 32])]
+    rgba16_rows = [bytes([0xFF, 0xFF, 0, 0, 0, 0, 0x80, 0x00, 0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xFF, 0xFF])]
+    # 2-bit palette indices: row 0 is 0 1 2 3, row 1 is 3 2 1 0.
+    palette_rows = [bytes([0b00011011]), bytes([0b11100100])]
+    palette = bytes([255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255])
+    gray_rows = [bytes([0, 100]), bytes([200, 100])]
+    return {
+        "rgb.png": png(3, 5, 8, 2, rgb_rows),
+        "gray-alpha.png": png(2, 2, 8, 4, gray_alpha_rows),
+        "rgba16.png": png(2, 1, 16, 6, rgba16_rows),
+        "palette.png": png(4, 2, 2, 3, palette_rows,
+                           png_chunk(b"PLTE", palette) + png_chunk(b"tRNS", bytes([0, 128]))),
+        "gray-trns.png": png(2, 2, 8, 0, gray_rows, png_chunk(b"tRNS", bytes([0, 100]))),
+        # Flagged as interlaced (the data is not): readers must reject it.
+        "interlaced.png": png(3, 5, 8, 2, rgb_rows, interlace=1),
+    }
+
+
 def main():
     files = {
         "classic.pdf": classic()[0].out,
@@ -129,6 +198,7 @@ def main():
         "xref-stream.pdf": xref_stream(),
         "broken-xref.pdf": classic(shift=13)[0].out,
         "no-xref.pdf": no_xref(),
+        **png_files(),
     }
     for name, data in files.items():
         with open(os.path.join(HERE, name), "wb") as f:

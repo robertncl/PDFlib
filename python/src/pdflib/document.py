@@ -17,6 +17,7 @@ from typing import Sequence
 
 from .content import ContentBuilder
 from .fonts import StandardFont, standard_font
+from .images import Image
 from .objects import PdfDictionary, PdfName, PdfReference, PdfStream, PdfString
 from .writer import PdfWriter
 
@@ -76,6 +77,7 @@ class Page:
         self.height = float(height)
         self.content = ContentBuilder()
         self.fonts: dict[str, str] = {}  # resource name -> font name, in order of first use
+        self.images: dict[str, Image] = {}  # resource name -> image, in order of first use
 
     def _font_resource(self, font: StandardFont) -> str:
         resource = self.document._font_resource(font)
@@ -140,6 +142,26 @@ class Page:
             baseline -= leading
         c.end_text().restore_state()
         return baseline + leading + f.descent * size / 1000
+
+    def draw_image(self, image: Image, x: float, y: float, width: float | None = None,
+                   height: float | None = None) -> None:
+        """Draw ``image`` with its lower-left corner at (x, y).
+
+        Without ``width`` and ``height``, each pixel is one point. With only
+        one of them, the other follows from the image's aspect ratio. An image
+        drawn several times, on any pages, is stored once.
+        """
+        if width is None and height is None:
+            width, height = float(image.width), float(image.height)
+        elif width is None:
+            width = height * image.width / image.height
+        elif height is None:
+            height = width * image.height / image.width
+        if width <= 0 or height <= 0:
+            raise ValueError("image width and height must be positive")
+        resource = self.document._image_resource(image)
+        self.images[resource] = image
+        self.content.save_state().transform(width, 0, 0, height, x, y).draw_xobject(resource).restore_state()
 
     def draw_line(self, x1: float, y1: float, x2: float, y2: float, width: float = 1,
                   color: Color | None = None) -> None:
@@ -211,6 +233,7 @@ class Document:
         self.info = DocumentInfo()
         self.pages: list[Page] = []
         self._fonts: dict[str, str] = {}  # font name -> resource name, in order of first use
+        self._images: dict[int, tuple[str, Image]] = {}  # id(image) -> (resource name, image)
 
     def add_page(self, width: float = PageSize.A4[0], height: float = PageSize.A4[1]) -> Page:
         page = Page(self, width, height)
@@ -223,19 +246,34 @@ class Document:
             resource = self._fonts[font.name] = f"F{len(self._fonts) + 1}"
         return resource
 
+    def _image_resource(self, image: Image) -> str:
+        entry = self._images.get(id(image))
+        if entry is None:
+            entry = self._images[id(image)] = (f"Im{len(self._images) + 1}", image)
+        return entry[0]
+
     def _build(self) -> tuple[PdfWriter, PdfReference, PdfReference | None]:
         """Lay out the objects. The order is fixed so every language writes the same bytes:
-        page tree root, fonts, then per page its content and page dictionary,
-        then catalog and info."""
+        page tree root, fonts, images (each soft mask before its image), then per
+        page its content and page dictionary, then catalog and info."""
         writer = PdfWriter(self.version)
         pages_ref = writer.reserve()
         font_refs = {name: writer.add(standard_font(name).to_dictionary()) for name in self._fonts}
+        image_refs = {}
+        for _, image in self._images.values():
+            xobject = image.xobject
+            if image.smask is not None:
+                xobject = PdfStream(xobject.data, PdfDictionary(xobject.dictionary))
+                xobject.dictionary["SMask"] = writer.add(image.smask)
+            image_refs[id(image)] = writer.add(xobject)
         kids = []
         for page in self.pages:
             content = writer.add(PdfStream(page.content.data))
             resources = PdfDictionary()
             if page.fonts:
                 resources["Font"] = PdfDictionary({r: font_refs[n] for r, n in page.fonts.items()})
+            if page.images:
+                resources["XObject"] = PdfDictionary({r: image_refs[id(i)] for r, i in page.images.items()})
             kids.append(writer.add({
                 "Type": PdfName("Page"),
                 "Parent": pages_ref,

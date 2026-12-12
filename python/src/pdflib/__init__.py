@@ -4,6 +4,7 @@ from .content import ContentBuilder
 from .document import Document, DocumentInfo, Page, PageSize
 from .errors import PdfError, PdfSyntaxError, PdfUnsupportedError
 from .filters import decode as decode_filters
+from .images import Image, ImageFormatError
 from .fonts import STANDARD_FONTS, StandardFont, standard_font
 from .objects import (
     FALSE,
@@ -30,6 +31,8 @@ from .writer import SUPPORTED_VERSIONS, PdfWriter
 __version__ = "0.1.0"
 
 __all__ = [
+    "Image",
+    "ImageFormatError",
     "ContentBuilder",
     "Document",
     "DocumentInfo",
