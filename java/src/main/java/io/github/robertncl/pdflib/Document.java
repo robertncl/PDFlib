@@ -26,6 +26,8 @@ public final class Document {
     private final DocumentInfo info = new DocumentInfo();
     private final List<Page> pages = new ArrayList<>();
     private final Map<String, String> fonts = new LinkedHashMap<>(); // font name -> resource name
+    private final Map<Image, String> images = new java.util.IdentityHashMap<>(); // image -> resource name
+    private final List<Image> imageOrder = new ArrayList<>();
 
     public Document() {
         this("1.7");
@@ -62,9 +64,20 @@ public final class Document {
         return fonts.computeIfAbsent(font.getName(), n -> "F" + (fonts.size() + 1));
     }
 
+    String imageResource(Image image) {
+        String resource = images.get(image);
+        if (resource == null) {
+            resource = "Im" + (images.size() + 1);
+            images.put(image, resource);
+            imageOrder.add(image);
+        }
+        return resource;
+    }
+
     /**
      * Lays out the objects. The order is fixed so every language writes the same bytes:
-     * page tree root, fonts, then per page its content and page dictionary, then catalog and info.
+     * page tree root, fonts, images (each soft mask before its image), then per page its content
+     * and page dictionary, then catalog and info.
      */
     public byte[] toBytes() {
         if (pages.isEmpty()) {
@@ -76,6 +89,15 @@ public final class Document {
         for (String name : fonts.keySet()) {
             fontRefs.put(name, writer.add(StandardFont.of(name).toDictionary()));
         }
+        Map<Image, PdfReference> imageRefs = new java.util.IdentityHashMap<>();
+        for (Image image : imageOrder) {
+            PdfStream xobject = image.getXObject();
+            if (image.getSMask() != null) {
+                xobject = new PdfStream(xobject.getData(), new PdfDictionary(xobject.getDictionary().entries()));
+                xobject.getDictionary().put("SMask", writer.add(image.getSMask()));
+            }
+            imageRefs.put(image, writer.add(xobject));
+        }
         PdfArray kids = new PdfArray();
         for (Page page : pages) {
             PdfReference content = writer.add(new PdfStream(page.getContent().getData()));
@@ -84,6 +106,11 @@ public final class Document {
                 PdfDictionary fontDict = new PdfDictionary();
                 page.getFonts().forEach((resource, name) -> fontDict.put(resource, fontRefs.get(name)));
                 resources.put("Font", fontDict);
+            }
+            if (!page.getImages().isEmpty()) {
+                PdfDictionary xobjects = new PdfDictionary();
+                page.getImages().forEach((resource, image) -> xobjects.put(resource, imageRefs.get(image)));
+                resources.put("XObject", xobjects);
             }
             kids.add(writer.add(new PdfDictionary()
                     .put("Type", new PdfName("Page"))

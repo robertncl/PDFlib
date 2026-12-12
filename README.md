@@ -18,7 +18,7 @@ same calls produce byte-identical files in every language.
 | Object model and file writer | ✅ | ✅ | ✅ |
 | Parser and reader | ✅ | ✅ | ✅ |
 | Pages, text and standard 14 fonts | ✅ | ✅ | ✅ |
-| Images | planned | planned | planned |
+| Images (JPEG, PNG) | ✅ | ✅ | ✅ |
 | Merge and split | planned | planned | planned |
 | Encryption | planned | planned | planned |
 
@@ -67,6 +67,23 @@ fonts cover ASCII, Latin-1 and common typographic characters (WinAnsiEncoding);
 other characters raise an error. `draw_text_box` wraps lines at spaces and aligns
 them left, center or right. For anything else, `page.content` gives direct access
 to the content stream operators.
+
+Images:
+
+```python
+from pdflib import Image
+
+logo = Image.open("logo.png")        # or Image.from_bytes(data); JPEG works the same way
+page.draw_image(logo, 72, 700, width=120)   # height follows the aspect ratio
+```
+
+JPEGs (gray, RGB, CMYK) are embedded unchanged. PNGs (every color type and bit
+depth, but not interlaced) keep their own compressed data unless they have an
+alpha channel or a transparent palette; then the alpha goes into a soft mask.
+An image drawn on several pages is stored once.
+
+Files are byte-identical across the three languages except where an image is
+recompressed (PNGs with alpha): each platform's zlib may compress differently.
 
 Font widths come from Adobe's AFM files: see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
