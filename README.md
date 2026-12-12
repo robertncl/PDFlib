@@ -1,1 +1,54 @@
 # PDFlib
+
+An MIT-licensed PDF library for **Python**, **Java** and **.NET**, written from
+the PDF specification (ISO 32000-1:2008 and ISO 32000-2).
+
+All code here is original. It is written from the public specification and is not
+derived from iText, PDFBox, PdfPig or any other PDF library. Some of those
+libraries are used **only in the test suites**, as independent readers that check
+that our output is valid PDF. They are not shipped with the library.
+
+The three implementations share one design and one set of test vectors, so the
+same calls produce byte-identical files in every language.
+
+## Status
+
+| Feature | Python | Java | .NET |
+| --- | :---: | :---: | :---: |
+| Object model and file writer | ✅ | ✅ | ✅ |
+| Parser and reader | planned | planned | planned |
+| Pages, text and standard 14 fonts | planned | planned | planned |
+| Images | planned | planned | planned |
+| Merge and split | planned | planned | planned |
+| Encryption | planned | planned | planned |
+
+## Example
+
+```python
+from pdflib import PdfName, PdfStream, PdfWriter
+
+writer = PdfWriter()
+pages = writer.reserve()
+content = writer.add(PdfStream(b"0 0 m 100 100 l S"))
+page = writer.add({"Type": PdfName("Page"), "Parent": pages,
+                   "MediaBox": [0, 0, 612, 792], "Contents": content})
+writer.set(pages, {"Type": PdfName("Pages"), "Kids": [page], "Count": 1})
+root = writer.add({"Type": PdfName("Catalog"), "Pages": pages})
+writer.save("line.pdf", root)
+```
+
+Java (`io.github.robertncl.pdflib`) and .NET (`PdfLib`) have the same classes:
+`PdfWriter`, `PdfDictionary`, `PdfArray`, `PdfName`, `PdfString`, `PdfStream`,
+`PdfReference` and so on.
+
+## Layout and building
+
+| Directory | Build and test | Requires |
+| --- | --- | --- |
+| `python/` | `pip install -e '.[test]' && pytest` | Python 3.9+ |
+| `java/` | `mvn test` | JDK 17+, Maven |
+| `dotnet/` | `dotnet test` | .NET 8 SDK |
+
+## License
+
+MIT: see [LICENSE](LICENSE).
