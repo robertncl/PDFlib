@@ -1,0 +1,658 @@
+using System.Text;
+using System.Text.RegularExpressions;
+
+namespace PdfLib;
+
+/// <summary>
+/// Opens a PDF file and gives access to its objects (ISO 32000-1:2008, section 7.5):
+/// cross-reference tables and streams, object streams and incremental updates.
+/// Objects are parsed when first asked for and then cached. When the cross-reference
+/// information is missing or damaged, the reader rebuilds it by scanning the file for
+/// objects, as other readers do.
+/// </summary>
+/// <example>
+/// <code>
+/// var reader = PdfReader.Open("input.pdf");
+/// Console.WriteLine($"{reader.Version} {reader.Pages.Count}");
+/// </code>
+/// </example>
+public sealed class PdfReader
+{
+    private static readonly Regex ObjectHeader = new(
+        @"(?<![0-9])([0-9]{1,10})[\x00\t\n\x0c\r ]+([0-9]{1,5})[\x00\t\n\x0c\r ]+obj(?![A-Za-z0-9])",
+        RegexOptions.CultureInvariant);
+    private static readonly Regex TrailerKeyword = new(@"trailer[\x00\t\n\x0c\r ]*<<", RegexOptions.CultureInvariant);
+    private const int TailSearch = 4096;
+    private static readonly PdfName XRef = new("XRef");
+    private static readonly PdfName ObjStm = new("ObjStm");
+
+    /// <summary>A cross-reference entry: free, in use at an offset, or compressed in an object stream.</summary>
+    private readonly record struct Entry(char Kind, long Offset, int Stream, int Index)
+    {
+        public static readonly Entry Free = new('f', 0, 0, 0);
+
+        public static Entry InUse(long offset) => new('n', offset, 0, 0);
+
+        public static Entry Compressed(int stream, int index) => new('c', 0, stream, index);
+    }
+
+    private sealed record ObjectStream(byte[] Data, List<(long Number, long Position)> Offsets);
+
+    private readonly byte[] _data;
+    private readonly Dictionary<int, Entry> _entries = new();
+    private readonly Dictionary<int, PdfObject> _cache = new();
+    private readonly Dictionary<int, ObjectStream> _objectStreams = new();
+    private readonly HashSet<int> _resolving = new();
+
+    /// <summary>Reads a PDF file from its bytes.</summary>
+    public PdfReader(byte[] data)
+    {
+        _data = (byte[])data.Clone();
+        int header = Parser.IndexOf(_data, Encoding.ASCII.GetBytes("%PDF-"), 0);
+        if (header is < 0 or > 1024)
+        {
+            throw new PdfSyntaxException("not a PDF file: no %PDF- header");
+        }
+        int end = Math.Min(_data.Length, header + 8);
+        HeaderVersion = Encoding.Latin1.GetString(_data, header + 5, end - header - 5);
+
+        try
+        {
+            ReadXrefChain(FindStartxref());
+            if (Trailer.Get("Root") is not PdfReference)
+            {
+                throw new PdfSyntaxException("trailer has no Root");
+            }
+        }
+        catch (PdfException)
+        {
+            Rebuild();
+        }
+    }
+
+    /// <summary>Reads a PDF file from a stream.</summary>
+    public PdfReader(Stream input)
+        : this(ReadAll(input))
+    {
+    }
+
+    /// <summary>Reads the PDF file at <paramref name="path"/>.</summary>
+    public static PdfReader Open(string path) => new(File.ReadAllBytes(path));
+
+    private static byte[] ReadAll(Stream input)
+    {
+        using var buffer = new MemoryStream();
+        input.CopyTo(buffer);
+        return buffer.ToArray();
+    }
+
+    // -- public API --------------------------------------------------------
+
+    /// <summary>The version in the file header.</summary>
+    public string HeaderVersion { get; }
+
+    /// <summary>The trailer dictionary (for a cross-reference stream, the stream's dictionary).</summary>
+    public PdfDictionary Trailer { get; private set; } = new();
+
+    /// <summary>True when the cross-reference information had to be rebuilt.</summary>
+    public bool IsRepaired { get; private set; }
+
+    /// <summary>Whether the document is encrypted.</summary>
+    public bool IsEncrypted => Trailer.ContainsKey("Encrypt");
+
+    /// <summary>The PDF version: the header's, unless the catalog declares a later one.</summary>
+    public string Version =>
+        Catalog.Get("Version") is PdfName declared && CompareVersions(declared.Value, HeaderVersion) > 0
+            ? declared.Value
+            : HeaderVersion;
+
+    /// <summary>The document catalog.</summary>
+    public PdfDictionary Catalog =>
+        Resolve(Trailer.Get("Root")) as PdfDictionary ?? throw new PdfSyntaxException("the document catalog is missing");
+
+    /// <summary>The document information dictionary, or null.</summary>
+    public PdfDictionary? Info => Resolve(Trailer.Get("Info")) as PdfDictionary;
+
+    /// <summary>Numbers of all objects in use, in ascending order.</summary>
+    public IReadOnlyList<int> ObjectNumbers =>
+        _entries.Where(e => e.Value.Kind != 'f').Select(e => e.Key).OrderBy(n => n).ToList();
+
+    /// <summary>Returns an indirect object by reference; the null object if it does not exist.</summary>
+    public PdfObject Get(PdfReference reference) => Get(reference.Number);
+
+    /// <summary>Returns an indirect object by number; the null object if it does not exist.</summary>
+    public PdfObject Get(int number)
+    {
+        if (number < 1)
+        {
+            return PdfNull.Instance;
+        }
+        if (_cache.TryGetValue(number, out PdfObject? cached))
+        {
+            return cached;
+        }
+        if (!_resolving.Add(number))
+        {
+            throw new PdfSyntaxException($"object {number} refers to itself while being read");
+        }
+        PdfObject obj;
+        try
+        {
+            obj = Load(number);
+        }
+        finally
+        {
+            _resolving.Remove(number);
+        }
+        _cache[number] = obj;
+        return obj;
+    }
+
+    /// <summary>Follows <paramref name="obj"/> if it is a reference; returns it unchanged otherwise.</summary>
+    public PdfObject Resolve(PdfObject? obj)
+    {
+        if (obj is null)
+        {
+            return PdfNull.Instance;
+        }
+        int seen = 0;
+        while (obj is PdfReference reference)
+        {
+            obj = Get(reference);
+            if (++seen > 32)
+            {
+                throw new PdfSyntaxException("reference chain too long");
+            }
+        }
+        return obj;
+    }
+
+    /// <summary>Returns a stream's data with its filters undone.</summary>
+    public byte[] DecodeStream(PdfStream stream)
+    {
+        if (IsEncrypted)
+        {
+            throw new PdfUnsupportedException("encrypted documents are not supported yet");
+        }
+        return Decode(stream);
+    }
+
+    /// <summary>The page dictionaries, in document order.</summary>
+    public IReadOnlyList<PdfDictionary> Pages
+    {
+        get
+        {
+            var pages = new List<PdfDictionary>();
+            var visited = new HashSet<int>();
+            var stack = new Stack<PdfObject>();
+            stack.Push(Catalog.Get("Pages") ?? PdfNull.Instance);
+            var pagesType = new PdfName("Pages");
+            while (stack.Count > 0)
+            {
+                PdfObject item = stack.Pop();
+                if (item is PdfReference reference && !visited.Add(reference.Number))
+                {
+                    continue; // a cycle in the page tree
+                }
+                if (Resolve(item) is not PdfDictionary node)
+                {
+                    continue;
+                }
+                PdfObject? type = node.Get("Type");
+                PdfObject kids = Resolve(node.Get("Kids"));
+                if (pagesType.Equals(type) || (type is null && kids is PdfArray))
+                {
+                    if (kids is PdfArray array)
+                    {
+                        for (int i = array.Count - 1; i >= 0; i--)
+                        {
+                            stack.Push(array[i]);
+                        }
+                    }
+                }
+                else
+                {
+                    pages.Add(node);
+                }
+            }
+            return pages;
+        }
+    }
+
+    // -- loading objects ---------------------------------------------------
+
+    private PdfObject Load(int number)
+    {
+        if (!_entries.TryGetValue(number, out Entry entry) || entry.Kind == 'f')
+        {
+            return PdfNull.Instance;
+        }
+        if (entry.Kind == 'c')
+        {
+            return LoadCompressed(number, entry.Stream, entry.Index);
+        }
+        try
+        {
+            return ParseAt(entry.Offset, number);
+        }
+        catch (PdfException) when (!IsRepaired)
+        {
+            // The offset was wrong: rebuild the table and try once more.
+        }
+        Rebuild();
+        return Load(number);
+    }
+
+    private PdfObject ParseAt(long offset, int number)
+    {
+        if (offset < 0 || offset >= _data.Length)
+        {
+            throw new PdfSyntaxException($"object {number} offset is outside the file", offset);
+        }
+        var parser = new Parser(_data, (int)offset, ResolveLength);
+        IndirectObject found = parser.ParseIndirect();
+        if (found.Number != number)
+        {
+            throw new PdfSyntaxException($"expected object {number}, found {found.Number}", offset);
+        }
+        return found.Object;
+    }
+
+    private PdfObject ResolveLength(PdfReference reference)
+    {
+        try
+        {
+            return Get(reference);
+        }
+        catch (PdfException)
+        {
+            return PdfNull.Instance;
+        }
+    }
+
+    private PdfObject LoadCompressed(int number, int streamNumber, int index)
+    {
+        ObjectStream stream = GetObjectStream(streamNumber);
+        long? position = null;
+        if (index < stream.Offsets.Count && stream.Offsets[index].Number == number)
+        {
+            position = stream.Offsets[index].Position;
+        }
+        else // the index was wrong; look the object up by number
+        {
+            foreach (var (found, pos) in stream.Offsets)
+            {
+                if (found == number)
+                {
+                    position = pos;
+                    break;
+                }
+            }
+        }
+        if (position is null)
+        {
+            return PdfNull.Instance;
+        }
+        if (position < 0 || position >= stream.Data.Length)
+        {
+            throw new PdfSyntaxException($"object {number} lies outside its object stream");
+        }
+        return new Parser(stream.Data, (int)position.Value).ParseObject();
+    }
+
+    private ObjectStream GetObjectStream(int number)
+    {
+        if (_objectStreams.TryGetValue(number, out ObjectStream? cached))
+        {
+            return cached;
+        }
+        if (Get(number) is not PdfStream stream)
+        {
+            throw new PdfSyntaxException($"object {number} is not an object stream");
+        }
+        if (IsEncrypted)
+        {
+            throw new PdfUnsupportedException("encrypted documents are not supported yet");
+        }
+        byte[] decoded = Decode(stream);
+        if (Resolve(stream.Dictionary.Get("N")) is not PdfInteger count
+            || Resolve(stream.Dictionary.Get("First")) is not PdfInteger first)
+        {
+            throw new PdfSyntaxException($"object stream {number} lacks N or First");
+        }
+        var parser = new Parser(decoded);
+        var offsets = new List<(long, long)>();
+        for (long i = 0; i < count.Value; i++)
+        {
+            long objectNumber = parser.ReadInt();
+            long offset = parser.ReadInt();
+            offsets.Add((objectNumber, first.Value + offset));
+        }
+        var result = new ObjectStream(decoded, offsets);
+        _objectStreams[number] = result;
+        return result;
+    }
+
+    private byte[] Decode(PdfStream stream)
+    {
+        PdfDictionary d = stream.Dictionary;
+        return Filters.Decode(stream.Data, Resolve(d.Get("Filter")), Resolve(d.Get("DecodeParms")));
+    }
+
+    // -- cross-reference information ---------------------------------------
+
+    private long FindStartxref()
+    {
+        int tailStart = Math.Max(0, _data.Length - TailSearch);
+        int found = Parser.LastIndexOf(_data, Encoding.ASCII.GetBytes("startxref"), tailStart);
+        if (found < 0)
+        {
+            throw new PdfSyntaxException("no startxref");
+        }
+        return new Parser(_data, found + "startxref".Length).ReadInt();
+    }
+
+    private void ReadXrefChain(long offset)
+    {
+        var seen = new HashSet<long>();
+        bool first = true;
+        long? next = offset;
+        while (next is long current)
+        {
+            if (!seen.Add(current) || current < 0 || current >= _data.Length)
+            {
+                throw new PdfSyntaxException("bad cross-reference offset", current);
+            }
+            PdfDictionary sectionTrailer = ReadXrefSection((int)current);
+            if (first)
+            {
+                Trailer = sectionTrailer;
+                first = false;
+            }
+            next = sectionTrailer.Get("Prev") is PdfInteger prev ? prev.Value : null;
+        }
+    }
+
+    /// <summary>Reads one table or stream; entries already known (from newer sections) win.</summary>
+    private PdfDictionary ReadXrefSection(int offset)
+    {
+        var parser = new Parser(_data, offset);
+        if (parser.ReadToken() == "xref")
+        {
+            PdfDictionary sectionTrailer = ReadXrefTable(parser);
+            if (sectionTrailer.Get("XRefStm") is PdfInteger hybrid) // 7.5.8.4: hybrid-reference file
+            {
+                if (hybrid.Value < 0 || hybrid.Value >= _data.Length)
+                {
+                    throw new PdfSyntaxException("bad XRefStm offset", hybrid.Value);
+                }
+                ReadXrefStream(new Parser(_data, (int)hybrid.Value));
+            }
+            return sectionTrailer;
+        }
+        return ReadXrefStream(new Parser(_data, offset));
+    }
+
+    private PdfDictionary ReadXrefTable(Parser parser)
+    {
+        while (true)
+        {
+            int saved = parser.Position;
+            if (parser.ReadToken() == "trailer")
+            {
+                break;
+            }
+            parser.Position = saved;
+            long start = parser.ReadInt();
+            long count = parser.ReadInt();
+            for (long i = 0; i < count; i++)
+            {
+                long offset = parser.ReadInt();
+                parser.ReadInt(); // generation
+                string kind = parser.ReadToken();
+                if (kind is not ("n" or "f"))
+                {
+                    throw parser.Error("bad cross-reference entry");
+                }
+                long number = start + i;
+                if (number is < 1 or > int.MaxValue)
+                {
+                    continue;
+                }
+                _entries.TryAdd((int)number, kind == "n" ? Entry.InUse(offset) : Entry.Free);
+            }
+        }
+        return parser.ParseObject() as PdfDictionary ?? throw parser.Error("trailer is not a dictionary");
+    }
+
+    private PdfDictionary ReadXrefStream(Parser parser)
+    {
+        if (parser.ParseIndirect().Object is not PdfStream stream || !XRef.Equals(stream.Dictionary.Get("Type")))
+        {
+            throw parser.Error("expected a cross-reference stream");
+        }
+        PdfDictionary d = stream.Dictionary;
+        if (d.Get("W") is not PdfArray widths || widths.Count < 3 || d.Get("Size") is not PdfInteger size)
+        {
+            throw new PdfSyntaxException("cross-reference stream lacks W or Size");
+        }
+        var w = new int[3];
+        int row = 0;
+        for (int i = 0; i < 3; i++)
+        {
+            long width = widths[i] is PdfInteger v ? v.Value : -1;
+            if (width is < 0 or > 8)
+            {
+                throw new PdfSyntaxException("cross-reference stream has bad W");
+            }
+            w[i] = (int)width;
+            row += w[i];
+        }
+        if (row == 0)
+        {
+            throw new PdfSyntaxException("cross-reference stream has bad W");
+        }
+        var ranges = new List<long> { 0, size.Value };
+        if (d.Get("Index") is PdfArray index)
+        {
+            ranges = index.Select(v => v is PdfInteger x ? x.Value : 0L).ToList();
+        }
+
+        byte[] decoded = Filters.Decode(stream.Data, d.Get("Filter"), d.Get("DecodeParms"));
+        int pos = 0;
+        for (int r = 0; r + 1 < ranges.Count; r += 2)
+        {
+            long start = ranges[r];
+            long count = ranges[r + 1];
+            for (long number = start; number < start + count; number++)
+            {
+                if (pos + row > decoded.Length)
+                {
+                    return d;
+                }
+                var fields = new ulong[3];
+                for (int f = 0; f < 3; f++)
+                {
+                    ulong value = 0;
+                    for (int k = 0; k < w[f]; k++)
+                    {
+                        value = (value << 8) | decoded[pos++];
+                    }
+                    fields[f] = value;
+                }
+                ulong kind = w[0] == 0 ? 1 : fields[0]; // type defaults to 1 when W[0] is 0
+                if (number is < 1 or > int.MaxValue || kind > 2)
+                {
+                    continue; // unknown types are ignored (7.5.8.3)
+                }
+                if (kind == 0)
+                {
+                    _entries.TryAdd((int)number, Entry.Free);
+                }
+                else if (kind == 1)
+                {
+                    long offset = fields[1] > long.MaxValue ? -1 : (long)fields[1];
+                    _entries.TryAdd((int)number, Entry.InUse(offset));
+                }
+                else if (fields[1] <= int.MaxValue)
+                {
+                    int idx = fields[2] > int.MaxValue ? int.MaxValue : (int)fields[2];
+                    _entries.TryAdd((int)number, Entry.Compressed((int)fields[1], idx));
+                }
+            }
+        }
+        return d;
+    }
+
+    /// <summary>Rebuilds the cross-reference information by scanning the whole file.</summary>
+    private void Rebuild()
+    {
+        IsRepaired = true;
+        _entries.Clear();
+        _cache.Clear();
+        _objectStreams.Clear();
+        string text = Encoding.Latin1.GetString(_data);
+        // Keep first-seen order, so later scans see objects in file order.
+        var order = new List<int>();
+        foreach (Match m in ObjectHeader.Matches(text))
+        {
+            long number = long.Parse(m.Groups[1].Value, System.Globalization.CultureInfo.InvariantCulture);
+            if (number is >= 1 and <= int.MaxValue)
+            {
+                if (!_entries.ContainsKey((int)number))
+                {
+                    order.Add((int)number);
+                }
+                // Later definitions win: they come from incremental updates.
+                _entries[(int)number] = Entry.InUse(m.Index);
+            }
+        }
+
+        PdfDictionary? newTrailer = null;
+        foreach (Match m in TrailerKeyword.Matches(text))
+        {
+            var parser = new Parser(_data, m.Index + "trailer".Length);
+            try
+            {
+                if (parser.ParseObject() is PdfDictionary candidate && candidate.ContainsKey("Root"))
+                {
+                    newTrailer = candidate;
+                }
+            }
+            catch (PdfException)
+            {
+                // not a usable trailer
+            }
+        }
+
+        var streams = new List<int>();
+        foreach (int number in order)
+        {
+            PdfObject obj;
+            try
+            {
+                obj = Get(number);
+            }
+            catch (PdfException)
+            {
+                continue;
+            }
+            if (obj is PdfStream stream)
+            {
+                PdfObject? kind = stream.Dictionary.Get("Type");
+                if (XRef.Equals(kind) && stream.Dictionary.ContainsKey("Root"))
+                {
+                    if (newTrailer is null || !newTrailer.ContainsKey("Root"))
+                    {
+                        newTrailer = stream.Dictionary;
+                    }
+                }
+                else if (ObjStm.Equals(kind))
+                {
+                    streams.Add(number);
+                }
+            }
+        }
+
+        foreach (int streamNumber in streams)
+        {
+            ObjectStream objectStream;
+            try
+            {
+                objectStream = GetObjectStream(streamNumber);
+            }
+            catch (PdfException)
+            {
+                continue;
+            }
+            for (int index = 0; index < objectStream.Offsets.Count; index++)
+            {
+                long number = objectStream.Offsets[index].Number;
+                if (number is >= 1 and <= int.MaxValue)
+                {
+                    _entries.TryAdd((int)number, Entry.Compressed(streamNumber, index));
+                }
+            }
+        }
+
+        newTrailer ??= new PdfDictionary();
+        if (newTrailer.Get("Root") is not PdfReference)
+        {
+            newTrailer.Set("Root", FindCatalog() ?? throw new PdfSyntaxException("cannot find the document catalog"));
+        }
+        Trailer = newTrailer;
+    }
+
+    private PdfReference? FindCatalog()
+    {
+        var catalog = new PdfName("Catalog");
+        foreach (int number in _entries.Keys.OrderBy(n => n).ToList())
+        {
+            PdfObject obj;
+            try
+            {
+                obj = Get(number);
+            }
+            catch (PdfException)
+            {
+                continue;
+            }
+            if (obj is PdfDictionary dict && catalog.Equals(dict.Get("Type")))
+            {
+                return new PdfReference(number);
+            }
+        }
+        return null;
+    }
+
+    private static int CompareVersions(string a, string b)
+    {
+        int[] x = VersionKey(a);
+        int[] y = VersionKey(b);
+        for (int i = 0; i < Math.Max(x.Length, y.Length); i++)
+        {
+            int p = i < x.Length ? x[i] : -1;
+            int q = i < y.Length ? y[i] : -1;
+            if (p != q)
+            {
+                return p.CompareTo(q);
+            }
+        }
+        return 0;
+    }
+
+    private static int[] VersionKey(string version)
+    {
+        string[] parts = version.Split('.');
+        var key = new int[parts.Length];
+        for (int i = 0; i < parts.Length; i++)
+        {
+            if (!int.TryParse(parts[i], System.Globalization.NumberStyles.None,
+                    System.Globalization.CultureInfo.InvariantCulture, out key[i]))
+            {
+                return new[] { 0 };
+            }
+        }
+        return key;
+    }
+}

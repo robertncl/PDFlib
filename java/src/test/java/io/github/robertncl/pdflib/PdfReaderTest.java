@@ -1,0 +1,186 @@
+package io.github.robertncl.pdflib;
+
+import static io.github.robertncl.pdflib.ParserTest.b;
+import static io.github.robertncl.pdflib.ParserTest.str;
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.List;
+import org.apache.pdfbox.pdmodel.PDDocument;
+import org.apache.pdfbox.pdmodel.PDPage;
+import org.apache.pdfbox.pdmodel.common.PDRectangle;
+import org.junit.jupiter.api.Test;
+
+class PdfReaderTest {
+
+    static final Path TESTDATA = Path.of("..", "testdata");
+
+    static PdfReader fixture(String name) throws Exception {
+        return new PdfReader(TESTDATA.resolve(name));
+    }
+
+    /** Facts about classic.pdf; the Python and .NET suites check the same ones. */
+    static void checkClassic(PdfReader reader) {
+        assertEquals("1.4", reader.getVersion());
+        assertEquals(new PdfName("Catalog"), reader.getCatalog().get("Type"));
+        List<PdfDictionary> pages = reader.getPages();
+        assertEquals(2, pages.size());
+        assertArrayEquals(b("BT /F1 12 Tf (Hi) Tj ET"),
+                ((PdfStream) reader.resolve(pages.get(0).get("Contents"))).getData());
+        assertEquals(PdfArray.of(0, -0.5, 4.0, 300.25), pages.get(1).get("MediaBox"));
+        assertEquals(new PdfInteger(90), pages.get(1).get("Rotate"));
+
+        PdfDictionary info = reader.getInfo();
+        assertEquals(str("Strings (nested (parens)) \\ A0x\u00053 splitline"), info.get("Title"));
+        assertEquals(str("Hello "), info.get("Subject"));
+        assertEquals(str("a\nb"), info.get("Keywords"));
+        assertEquals(new PdfName("A Bé"), info.get("Custom"));
+        assertEquals(PdfArray.of(true, false, null, new PdfReference(1), -17, 3.25), info.get("Flags"));
+        assertEquals(List.of(1, 2, 3, 4, 5, 6, 7), reader.getObjectNumbers());
+    }
+
+    @Test
+    void classic() throws Exception {
+        PdfReader reader = fixture("classic.pdf");
+        checkClassic(reader);
+        assertFalse(reader.isRepaired());
+        assertFalse(reader.isEncrypted());
+    }
+
+    @Test
+    void brokenXrefIsRebuilt() throws Exception {
+        PdfReader reader = fixture("broken-xref.pdf");
+        checkClassic(reader);
+        assertTrue(reader.isRepaired());
+    }
+
+    @Test
+    void missingXrefIsRebuilt() throws Exception {
+        PdfReader reader = fixture("no-xref.pdf");
+        assertTrue(reader.isRepaired());
+        assertEquals(2, reader.getPages().size());
+        assertNull(reader.getInfo());
+        assertEquals(new PdfName("Catalog"), reader.getCatalog().get("Type"));
+    }
+
+    @Test
+    void incrementalUpdate() throws Exception {
+        PdfReader reader = fixture("incremental.pdf");
+        assertFalse(reader.isRepaired());
+        assertEquals(1, reader.getPages().size());
+        assertEquals(str("Updated"), reader.getInfo().get("Title"));
+        assertSame(PdfNull.INSTANCE, reader.get(6));
+        assertSame(PdfBoolean.TRUE, ((PdfDictionary) reader.get(8)).get("Added"));
+        assertArrayEquals(b("BT /F1 12 Tf (Hi) Tj ET"),
+                ((PdfStream) reader.resolve(reader.getPages().get(0).get("Contents"))).getData());
+        assertEquals(List.of(1, 2, 3, 4, 5, 7, 8), reader.getObjectNumbers());
+    }
+
+    @Test
+    void xrefStreamAndObjectStream() throws Exception {
+        PdfReader reader = fixture("xref-stream.pdf");
+        assertFalse(reader.isRepaired());
+        assertEquals("1.5", reader.getVersion());
+        List<PdfDictionary> pages = reader.getPages();
+        assertEquals(1, pages.size());
+        assertEquals(PdfArray.of(0, 0, 595, 842), pages.get(0).get("MediaBox"));
+        PdfStream contents = (PdfStream) reader.resolve(pages.get(0).get("Contents"));
+        assertArrayEquals(b("0 0 m 595 842 l S"), reader.decodeStream(contents));
+        assertEquals(str("XRef stream"), reader.getInfo().get("Title"));
+        assertEquals(List.of(1, 2, 3, 4, 5, 6, 7), reader.getObjectNumbers());
+    }
+
+    @Test
+    void missingObjectIsNull() throws Exception {
+        PdfReader reader = fixture("classic.pdf");
+        assertSame(PdfNull.INSTANCE, reader.get(999));
+        assertSame(PdfNull.INSTANCE, reader.resolve(new PdfReference(999)));
+    }
+
+    @Test
+    void sources() throws Exception {
+        byte[] data = Files.readAllBytes(TESTDATA.resolve("classic.pdf"));
+        assertEquals(2, new PdfReader(data).getPages().size());
+        assertEquals(2, new PdfReader(new ByteArrayInputStream(data)).getPages().size());
+    }
+
+    @Test
+    void notAPdf() {
+        assertThrows(PdfSyntaxException.class, () -> new PdfReader(b("hello world")));
+    }
+
+    @Test
+    void pageTreeCycleIsIgnored() {
+        PdfWriter writer = new PdfWriter();
+        PdfReference pages = writer.reserve();
+        PdfReference page = writer.add(new PdfDictionary().put("Type", new PdfName("Page")).put("Parent", pages));
+        writer.set(pages, new PdfDictionary().put("Type", new PdfName("Pages"))
+                .put("Kids", PdfArray.of(page, pages)).put("Count", 1));
+        PdfReference root = writer.add(new PdfDictionary().put("Type", new PdfName("Catalog")).put("Pages", pages));
+        assertEquals(1, new PdfReader(writer.toBytes(root, null)).getPages().size());
+    }
+
+    @Test
+    void roundTripThroughWriter() {
+        PdfWriter writer = new PdfWriter("1.6");
+        PdfReference pages = writer.reserve();
+        PdfReference content = writer.add(new PdfStream(b("0 0 m 10 10 l S"),
+                new PdfDictionary().put("Custom", PdfString.text("Ünïcödé"))));
+        PdfReference page = writer.add(new PdfDictionary().put("Type", new PdfName("Page")).put("Parent", pages)
+                .put("MediaBox", PdfArray.of(0, 0, 612.5, 792)).put("Contents", content));
+        writer.set(pages, new PdfDictionary().put("Type", new PdfName("Pages")).put("Kids", PdfArray.of(page)).put("Count", 1));
+        PdfReference root = writer.add(new PdfDictionary().put("Type", new PdfName("Catalog")).put("Pages", pages));
+        PdfReference info = writer.add(new PdfDictionary().put("Title", str("a(b)c\\d\n")).put("Odd", new PdfName("lime Green")));
+        byte[] original = writer.toBytes(root, info);
+
+        PdfReader reader = new PdfReader(original);
+        assertFalse(reader.isRepaired());
+        assertEquals("1.6", reader.getVersion());
+        assertEquals(writer.get(page), reader.get(page));
+        assertEquals(writer.get(content), reader.get(content));
+        assertEquals(writer.get(info), reader.getInfo());
+        // Writing what was read gives the same bytes again.
+        PdfWriter copy = new PdfWriter("1.6");
+        for (int number : reader.getObjectNumbers()) {
+            copy.add(reader.get(number));
+        }
+        assertArrayEquals(original, copy.toBytes(root, info));
+    }
+
+    /** Reads a file PDFBox wrote with its default compression: an xref stream and object streams. */
+    @Test
+    void readsPdfBoxOutput() throws Exception {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        try (PDDocument doc = new PDDocument()) {
+            doc.addPage(new PDPage(new PDRectangle(300, 400)));
+            doc.addPage(new PDPage(new PDRectangle(500, 600)));
+            doc.getDocumentInformation().setTitle("From PDFBox");
+            doc.save(out);
+        }
+        PdfReader reader = new PdfReader(out.toByteArray());
+        assertFalse(reader.isRepaired());
+        assertEquals(new PdfName("XRef"), reader.getTrailer().get("Type")); // PDFBox wrote an xref stream
+        List<PdfDictionary> pages = reader.getPages();
+        assertEquals(2, pages.size());
+        assertEquals(PdfArray.of(0.0, 0.0, 300.0, 400.0), normalize((PdfArray) pages.get(0).get("MediaBox")));
+        assertEquals(PdfArray.of(0.0, 0.0, 500.0, 600.0), normalize((PdfArray) pages.get(1).get("MediaBox")));
+        assertEquals(str("From PDFBox"), reader.getInfo().get("Title"));
+    }
+
+    private static PdfArray normalize(PdfArray numbers) {
+        PdfArray out = new PdfArray();
+        for (PdfObject n : numbers) {
+            out.add(n instanceof PdfInteger ? (double) ((PdfInteger) n).getValue() : ((PdfReal) n).getValue());
+        }
+        return out;
+    }
+}

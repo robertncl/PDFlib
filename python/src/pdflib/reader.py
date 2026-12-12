@@ -1,0 +1,433 @@
+"""Reads PDF files, implemented from ISO 32000-1:2008 section 7.5 ("File
+Structure"): cross-reference tables and streams (7.5.4, 7.5.8), object
+streams (7.5.7) and incremental updates (7.5.6).
+
+When the cross-reference information is missing or damaged, the reader
+rebuilds it by scanning the file for objects, as other readers do.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+from typing import BinaryIO, Union
+
+from . import filters
+from .errors import PdfError, PdfSyntaxError, PdfUnsupportedError
+from .objects import (
+    NULL,
+    PdfArray,
+    PdfDictionary,
+    PdfInteger,
+    PdfName,
+    PdfObject,
+    PdfReference,
+    PdfStream,
+)
+from .parser import Parser
+
+__all__ = ["PdfReader"]
+
+Source = Union[bytes, bytearray, memoryview, str, "os.PathLike[str]", BinaryIO]
+
+# Cross-reference entries: ("f",) free; ("n", offset) in use;
+# ("c", object stream number, index) compressed in an object stream.
+_Entry = tuple
+
+_OBJECT_HEADER = re.compile(rb"(?<![0-9])([0-9]{1,10})[\x00\t\n\x0c\r ]+([0-9]{1,5})[\x00\t\n\x0c\r ]+obj(?![A-Za-z0-9])")
+_TAIL_SEARCH = 4096
+_MAX_OBJECT_NUMBER = 2**31 - 1  # object numbers are 32-bit in Java and .NET too
+
+
+class PdfReader:
+    """Opens a PDF file and gives access to its objects.
+
+    ``source`` is the file's bytes, a path, or a binary file object.
+    Objects are parsed when first asked for and then cached.
+
+    Example::
+
+        reader = PdfReader("input.pdf")
+        print(reader.version, len(reader.pages))
+        title = reader.info.get("Title") if reader.info else None
+    """
+
+    def __init__(self, source: Source) -> None:
+        self.data = _read_source(source)
+        header = self.data.find(b"%PDF-")
+        if header < 0 or header > 1024:
+            raise PdfSyntaxError("not a PDF file: no %PDF- header")
+        self.header_version = self.data[header + 5 : header + 8].decode("latin-1")
+
+        self._entries: dict[int, _Entry] = {}
+        self._cache: dict[int, PdfObject] = {}
+        self._object_streams: dict[int, tuple[bytes, list[tuple[int, int]]]] = {}
+        self._resolving: set[int] = set()
+        self.trailer = PdfDictionary()
+        #: True when the cross-reference information had to be rebuilt.
+        self.repaired = False
+
+        try:
+            self._read_xref_chain(self._find_startxref())
+            if not isinstance(self.trailer.get("Root"), PdfReference):
+                raise PdfSyntaxError("trailer has no Root")
+        except PdfError:
+            self._rebuild()
+
+    @classmethod
+    def open(cls, path: str | os.PathLike[str]) -> "PdfReader":
+        with open(path, "rb") as f:
+            return cls(f.read())
+
+    # -- public API --------------------------------------------------------
+
+    @property
+    def is_encrypted(self) -> bool:
+        return "Encrypt" in self.trailer
+
+    @property
+    def version(self) -> str:
+        """The PDF version: the header's, unless the catalog declares a later one."""
+        declared = self.catalog.get("Version")
+        if isinstance(declared, PdfName) and _version_key(declared.value) > _version_key(self.header_version):
+            return declared.value
+        return self.header_version
+
+    @property
+    def catalog(self) -> PdfDictionary:
+        root = self.resolve(self.trailer.get("Root"))
+        if not isinstance(root, PdfDictionary):
+            raise PdfSyntaxError("the document catalog is missing")
+        return root
+
+    @property
+    def info(self) -> PdfDictionary | None:
+        info = self.resolve(self.trailer.get("Info"))
+        return info if isinstance(info, PdfDictionary) else None
+
+    @property
+    def object_numbers(self) -> list[int]:
+        """Numbers of all objects in use, in ascending order."""
+        return sorted(n for n, e in self._entries.items() if e[0] != "f")
+
+    def get(self, ref: PdfReference | int) -> PdfObject:
+        """Return an indirect object by reference or number; null if it does not exist."""
+        number = ref.number if isinstance(ref, PdfReference) else ref
+        if not 1 <= number <= _MAX_OBJECT_NUMBER:
+            return NULL
+        cached = self._cache.get(number)
+        if cached is not None:
+            return cached
+        if number in self._resolving:
+            raise PdfSyntaxError(f"object {number} refers to itself while being read")
+        self._resolving.add(number)
+        try:
+            obj = self._load(number)
+        finally:
+            self._resolving.discard(number)
+        self._cache[number] = obj
+        return obj
+
+    def resolve(self, obj: PdfObject | None) -> PdfObject:
+        """Follow ``obj`` if it is a reference; return it unchanged otherwise."""
+        if obj is None:
+            return NULL
+        seen = 0
+        while isinstance(obj, PdfReference):
+            obj = self.get(obj)
+            seen += 1
+            if seen > 32:
+                raise PdfSyntaxError("reference chain too long")
+        return obj
+
+    def decode_stream(self, stream: PdfStream) -> bytes:
+        """Return a stream's data with its filters undone."""
+        if self.is_encrypted:
+            raise PdfUnsupportedError("encrypted documents are not supported yet")
+        return self._decode(stream)
+
+    @property
+    def pages(self) -> list[PdfDictionary]:
+        """The page dictionaries, in document order."""
+        pages: list[PdfDictionary] = []
+        visited: set[int] = set()
+        stack: list[PdfObject] = [self.catalog.get("Pages") or NULL]
+        while stack:
+            item = stack.pop()
+            if isinstance(item, PdfReference):
+                if item.number in visited:
+                    continue  # a cycle in the page tree
+                visited.add(item.number)
+            node = self.resolve(item)
+            if not isinstance(node, PdfDictionary):
+                continue
+            node_type = node.get("Type")
+            kids = self.resolve(node.get("Kids"))
+            if node_type == PdfName("Pages") or (node_type is None and isinstance(kids, PdfArray)):
+                if isinstance(kids, PdfArray):
+                    stack.extend(reversed(list(kids)))
+            else:
+                pages.append(node)
+        return pages
+
+    # -- loading objects ---------------------------------------------------
+
+    def _load(self, number: int) -> PdfObject:
+        entry = self._entries.get(number)
+        if entry is None or entry[0] == "f":
+            return NULL
+        if entry[0] == "c":
+            return self._load_compressed(number, entry[1], entry[2])
+        try:
+            return self._parse_at(entry[1], number)
+        except PdfError:
+            if self.repaired:
+                raise
+        # The offset was wrong: rebuild the table and try once more.
+        self._rebuild()
+        return self._load(number)
+
+    def _parse_at(self, offset: int, number: int) -> PdfObject:
+        if not 0 <= offset < len(self.data):
+            raise PdfSyntaxError(f"object {number} offset is outside the file", offset)
+        parser = Parser(self.data, offset, self._resolve_length)
+        found, _, obj = parser.parse_indirect()
+        if found != number:
+            raise PdfSyntaxError(f"expected object {number}, found {found}", offset)
+        return obj
+
+    def _resolve_length(self, ref: PdfReference) -> PdfObject:
+        try:
+            return self.get(ref)
+        except PdfError:
+            return NULL
+
+    def _load_compressed(self, number: int, stream_number: int, index: int) -> PdfObject:
+        data, offsets = self._object_stream(stream_number)
+        position = None
+        if index < len(offsets) and offsets[index][0] == number:
+            position = offsets[index][1]
+        else:  # the index was wrong; look the object up by number
+            for found, pos in offsets:
+                if found == number:
+                    position = pos
+                    break
+        if position is None:
+            return NULL
+        if not 0 <= position < len(data):
+            raise PdfSyntaxError(f"object {number} lies outside its object stream")
+        return Parser(data, position).parse_object()
+
+    def _object_stream(self, number: int) -> tuple[bytes, list[tuple[int, int]]]:
+        cached = self._object_streams.get(number)
+        if cached is not None:
+            return cached
+        stream = self.get(number)
+        if not isinstance(stream, PdfStream):
+            raise PdfSyntaxError(f"object {number} is not an object stream")
+        if self.is_encrypted:
+            raise PdfUnsupportedError("encrypted documents are not supported yet")
+        data = self._decode(stream)
+        count = self.resolve(stream.dictionary.get("N"))
+        first = self.resolve(stream.dictionary.get("First"))
+        if not isinstance(count, PdfInteger) or not isinstance(first, PdfInteger):
+            raise PdfSyntaxError(f"object stream {number} lacks N or First")
+        parser = Parser(data)
+        offsets = []
+        for _ in range(count.value):
+            offsets.append((parser.read_int(), first.value + parser.read_int()))
+        self._object_streams[number] = (data, offsets)
+        return data, offsets
+
+    def _decode(self, stream: PdfStream) -> bytes:
+        d = stream.dictionary
+        return filters.decode(stream.data, self.resolve(d.get("Filter")), self.resolve(d.get("DecodeParms")))
+
+    # -- cross-reference information ---------------------------------------
+
+    def _find_startxref(self) -> int:
+        tail_start = max(0, len(self.data) - _TAIL_SEARCH)
+        found = self.data.rfind(b"startxref", tail_start)
+        if found < 0:
+            raise PdfSyntaxError("no startxref")
+        parser = Parser(self.data, found + len(b"startxref"))
+        return parser.read_int()
+
+    def _read_xref_chain(self, offset: int) -> None:
+        seen: set[int] = set()
+        first = True
+        next_offset: int | None = offset
+        while next_offset is not None:
+            if next_offset in seen or not 0 <= next_offset < len(self.data):
+                raise PdfSyntaxError("bad cross-reference offset", next_offset)
+            seen.add(next_offset)
+            trailer = self._read_xref_section(next_offset)
+            if first:
+                self.trailer = trailer
+                first = False
+            prev = trailer.get("Prev")
+            next_offset = prev.value if isinstance(prev, PdfInteger) else None
+
+    def _read_xref_section(self, offset: int) -> PdfDictionary:
+        """Read one table or stream; entries already known (from newer sections) win."""
+        parser = Parser(self.data, offset)
+        saved = parser.pos
+        if parser.read_token() == b"xref":
+            trailer = self._read_xref_table(parser)
+            hybrid = trailer.get("XRefStm")
+            if isinstance(hybrid, PdfInteger):  # 7.5.8.4: hybrid-reference file
+                if not 0 <= hybrid.value < len(self.data):
+                    raise PdfSyntaxError("bad XRefStm offset", hybrid.value)
+                self._read_xref_stream(Parser(self.data, hybrid.value))
+            return trailer
+        parser.pos = saved
+        return self._read_xref_stream(parser)
+
+    def _read_xref_table(self, parser: Parser) -> PdfDictionary:
+        while True:
+            saved = parser.pos
+            token = parser.read_token()
+            if token == b"trailer":
+                break
+            parser.pos = saved
+            start = parser.read_int()
+            count = parser.read_int()
+            for i in range(count):
+                offset = parser.read_int()
+                parser.read_int()  # generation
+                kind = parser.read_token()
+                if kind not in (b"n", b"f"):
+                    raise parser.error("bad cross-reference entry")
+                number = start + i
+                if not 1 <= number <= _MAX_OBJECT_NUMBER:
+                    continue
+                if kind == b"n":
+                    self._entries.setdefault(number, ("n", offset))
+                else:
+                    self._entries.setdefault(number, ("f",))
+        trailer = parser.parse_object()
+        if not isinstance(trailer, PdfDictionary):
+            raise parser.error("trailer is not a dictionary")
+        return trailer
+
+    def _read_xref_stream(self, parser: Parser) -> PdfDictionary:
+        _, _, stream = parser.parse_indirect()
+        if not isinstance(stream, PdfStream) or stream.dictionary.get("Type") != PdfName("XRef"):
+            raise parser.error("expected a cross-reference stream")
+        d = stream.dictionary
+        widths = d.get("W")
+        size = d.get("Size")
+        if not isinstance(widths, PdfArray) or len(widths) < 3 or not isinstance(size, PdfInteger):
+            raise PdfSyntaxError("cross-reference stream lacks W or Size")
+        w = [v.value if isinstance(v, PdfInteger) else -1 for v in list(widths)[:3]]
+        if min(w) < 0 or max(w) > 8:
+            raise PdfSyntaxError("cross-reference stream has bad W")
+        index = d.get("Index")
+        ranges = [0, size.value]
+        if isinstance(index, PdfArray):
+            ranges = [v.value if isinstance(v, PdfInteger) else 0 for v in index]
+
+        data = filters.decode(stream.data, d.get("Filter"), d.get("DecodeParms"))
+        row = sum(w)
+        if row == 0:
+            raise PdfSyntaxError("cross-reference stream has bad W")
+        pos = 0
+        for start, count in zip(ranges[0::2], ranges[1::2]):
+            for number in range(start, start + count):
+                if pos + row > len(data):
+                    return d
+                fields = []
+                for width in w:
+                    fields.append(int.from_bytes(data[pos : pos + width], "big"))
+                    pos += width
+                kind = fields[0] if w[0] else 1  # type defaults to 1 when W[0] is 0
+                if not 1 <= number <= _MAX_OBJECT_NUMBER or kind not in (0, 1, 2):
+                    continue  # unknown types are ignored (7.5.8.3)
+                if kind == 2 and fields[1] > _MAX_OBJECT_NUMBER:
+                    continue
+                if kind == 0:
+                    self._entries.setdefault(number, ("f",))
+                elif kind == 1:
+                    self._entries.setdefault(number, ("n", fields[1]))
+                else:
+                    self._entries.setdefault(number, ("c", fields[1], fields[2]))
+        return d
+
+    def _rebuild(self) -> None:
+        """Rebuild the cross-reference information by scanning the whole file."""
+        self.repaired = True
+        self._entries.clear()
+        self._cache.clear()
+        self._object_streams.clear()
+        for match in _OBJECT_HEADER.finditer(self.data):
+            number = int(match.group(1))
+            if 1 <= number <= _MAX_OBJECT_NUMBER:
+                # Later definitions win: they come from incremental updates.
+                self._entries[number] = ("n", match.start())
+
+        trailer = None
+        for match in re.finditer(rb"trailer[\x00\t\n\x0c\r ]*<<", self.data):
+            parser = Parser(self.data, match.start() + len(b"trailer"))
+            try:
+                candidate = parser.parse_object()
+            except PdfError:
+                continue
+            if isinstance(candidate, PdfDictionary) and "Root" in candidate:
+                trailer = candidate
+
+        streams = []
+        for number in list(self._entries):
+            try:
+                obj = self.get(number)
+            except PdfError:
+                continue
+            if isinstance(obj, PdfStream):
+                kind = obj.dictionary.get("Type")
+                if kind == PdfName("XRef") and "Root" in obj.dictionary:
+                    if trailer is None or "Root" not in trailer:
+                        trailer = obj.dictionary
+                elif kind == PdfName("ObjStm"):
+                    streams.append(number)
+
+        for stream_number in streams:
+            try:
+                _, offsets = self._object_stream(stream_number)
+            except PdfError:
+                continue
+            for index, (number, _) in enumerate(offsets):
+                self._entries.setdefault(number, ("c", stream_number, index))
+
+        if trailer is None:
+            trailer = PdfDictionary()
+        if not isinstance(trailer.get("Root"), PdfReference):
+            catalog = self._find_catalog()
+            if catalog is None:
+                raise PdfSyntaxError("cannot find the document catalog")
+            trailer["Root"] = catalog
+        self.trailer = trailer
+
+    def _find_catalog(self) -> PdfReference | None:
+        for number in sorted(self._entries):
+            try:
+                obj = self.get(number)
+            except PdfError:
+                continue
+            if isinstance(obj, PdfDictionary) and obj.get("Type") == PdfName("Catalog"):
+                return PdfReference(number)
+        return None
+
+
+def _read_source(source: Source) -> bytes:
+    if isinstance(source, (bytes, bytearray, memoryview)):
+        return bytes(source)
+    if isinstance(source, (str, os.PathLike)):
+        with open(source, "rb") as f:
+            return f.read()
+    return source.read()
+
+
+def _version_key(version: str) -> tuple[int, ...]:
+    try:
+        return tuple(int(part) for part in version.split("."))
+    except ValueError:
+        return (0,)

@@ -1,0 +1,163 @@
+using UglyToad.PdfPig.Writer;
+using static PdfLib.Tests.TestUtil;
+
+namespace PdfLib.Tests;
+
+public class PdfReaderTests
+{
+    private static PdfReader Fixture(string name) => PdfReader.Open(TestData(name));
+
+    /// <summary>Facts about classic.pdf; the Python and Java suites check the same ones.</summary>
+    private static void CheckClassic(PdfReader reader)
+    {
+        Assert.Equal("1.4", reader.Version);
+        Assert.Equal(new PdfName("Catalog"), reader.Catalog["Type"]);
+        var pages = reader.Pages;
+        Assert.Equal(2, pages.Count);
+        Assert.Equal(B("BT /F1 12 Tf (Hi) Tj ET"), ((PdfStream)reader.Resolve(pages[0]["Contents"])).Data);
+        Assert.Equal(PdfArray.Of(0, -0.5, 4.0, 300.25), pages[1]["MediaBox"]);
+        Assert.Equal(new PdfInteger(90), pages[1]["Rotate"]);
+
+        PdfDictionary info = reader.Info!;
+        Assert.Equal(Str("Strings (nested (parens)) \\ A0x\u00053 splitline"), info["Title"]);
+        Assert.Equal(Str("Hello "), info["Subject"]);
+        Assert.Equal(Str("a\nb"), info["Keywords"]);
+        Assert.Equal(new PdfName("A Bé"), info["Custom"]);
+        Assert.Equal(PdfArray.Of(true, false, null, new PdfReference(1), -17, 3.25), info["Flags"]);
+        Assert.Equal(new[] { 1, 2, 3, 4, 5, 6, 7 }, reader.ObjectNumbers);
+    }
+
+    [Fact]
+    public void Classic()
+    {
+        PdfReader reader = Fixture("classic.pdf");
+        CheckClassic(reader);
+        Assert.False(reader.IsRepaired);
+        Assert.False(reader.IsEncrypted);
+    }
+
+    [Fact]
+    public void BrokenXrefIsRebuilt()
+    {
+        PdfReader reader = Fixture("broken-xref.pdf");
+        CheckClassic(reader);
+        Assert.True(reader.IsRepaired);
+    }
+
+    [Fact]
+    public void MissingXrefIsRebuilt()
+    {
+        PdfReader reader = Fixture("no-xref.pdf");
+        Assert.True(reader.IsRepaired);
+        Assert.Equal(2, reader.Pages.Count);
+        Assert.Null(reader.Info);
+        Assert.Equal(new PdfName("Catalog"), reader.Catalog["Type"]);
+    }
+
+    [Fact]
+    public void IncrementalUpdate()
+    {
+        PdfReader reader = Fixture("incremental.pdf");
+        Assert.False(reader.IsRepaired);
+        Assert.Single(reader.Pages);
+        Assert.Equal(Str("Updated"), reader.Info!["Title"]);
+        Assert.Same(PdfNull.Instance, reader.Get(6));
+        Assert.Same(PdfBoolean.True, ((PdfDictionary)reader.Get(8))["Added"]);
+        Assert.Equal(B("BT /F1 12 Tf (Hi) Tj ET"), ((PdfStream)reader.Resolve(reader.Pages[0]["Contents"])).Data);
+        Assert.Equal(new[] { 1, 2, 3, 4, 5, 7, 8 }, reader.ObjectNumbers);
+    }
+
+    [Fact]
+    public void XrefStreamAndObjectStream()
+    {
+        PdfReader reader = Fixture("xref-stream.pdf");
+        Assert.False(reader.IsRepaired);
+        Assert.Equal("1.5", reader.Version);
+        var pages = reader.Pages;
+        Assert.Single(pages);
+        Assert.Equal(PdfArray.Of(0, 0, 595, 842), pages[0]["MediaBox"]);
+        var contents = (PdfStream)reader.Resolve(pages[0]["Contents"]);
+        Assert.Equal(B("0 0 m 595 842 l S"), reader.DecodeStream(contents));
+        Assert.Equal(Str("XRef stream"), reader.Info!["Title"]);
+        Assert.Equal(new[] { 1, 2, 3, 4, 5, 6, 7 }, reader.ObjectNumbers);
+    }
+
+    [Fact]
+    public void MissingObjectIsNull()
+    {
+        PdfReader reader = Fixture("classic.pdf");
+        Assert.Same(PdfNull.Instance, reader.Get(999));
+        Assert.Same(PdfNull.Instance, reader.Resolve(new PdfReference(999)));
+    }
+
+    [Fact]
+    public void Sources()
+    {
+        byte[] data = File.ReadAllBytes(TestData("classic.pdf"));
+        Assert.Equal(2, new PdfReader(data).Pages.Count);
+        Assert.Equal(2, new PdfReader(new MemoryStream(data)).Pages.Count);
+    }
+
+    [Fact]
+    public void NotAPdf()
+    {
+        Assert.Throws<PdfSyntaxException>(() => new PdfReader(B("hello world")));
+    }
+
+    [Fact]
+    public void PageTreeCycleIsIgnored()
+    {
+        var writer = new PdfWriter();
+        var pages = writer.Reserve();
+        var page = writer.Add(new PdfDictionary().Set("Type", new PdfName("Page")).Set("Parent", pages));
+        writer.Set(pages, new PdfDictionary().Set("Type", new PdfName("Pages")).Set("Kids", PdfArray.Of(page, pages)).Set("Count", 1));
+        var root = writer.Add(new PdfDictionary().Set("Type", new PdfName("Catalog")).Set("Pages", pages));
+        Assert.Single(new PdfReader(writer.ToBytes(root)).Pages);
+    }
+
+    [Fact]
+    public void RoundTripThroughWriter()
+    {
+        var writer = new PdfWriter("1.6");
+        var pages = writer.Reserve();
+        var content = writer.Add(new PdfStream(B("0 0 m 10 10 l S"), new PdfDictionary().Set("Custom", PdfString.Text("Ünïcödé"))));
+        var page = writer.Add(new PdfDictionary().Set("Type", new PdfName("Page")).Set("Parent", pages)
+            .Set("MediaBox", PdfArray.Of(0, 0, 612.5, 792)).Set("Contents", content));
+        writer.Set(pages, new PdfDictionary().Set("Type", new PdfName("Pages")).Set("Kids", PdfArray.Of(page)).Set("Count", 1));
+        var root = writer.Add(new PdfDictionary().Set("Type", new PdfName("Catalog")).Set("Pages", pages));
+        var info = writer.Add(new PdfDictionary().Set("Title", Str("a(b)c\\d\n")).Set("Odd", new PdfName("lime Green")));
+        byte[] original = writer.ToBytes(root, info);
+
+        var reader = new PdfReader(original);
+        Assert.False(reader.IsRepaired);
+        Assert.Equal("1.6", reader.Version);
+        Assert.Equal(writer.Get(page), reader.Get(page));
+        Assert.Equal(((PdfStream)writer.Get(content)!).Data, ((PdfStream)reader.Get(content)).Data);
+        Assert.Equal(writer.Get(info), reader.Info);
+        // Writing what was read gives the same bytes again.
+        var copy = new PdfWriter("1.6");
+        foreach (int number in reader.ObjectNumbers)
+        {
+            copy.Add(reader.Get(number));
+        }
+        Assert.Equal(original, copy.ToBytes(root, info));
+    }
+
+    /// <summary>Reads a file produced by PdfPig, a separately written library.</summary>
+    [Fact]
+    public void ReadsPdfPigOutput()
+    {
+        var builder = new PdfDocumentBuilder();
+        builder.AddPage(300, 400);
+        builder.AddPage(500, 600);
+        builder.DocumentInformation.Title = "From PdfPig";
+        var reader = new PdfReader(builder.Build());
+        Assert.False(reader.IsRepaired);
+        var boxes = reader.Pages
+            .Select(p => ((PdfArray)reader.Resolve(p["MediaBox"])).Select(v => v is PdfInteger i ? i.Value : ((PdfReal)v).Value).ToArray())
+            .ToList();
+        Assert.Equal(new double[] { 0, 0, 300, 400 }, boxes[0]);
+        Assert.Equal(new double[] { 0, 0, 500, 600 }, boxes[1]);
+        Assert.Equal(PdfString.Text("From PdfPig"), reader.Info!["Title"]);
+    }
+}
