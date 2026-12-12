@@ -207,9 +207,13 @@ class ImageTest {
     }
 
     @Test
-    void pngAlphaInflationIsBoundedByItsSize() {
-        // 2x2 RGBA whose image data inflates to 8 MiB; 18 bytes are all it may use.
-        assertThrows(ImageFormatException.class, () -> load("alpha-bomb.png"));
+    void pngAlphaInflationIsBoundedByItsSize() throws Exception {
+        // 2x2 RGBA whose image data inflates to 8 MiB; only the 18 bytes the size needs
+        // are inflated and the rest is ignored, as libpng does.
+        Image image = load("alpha-bomb.png");
+        assertArrayEquals(new byte[12], decoded(image.getXObject()));
+        assertArrayEquals(new byte[4], decoded(image.getSMask()));
+        assertEquals(18, Filters.inflatePrefix(FiltersTest.zlib(new byte[8 << 20]), 18).length);
     }
 
     @Test

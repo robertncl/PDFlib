@@ -192,11 +192,10 @@ def _png(data: bytes) -> Image:
     if expected > MAX_DECODED_SIZE:
         raise ImageFormatError(f"PNG image is too large to separate its alpha ({width}x{height})")
     try:
-        raw = zlib.decompressobj().decompress(bytes(idat), expected + 1)
+        # Data past what the size needs is ignored, as libpng does, and never inflated.
+        raw = zlib.decompressobj().decompress(bytes(idat), expected)
     except zlib.error as e:
         raise ImageFormatError(f"corrupt PNG image data: {e}") from None
-    if len(raw) > expected:
-        raise ImageFormatError("PNG image data is longer than its size allows")
     parms = PdfDictionary({"Predictor": 15, "Colors": channels, "BitsPerComponent": depth, "Columns": width})
     pixels = apply_predictor(raw, parms)
     if len(pixels) < row_length * height:

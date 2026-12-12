@@ -1,4 +1,5 @@
 import hashlib
+import tracemalloc
 import zlib
 from pathlib import Path
 
@@ -70,9 +71,18 @@ def test_bad_images():
 
 
 def test_png_alpha_inflation_is_bounded_by_its_size():
-    # 2x2 RGBA whose image data inflates to 8 MiB; 18 bytes are all it may use.
-    with pytest.raises(ImageFormatError, match="longer"):
-        load("alpha-bomb.png")
+    # 2x2 RGBA whose image data inflates to 8 MiB; only the 18 bytes the size
+    # needs are inflated and the rest is ignored, as libpng does.
+    data = (TESTDATA / "alpha-bomb.png").read_bytes()
+    tracemalloc.start()
+    try:
+        image = Image.from_bytes(data)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert peak < 1 << 20
+    assert decoded(image.xobject) == bytes(12)
+    assert decoded(image.smask) == bytes(4)
 
 
 def test_png_too_large_to_split_alpha():

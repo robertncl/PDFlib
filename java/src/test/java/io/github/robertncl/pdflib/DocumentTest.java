@@ -95,7 +95,7 @@ class DocumentTest {
         assertThrows(IllegalStateException.class, doc::toBytes);
         Page page = doc.addPage();
         assertThrows(IllegalArgumentException.class, () -> page.drawText("日本", 0, 0));
-        for (double size : new double[] {0, -1, Double.NaN}) {
+        for (double size : new double[] {0, -1, Double.NaN, Double.POSITIVE_INFINITY}) {
             assertThrows(IllegalArgumentException.class, () -> page.drawText("x", 0, 0, "Helvetica", size));
             assertThrows(IllegalArgumentException.class, () -> page.drawTextBox("x", 0, 0, 100, "Helvetica", size));
         }

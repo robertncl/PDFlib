@@ -279,8 +279,8 @@ public final class Image {
         }
         byte[] pixels;
         try {
-            pixels = Filters.applyPredictor(
-                    Filters.decode(idat.toArray(), new PdfName("FlateDecode"), null, (int) expected), parms);
+            // Data past what the size needs is ignored, as libpng does, and never inflated.
+            pixels = Filters.applyPredictor(Filters.inflatePrefix(idat.toArray(), (int) expected), parms);
         } catch (PdfSyntaxException e) {
             throw new ImageFormatException("corrupt PNG image data: " + e.getMessage());
         }

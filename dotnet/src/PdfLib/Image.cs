@@ -293,8 +293,8 @@ public sealed class Image
         byte[] pixels;
         try
         {
-            pixels = Filters.ApplyPredictor(
-                Filters.Decode(idat.ToArray(), new PdfName("FlateDecode"), null, (int)expected), parms);
+            // Data past what the size needs is ignored, as libpng does, and never inflated.
+            pixels = Filters.ApplyPredictor(Filters.InflatePrefix(idat.ToArray(), (int)expected), parms);
         }
         catch (PdfSyntaxException e)
         {

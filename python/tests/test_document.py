@@ -95,7 +95,7 @@ def test_errors():
         page.draw_text("x", 0, 0, color=(2, 0, 0))
     with pytest.raises(ValueError):
         page.draw_text_box("x", 0, 0, 100, align="justify")
-    for size in (0, -1, float("nan")):
+    for size in (0, -1, float("nan"), float("inf")):
         with pytest.raises(ValueError, match="font size"):
             page.draw_text("x", 0, 0, size=size)
         with pytest.raises(ValueError, match="font size"):

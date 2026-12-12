@@ -205,7 +205,7 @@ def png_files():
                            png_chunk(b"PLTE", palette) + png_chunk(b"tRNS", bytes([0, 128]))),
         "gray-trns.png": png(2, 2, 8, 0, gray_rows, png_chunk(b"tRNS", bytes([0, 100]))),
         # 2x2 RGBA whose image data inflates to 8 MiB: readers must stop at the
-        # 18 bytes the size allows instead of inflating it all.
+        # 18 bytes the size allows instead of inflating it all, and ignore the rest.
         "alpha-bomb.png": (b"\x89PNG\r\n\x1a\n"
                            + png_chunk(b"IHDR", (2).to_bytes(4, "big") * 2 + bytes([8, 6, 0, 0, 0]))
                            + png_chunk(b"IDAT", zlib.compress(bytes(8 << 20), 9)) + png_chunk(b"IEND", b"")),

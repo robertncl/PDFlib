@@ -89,9 +89,9 @@ public sealed class Page
 
     private static void CheckSize(double size)
     {
-        if (!(size > 0)) // also rejects NaN
+        if (!(double.IsFinite(size) && size > 0))
         {
-            throw new ArgumentException("font size must be positive", nameof(size));
+            throw new ArgumentException($"font size must be a positive finite number, got {size}", nameof(size));
         }
     }
 
