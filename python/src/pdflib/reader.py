@@ -13,7 +13,7 @@ import re
 from typing import BinaryIO, Union
 
 from . import filters
-from .errors import PdfError, PdfSyntaxError, PdfUnsupportedError
+from .errors import PdfError, PdfSyntaxError
 from .objects import (
     NULL,
     PdfArray,
@@ -23,8 +23,10 @@ from .objects import (
     PdfObject,
     PdfReference,
     PdfStream,
+    PdfString,
 )
 from .parser import Parser
+from .security import Permission, SecurityHandler
 
 __all__ = ["PdfReader"]
 
@@ -52,7 +54,12 @@ class PdfReader:
         title = reader.info.get("Title") if reader.info else None
     """
 
-    def __init__(self, source: Source) -> None:
+    def __init__(self, source: Source, password: str = "") -> None:
+        """Read a document from bytes, a path or a binary file object.
+
+        An encrypted document is opened with ``password``, which may be its
+        user or its owner password; PdfPasswordError if it is neither.
+        """
         self.data = _read_source(source)
         header = self.data.find(b"%PDF-")
         if header < 0 or header > 1024:
@@ -74,6 +81,25 @@ class PdfReader:
         except PdfError:
             self._rebuild()
 
+        self._security: SecurityHandler | None = None
+        self._encrypt_number = 0
+        if "Encrypt" in self.trailer:
+            self._open_security(password)
+
+    def _open_security(self, password: str) -> None:
+        encrypt_ref = self.trailer.get("Encrypt")
+        if isinstance(encrypt_ref, PdfReference):
+            self._encrypt_number = encrypt_ref.number
+        encrypt = self.resolve(encrypt_ref)
+        if not isinstance(encrypt, PdfDictionary):
+            raise PdfSyntaxError("the encryption dictionary is missing")
+        ids = self.resolve(self.trailer.get("ID"))
+        first_id = ids[0] if isinstance(ids, PdfArray) and len(ids) and isinstance(ids[0], PdfString) else None
+        self._security = SecurityHandler.open(encrypt, first_id.value if first_id else b"", password)
+        # Objects read so far (to find the catalog or the encryption dictionary) were not decrypted.
+        self._cache.clear()
+        self._object_streams.clear()
+
     @classmethod
     def open(cls, path: str | os.PathLike[str]) -> "PdfReader":
         with open(path, "rb") as f:
@@ -84,6 +110,14 @@ class PdfReader:
     @property
     def is_encrypted(self) -> bool:
         return "Encrypt" in self.trailer
+
+    @property
+    def permissions(self) -> Permission:
+        """What the document allows: everything if it is not encrypted or was
+        opened with the owner password (see :class:`Permission`)."""
+        if self._security is None:
+            return Permission.ALL
+        return Permission(self._security.permissions)
 
     @property
     def version(self) -> str:
@@ -142,8 +176,6 @@ class PdfReader:
 
     def decode_stream(self, stream: PdfStream) -> bytes:
         """Return a stream's data with its filters undone."""
-        if self.is_encrypted:
-            raise PdfUnsupportedError("encrypted documents are not supported yet")
         return self._decode(stream)
 
     @property
@@ -200,9 +232,12 @@ class PdfReader:
         if not 0 <= offset < len(self.data):
             raise PdfSyntaxError(f"object {number} offset is outside the file", offset)
         parser = Parser(self.data, offset, self._resolve_length)
-        found, _, obj = parser.parse_indirect()
+        found, generation, obj = parser.parse_indirect()
         if found != number:
             raise PdfSyntaxError(f"expected object {number}, found {found}", offset)
+        security = getattr(self, "_security", None)
+        if security is not None and number != self._encrypt_number:
+            obj = security.decrypt_object(obj, number, generation)
         return obj
 
     def _resolve_length(self, ref: PdfReference) -> PdfObject:
@@ -234,8 +269,6 @@ class PdfReader:
         stream = self.get(number)
         if not isinstance(stream, PdfStream):
             raise PdfSyntaxError(f"object {number} is not an object stream")
-        if self.is_encrypted:
-            raise PdfUnsupportedError("encrypted documents are not supported yet")
         data = self._decode(stream)
         count = self.resolve(stream.dictionary.get("N"))
         first = self.resolve(stream.dictionary.get("First"))

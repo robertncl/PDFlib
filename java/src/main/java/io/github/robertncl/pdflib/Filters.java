@@ -10,9 +10,9 @@ import java.util.zip.Inflater;
  * Stream filters (decoding), from ISO 32000-1:2008 section 7.4.
  *
  * <p>Supported: FlateDecode (with PNG and TIFF predictors), ASCIIHexDecode,
- * ASCII85Decode and RunLengthDecode. Image codecs (DCTDecode, JPXDecode,
- * CCITTFaxDecode, JBIG2Decode), LZWDecode and Crypt throw
- * {@link PdfUnsupportedException}.
+ * ASCII85Decode and RunLengthDecode; Crypt passes data through, because the reader
+ * decrypts streams before decoding them. Image codecs (DCTDecode, JPXDecode,
+ * CCITTFaxDecode, JBIG2Decode) and LZWDecode throw {@link PdfUnsupportedException}.
  */
 public final class Filters {
 
@@ -74,6 +74,8 @@ public final class Filters {
                 return ascii85(data);
             case "RunLengthDecode":
                 return runLength(data);
+            case "Crypt": // decryption has already happened in the reader (7.4.10)
+                return data;
             default:
                 throw new PdfUnsupportedException("the " + name + " filter is not supported yet");
         }

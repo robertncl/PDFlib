@@ -43,6 +43,7 @@ public final class PdfWriter {
 
     private final String version;
     private final List<PdfObject> objects = new ArrayList<>();
+    private SecurityHandler security;
 
     public PdfWriter() {
         this("1.7");
@@ -100,6 +101,21 @@ public final class PdfWriter {
     }
 
     /**
+     * Encrypts the file with AES-256 (the standard security handler, revision 6). Readers ask for
+     * a password unless {@code userPassword} is empty. The owner password gives full access;
+     * with null, a random password is used, so nobody has owner access. {@code permissions} says
+     * what users may do ({@link Permission} flags). Needs PDF 1.7 or later; 1.7 files get Adobe's
+     * extension level 8 entry in the catalog, which marks AES-256.
+     */
+    public void encrypt(String userPassword, String ownerPassword, int permissions) {
+        String[] parts = version.split("\\.");
+        if (Integer.parseInt(parts[0]) < 2 && Integer.parseInt(parts[1]) < 7) {
+            throw new IllegalStateException("AES-256 encryption needs PDF 1.7 or later");
+        }
+        security = SecurityHandler.create(userPassword, ownerPassword, permissions);
+    }
+
+    /**
      * Returns the complete file.
      *
      * @param root the document catalog
@@ -123,6 +139,24 @@ public final class PdfWriter {
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         PdfObject.writeAscii(out, "%PDF-" + version + "\n");
         out.writeBytes(BINARY_MARKER);
+
+        List<PdfObject> objects = new ArrayList<>(this.objects);
+        if (security != null) {
+            if (version.equals("1.7") && objects.get(root.getNumber() - 1) instanceof PdfDictionary original) {
+                PdfDictionary catalog = new PdfDictionary(original.entries());
+                PdfDictionary extensions = catalog.get("Extensions") instanceof PdfDictionary e
+                        ? new PdfDictionary(e.entries()) : new PdfDictionary();
+                extensions.put("ADBE", new PdfDictionary()
+                        .put("BaseVersion", new PdfName("1.7"))
+                        .put("ExtensionLevel", 8));
+                catalog.put("Extensions", extensions);
+                objects.set(root.getNumber() - 1, catalog);
+            }
+            for (int i = 0; i < objects.size(); i++) {
+                objects.set(i, security.encryptObject(objects.get(i), i + 1));
+            }
+            objects.add(security.dictionary);
+        }
 
         long[] offsets = new long[objects.size()];
         for (int i = 0; i < objects.size(); i++) {
@@ -149,6 +183,11 @@ public final class PdfWriter {
         PdfDictionary trailer = new PdfDictionary().put("Size", size).put("Root", root);
         if (info != null) {
             trailer.put("Info", info);
+        }
+        if (security != null) {
+            trailer.put("Encrypt", new PdfReference(objects.size()));
+            PdfString fileId = new PdfString(security.fileId, true);
+            trailer.put("ID", PdfArray.of(fileId, fileId));
         }
         PdfObject.writeAscii(out, "trailer\n");
         trailer.writeTo(out);

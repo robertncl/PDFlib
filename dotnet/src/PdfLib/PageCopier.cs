@@ -26,10 +26,6 @@ internal sealed class PageCopier
 
     internal PageCopier(PdfReader reader, PdfWriter writer)
     {
-        if (reader.IsEncrypted)
-        {
-            throw new PdfUnsupportedException("copying pages from encrypted documents is not supported yet");
-        }
         _reader = reader;
         _writer = writer;
     }

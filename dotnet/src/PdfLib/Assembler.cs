@@ -8,7 +8,8 @@ namespace PdfLib;
 /// and the attributes it inherits from the source page tree. An object shared by several copied
 /// pages of one source (a font, an image) is copied once. Links from a copied page to another
 /// copied page are kept; links to pages left out become null. Document-level features (outlines,
-/// named destinations, forms, the structure tree) are not copied.
+/// named destinations, forms, the structure tree) are not copied. Pages of an encrypted source are
+/// copied decrypted; call <see cref="Encrypt"/> to encrypt the result.
 /// <code>
 /// var output = new Assembler();
 /// output.AddPages(PdfReader.Open("a.pdf"));          // every page
@@ -20,6 +21,7 @@ public sealed class Assembler
 {
     private readonly string _version;
     private readonly List<(PdfReader Reader, int Index)> _pages = new();
+    private (string User, string? Owner, Permission Permissions)? _encryption;
 
     /// <summary>Makes an empty assembler that writes the given PDF version.</summary>
     public Assembler(string version = "1.7")
@@ -59,13 +61,15 @@ public sealed class Assembler
         }
     }
 
-    private static int CheckedCount(PdfReader reader)
+    private static int CheckedCount(PdfReader reader) => reader.Pages.Count;
+
+    /// <summary>
+    /// Encrypts the file when it is written, with AES-256; see <see cref="PdfWriter.Encrypt"/>.
+    /// New keys are made each time it is written.
+    /// </summary>
+    public void Encrypt(string userPassword = "", string? ownerPassword = null, Permission permissions = Permission.All)
     {
-        if (reader.IsEncrypted)
-        {
-            throw new PdfUnsupportedException("copying pages from encrypted documents is not supported yet");
-        }
-        return reader.Pages.Count;
+        _encryption = (userPassword ?? "", ownerPassword, permissions);
     }
 
     /// <summary>
@@ -111,6 +115,10 @@ public sealed class Assembler
             .Set("Pages", rootPages));
         PdfDictionary? infoDict = info?.ToDictionary();
         PdfReference? infoRef = infoDict is null ? null : writer.Add(infoDict);
+        if (_encryption is var (user, owner, permissions))
+        {
+            writer.Encrypt(user, owner, permissions);
+        }
         return writer.ToBytes(catalog, infoRef);
     }
 

@@ -33,6 +33,7 @@ public sealed class PdfWriter
     private static readonly byte[] BinaryMarker = { (byte)'%', 0xE2, 0xE3, 0xCF, 0xD3, (byte)'\n' };
 
     private readonly List<PdfObject?> _objects = new();
+    private SecurityHandler? _security;
 
     /// <summary>Makes a writer for the given PDF version.</summary>
     public PdfWriter(string version = "1.7")
@@ -91,6 +92,23 @@ public sealed class PdfWriter
         }
     }
 
+    /// <summary>
+    /// Encrypts the file with AES-256 (the standard security handler, revision 6). Readers ask for
+    /// a password unless <paramref name="userPassword"/> is empty. The owner password gives full
+    /// access; with null, a random password is used, so nobody has owner access.
+    /// <paramref name="permissions"/> says what users may do. Needs PDF 1.7 or later; 1.7 files get
+    /// Adobe's extension level 8 entry in the catalog, which marks AES-256.
+    /// </summary>
+    public void Encrypt(string userPassword = "", string? ownerPassword = null, Permission permissions = Permission.All)
+    {
+        string[] parts = Version.Split('.');
+        if (int.Parse(parts[0], CultureInfo.InvariantCulture) < 2 && int.Parse(parts[1], CultureInfo.InvariantCulture) < 7)
+        {
+            throw new InvalidOperationException("AES-256 encryption needs PDF 1.7 or later");
+        }
+        _security = SecurityHandler.Create(userPassword ?? "", ownerPassword, permissions);
+    }
+
     /// <summary>Returns the complete file.</summary>
     /// <param name="root">The document catalog.</param>
     /// <param name="info">The document information dictionary, if any.</param>
@@ -111,24 +129,53 @@ public sealed class PdfWriter
         PdfObject.WriteAscii(output, "%PDF-" + Version + "\n");
         output.Write(BinaryMarker);
 
-        var offsets = new long[_objects.Count];
-        for (int i = 0; i < _objects.Count; i++)
+        var objects = _objects.Select(o => o!).ToList();
+        if (_security is not null)
+        {
+            if (Version == "1.7" && objects[root.Number - 1] is PdfDictionary original)
+            {
+                var catalog = new PdfDictionary();
+                foreach (var (key, value) in original)
+                {
+                    catalog.Set(key, value);
+                }
+                var extensions = new PdfDictionary();
+                if (catalog.Get("Extensions") is PdfDictionary existing)
+                {
+                    foreach (var (key, value) in existing)
+                    {
+                        extensions.Set(key, value);
+                    }
+                }
+                extensions.Set("ADBE", new PdfDictionary().Set("BaseVersion", new PdfName("1.7")).Set("ExtensionLevel", 8));
+                catalog.Set("Extensions", extensions);
+                objects[root.Number - 1] = catalog;
+            }
+            for (int i = 0; i < objects.Count; i++)
+            {
+                objects[i] = _security.EncryptObject(objects[i], i + 1);
+            }
+            objects.Add(_security.Dictionary!);
+        }
+
+        var offsets = new long[objects.Count];
+        for (int i = 0; i < objects.Count; i++)
         {
             offsets[i] = output.Position;
             PdfObject.WriteAscii(output, string.Create(CultureInfo.InvariantCulture, $"{i + 1} 0 obj\n"));
-            if (_objects[i] is PdfStream stream)
+            if (objects[i] is PdfStream stream)
             {
                 stream.WriteIndirect(output);
             }
             else
             {
-                _objects[i]!.WriteTo(output);
+                objects[i].WriteTo(output);
             }
             PdfObject.WriteAscii(output, "\nendobj\n");
         }
 
         long xrefOffset = output.Position;
-        int size = _objects.Count + 1;
+        int size = objects.Count + 1;
         PdfObject.WriteAscii(output, string.Create(CultureInfo.InvariantCulture, $"xref\n0 {size}\n"));
         // Each entry is exactly 20 bytes, ending in a two-byte EOL (7.5.4).
         PdfObject.WriteAscii(output, "0000000000 65535 f\r\n");
@@ -141,6 +188,12 @@ public sealed class PdfWriter
         if (info is not null)
         {
             trailer.Set("Info", info);
+        }
+        if (_security is not null)
+        {
+            trailer.Set("Encrypt", new PdfReference(objects.Count));
+            var fileId = new PdfString(_security.FileId, hex: true);
+            trailer.Set("ID", PdfArray.Of(fileId, fileId));
         }
         PdfObject.WriteAscii(output, "trailer\n");
         trailer.WriteTo(output);

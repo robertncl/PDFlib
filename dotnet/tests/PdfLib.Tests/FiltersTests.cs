@@ -87,10 +87,16 @@ public class FiltersTests
     [InlineData("JPXDecode")]
     [InlineData("CCITTFaxDecode")]
     [InlineData("JBIG2Decode")]
-    [InlineData("Crypt")]
     public void UnsupportedFilters(string name)
     {
         Assert.Throws<PdfUnsupportedException>(() => Run(Array.Empty<byte>(), name));
+    }
+
+    [Fact]
+    public void CryptFilterPassesDataThrough()
+    {
+        // The reader decrypts before decoding, so Crypt has nothing left to do.
+        Assert.Equal(B("already decrypted"), Run(B("already decrypted"), "Crypt"));
     }
 
     [Fact]

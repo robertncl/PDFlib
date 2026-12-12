@@ -7,7 +7,8 @@ copied once. Links from a copied page to another copied page are kept; links
 to pages left out become null.
 
 Document-level features (outlines, named destinations, forms, the structure
-tree) are not copied.
+tree) are not copied. Pages of an encrypted source are copied decrypted; call
+:meth:`Assembler.encrypt` to encrypt the result.
 """
 
 from __future__ import annotations
@@ -17,9 +18,9 @@ from typing import Iterable
 
 from ._copier import PageCopier
 from .document import DocumentInfo
-from .errors import PdfUnsupportedError
 from .objects import PdfDictionary, PdfName, PdfReference
 from .reader import PdfReader
+from .security import Permission
 from .writer import PdfWriter
 
 __all__ = ["Assembler", "merge", "split"]
@@ -40,6 +41,7 @@ class Assembler:
         PdfWriter(version)  # validates the version
         self.version = version
         self._pages: list[tuple[PdfReader, int]] = []
+        self._encryption: tuple[str, str | None, int] | None = None
 
     @property
     def page_count(self) -> int:
@@ -48,14 +50,18 @@ class Assembler:
     def add_pages(self, reader: PdfReader, pages: Iterable[int] | None = None) -> None:
         """Append pages of ``reader``, by zero-based index (all of them, in
         order, if ``pages`` is None). A page may be added more than once."""
-        if reader.is_encrypted:
-            raise PdfUnsupportedError("copying pages from encrypted documents is not supported yet")
         count = len(reader.pages)
         indexes = list(range(count)) if pages is None else list(pages)
         for index in indexes:
             if not isinstance(index, int) or not 0 <= index < count:
                 raise IndexError(f"page index {index!r} is out of range for a document of {count} pages")
         self._pages.extend((reader, index) for index in indexes)
+
+    def encrypt(self, user_password: str = "", owner_password: str | None = None,
+                permissions: int = Permission.ALL) -> None:
+        """Encrypt the file when it is written, with AES-256; see :meth:`PdfWriter.encrypt`.
+        New keys are made each time the file is written."""
+        self._encryption = (user_password, owner_password, permissions)
 
     def to_bytes(self, info: DocumentInfo | None = None) -> bytes:
         """Write the document.
@@ -82,6 +88,8 @@ class Assembler:
         catalog = writer.add({"Type": PdfName("Catalog"), "Pages": root_pages})
         info_dict = info.to_dictionary() if info is not None else None
         info_ref = writer.add(info_dict) if info_dict is not None else None
+        if self._encryption is not None:
+            writer.encrypt(*self._encryption)
         return writer.to_bytes(catalog, info_ref)
 
     def save(self, path: str | os.PathLike[str], info: DocumentInfo | None = None) -> None:

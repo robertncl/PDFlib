@@ -1,8 +1,9 @@
 """Stream filters (decoding), implemented from ISO 32000-1:2008 section 7.4.
 
 Supported: FlateDecode (with PNG and TIFF predictors), ASCIIHexDecode,
-ASCII85Decode and RunLengthDecode. Image codecs (DCTDecode, JPXDecode,
-CCITTFaxDecode, JBIG2Decode), LZWDecode and Crypt raise
+ASCII85Decode and RunLengthDecode; Crypt passes data through, because the
+reader decrypts streams before decoding them. Image codecs (DCTDecode,
+JPXDecode, CCITTFaxDecode, JBIG2Decode) and LZWDecode raise
 :class:`PdfUnsupportedError`.
 """
 
@@ -65,6 +66,8 @@ def _decode_one(data: bytes, name: str, parms: PdfDictionary | None) -> bytes:
         return _ascii_hex(data)
     if name == "ASCII85Decode":
         return _ascii85(data)
+    if name == "Crypt":  # decryption has already happened in the reader (7.4.10)
+        return data
     if name == "RunLengthDecode":
         return _run_length(data)
     raise PdfUnsupportedError(f"the {name} filter is not supported yet")

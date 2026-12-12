@@ -63,9 +63,22 @@ public final class PdfReader {
     private final Map<Integer, ObjectStream> objectStreams = new HashMap<>();
     private final Set<Integer> resolving = new HashSet<>();
     private PdfDictionary trailer = new PdfDictionary();
+    private SecurityHandler security;
+    private int encryptNumber;
     private boolean repaired;
 
+    /** Reads a document that is not encrypted, or opens with an empty user password. */
     public PdfReader(byte[] data) {
+        this(data, "");
+    }
+
+    /**
+     * Reads a document. An encrypted document is opened with {@code password}, which may be its
+     * user or its owner password.
+     *
+     * @throws PdfPasswordException if the document is encrypted and the password opens neither
+     */
+    public PdfReader(byte[] data, String password) {
         this.data = data.clone();
         int header = Parser.indexOf(this.data, "%PDF-".getBytes(StandardCharsets.US_ASCII), 0);
         if (header < 0 || header > 1024) {
@@ -82,14 +95,44 @@ public final class PdfReader {
         } catch (PdfException e) {
             rebuild();
         }
+        if (trailer.containsKey("Encrypt")) {
+            openSecurity(password == null ? "" : password);
+        }
     }
 
     public PdfReader(Path path) throws IOException {
         this(Files.readAllBytes(path));
     }
 
+    public PdfReader(Path path, String password) throws IOException {
+        this(Files.readAllBytes(path), password);
+    }
+
     public PdfReader(InputStream input) throws IOException {
         this(input.readAllBytes());
+    }
+
+    public PdfReader(InputStream input, String password) throws IOException {
+        this(input.readAllBytes(), password);
+    }
+
+    private void openSecurity(String password) {
+        PdfObject encryptRef = trailer.get("Encrypt");
+        if (encryptRef instanceof PdfReference ref) {
+            encryptNumber = ref.getNumber();
+        }
+        if (!(resolve(encryptRef) instanceof PdfDictionary encrypt)) {
+            throw new PdfSyntaxException("the encryption dictionary is missing");
+        }
+        byte[] fileId = new byte[0];
+        if (resolve(trailer.get("ID")) instanceof PdfArray ids && !ids.items().isEmpty()
+                && ids.items().get(0) instanceof PdfString first) {
+            fileId = first.getValue();
+        }
+        security = SecurityHandler.open(encrypt, fileId, password);
+        // Objects read so far (to find the catalog or the encryption dictionary) were not decrypted.
+        cache.clear();
+        objectStreams.clear();
     }
 
     // -- public API --------------------------------------------------------
@@ -121,6 +164,14 @@ public final class PdfReader {
 
     public boolean isEncrypted() {
         return trailer.containsKey("Encrypt");
+    }
+
+    /**
+     * What the document allows, as {@link Permission} flags: everything if it is not encrypted or
+     * was opened with the owner password.
+     */
+    public int getPermissions() {
+        return security == null ? Permission.ALL : security.permissions;
     }
 
     public PdfDictionary getCatalog() {
@@ -192,9 +243,6 @@ public final class PdfReader {
 
     /** Returns a stream's data with its filters undone. */
     public byte[] decodeStream(PdfStream stream) {
-        if (isEncrypted()) {
-            throw new PdfUnsupportedException("encrypted documents are not supported yet");
-        }
         return decode(stream);
     }
 
@@ -287,6 +335,9 @@ public final class PdfReader {
         if (found.number() != number) {
             throw new PdfSyntaxException("expected object " + number + ", found " + found.number(), offset);
         }
+        if (security != null && number != encryptNumber) {
+            return security.decryptObject(found.object(), number, found.generation());
+        }
         return found.object();
     }
 
@@ -328,9 +379,6 @@ public final class PdfReader {
         PdfObject obj = get(number);
         if (!(obj instanceof PdfStream)) {
             throw new PdfSyntaxException("object " + number + " is not an object stream");
-        }
-        if (isEncrypted()) {
-            throw new PdfUnsupportedException("encrypted documents are not supported yet");
         }
         PdfStream stream = (PdfStream) obj;
         byte[] decoded = decode(stream);

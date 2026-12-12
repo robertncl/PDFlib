@@ -20,7 +20,7 @@ same calls produce byte-identical files in every language.
 | Pages, text and standard 14 fonts | ✅ | ✅ | ✅ |
 | Images (JPEG, PNG) | ✅ | ✅ | ✅ |
 | Merge and split | ✅ | ✅ | ✅ |
-| Encryption | planned | planned | planned |
+| Encryption (passwords: RC4, AES-128, AES-256) | ✅ | ✅ | ✅ |
 
 ## Reading
 
@@ -40,10 +40,14 @@ incremental updates and hybrid files. When a file's cross-reference information
 is damaged or missing, it rebuilds it by scanning the file (`reader.repaired`
 tells you this happened). Supported stream filters: FlateDecode (with PNG and
 TIFF predictors), ASCIIHexDecode, ASCII85Decode and RunLengthDecode. Image
-codecs, LZWDecode and encryption raise `PdfUnsupportedError` for now.
+codecs and LZWDecode raise `PdfUnsupportedError` for now. Encrypted files are
+covered below.
 
 The shared test files in `testdata/` are built byte by byte by
-`testdata/generate.py`, without using this library.
+`testdata/generate.py`, without using this library. The exceptions are the
+JPEGs (`make_jpegs.java`, Java's ImageIO) and the encrypted files
+(`make_encrypted.java` with PDFBox, `make_encrypted_pypdf.py` with pypdf), which
+come from independent implementations on purpose.
 
 ## Making documents
 
@@ -110,6 +114,51 @@ inherits from its source page tree. Fonts and images shared by pages of one
 source are copied once. Links between copied pages keep working; links to pages
 left out become null. Outlines, named destinations, forms and the structure
 tree are not copied.
+
+## Encryption
+
+```python
+from pdflib import Document, Permission, PdfReader
+
+doc = Document()
+doc.add_page().draw_text("Confidential", 72, 700)
+doc.encrypt(user_password="open me", owner_password="admin",
+            permissions=Permission.PRINT | Permission.COPY)
+doc.save("locked.pdf")
+
+reader = PdfReader("locked.pdf", password="open me")   # or the owner password
+print(reader.permissions)                              # Permission.PRINT|COPY
+```
+
+Java: `doc.encrypt("open me", "admin", Permission.PRINT | Permission.COPY)` and
+`new PdfReader(path, "open me").getPermissions()`. .NET:
+`doc.Encrypt("open me", "admin", Permission.Print | Permission.Copy)` and
+`PdfReader.Open(path, "open me").Permissions`.
+
+Reading works with the standard security handler, revisions 2 to 6: RC4 with
+40 to 128-bit keys, AES-128 and AES-256. Either password opens a file; a wrong
+one raises `PdfPasswordError` (`PdfPasswordException` in Java and .NET). Other
+security handlers, such as certificate-based encryption, raise
+`PdfUnsupportedError`.
+
+Writing always uses AES-256 (revision 6), the only method ISO 32000-2 does not
+deprecate. `encrypt` works on `Document`, `Assembler` and `PdfWriter`. Without
+an owner password a random one is used, so nobody has owner access. Pages
+copied from an encrypted file come out decrypted unless the `Assembler` is
+encrypted too.
+
+Permissions are advisory. The spec asks readers to respect them; nothing
+enforces them. `reader.permissions` reports them so applications can choose to.
+
+Notes:
+- Python has no AES in its standard library, so the Python package includes its
+  own (FIPS-197, checked against the standard's test vectors). Opening or writing
+  an AES-256 file takes about half a second in Python, because the password
+  hashing is deliberately slow. Java and .NET use their platforms' AES.
+- Passwords are UTF-8 for AES-256. The SASLprep normalization in the spec is not
+  applied, so use the same Unicode form to open a file as to create it.
+- Signature `Contents`, cross-reference streams and Identity crypt filters are
+  left unencrypted, as the spec requires.
 
 ## Low-level writing
 

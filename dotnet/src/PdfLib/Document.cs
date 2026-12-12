@@ -214,6 +214,7 @@ public sealed class Document
     private readonly List<Page> _pages = new();
     private readonly List<string> _fonts = new(); // font names in order of first use; F1, F2, ...
     private readonly List<Image> _images = new(); // images in order of first use; Im1, Im2, ...
+    private (string User, string? Owner, Permission Permissions)? _encryption;
 
     /// <summary>Makes an empty document of the given PDF version.</summary>
     public Document(string version = "1.7")
@@ -266,6 +267,15 @@ public sealed class Document
             index = _images.Count - 1;
         }
         return $"Im{index + 1}";
+    }
+
+    /// <summary>
+    /// Encrypts the file when it is written, with AES-256; see <see cref="PdfWriter.Encrypt"/>.
+    /// New keys are made each time it is written.
+    /// </summary>
+    public void Encrypt(string userPassword = "", string? ownerPassword = null, Permission permissions = Permission.All)
+    {
+        _encryption = (userPassword ?? "", ownerPassword, permissions);
     }
 
     /// <summary>
@@ -332,6 +342,10 @@ public sealed class Document
         PdfReference root = writer.Add(new PdfDictionary().Set("Type", new PdfName("Catalog")).Set("Pages", pagesRef));
         PdfDictionary? infoDict = Info.ToDictionary();
         PdfReference? info = infoDict is null ? null : writer.Add(infoDict);
+        if (_encryption is var (user, owner, permissions))
+        {
+            writer.Encrypt(user, owner, permissions);
+        }
         return writer.ToBytes(root, info);
     }
 

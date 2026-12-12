@@ -18,6 +18,7 @@ from typing import Sequence
 from .content import ContentBuilder
 from .fonts import StandardFont, standard_font
 from .images import Image
+from .security import Permission
 from .objects import PdfDictionary, PdfName, PdfReference, PdfStream, PdfString
 from .writer import PdfWriter
 
@@ -233,7 +234,8 @@ class Document:
         self.info = DocumentInfo()
         self.pages: list[Page] = []
         self._fonts: dict[str, str] = {}  # font name -> resource name, in order of first use
-        self._images: dict[int, tuple[str, Image]] = {}  # id(image) -> (resource name, image)
+        self._images: dict[int, tuple[str, Image]] = {}
+        self._encryption: tuple[str, str | None, int] | None = None  # id(image) -> (resource name, image)
 
     def add_page(self, width: float = PageSize.A4[0], height: float = PageSize.A4[1]) -> Page:
         page = Page(self, width, height)
@@ -287,10 +289,18 @@ class Document:
         info = writer.add(info_dict) if info_dict is not None else None
         return writer, root, info
 
+    def encrypt(self, user_password: str = "", owner_password: str | None = None,
+                permissions: int = Permission.ALL) -> None:
+        """Encrypt the file when it is written, with AES-256; see :meth:`PdfWriter.encrypt`.
+        New keys are made each time the file is written."""
+        self._encryption = (user_password, owner_password, permissions)
+
     def to_bytes(self) -> bytes:
         if not self.pages:
             raise ValueError("a document needs at least one page")
         writer, root, info = self._build()
+        if self._encryption is not None:
+            writer.encrypt(*self._encryption)
         return writer.to_bytes(root, info)
 
     def save(self, path: str) -> None:

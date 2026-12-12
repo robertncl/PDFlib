@@ -34,9 +34,6 @@ final class PageCopier {
     private final ArrayDeque<int[]> queue = new ArrayDeque<>(); // {source number, new number}
 
     PageCopier(PdfReader reader, PdfWriter writer) {
-        if (reader.isEncrypted()) {
-            throw new PdfUnsupportedException("copying pages from encrypted documents is not supported yet");
-        }
         this.reader = reader;
         this.writer = writer;
     }
