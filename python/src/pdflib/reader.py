@@ -39,6 +39,7 @@ _Entry = tuple
 _OBJECT_HEADER = re.compile(rb"(?<![0-9])([0-9]{1,10})[\x00\t\n\x0c\r ]+([0-9]{1,5})[\x00\t\n\x0c\r ]+obj(?![A-Za-z0-9])")
 _TAIL_SEARCH = 4096
 _MAX_OBJECT_NUMBER = 2**31 - 1  # object numbers are 32-bit in Java and .NET too
+_MAX_NESTED_LOADS = 32  # objects being read at once; a few suffice for any real file
 
 
 class PdfReader:
@@ -154,6 +155,10 @@ class PdfReader:
             return cached
         if number in self._resolving:
             raise PdfSyntaxError(f"object {number} refers to itself while being read")
+        if len(self._resolving) >= _MAX_NESTED_LOADS:
+            # Each indirect /Length or object stream being read while another
+            # object loads adds a level; a hostile chain would overflow the stack.
+            raise PdfSyntaxError("objects refer to each other too deeply while being read")
         self._resolving.add(number)
         try:
             obj = self._load(number)

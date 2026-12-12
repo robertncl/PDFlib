@@ -69,6 +69,24 @@ def test_bad_images():
         Image.from_bytes((TESTDATA / "rgb.png").read_bytes()[:40])
 
 
+def test_png_alpha_inflation_is_bounded_by_its_size():
+    # 2x2 RGBA whose image data inflates to 8 MiB; 18 bytes are all it may use.
+    with pytest.raises(ImageFormatError, match="longer"):
+        load("alpha-bomb.png")
+
+
+def test_png_too_large_to_split_alpha():
+    header = (100_000).to_bytes(4, "big") * 2 + bytes([8, 6, 0, 0, 0])
+    data = (b"\x89PNG\r\n\x1a\n" + png_chunk(b"IHDR", header) + png_chunk(b"IDAT", zlib.compress(b"\x00"))
+            + png_chunk(b"IEND", b""))
+    with pytest.raises(ImageFormatError, match="too large"):
+        Image.from_bytes(data)
+
+
+def png_chunk(kind, data):
+    return len(data).to_bytes(4, "big") + kind + data + zlib.crc32(kind + data).to_bytes(4, "big")
+
+
 def test_png_rgb_keeps_its_compressed_data():
     image = load("rgb.png")
     assert (image.width, image.height) == (3, 5)

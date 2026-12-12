@@ -87,9 +87,18 @@ public sealed class Page
         return resource;
     }
 
+    private static void CheckSize(double size)
+    {
+        if (!(size > 0)) // also rejects NaN
+        {
+            throw new ArgumentException("font size must be positive", nameof(size));
+        }
+    }
+
     /// <summary>Draws one line of text with its baseline starting at (x, y). Returns its width in points.</summary>
     public double DrawText(string text, double x, double y, string font = "Helvetica", double size = 12, Color? color = null)
     {
+        CheckSize(size);
         StandardFont f = StandardFont.Of(font);
         byte[] codes = f.Encode(text);
         Content.SaveState();
@@ -116,6 +125,7 @@ public sealed class Page
         {
             throw new ArgumentException("width must be positive", nameof(width));
         }
+        CheckSize(size);
         StandardFont f = StandardFont.Of(font);
         double lead = leading ?? size * 1.2;
         List<byte[]> lines = f.Wrap(text, size, width);

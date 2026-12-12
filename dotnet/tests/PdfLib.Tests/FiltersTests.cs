@@ -139,4 +139,38 @@ public class FiltersTests
         Assert.Throws<PdfSyntaxException>(() =>
             Filters.ApplyPredictor(Bytes(7, 0, 0, 0), Parms(("Predictor", 12), ("Columns", 3))));
     }
+
+    [Fact]
+    public void FlateOutputIsCapped()
+    {
+        byte[] bomb = Zlib(new byte[1 << 20]); // about 1 KB that inflates to 1 MiB
+        Assert.Equal(1 << 20, Filters.Decode(bomb, new PdfName("FlateDecode"), null, 1 << 20).Length);
+        var e = Assert.Throws<PdfSyntaxException>(() => Filters.Decode(bomb, new PdfName("FlateDecode"), null, (1 << 20) - 1));
+        Assert.Contains("exceeds", e.Message);
+    }
+
+    [Fact]
+    public void EveryFilterInAChainIsCapped()
+    {
+        byte[] chained = Zlib(Zlib(new byte[4096]));
+        var names = PdfArray.Of(new PdfName("FlateDecode"), new PdfName("FlateDecode"));
+        Assert.Equal(new byte[4096], Filters.Decode(chained, names, null, 4096));
+        Assert.Throws<PdfSyntaxException>(() => Filters.Decode(chained, names, null, 4095));
+    }
+
+    [Fact]
+    public void RunLengthAndAscii85OutputIsCapped()
+    {
+        byte[] runs = Enumerable.Repeat(new byte[] { 0x81, 0 }, 100).SelectMany(x => x).ToArray(); // 12800 bytes
+        Assert.Throws<PdfSyntaxException>(() => Filters.Decode(runs, new PdfName("RunLengthDecode"), null, 1000));
+        byte[] zeros = B(new string('z', 300) + "~>"); // 1200 bytes
+        Assert.Throws<PdfSyntaxException>(() => Filters.Decode(zeros, new PdfName("ASCII85Decode"), null, 1000));
+    }
+
+    [Fact]
+    public void PngPredictorWithHugeColumnsGivesNothing()
+    {
+        var parms = Parms(("Predictor", 12), ("Colors", 32), ("BitsPerComponent", 16), ("Columns", 1 << 24));
+        Assert.Empty(Filters.ApplyPredictor(Bytes(0, 0), parms));
+    }
 }

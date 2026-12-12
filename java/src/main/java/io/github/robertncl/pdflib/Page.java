@@ -73,6 +73,7 @@ public final class Page {
      * @return the text's width in points
      */
     public double drawText(String text, double x, double y, String font, double size, Color color) {
+        checkSize(size);
         StandardFont f = StandardFont.of(font);
         byte[] codes = f.encode(text);
         content.saveState();
@@ -82,6 +83,12 @@ public final class Page {
         content.beginText().setFont(fontResource(f), size).moveText(x, y).showText(codes).endText();
         content.restoreState();
         return f.codeWidth(codes) * size / 1000;
+    }
+
+    private static void checkSize(double size) {
+        if (!(size > 0)) { // also rejects NaN
+            throw new IllegalArgumentException("font size must be positive");
+        }
     }
 
     public double drawTextBox(String text, double x, double y, double width, String font, double size) {
@@ -101,6 +108,7 @@ public final class Page {
         if (!(width > 0)) {
             throw new IllegalArgumentException("width must be positive");
         }
+        checkSize(size);
         StandardFont f = StandardFont.of(font);
         double lead = leading == null ? size * 1.2 : leading;
         List<byte[]> lines = f.wrap(text, size, width);

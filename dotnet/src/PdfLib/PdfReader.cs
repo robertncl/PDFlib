@@ -43,6 +43,8 @@ public sealed class PdfReader
     private readonly Dictionary<int, PdfObject> _cache = new();
     private readonly Dictionary<int, ObjectStream> _objectStreams = new();
     private readonly HashSet<int> _resolving = new();
+    // Objects being read at once; a few suffice for any real file.
+    private const int MaxNestedLoads = 32;
     private SecurityHandler? _security;
     private int _encryptNumber;
 
@@ -172,6 +174,13 @@ public sealed class PdfReader
         if (!_resolving.Add(number))
         {
             throw new PdfSyntaxException($"object {number} refers to itself while being read");
+        }
+        if (_resolving.Count > MaxNestedLoads)
+        {
+            // Each indirect /Length or object stream read while another object loads
+            // adds a level; a hostile chain would overflow the stack.
+            _resolving.Remove(number);
+            throw new PdfSyntaxException("objects refer to each other too deeply while being read");
         }
         PdfObject obj;
         try

@@ -142,6 +142,26 @@ def test_links_between_pages():
     assert link1["Dest"][0] == reader.page_references[1]
 
 
+def test_widget_does_not_pull_in_the_form_field_tree():
+    # 1 catalog, 2 pages, 3 page, 4 widget, 5 its field, 6 the AcroForm, 7 another field.
+    source = hand_made([
+        {"Type": PdfName("Catalog"), "Pages": r(2), "AcroForm": r(6)},
+        {"Type": PdfName("Pages"), "Kids": [r(3)], "Count": 1, "MediaBox": [0, 0, 100, 100]},
+        {"Type": PdfName("Page"), "Parent": r(2), "Annots": [r(4)]},
+        {"Type": PdfName("Annot"), "Subtype": PdfName("Widget"), "Rect": [0, 0, 1, 1], "P": r(3), "Parent": r(5)},
+        {"FT": PdfName("Tx"), "T": PdfString(b"name"), "Kids": [r(4)], "Form": r(6)},
+        {"Fields": [r(5), r(7)]},
+        {"FT": PdfName("Tx"), "T": PdfString(b"other")},
+    ], 1)
+    out = Assembler()
+    out.add_pages(source)
+    reader = PdfReader(out.to_bytes())
+    widget = reader.resolve(reader.pages[0]["Annots"][0])
+    assert widget["Subtype"] == PdfName("Widget")
+    assert "Parent" not in widget
+    assert not any(isinstance(reader.get(n), PdfDictionary) and "FT" in reader.get(n) for n in reader.object_numbers)
+
+
 def test_cycles_and_long_chains():
     # Resources whose form XObject uses the same resources (a cycle), and a
     # chain of 5000 arrays each referring to the next.

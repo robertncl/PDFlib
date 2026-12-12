@@ -189,4 +189,47 @@ public class ImageTests
         Assert.True(images[1].TryGetPng(out byte[]? png)); // rgb.png, decoded through our FlateDecode + predictor
         Assert.NotEmpty(png!);
     }
+
+    [Fact]
+    public void PngAlphaInflationIsBoundedByItsSize()
+    {
+        // 2x2 RGBA whose image data inflates to 8 MiB; 18 bytes are all it may use.
+        Assert.Throws<ImageFormatException>(() => Load("alpha-bomb.png"));
+    }
+
+    [Fact]
+    public void PngTooLargeToSplitAlpha()
+    {
+        var header = new byte[13];
+        System.Buffers.Binary.BinaryPrimitives.WriteInt32BigEndian(header, 100_000);
+        System.Buffers.Binary.BinaryPrimitives.WriteInt32BigEndian(header.AsSpan(4), 100_000);
+        header[8] = 8;
+        header[9] = 6;
+        byte[] png = new byte[] { 0x89, (byte)'P', (byte)'N', (byte)'G', 13, 10, 26, 10 }
+            .Concat(PngChunk("IHDR", header)).Concat(PngChunk("IDAT", Zlib(new byte[1])))
+            .Concat(PngChunk("IEND", Array.Empty<byte>())).ToArray();
+        var e = Assert.Throws<ImageFormatException>(() => Image.FromBytes(png));
+        Assert.Contains("too large", e.Message);
+    }
+
+    private static byte[] PngChunk(string kind, byte[] data)
+    {
+        byte[] type = Encoding.ASCII.GetBytes(kind);
+        var output = new byte[12 + data.Length];
+        System.Buffers.Binary.BinaryPrimitives.WriteInt32BigEndian(output, data.Length);
+        type.CopyTo(output, 4);
+        data.CopyTo(output, 8);
+        uint crc = 0xFFFFFFFF;
+        foreach (byte b in type.Concat(data))
+        {
+            crc ^= b;
+            for (int k = 0; k < 8; k++)
+            {
+                crc = (crc & 1) != 0 ? (crc >> 1) ^ 0xEDB88320 : crc >> 1;
+            }
+        }
+        crc ^= 0xFFFFFFFF;
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32BigEndian(output.AsSpan(8 + data.Length), crc);
+        return output;
+    }
 }

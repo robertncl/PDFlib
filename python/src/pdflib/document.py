@@ -91,6 +91,7 @@ class Page:
 
         Returns the text's width in points.
         """
+        _check_size(size)
         f = standard_font(font)
         codes = f.encode(text)
         c = self.content
@@ -118,6 +119,7 @@ class Page:
             raise ValueError(f"align must be left, center or right, got {align!r}")
         if width <= 0:
             raise ValueError("width must be positive")
+        _check_size(size)
         f = standard_font(font)
         if leading is None:
             leading = size * 1.2
@@ -194,6 +196,11 @@ class Page:
         c.restore_state()
 
 
+def _check_size(size: float) -> None:
+    if not size > 0:  # also rejects NaN
+        raise ValueError("font size must be positive")
+
+
 def wrap_text(font: StandardFont, text: str, size: float, width: float) -> list[bytes]:
     """Break ``text`` into encoded lines no wider than ``width`` points."""
     limit = width * 1000 / size  # in font units, to compare with integer widths
@@ -234,8 +241,8 @@ class Document:
         self.info = DocumentInfo()
         self.pages: list[Page] = []
         self._fonts: dict[str, str] = {}  # font name -> resource name, in order of first use
-        self._images: dict[int, tuple[str, Image]] = {}
-        self._encryption: tuple[str, str | None, int] | None = None  # id(image) -> (resource name, image)
+        self._images: dict[int, tuple[str, Image]] = {}  # id(image) -> (resource name, image)
+        self._encryption: tuple[str, str | None, int] | None = None
 
     def add_page(self, width: float = PageSize.A4[0], height: float = PageSize.A4[1]) -> Page:
         page = Page(self, width, height)

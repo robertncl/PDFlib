@@ -120,6 +120,32 @@ public class AssemblerTests
         (PdfDictionary)reader.Resolve(((PdfArray)reader.Pages[page]["Annots"]!)[0]);
 
     [Fact]
+    public void WidgetDoesNotPullInTheFormFieldTree()
+    {
+        // 1 catalog, 2 pages, 3 page, 4 widget, 5 its field, 6 the AcroForm, 7 another field.
+        PdfReader source = HandMade(new object[]
+        {
+            Dict("Type", N("Catalog"), "Pages", R(2), "AcroForm", R(6)),
+            Dict("Type", N("Pages"), "Kids", PdfArray.Of(R(3)), "Count", 1, "MediaBox", PdfArray.Of(0, 0, 100, 100)),
+            Dict("Type", N("Page"), "Parent", R(2), "Annots", PdfArray.Of(R(4))),
+            Dict("Type", N("Annot"), "Subtype", N("Widget"), "Rect", PdfArray.Of(0, 0, 1, 1), "P", R(3), "Parent", R(5)),
+            Dict("FT", N("Tx"), "T", new PdfString(System.Text.Encoding.ASCII.GetBytes("name")), "Kids", PdfArray.Of(R(4)), "Form", R(6)),
+            Dict("Fields", PdfArray.Of(R(5), R(7))),
+            Dict("FT", N("Tx"), "T", new PdfString(System.Text.Encoding.ASCII.GetBytes("other"))),
+        });
+        var output = new Assembler();
+        output.AddPages(source);
+        var reader = new PdfReader(output.ToBytes());
+        PdfDictionary widget = Annot(reader, 0);
+        Assert.Equal(N("Widget"), widget["Subtype"]);
+        Assert.False(widget.ContainsKey("Parent"));
+        foreach (int number in reader.ObjectNumbers)
+        {
+            Assert.False(reader.Get(number) is PdfDictionary d && d.ContainsKey("FT"));
+        }
+    }
+
+    [Fact]
     public void LinksBetweenPages()
     {
         // 1 catalog, 2 pages, 3-5 pages, 6 link to page 5, 7 link to page 4.

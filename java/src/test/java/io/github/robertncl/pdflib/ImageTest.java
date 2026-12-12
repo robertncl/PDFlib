@@ -205,4 +205,32 @@ class ImageTest {
             assertEquals(0xFE, (jpeg.getRGB(0, 0) >> 16) & 0xFF, 2.0); // red, within JPEG loss
         }
     }
+
+    @Test
+    void pngAlphaInflationIsBoundedByItsSize() {
+        // 2x2 RGBA whose image data inflates to 8 MiB; 18 bytes are all it may use.
+        assertThrows(ImageFormatException.class, () -> load("alpha-bomb.png"));
+    }
+
+    @Test
+    void pngTooLargeToSplitAlpha() {
+        byte[] header = java.nio.ByteBuffer.allocate(13).putInt(100_000).putInt(100_000)
+                .put(new byte[] {8, 6, 0, 0, 0}).array();
+        java.io.ByteArrayOutputStream png = new java.io.ByteArrayOutputStream();
+        png.writeBytes(new byte[] {(byte) 0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n'});
+        png.writeBytes(chunk("IHDR", header));
+        png.writeBytes(chunk("IDAT", FiltersTest.zlib(new byte[1])));
+        png.writeBytes(chunk("IEND", new byte[0]));
+        ImageFormatException e = assertThrows(ImageFormatException.class, () -> Image.fromBytes(png.toByteArray()));
+        org.junit.jupiter.api.Assertions.assertTrue(e.getMessage().contains("too large"), e.getMessage());
+    }
+
+    private static byte[] chunk(String kind, byte[] data) {
+        byte[] type = kind.getBytes(StandardCharsets.US_ASCII);
+        java.util.zip.CRC32 crc = new java.util.zip.CRC32();
+        crc.update(type);
+        crc.update(data);
+        return java.nio.ByteBuffer.allocate(12 + data.length).putInt(data.length).put(type).put(data)
+                .putInt((int) crc.getValue()).array();
+    }
 }

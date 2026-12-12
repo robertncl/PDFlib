@@ -160,4 +160,17 @@ public class PdfReaderTests
         Assert.Equal(new double[] { 0, 0, 500, 600 }, boxes[1]);
         Assert.Equal(PdfString.Text("From PdfPig"), reader.Info!["Title"]);
     }
+
+    [Fact]
+    public void LongLengthChainDoesNotOverflowTheStack()
+    {
+        // Each stream's /Length refers to the next stream, 2000 deep.
+        PdfReader reader = Fixture("length-chain.pdf");
+        var content = (PdfStream)reader.Resolve(reader.Pages[0]["Contents"]);
+        Assert.Equal(B("q Q"), content.Data);
+        foreach (int number in reader.ObjectNumbers)
+        {
+            reader.Get(number);
+        }
+    }
 }

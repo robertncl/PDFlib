@@ -2,7 +2,9 @@ package io.github.robertncl.pdflib;
 
 import static io.github.robertncl.pdflib.ParserTest.b;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.ByteArrayOutputStream;
 import java.util.zip.Deflater;
@@ -151,4 +153,39 @@ class FiltersTest {
         assertThrows(PdfSyntaxException.class,
                 () -> Filters.applyPredictor(bytes(7, 0, 0, 0), parms("Predictor", 12, "Columns", 3)));
     }
+
+    @Test
+    void flateOutputIsCapped() {
+        byte[] bomb = zlib(new byte[1 << 20]); // about 1 KB that inflates to 1 MiB
+        assertEquals(1 << 20, Filters.decode(bomb, new PdfName("FlateDecode"), null, 1 << 20).length);
+        PdfSyntaxException e = assertThrows(PdfSyntaxException.class,
+                () -> Filters.decode(bomb, new PdfName("FlateDecode"), null, (1 << 20) - 1));
+        assertTrue(e.getMessage().contains("exceeds"));
+    }
+
+    @Test
+    void everyFilterInAChainIsCapped() {
+        byte[] chained = zlib(zlib(new byte[4096]));
+        PdfArray names = PdfArray.of(new PdfName("FlateDecode"), new PdfName("FlateDecode"));
+        assertArrayEquals(new byte[4096], Filters.decode(chained, names, null, 4096));
+        assertThrows(PdfSyntaxException.class, () -> Filters.decode(chained, names, null, 4095));
+    }
+
+    @Test
+    void runLengthAndAscii85OutputIsCapped() {
+        byte[] runs = new byte[200];
+        for (int i = 0; i < runs.length; i += 2) {
+            runs[i] = (byte) 0x81; // 128 copies of the next byte: 12800 bytes in all
+        }
+        assertThrows(PdfSyntaxException.class, () -> Filters.decode(runs, new PdfName("RunLengthDecode"), null, 1000));
+        byte[] zeros = b("z".repeat(300) + "~>"); // 1200 bytes
+        assertThrows(PdfSyntaxException.class, () -> Filters.decode(zeros, new PdfName("ASCII85Decode"), null, 1000));
+    }
+
+    @Test
+    void pngPredictorWithHugeColumnsGivesNothing() {
+        assertEquals(0, Filters.applyPredictor(bytes(0, 0),
+                parms("Predictor", 12, "Colors", 32, "BitsPerComponent", 16, "Columns", 1 << 24)).length);
+    }
 }
+

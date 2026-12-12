@@ -19,6 +19,13 @@ public final class Filters {
     public static final List<String> SUPPORTED_FILTERS =
             List.of("FlateDecode", "ASCIIHexDecode", "ASCII85Decode", "RunLengthDecode");
 
+    /**
+     * The most bytes one filter may produce (256 MiB). A few kilobytes of Flate data can
+     * expand to gigabytes, so decoding stops here instead of exhausting memory on a hostile
+     * file. Pass a different limit to {@link #decode(byte[], PdfObject, PdfObject, int)}.
+     */
+    public static final int MAX_DECODED_SIZE = 256 * 1024 * 1024;
+
     // Full names and the abbreviations allowed in inline images (8.9.7).
     private static final Map<String, String> ALIASES = Map.of(
             "Fl", "FlateDecode",
@@ -40,6 +47,14 @@ public final class Filters {
      *     dictionary or null per filter), or null. Both must already be resolved.
      */
     public static byte[] decode(byte[] data, PdfObject filters, PdfObject parms) {
+        return decode(data, filters, parms, MAX_DECODED_SIZE);
+    }
+
+    /**
+     * Like {@link #decode(byte[], PdfObject, PdfObject)}, but throws
+     * {@link PdfSyntaxException} if any filter would produce more than {@code maxSize} bytes.
+     */
+    public static byte[] decode(byte[] data, PdfObject filters, PdfObject parms, int maxSize) {
         List<PdfObject> names = asList(filters);
         List<PdfObject> parmList = asList(parms);
         for (int i = 0; i < names.size(); i++) {
@@ -48,7 +63,7 @@ public final class Filters {
             }
             PdfObject parm = i < parmList.size() ? parmList.get(i) : null;
             data = decodeOne(data, ((PdfName) names.get(i)).getValue(),
-                    parm instanceof PdfDictionary ? (PdfDictionary) parm : null);
+                    parm instanceof PdfDictionary ? (PdfDictionary) parm : null, maxSize);
         }
         return data;
     }
@@ -63,17 +78,17 @@ public final class Filters {
         return List.of(value);
     }
 
-    private static byte[] decodeOne(byte[] data, String name, PdfDictionary parms) {
+    private static byte[] decodeOne(byte[] data, String name, PdfDictionary parms, int maxSize) {
         name = ALIASES.getOrDefault(name, name);
         switch (name) {
             case "FlateDecode":
-                return applyPredictor(flate(data), parms);
+                return applyPredictor(flate(data, maxSize), parms);
             case "ASCIIHexDecode":
                 return asciiHex(data);
             case "ASCII85Decode":
-                return ascii85(data);
+                return checkSize(ascii85(data), maxSize);
             case "RunLengthDecode":
-                return runLength(data);
+                return runLength(data, maxSize);
             case "Crypt": // decryption has already happened in the reader (7.4.10)
                 return data;
             default:
@@ -81,7 +96,18 @@ public final class Filters {
         }
     }
 
-    private static byte[] flate(byte[] data) {
+    private static PdfSyntaxException tooLarge(int maxSize) {
+        return new PdfSyntaxException("decoded stream data exceeds " + maxSize + " bytes");
+    }
+
+    private static byte[] checkSize(byte[] data, int maxSize) {
+        if (data.length > maxSize) {
+            throw tooLarge(maxSize);
+        }
+        return data;
+    }
+
+    private static byte[] flate(byte[] data, int maxSize) {
         Inflater inflater = new Inflater();
         inflater.setInput(data);
         Parser.ByteBuilder out = new Parser.ByteBuilder();
@@ -93,6 +119,9 @@ public final class Filters {
                 int count = inflater.inflate(buffer);
                 if (count == 0 && (inflater.needsInput() || inflater.needsDictionary())) {
                     break;
+                }
+                if (out.size() + (long) count > maxSize) {
+                    throw tooLarge(maxSize);
                 }
                 out.add(buffer, 0, count);
             }
@@ -286,7 +315,7 @@ public final class Filters {
         }
     }
 
-    private static byte[] runLength(byte[] data) {
+    private static byte[] runLength(byte[] data, int maxSize) {
         Parser.ByteBuilder out = new Parser.ByteBuilder();
         int i = 0;
         int n = data.length;
@@ -307,6 +336,9 @@ public final class Filters {
                     out.add(data[i]);
                 }
                 i++;
+            }
+            if (out.size() > maxSize) {
+                throw tooLarge(maxSize);
             }
         }
         return out.toArray();

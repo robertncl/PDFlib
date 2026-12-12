@@ -269,13 +269,21 @@ public final class Image {
             return new Image(w, h, new PdfStream(idat.toArray(), d), null);
         }
 
+        // The alpha has to be split out, so the data is inflated here. Bound the work by
+        // what the declared size needs (one filter byte per row) so a small, highly
+        // compressed file cannot claim gigabytes.
+        long rowLength = ((long) channels * depth * w + 7) / 8;
+        long expected = (rowLength + 1) * h;
+        if (expected > Filters.MAX_DECODED_SIZE) {
+            throw new ImageFormatException("PNG image is too large to separate its alpha (" + w + "x" + h + ")");
+        }
         byte[] pixels;
         try {
-            pixels = Filters.applyPredictor(Filters.decode(idat.toArray(), new PdfName("FlateDecode"), null), parms);
+            pixels = Filters.applyPredictor(
+                    Filters.decode(idat.toArray(), new PdfName("FlateDecode"), null, (int) expected), parms);
         } catch (PdfSyntaxException e) {
             throw new ImageFormatException("corrupt PNG image data: " + e.getMessage());
         }
-        long rowLength = ((long) channels * depth * w + 7) / 8;
         if (pixels.length < rowLength * h) {
             throw new ImageFormatException("PNG image data is too short");
         }

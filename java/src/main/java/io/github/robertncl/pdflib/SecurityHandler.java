@@ -297,11 +297,11 @@ final class SecurityHandler {
             byte[] pw = passwordBytes(password, revision);
             byte[] intermediate;
             byte[] wrapped;
-            if (Arrays.equals(hashR6(pw, Arrays.copyOfRange(o, 32, 40), u, revision), Arrays.copyOf(o, 32))) {
+            if (MessageDigest.isEqual(hashR6(pw, Arrays.copyOfRange(o, 32, 40), u, revision), Arrays.copyOf(o, 32))) {
                 owner = true;
                 intermediate = hashR6(pw, Arrays.copyOfRange(o, 40, 48), u, revision);
                 wrapped = stringBytes(encrypt, "OE", 32);
-            } else if (Arrays.equals(hashR6(pw, Arrays.copyOfRange(u, 32, 40), new byte[0], revision), Arrays.copyOf(u, 32))) {
+            } else if (MessageDigest.isEqual(hashR6(pw, Arrays.copyOfRange(u, 32, 40), new byte[0], revision), Arrays.copyOf(u, 32))) {
                 owner = false;
                 intermediate = hashR6(pw, Arrays.copyOfRange(u, 40, 48), new byte[0], revision);
                 wrapped = stringBytes(encrypt, "UE", 32);
@@ -397,8 +397,8 @@ final class SecurityHandler {
             boolean encryptMetadata) {
         byte[] key = fileKey(pw, o, p, fileId, revision, n, encryptMetadata);
         byte[] computed = uValue(key, fileId, revision);
-        boolean matches = revision == 2 ? Arrays.equals(computed, u)
-                : Arrays.equals(Arrays.copyOf(computed, 16), Arrays.copyOf(u, 16));
+        boolean matches = revision == 2 ? MessageDigest.isEqual(computed, u)
+                : MessageDigest.isEqual(Arrays.copyOf(computed, 16), Arrays.copyOf(u, 16));
         return matches ? key : null;
     }
 
