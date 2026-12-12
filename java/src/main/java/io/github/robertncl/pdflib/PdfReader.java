@@ -1,0 +1,606 @@
+package io.github.robertncl.pdflib;
+
+import java.io.IOException;
+import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Deque;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+/**
+ * Opens a PDF file and gives access to its objects (ISO 32000-1:2008, section 7.5):
+ * cross-reference tables and streams, object streams and incremental updates.
+ * Objects are parsed when first asked for and then cached.
+ *
+ * <p>When the cross-reference information is missing or damaged, the reader
+ * rebuilds it by scanning the file for objects, as other readers do.
+ *
+ * <pre>{@code
+ * PdfReader reader = new PdfReader(Path.of("input.pdf"));
+ * System.out.println(reader.getVersion() + " " + reader.getPages().size());
+ * }</pre>
+ */
+public final class PdfReader {
+
+    private static final Pattern OBJECT_HEADER = Pattern.compile(
+            "(?<![0-9])([0-9]{1,10})[\\x00\\t\\n\\x0c\\r ]+([0-9]{1,5})[\\x00\\t\\n\\x0c\\r ]+obj(?![A-Za-z0-9])");
+    private static final Pattern TRAILER = Pattern.compile("trailer[\\x00\\t\\n\\x0c\\r ]*<<");
+    private static final int TAIL_SEARCH = 4096;
+    private static final PdfName XREF = new PdfName("XRef");
+    private static final PdfName OBJSTM = new PdfName("ObjStm");
+
+    /** A cross-reference entry: free, in use at an offset, or compressed in an object stream. */
+    private record Entry(char kind, long offset, int stream, int index) {
+        static final Entry FREE = new Entry('f', 0, 0, 0);
+
+        static Entry inUse(long offset) {
+            return new Entry('n', offset, 0, 0);
+        }
+
+        static Entry compressed(int stream, int index) {
+            return new Entry('c', 0, stream, index);
+        }
+    }
+
+    private record ObjectStream(byte[] data, List<long[]> offsets) {
+    }
+
+    private final byte[] data;
+    private final String headerVersion;
+    private final Map<Integer, Entry> entries = new HashMap<>();
+    private final Map<Integer, PdfObject> cache = new HashMap<>();
+    private final Map<Integer, ObjectStream> objectStreams = new HashMap<>();
+    private final Set<Integer> resolving = new HashSet<>();
+    private PdfDictionary trailer = new PdfDictionary();
+    private boolean repaired;
+
+    public PdfReader(byte[] data) {
+        this.data = data.clone();
+        int header = Parser.indexOf(this.data, "%PDF-".getBytes(StandardCharsets.US_ASCII), 0);
+        if (header < 0 || header > 1024) {
+            throw new PdfSyntaxException("not a PDF file: no %PDF- header");
+        }
+        int end = Math.min(this.data.length, header + 8);
+        headerVersion = new String(this.data, header + 5, end - header - 5, StandardCharsets.ISO_8859_1);
+
+        try {
+            readXrefChain(findStartxref());
+            if (!(trailer.get("Root") instanceof PdfReference)) {
+                throw new PdfSyntaxException("trailer has no Root");
+            }
+        } catch (PdfException e) {
+            rebuild();
+        }
+    }
+
+    public PdfReader(Path path) throws IOException {
+        this(Files.readAllBytes(path));
+    }
+
+    public PdfReader(InputStream input) throws IOException {
+        this(input.readAllBytes());
+    }
+
+    // -- public API --------------------------------------------------------
+
+    /** The version in the file header. */
+    public String getHeaderVersion() {
+        return headerVersion;
+    }
+
+    /** The PDF version: the header's, unless the catalog declares a later one. */
+    public String getVersion() {
+        PdfObject declared = getCatalog().get("Version");
+        if (declared instanceof PdfName
+                && compareVersions(((PdfName) declared).getValue(), headerVersion) > 0) {
+            return ((PdfName) declared).getValue();
+        }
+        return headerVersion;
+    }
+
+    /** The trailer dictionary (for a cross-reference stream, the stream's dictionary). */
+    public PdfDictionary getTrailer() {
+        return trailer;
+    }
+
+    /** True when the cross-reference information had to be rebuilt. */
+    public boolean isRepaired() {
+        return repaired;
+    }
+
+    public boolean isEncrypted() {
+        return trailer.containsKey("Encrypt");
+    }
+
+    public PdfDictionary getCatalog() {
+        PdfObject root = resolve(trailer.get("Root"));
+        if (!(root instanceof PdfDictionary)) {
+            throw new PdfSyntaxException("the document catalog is missing");
+        }
+        return (PdfDictionary) root;
+    }
+
+    /** The document information dictionary, or null. */
+    public PdfDictionary getInfo() {
+        PdfObject info = resolve(trailer.get("Info"));
+        return info instanceof PdfDictionary ? (PdfDictionary) info : null;
+    }
+
+    /** Numbers of all objects in use, in ascending order. */
+    public List<Integer> getObjectNumbers() {
+        List<Integer> numbers = new ArrayList<>();
+        for (Map.Entry<Integer, Entry> e : entries.entrySet()) {
+            if (e.getValue().kind() != 'f') {
+                numbers.add(e.getKey());
+            }
+        }
+        Collections.sort(numbers);
+        return numbers;
+    }
+
+    public PdfObject get(PdfReference ref) {
+        return get(ref.getNumber());
+    }
+
+    /** Returns an indirect object by number; null object if it does not exist. */
+    public PdfObject get(int number) {
+        if (number < 1) {
+            return PdfNull.INSTANCE;
+        }
+        PdfObject cached = cache.get(number);
+        if (cached != null) {
+            return cached;
+        }
+        if (!resolving.add(number)) {
+            throw new PdfSyntaxException("object " + number + " refers to itself while being read");
+        }
+        PdfObject obj;
+        try {
+            obj = load(number);
+        } finally {
+            resolving.remove(number);
+        }
+        cache.put(number, obj);
+        return obj;
+    }
+
+    /** Follows {@code obj} if it is a reference; returns it unchanged otherwise. */
+    public PdfObject resolve(PdfObject obj) {
+        if (obj == null) {
+            return PdfNull.INSTANCE;
+        }
+        int seen = 0;
+        while (obj instanceof PdfReference) {
+            obj = get((PdfReference) obj);
+            if (++seen > 32) {
+                throw new PdfSyntaxException("reference chain too long");
+            }
+        }
+        return obj;
+    }
+
+    /** Returns a stream's data with its filters undone. */
+    public byte[] decodeStream(PdfStream stream) {
+        if (isEncrypted()) {
+            throw new PdfUnsupportedException("encrypted documents are not supported yet");
+        }
+        return decode(stream);
+    }
+
+    /** The page dictionaries, in document order. */
+    public List<PdfDictionary> getPages() {
+        List<PdfDictionary> pages = new ArrayList<>();
+        Set<Integer> visited = new HashSet<>();
+        Deque<PdfObject> stack = new ArrayDeque<>();
+        PdfObject top = getCatalog().get("Pages");
+        stack.push(top == null ? PdfNull.INSTANCE : top);
+        PdfName pagesType = new PdfName("Pages");
+        while (!stack.isEmpty()) {
+            PdfObject item = stack.pop();
+            if (item instanceof PdfReference && !visited.add(((PdfReference) item).getNumber())) {
+                continue; // a cycle in the page tree
+            }
+            PdfObject node = resolve(item);
+            if (!(node instanceof PdfDictionary)) {
+                continue;
+            }
+            PdfDictionary dict = (PdfDictionary) node;
+            PdfObject type = dict.get("Type");
+            PdfObject kids = resolve(dict.get("Kids"));
+            if (pagesType.equals(type) || (type == null && kids instanceof PdfArray)) {
+                if (kids instanceof PdfArray) {
+                    List<PdfObject> items = ((PdfArray) kids).items();
+                    for (int i = items.size() - 1; i >= 0; i--) {
+                        stack.push(items.get(i));
+                    }
+                }
+            } else {
+                pages.add(dict);
+            }
+        }
+        return pages;
+    }
+
+    // -- loading objects ---------------------------------------------------
+
+    private PdfObject load(int number) {
+        Entry entry = entries.get(number);
+        if (entry == null || entry.kind() == 'f') {
+            return PdfNull.INSTANCE;
+        }
+        if (entry.kind() == 'c') {
+            return loadCompressed(number, entry.stream(), entry.index());
+        }
+        try {
+            return parseAt(entry.offset(), number);
+        } catch (PdfException e) {
+            if (repaired) {
+                throw e;
+            }
+        }
+        // The offset was wrong: rebuild the table and try once more.
+        rebuild();
+        return load(number);
+    }
+
+    private PdfObject parseAt(long offset, int number) {
+        if (offset < 0 || offset >= data.length) {
+            throw new PdfSyntaxException("object " + number + " offset is outside the file", offset);
+        }
+        Parser parser = new Parser(data, (int) offset, this::resolveLength);
+        Parser.IndirectObject found = parser.parseIndirect();
+        if (found.number() != number) {
+            throw new PdfSyntaxException("expected object " + number + ", found " + found.number(), offset);
+        }
+        return found.object();
+    }
+
+    private PdfObject resolveLength(PdfReference ref) {
+        try {
+            return get(ref);
+        } catch (PdfException e) {
+            return PdfNull.INSTANCE;
+        }
+    }
+
+    private PdfObject loadCompressed(int number, int streamNumber, int index) {
+        ObjectStream stream = objectStream(streamNumber);
+        Long position = null;
+        if (index < stream.offsets().size() && stream.offsets().get(index)[0] == number) {
+            position = stream.offsets().get(index)[1];
+        } else { // the index was wrong; look the object up by number
+            for (long[] pair : stream.offsets()) {
+                if (pair[0] == number) {
+                    position = pair[1];
+                    break;
+                }
+            }
+        }
+        if (position == null) {
+            return PdfNull.INSTANCE;
+        }
+        if (position < 0 || position >= stream.data().length) {
+            throw new PdfSyntaxException("object " + number + " lies outside its object stream");
+        }
+        return new Parser(stream.data(), (int) (long) position).parseObject();
+    }
+
+    private ObjectStream objectStream(int number) {
+        ObjectStream cached = objectStreams.get(number);
+        if (cached != null) {
+            return cached;
+        }
+        PdfObject obj = get(number);
+        if (!(obj instanceof PdfStream)) {
+            throw new PdfSyntaxException("object " + number + " is not an object stream");
+        }
+        if (isEncrypted()) {
+            throw new PdfUnsupportedException("encrypted documents are not supported yet");
+        }
+        PdfStream stream = (PdfStream) obj;
+        byte[] decoded = decode(stream);
+        PdfObject count = resolve(stream.getDictionary().get("N"));
+        PdfObject first = resolve(stream.getDictionary().get("First"));
+        if (!(count instanceof PdfInteger) || !(first instanceof PdfInteger)) {
+            throw new PdfSyntaxException("object stream " + number + " lacks N or First");
+        }
+        Parser parser = new Parser(decoded);
+        List<long[]> offsets = new ArrayList<>();
+        for (long i = 0; i < ((PdfInteger) count).getValue(); i++) {
+            long objectNumber = parser.readInt();
+            long offset = parser.readInt();
+            offsets.add(new long[] {objectNumber, ((PdfInteger) first).getValue() + offset});
+        }
+        ObjectStream result = new ObjectStream(decoded, offsets);
+        objectStreams.put(number, result);
+        return result;
+    }
+
+    private byte[] decode(PdfStream stream) {
+        PdfDictionary d = stream.getDictionary();
+        return Filters.decode(stream.getData(), resolve(d.get("Filter")), resolve(d.get("DecodeParms")));
+    }
+
+    // -- cross-reference information ---------------------------------------
+
+    private long findStartxref() {
+        int tailStart = Math.max(0, data.length - TAIL_SEARCH);
+        int found = Parser.lastIndexOf(data, "startxref".getBytes(StandardCharsets.US_ASCII), tailStart);
+        if (found < 0) {
+            throw new PdfSyntaxException("no startxref");
+        }
+        return new Parser(data, found + "startxref".length()).readInt();
+    }
+
+    private void readXrefChain(long offset) {
+        Set<Long> seen = new HashSet<>();
+        boolean first = true;
+        Long next = offset;
+        while (next != null) {
+            if (!seen.add(next) || next < 0 || next >= data.length) {
+                throw new PdfSyntaxException("bad cross-reference offset", next);
+            }
+            PdfDictionary sectionTrailer = readXrefSection((int) (long) next);
+            if (first) {
+                trailer = sectionTrailer;
+                first = false;
+            }
+            PdfObject prev = sectionTrailer.get("Prev");
+            next = prev instanceof PdfInteger ? ((PdfInteger) prev).getValue() : null;
+        }
+    }
+
+    /** Reads one table or stream; entries already known (from newer sections) win. */
+    private PdfDictionary readXrefSection(int offset) {
+        Parser parser = new Parser(data, offset);
+        if (parser.readToken().equals("xref")) {
+            PdfDictionary sectionTrailer = readXrefTable(parser);
+            PdfObject hybrid = sectionTrailer.get("XRefStm");
+            if (hybrid instanceof PdfInteger) { // 7.5.8.4: hybrid-reference file
+                long at = ((PdfInteger) hybrid).getValue();
+                if (at < 0 || at >= data.length) {
+                    throw new PdfSyntaxException("bad XRefStm offset", at);
+                }
+                readXrefStream(new Parser(data, (int) at));
+            }
+            return sectionTrailer;
+        }
+        return readXrefStream(new Parser(data, offset));
+    }
+
+    private PdfDictionary readXrefTable(Parser parser) {
+        while (true) {
+            int saved = parser.getPosition();
+            if (parser.readToken().equals("trailer")) {
+                break;
+            }
+            parser.setPosition(saved);
+            long start = parser.readInt();
+            long count = parser.readInt();
+            for (long i = 0; i < count; i++) {
+                long offset = parser.readInt();
+                parser.readInt(); // generation
+                String kind = parser.readToken();
+                if (!kind.equals("n") && !kind.equals("f")) {
+                    throw parser.error("bad cross-reference entry");
+                }
+                long number = start + i;
+                if (number < 1 || number > Integer.MAX_VALUE) {
+                    continue;
+                }
+                entries.putIfAbsent((int) number, kind.equals("n") ? Entry.inUse(offset) : Entry.FREE);
+            }
+        }
+        PdfObject sectionTrailer = parser.parseObject();
+        if (!(sectionTrailer instanceof PdfDictionary)) {
+            throw parser.error("trailer is not a dictionary");
+        }
+        return (PdfDictionary) sectionTrailer;
+    }
+
+    private PdfDictionary readXrefStream(Parser parser) {
+        PdfObject obj = parser.parseIndirect().object();
+        if (!(obj instanceof PdfStream) || !XREF.equals(((PdfStream) obj).getDictionary().get("Type"))) {
+            throw parser.error("expected a cross-reference stream");
+        }
+        PdfStream stream = (PdfStream) obj;
+        PdfDictionary d = stream.getDictionary();
+        PdfObject widths = d.get("W");
+        PdfObject size = d.get("Size");
+        if (!(widths instanceof PdfArray) || ((PdfArray) widths).size() < 3 || !(size instanceof PdfInteger)) {
+            throw new PdfSyntaxException("cross-reference stream lacks W or Size");
+        }
+        int[] w = new int[3];
+        int row = 0;
+        for (int i = 0; i < 3; i++) {
+            PdfObject v = ((PdfArray) widths).get(i);
+            long width = v instanceof PdfInteger ? ((PdfInteger) v).getValue() : -1;
+            if (width < 0 || width > 8) {
+                throw new PdfSyntaxException("cross-reference stream has bad W");
+            }
+            w[i] = (int) width;
+            row += w[i];
+        }
+        if (row == 0) {
+            throw new PdfSyntaxException("cross-reference stream has bad W");
+        }
+        List<Long> ranges = new ArrayList<>(List.of(0L, ((PdfInteger) size).getValue()));
+        PdfObject index = d.get("Index");
+        if (index instanceof PdfArray) {
+            ranges.clear();
+            for (PdfObject v : (PdfArray) index) {
+                ranges.add(v instanceof PdfInteger ? ((PdfInteger) v).getValue() : 0L);
+            }
+        }
+
+        byte[] decoded = Filters.decode(stream.getData(), d.get("Filter"), d.get("DecodeParms"));
+        int pos = 0;
+        for (int r = 0; r + 1 < ranges.size(); r += 2) {
+            long start = ranges.get(r);
+            long count = ranges.get(r + 1);
+            for (long number = start; number < start + count; number++) {
+                if (pos + row > decoded.length) {
+                    return d;
+                }
+                long[] fields = new long[3];
+                for (int f = 0; f < 3; f++) {
+                    long value = 0;
+                    for (int k = 0; k < w[f]; k++) {
+                        value = (value << 8) | (decoded[pos++] & 0xFF);
+                    }
+                    fields[f] = value;
+                }
+                long kind = w[0] == 0 ? 1 : fields[0]; // type defaults to 1 when W[0] is 0
+                if (number < 1 || number > Integer.MAX_VALUE || kind < 0 || kind > 2) {
+                    continue; // unknown types are ignored (7.5.8.3)
+                }
+                if (kind == 0) {
+                    entries.putIfAbsent((int) number, Entry.FREE);
+                } else if (kind == 1) {
+                    entries.putIfAbsent((int) number, Entry.inUse(fields[1]));
+                } else if (fields[1] >= 0 && fields[1] <= Integer.MAX_VALUE) {
+                    int idx = fields[2] > Integer.MAX_VALUE ? Integer.MAX_VALUE : (int) fields[2];
+                    entries.putIfAbsent((int) number, Entry.compressed((int) fields[1], idx));
+                }
+            }
+        }
+        return d;
+    }
+
+    /** Rebuilds the cross-reference information by scanning the whole file. */
+    private void rebuild() {
+        repaired = true;
+        entries.clear();
+        cache.clear();
+        objectStreams.clear();
+        String text = new String(data, StandardCharsets.ISO_8859_1);
+        // Keep file order (as Python's dict does), so later scans see objects in that order.
+        Map<Integer, Entry> found = new LinkedHashMap<>();
+        Matcher m = OBJECT_HEADER.matcher(text);
+        while (m.find()) {
+            long number = Long.parseLong(m.group(1));
+            if (number >= 1 && number <= Integer.MAX_VALUE) {
+                // Later definitions win: they come from incremental updates.
+                found.put((int) number, Entry.inUse(m.start()));
+            }
+        }
+        entries.putAll(found);
+
+        PdfDictionary newTrailer = null;
+        Matcher t = TRAILER.matcher(text);
+        while (t.find()) {
+            Parser parser = new Parser(data, t.start() + "trailer".length());
+            try {
+                PdfObject candidate = parser.parseObject();
+                if (candidate instanceof PdfDictionary && ((PdfDictionary) candidate).containsKey("Root")) {
+                    newTrailer = (PdfDictionary) candidate;
+                }
+            } catch (PdfException e) {
+                // not a usable trailer
+            }
+        }
+
+        List<Integer> streams = new ArrayList<>();
+        for (int number : found.keySet()) {
+            PdfObject obj;
+            try {
+                obj = get(number);
+            } catch (PdfException e) {
+                continue;
+            }
+            if (obj instanceof PdfStream) {
+                PdfDictionary d = ((PdfStream) obj).getDictionary();
+                PdfObject kind = d.get("Type");
+                if (XREF.equals(kind) && d.containsKey("Root")) {
+                    if (newTrailer == null || !newTrailer.containsKey("Root")) {
+                        newTrailer = d;
+                    }
+                } else if (OBJSTM.equals(kind)) {
+                    streams.add(number);
+                }
+            }
+        }
+
+        for (int streamNumber : streams) {
+            ObjectStream stream;
+            try {
+                stream = objectStream(streamNumber);
+            } catch (PdfException e) {
+                continue;
+            }
+            for (int index = 0; index < stream.offsets().size(); index++) {
+                long number = stream.offsets().get(index)[0];
+                if (number >= 1 && number <= Integer.MAX_VALUE) {
+                    entries.putIfAbsent((int) number, Entry.compressed(streamNumber, index));
+                }
+            }
+        }
+
+        if (newTrailer == null) {
+            newTrailer = new PdfDictionary();
+        }
+        if (!(newTrailer.get("Root") instanceof PdfReference)) {
+            PdfReference catalog = findCatalog();
+            if (catalog == null) {
+                throw new PdfSyntaxException("cannot find the document catalog");
+            }
+            newTrailer.put("Root", catalog);
+        }
+        trailer = newTrailer;
+    }
+
+    private PdfReference findCatalog() {
+        PdfName catalog = new PdfName("Catalog");
+        List<Integer> numbers = new ArrayList<>(entries.keySet());
+        Collections.sort(numbers);
+        for (int number : numbers) {
+            PdfObject obj;
+            try {
+                obj = get(number);
+            } catch (PdfException e) {
+                continue;
+            }
+            if (obj instanceof PdfDictionary && catalog.equals(((PdfDictionary) obj).get("Type"))) {
+                return new PdfReference(number);
+            }
+        }
+        return null;
+    }
+
+    private static int compareVersions(String a, String b) {
+        int[] x = versionKey(a);
+        int[] y = versionKey(b);
+        for (int i = 0; i < Math.max(x.length, y.length); i++) {
+            int p = i < x.length ? x[i] : -1;
+            int q = i < y.length ? y[i] : -1;
+            if (p != q) {
+                return Integer.compare(p, q);
+            }
+        }
+        return 0;
+    }
+
+    private static int[] versionKey(String version) {
+        String[] parts = version.split("\\.", -1);
+        int[] key = new int[parts.length];
+        try {
+            for (int i = 0; i < parts.length; i++) {
+                key[i] = Integer.parseInt(parts[i]);
+            }
+        } catch (NumberFormatException e) {
+            return new int[] {0};
+        }
+        return key;
+    }
+}

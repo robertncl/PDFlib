@@ -1,0 +1,372 @@
+"""Parses PDF objects from bytes, implemented from ISO 32000-1:2008 sections
+7.2 ("Lexical Conventions") and 7.3 ("Objects").
+
+The parser accepts a few common deviations from the spec, as other readers
+do: a stream keyword followed by a lone CR, a stream whose Length is wrong,
+and a missing ``endobj``.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+
+from .errors import PdfSyntaxError
+from .objects import (
+    FALSE,
+    NULL,
+    TRUE,
+    PdfArray,
+    PdfDictionary,
+    PdfInteger,
+    PdfName,
+    PdfObject,
+    PdfReal,
+    PdfReference,
+    PdfStream,
+    PdfString,
+)
+
+__all__ = ["Parser", "WHITESPACE", "DELIMITERS", "MAX_DEPTH"]
+
+WHITESPACE = frozenset(b"\x00\t\n\x0c\r ")
+DELIMITERS = frozenset(b"()<>[]{}/%")
+_HEX = frozenset(b"0123456789abcdefABCDEF")
+_INT_MIN, _INT_MAX = -(2**63), 2**63 - 1
+
+#: Arrays and dictionaries nested deeper than this are rejected, so that
+#: hostile input cannot exhaust the stack.
+MAX_DEPTH = 256
+
+LengthResolver = Callable[[PdfReference], PdfObject]
+
+
+def _is_regular(byte: int) -> bool:
+    return byte not in WHITESPACE and byte not in DELIMITERS
+
+
+class Parser:
+    """Reads PDF objects from ``data``, starting at ``pos``.
+
+    ``resolve`` is called to look up a stream's Length when it is an
+    indirect reference. Without it, such streams are delimited by searching
+    for ``endstream``.
+    """
+
+    def __init__(self, data: bytes, pos: int = 0, resolve: LengthResolver | None = None) -> None:
+        self.data = data
+        self.pos = pos
+        self.resolve = resolve
+        self._depth = 0
+
+    # -- lexical level ---------------------------------------------------
+
+    def error(self, message: str, offset: int | None = None) -> PdfSyntaxError:
+        return PdfSyntaxError(message, self.pos if offset is None else offset)
+
+    def skip_whitespace(self) -> None:
+        """Skip white-space characters and comments."""
+        data, n = self.data, len(self.data)
+        while self.pos < n:
+            c = data[self.pos]
+            if c in WHITESPACE:
+                self.pos += 1
+            elif c == 0x25:  # '%' starts a comment that runs to the end of the line
+                while self.pos < n and data[self.pos] not in (0x0A, 0x0D):
+                    self.pos += 1
+            else:
+                break
+
+    def at_end(self) -> bool:
+        self.skip_whitespace()
+        return self.pos >= len(self.data)
+
+    def read_token(self) -> bytes:
+        """Read a run of regular characters (a number or keyword); empty if none."""
+        self.skip_whitespace()
+        start = self.pos
+        data, n = self.data, len(self.data)
+        while self.pos < n and _is_regular(data[self.pos]):
+            self.pos += 1
+        return data[start : self.pos]
+
+    def expect_keyword(self, keyword: bytes) -> None:
+        start = self.pos
+        token = self.read_token()
+        if token != keyword:
+            raise self.error(f"expected {keyword.decode()!r}, found {token[:20]!r}", start)
+
+    def read_int(self) -> int:
+        start = self.pos
+        token = self.read_token()
+        digits = token[1:] if token[:1] in (b"+", b"-") else token
+        if not digits.isdigit():
+            raise self.error(f"expected an integer, found {token[:20]!r}", start)
+        value = int(token)
+        if not _INT_MIN <= value <= _INT_MAX:
+            raise self.error(f"integer out of range: {token[:20]!r}", start)
+        return value
+
+    # -- objects -----------------------------------------------------------
+
+    def parse_object(self) -> PdfObject:
+        """Parse one direct object (which may be an ``n g R`` reference)."""
+        self.skip_whitespace()
+        if self.pos >= len(self.data):
+            raise self.error("unexpected end of data")
+        c = self.data[self.pos]
+        if c == 0x2F:  # /
+            return self._parse_name()
+        if c == 0x28:  # (
+            return self._parse_literal_string()
+        if c == 0x3C:  # <
+            if self.data[self.pos + 1 : self.pos + 2] == b"<":
+                return self._parse_dictionary()
+            return self._parse_hex_string()
+        if c == 0x5B:  # [
+            return self._parse_array()
+        if c in DELIMITERS:
+            raise self.error(f"unexpected {chr(c)!r}")
+        return self._parse_token_object()
+
+    def _parse_token_object(self) -> PdfObject:
+        start = self.pos
+        token = self.read_token()
+        if token == b"true":
+            return TRUE
+        if token == b"false":
+            return FALSE
+        if token == b"null":
+            return NULL
+        number = _parse_number(token)
+        if number is None:
+            raise self.error(f"unexpected {token[:20].decode('latin-1')!r}", start)
+        if isinstance(number, PdfInteger) and number.value > 0:
+            ref = self._try_reference(number.value)
+            if ref is not None:
+                return ref
+        return number
+
+    def _try_reference(self, number: int) -> PdfReference | None:
+        """After an integer, look ahead for ``g R``; rewind if it is not there."""
+        saved = self.pos
+        generation = self.read_token()
+        if generation.isdigit() and len(generation) <= 5 and int(generation) <= 65535 and self.read_token() == b"R":
+            if number <= 2**31 - 1:
+                return PdfReference(number, int(generation))
+        self.pos = saved
+        return None
+
+    def _parse_name(self) -> PdfName:
+        data, n = self.data, len(self.data)
+        self.pos += 1  # skip '/'
+        raw = bytearray()
+        while self.pos < n and _is_regular(data[self.pos]):
+            c = data[self.pos]
+            if c == 0x23 and self.pos + 2 < n and data[self.pos + 1] in _HEX and data[self.pos + 2] in _HEX:
+                raw.append(int(data[self.pos + 1 : self.pos + 3], 16))
+                self.pos += 3
+            else:
+                raw.append(c)
+                self.pos += 1
+        return PdfName(_decode_name(bytes(raw)))
+
+    def _parse_literal_string(self) -> PdfString:
+        data, n = self.data, len(self.data)
+        start = self.pos
+        self.pos += 1  # skip '('
+        out = bytearray()
+        depth = 1
+        while True:
+            if self.pos >= n:
+                raise self.error("unterminated string", start)
+            c = data[self.pos]
+            self.pos += 1
+            if c == 0x5C:  # backslash
+                if self.pos >= n:
+                    raise self.error("unterminated string", start)
+                e = data[self.pos]
+                self.pos += 1
+                if e in _SIMPLE_ESCAPES:
+                    out.append(_SIMPLE_ESCAPES[e])
+                elif 0x30 <= e <= 0x37:  # \ddd, one to three octal digits
+                    value = e - 0x30
+                    for _ in range(2):
+                        if self.pos < n and 0x30 <= data[self.pos] <= 0x37:
+                            value = value * 8 + data[self.pos] - 0x30
+                            self.pos += 1
+                        else:
+                            break
+                    out.append(value & 0xFF)  # high-order overflow is ignored
+                elif e == 0x0D:  # backslash-EOL continues the line
+                    if self.pos < n and data[self.pos] == 0x0A:
+                        self.pos += 1
+                elif e == 0x0A:
+                    pass
+                else:  # an unknown escape: the backslash is ignored
+                    out.append(e)
+            elif c == 0x28:
+                depth += 1
+                out.append(c)
+            elif c == 0x29:
+                depth -= 1
+                if depth == 0:
+                    return PdfString(bytes(out))
+                out.append(c)
+            elif c == 0x0D:  # any end-of-line marker reads as a single LF
+                if self.pos < n and data[self.pos] == 0x0A:
+                    self.pos += 1
+                out.append(0x0A)
+            else:
+                out.append(c)
+
+    def _parse_hex_string(self) -> PdfString:
+        data, n = self.data, len(self.data)
+        start = self.pos
+        self.pos += 1  # skip '<'
+        digits = bytearray()
+        while True:
+            if self.pos >= n:
+                raise self.error("unterminated hex string", start)
+            c = data[self.pos]
+            self.pos += 1
+            if c == 0x3E:  # >
+                break
+            if c in _HEX:
+                digits.append(c)
+            elif c not in WHITESPACE:
+                raise self.error(f"invalid character {chr(c)!r} in hex string", self.pos - 1)
+        if len(digits) % 2:
+            digits.append(0x30)  # a missing final digit is taken as 0
+        return PdfString(bytes.fromhex(digits.decode("ascii")), hex=True)
+
+    def _enter(self) -> None:
+        self._depth += 1
+        if self._depth > MAX_DEPTH:
+            raise self.error("arrays and dictionaries nested too deeply")
+
+    def _parse_array(self) -> PdfArray:
+        self._enter()
+        start = self.pos
+        self.pos += 1  # skip '['
+        array = PdfArray()
+        while True:
+            self.skip_whitespace()
+            if self.pos >= len(self.data):
+                raise self.error("unterminated array", start)
+            if self.data[self.pos] == 0x5D:  # ]
+                self.pos += 1
+                self._depth -= 1
+                return array
+            array.append(self.parse_object())
+
+    def _parse_dictionary(self) -> PdfDictionary:
+        self._enter()
+        start = self.pos
+        self.pos += 2  # skip '<<'
+        dictionary = PdfDictionary()
+        while True:
+            self.skip_whitespace()
+            if self.pos >= len(self.data):
+                raise self.error("unterminated dictionary", start)
+            if self.data.startswith(b">>", self.pos):
+                self.pos += 2
+                self._depth -= 1
+                return dictionary
+            if self.data[self.pos] != 0x2F:
+                raise self.error("dictionary key is not a name")
+            key = self._parse_name()
+            dictionary[key] = self.parse_object()
+
+    # -- indirect objects --------------------------------------------------
+
+    def parse_indirect(self) -> tuple[int, int, PdfObject]:
+        """Parse ``n g obj ... endobj`` and return ``(n, g, object)``."""
+        start = self.pos
+        number = self.read_int()
+        generation = self.read_int()
+        if not 0 <= number <= 2**31 - 1 or not 0 <= generation <= 65535:
+            raise self.error("bad object number", start)
+        self.expect_keyword(b"obj")
+        obj = self.parse_object()
+        saved = self.pos
+        token = self.read_token()
+        if token == b"stream":
+            if not isinstance(obj, PdfDictionary):
+                raise self.error("stream keyword after a non-dictionary", saved)
+            obj = self._parse_stream_body(obj)
+            saved = self.pos
+            token = self.read_token()
+        if token != b"endobj":
+            self.pos = saved  # tolerate a missing endobj
+        return number, generation, obj
+
+    def _parse_stream_body(self, dictionary: PdfDictionary) -> PdfStream:
+        data, n = self.data, len(self.data)
+        # The keyword is followed by CRLF or LF; a lone CR is tolerated.
+        if data.startswith(b"\r\n", self.pos):
+            self.pos += 2
+        elif self.pos < n and data[self.pos] in (0x0A, 0x0D):
+            self.pos += 1
+        start = self.pos
+
+        length = self._declared_length(dictionary)
+        if length is not None and 0 <= length <= n - start:
+            end = start + length
+            check = Parser(data, end)
+            if check.read_token() == b"endstream":
+                self.pos = check.pos
+                return PdfStream(data[start:end], dictionary)
+
+        # Length is missing or wrong: the data runs up to the endstream keyword.
+        found = data.find(b"endstream", start)
+        if found < 0:
+            raise self.error("stream has no endstream", start)
+        end = found
+        if end > start and data[end - 1] == 0x0A:
+            end -= 1
+            if end > start and data[end - 1] == 0x0D:
+                end -= 1
+        elif end > start and data[end - 1] == 0x0D:
+            end -= 1
+        self.pos = found + len(b"endstream")
+        return PdfStream(data[start:end], dictionary)
+
+    def _declared_length(self, dictionary: PdfDictionary) -> int | None:
+        length = dictionary.get("Length")
+        if isinstance(length, PdfReference) and self.resolve is not None:
+            length = self.resolve(length)
+        return length.value if isinstance(length, PdfInteger) else None
+
+
+_SIMPLE_ESCAPES = {
+    ord("n"): 0x0A,
+    ord("r"): 0x0D,
+    ord("t"): 0x09,
+    ord("b"): 0x08,
+    ord("f"): 0x0C,
+    ord("("): 0x28,
+    ord(")"): 0x29,
+    ord("\\"): 0x5C,
+}
+
+
+def _parse_number(token: bytes) -> PdfInteger | PdfReal | None:
+    """Parse ``[+-]digits[.digits]`` (either side of the point may be empty, not both)."""
+    body = token[1:] if token[:1] in (b"+", b"-") else token
+    whole, dot, fraction = body.partition(b".")
+    if not (whole or fraction) or (whole and not whole.isdigit()) or (fraction and not fraction.isdigit()):
+        return None
+    if not dot:
+        value = int(token)
+        if _INT_MIN <= value <= _INT_MAX:
+            return PdfInteger(value)
+        return PdfReal(float(value))  # too large for a 64-bit integer, as in Java and .NET
+    return PdfReal(float(token))
+
+
+def _decode_name(raw: bytes) -> str:
+    """Names are byte sequences, normally UTF-8. Other bytes are kept as Latin-1."""
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return raw.decode("latin-1")

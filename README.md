@@ -16,13 +16,36 @@ same calls produce byte-identical files in every language.
 | Feature | Python | Java | .NET |
 | --- | :---: | :---: | :---: |
 | Object model and file writer | ✅ | ✅ | ✅ |
-| Parser and reader | planned | planned | planned |
+| Parser and reader | ✅ | ✅ | ✅ |
 | Pages, text and standard 14 fonts | planned | planned | planned |
 | Images | planned | planned | planned |
 | Merge and split | planned | planned | planned |
 | Encryption | planned | planned | planned |
 
-## Example
+## Reading
+
+```python
+from pdflib import PdfReader
+
+reader = PdfReader("input.pdf")
+print(reader.version, len(reader.pages))
+if reader.info:
+    print(reader.info.get("Title"))
+content = reader.resolve(reader.pages[0]["Contents"])
+print(reader.decode_stream(content))
+```
+
+The reader handles cross-reference tables and streams, object streams,
+incremental updates and hybrid files. When a file's cross-reference information
+is damaged or missing, it rebuilds it by scanning the file (`reader.repaired`
+tells you this happened). Supported stream filters: FlateDecode (with PNG and
+TIFF predictors), ASCIIHexDecode, ASCII85Decode and RunLengthDecode. Image
+codecs, LZWDecode and encryption raise `PdfUnsupportedError` for now.
+
+The shared test files in `testdata/` are built byte by byte by
+`testdata/generate.py`, without using this library.
+
+## Writing
 
 ```python
 from pdflib import PdfName, PdfStream, PdfWriter

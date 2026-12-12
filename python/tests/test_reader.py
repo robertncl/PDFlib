@@ -1,0 +1,153 @@
+import io
+from pathlib import Path
+
+import pytest
+
+from pdflib import (
+    NULL,
+    PdfArray,
+    PdfInteger,
+    PdfName,
+    PdfReader,
+    PdfReal,
+    PdfReference,
+    PdfStream,
+    PdfString,
+    PdfSyntaxError,
+    PdfWriter,
+)
+
+TESTDATA = Path(__file__).resolve().parents[2] / "testdata"
+
+
+def open_fixture(name):
+    return PdfReader(TESTDATA / name)
+
+
+def check_classic(reader):
+    """Facts about classic.pdf; the Java and .NET suites check the same ones."""
+    assert reader.version == "1.4"
+    assert reader.catalog["Type"] == PdfName("Catalog")
+    pages = reader.pages
+    assert len(pages) == 2
+    assert reader.resolve(pages[0]["Contents"]).data == b"BT /F1 12 Tf (Hi) Tj ET"
+    assert pages[1]["MediaBox"] == PdfArray([0, PdfReal(-0.5), PdfReal(4.0), PdfReal(300.25)])
+    assert pages[1]["Rotate"] == PdfInteger(90)
+
+    info = reader.info
+    assert info["Title"] == PdfString(b"Strings (nested (parens)) \\ A0x\x053 splitline")
+    assert info["Subject"] == PdfString(b"Hello ")
+    assert info["Keywords"] == PdfString(b"a\nb")
+    assert info["Custom"] == PdfName("A Bé")
+    assert info["Flags"] == PdfArray([True, False, None, PdfReference(1), -17, 3.25])
+    assert reader.object_numbers == [1, 2, 3, 4, 5, 6, 7]
+
+
+def test_classic():
+    reader = open_fixture("classic.pdf")
+    check_classic(reader)
+    assert not reader.repaired
+    assert not reader.is_encrypted
+
+
+def test_broken_xref_is_rebuilt():
+    reader = open_fixture("broken-xref.pdf")
+    check_classic(reader)
+    assert reader.repaired
+
+
+def test_missing_xref_is_rebuilt():
+    reader = open_fixture("no-xref.pdf")
+    assert reader.repaired
+    assert len(reader.pages) == 2
+    assert reader.info is None  # no trailer, so no Info
+    assert reader.catalog["Type"] == PdfName("Catalog")
+
+
+def test_incremental_update():
+    reader = open_fixture("incremental.pdf")
+    assert not reader.repaired
+    assert len(reader.pages) == 1
+    assert reader.info["Title"] == PdfString(b"Updated")
+    assert reader.get(6) is NULL  # deleted by the update
+    assert reader.get(8)["Added"].value is True
+    assert reader.resolve(reader.pages[0]["Contents"]).data == b"BT /F1 12 Tf (Hi) Tj ET"
+    assert reader.object_numbers == [1, 2, 3, 4, 5, 7, 8]
+
+
+def test_xref_stream_and_object_stream():
+    reader = open_fixture("xref-stream.pdf")
+    assert not reader.repaired
+    assert reader.version == "1.5"
+    pages = reader.pages
+    assert len(pages) == 1
+    assert pages[0]["MediaBox"] == PdfArray([0, 0, 595, 842])
+    contents = reader.resolve(pages[0]["Contents"])
+    assert reader.decode_stream(contents) == b"0 0 m 595 842 l S"
+    assert reader.info["Title"] == PdfString(b"XRef stream")
+    assert reader.object_numbers == [1, 2, 3, 4, 5, 6, 7]
+
+
+def test_missing_object_is_null():
+    reader = open_fixture("classic.pdf")
+    assert reader.get(999) is NULL
+    assert reader.resolve(PdfReference(999)) is NULL
+
+
+def test_sources():
+    data = (TESTDATA / "classic.pdf").read_bytes()
+    assert len(PdfReader(data).pages) == 2
+    assert len(PdfReader(io.BytesIO(data)).pages) == 2
+    assert len(PdfReader(str(TESTDATA / "classic.pdf")).pages) == 2
+    assert len(PdfReader.open(TESTDATA / "classic.pdf").pages) == 2
+
+
+def test_not_a_pdf():
+    with pytest.raises(PdfSyntaxError):
+        PdfReader(b"hello world")
+
+
+def test_page_tree_cycle_is_ignored():
+    writer = PdfWriter()
+    pages = writer.reserve()
+    page = writer.add({"Type": PdfName("Page"), "Parent": pages})
+    writer.set(pages, {"Type": PdfName("Pages"), "Kids": [page, pages], "Count": 1})
+    root = writer.add({"Type": PdfName("Catalog"), "Pages": pages})
+    assert len(PdfReader(writer.to_bytes(root)).pages) == 1
+
+
+def test_round_trip_through_writer():
+    writer = PdfWriter("1.6")
+    pages = writer.reserve()
+    content = writer.add(PdfStream(b"0 0 m 10 10 l S", {"Custom": PdfString.text("Ünïcödé")}))
+    page = writer.add({"Type": PdfName("Page"), "Parent": pages, "MediaBox": [0, 0, 612.5, 792], "Contents": content})
+    writer.set(pages, {"Type": PdfName("Pages"), "Kids": [page], "Count": 1})
+    root = writer.add({"Type": PdfName("Catalog"), "Pages": pages})
+    info = writer.add({"Title": PdfString(b"a(b)c\\d\n", hex=False), "Odd": PdfName("lime Green")})
+
+    reader = PdfReader(writer.to_bytes(root, info))
+    assert not reader.repaired
+    assert reader.version == "1.6"
+    assert reader.get(page) == writer.get(page)
+    assert reader.get(content) == writer.get(content)
+    assert reader.info == writer.get(info)
+    # Writing what was read gives the same bytes again.
+    copy = PdfWriter("1.6")
+    for number in reader.object_numbers:
+        copy.add(reader.get(number))
+    assert copy.to_bytes(root, info) == writer.to_bytes(root, info)
+
+
+def test_reads_pypdf_output():
+    """Read a file produced by pypdf, a separately written library."""
+    pypdf = pytest.importorskip("pypdf")
+    out = io.BytesIO()
+    w = pypdf.PdfWriter()
+    w.add_blank_page(width=300, height=400)
+    w.add_blank_page(width=500, height=600)
+    w.add_metadata({"/Title": "From pypdf"})
+    w.write(out)
+    reader = PdfReader(out.getvalue())
+    assert not reader.repaired
+    assert [[v.value for v in p["MediaBox"]] for p in reader.pages] == [[0, 0, 300, 400], [0, 0, 500, 600]]
+    assert reader.info["Title"] == PdfString(b"From pypdf")

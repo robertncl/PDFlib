@@ -1,0 +1,52 @@
+%PDF-1.4
+%‚„œ”
+1 0 obj
+% the catalog
+<< /Type /Catalog
+   /Pages 2 0 R >>
+endobj
+2 0 obj
+<</Type/Pages/Kids[3 0 R 6 0 R]/Count 2/MediaBox[0 0 612 792]>>
+endobj
+3 0 obj
+<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>
+endobj
+4 0 obj
+<< /Length 5 0 R >>
+stream
+BT /F1 12 Tf (Hi) Tj ET
+endstream
+endobj
+5 0 obj
+23
+endobj
+% a comment between objects
+6 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [+0 -.5 4. 300.25] /Rotate 90 >>
+endobj
+7 0 obj
+<< /Title (Strings \(nested (parens)\) \\ \101\60x\0053 split\
+line)
+   /Subject <48 65 6C
+6C 6F 2>
+   /Keywords (a
+b)
+   /Custom /A#20B#C3#A9
+   /Flags [true false null 1 0 R -17 3.25] >>
+endobj
+xref
+0 1
+0000000000 65535 f
+1 7
+0000000028 00000 n
+0000000094 00000 n
+0000000173 00000 n
+0000000236 00000 n
+0000000314 00000 n
+0000000360 00000 n
+0000000447 00000 n
+trailer
+<< /Size 8 /Root 1 0 R /Info 7 0 R >>
+startxref
+639
+%%EOF

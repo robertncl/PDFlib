@@ -1,0 +1,343 @@
+using System.IO.Compression;
+
+namespace PdfLib;
+
+/// <summary>
+/// Stream filters (decoding), from ISO 32000-1:2008 section 7.4.
+/// Supported: FlateDecode (with PNG and TIFF predictors), ASCIIHexDecode, ASCII85Decode and
+/// RunLengthDecode. Image codecs (DCTDecode, JPXDecode, CCITTFaxDecode, JBIG2Decode),
+/// LZWDecode and Crypt throw <see cref="PdfUnsupportedException"/>.
+/// </summary>
+public static class Filters
+{
+    /// <summary>The filters this version can decode.</summary>
+    public static readonly IReadOnlyList<string> SupportedFilters =
+        new[] { "FlateDecode", "ASCIIHexDecode", "ASCII85Decode", "RunLengthDecode" };
+
+    // Full names and the abbreviations allowed in inline images (8.9.7).
+    private static readonly Dictionary<string, string> Aliases = new()
+    {
+        ["Fl"] = "FlateDecode",
+        ["AHx"] = "ASCIIHexDecode",
+        ["A85"] = "ASCII85Decode",
+        ["RL"] = "RunLengthDecode",
+        ["LZW"] = "LZWDecode",
+        ["DCT"] = "DCTDecode",
+        ["CCF"] = "CCITTFaxDecode",
+    };
+
+    /// <summary>Applies a stream's filters, in order, to <paramref name="data"/>.</summary>
+    /// <param name="data">The encoded data.</param>
+    /// <param name="filters">The stream's Filter entry (a name or an array of names), or null.</param>
+    /// <param name="parms">The stream's DecodeParms entry (a dictionary, or an array with one dictionary
+    /// or null per filter), or null. Both must already be resolved.</param>
+    public static byte[] Decode(byte[] data, PdfObject? filters, PdfObject? parms = null)
+    {
+        IReadOnlyList<PdfObject> names = AsList(filters);
+        IReadOnlyList<PdfObject> parmList = AsList(parms);
+        for (int i = 0; i < names.Count; i++)
+        {
+            if (names[i] is not PdfName name)
+            {
+                throw new PdfSyntaxException($"filter is not a name: {names[i]}");
+            }
+            PdfObject? parm = i < parmList.Count ? parmList[i] : null;
+            data = DecodeOne(data, name.Value, parm as PdfDictionary);
+        }
+        return data;
+    }
+
+    private static IReadOnlyList<PdfObject> AsList(PdfObject? value) => value switch
+    {
+        null or PdfNull => Array.Empty<PdfObject>(),
+        PdfArray array => array,
+        _ => new[] { value },
+    };
+
+    private static byte[] DecodeOne(byte[] data, string name, PdfDictionary? parms)
+    {
+        name = Aliases.GetValueOrDefault(name, name);
+        return name switch
+        {
+            "FlateDecode" => ApplyPredictor(Flate(data), parms),
+            "ASCIIHexDecode" => AsciiHex(data),
+            "ASCII85Decode" => Ascii85(data),
+            "RunLengthDecode" => RunLength(data),
+            _ => throw new PdfUnsupportedException($"the {name} filter is not supported yet"),
+        };
+    }
+
+    private static byte[] Flate(byte[] data)
+    {
+        using var input = new MemoryStream(data);
+        using var zlib = new ZLibStream(input, CompressionMode.Decompress);
+        using var output = new MemoryStream();
+        var buffer = new byte[8192];
+        try
+        {
+            int count;
+            while ((count = zlib.Read(buffer, 0, buffer.Length)) > 0)
+            {
+                output.Write(buffer, 0, count);
+            }
+        }
+        catch (InvalidDataException e)
+        {
+            // Truncated data still gives what could be decoded, which many damaged
+            // files need; data that is corrupt from the start is an error.
+            if (output.Length == 0)
+            {
+                throw new PdfSyntaxException($"corrupt FlateDecode data: {e.Message}");
+            }
+        }
+        return output.ToArray();
+    }
+
+    private static int IntParm(PdfDictionary? parms, string key, int defaultValue) =>
+        parms?.Get(key) is PdfInteger integer
+            ? (integer.Value is > int.MaxValue or < int.MinValue ? -1 : (int)integer.Value)
+            : defaultValue;
+
+    /// <summary>Undoes a FlateDecode/LZWDecode predictor (7.4.4.4, Table 8).</summary>
+    public static byte[] ApplyPredictor(byte[] data, PdfDictionary? parms)
+    {
+        int predictor = IntParm(parms, "Predictor", 1);
+        if (predictor == 1)
+        {
+            return data;
+        }
+        int colors = IntParm(parms, "Colors", 1);
+        int bits = IntParm(parms, "BitsPerComponent", 8);
+        int columns = IntParm(parms, "Columns", 1);
+        if (colors is < 1 or > 32 || bits is not (1 or 2 or 4 or 8 or 16) || columns is < 1 or > (1 << 24))
+        {
+            throw new PdfSyntaxException("invalid predictor parameters");
+        }
+        int rowLength = (int)(((long)colors * bits * columns + 7) / 8);
+        int bpp = Math.Max(1, (colors * bits + 7) / 8); // bytes per complete pixel
+
+        if (predictor == 2)
+        {
+            return TiffPredictor(data, rowLength, colors, bits);
+        }
+        if (predictor is >= 10 and <= 15)
+        {
+            return PngPredictor(data, rowLength, bpp);
+        }
+        throw new PdfSyntaxException($"unknown predictor {predictor}");
+    }
+
+    private static byte[] TiffPredictor(byte[] data, int rowLength, int colors, int bits)
+    {
+        if (bits != 8)
+        {
+            throw new PdfUnsupportedException($"TIFF predictor with {bits} bits per component is not supported yet");
+        }
+        byte[] output = data[..(data.Length - data.Length % rowLength)];
+        for (int row = 0; row < output.Length; row += rowLength)
+        {
+            for (int i = row + colors; i < row + rowLength; i++)
+            {
+                output[i] = (byte)(output[i] + output[i - colors]);
+            }
+        }
+        return output;
+    }
+
+    /// <summary>Each row starts with a byte naming its PNG filter type (0-4).</summary>
+    private static byte[] PngPredictor(byte[] data, int rowLength, int bpp)
+    {
+        int stride = rowLength + 1;
+        int rows = data.Length / stride;
+        var output = new byte[rows * rowLength];
+        for (int r = 0; r < rows; r++)
+        {
+            int kind = data[r * stride];
+            int src = r * stride + 1;
+            int dst = r * rowLength;
+            int prev = dst - rowLength; // the previous row's start, or negative for the first row
+            for (int i = 0; i < rowLength; i++)
+            {
+                int raw = data[src + i];
+                int left = i >= bpp ? output[dst + i - bpp] : 0;
+                int up = prev >= 0 ? output[prev + i] : 0;
+                int upLeft = prev >= 0 && i >= bpp ? output[prev + i - bpp] : 0;
+                int value = kind switch
+                {
+                    0 => raw,
+                    1 => raw + left,
+                    2 => raw + up,
+                    3 => raw + ((left + up) >> 1),
+                    4 => raw + Paeth(left, up, upLeft),
+                    _ => throw new PdfSyntaxException($"unknown PNG filter type {kind}"),
+                };
+                output[dst + i] = (byte)value;
+            }
+        }
+        return output;
+    }
+
+    private static int Paeth(int a, int b, int c)
+    {
+        int p = a + b - c;
+        int pa = Math.Abs(p - a);
+        int pb = Math.Abs(p - b);
+        int pc = Math.Abs(p - c);
+        if (pa <= pb && pa <= pc)
+        {
+            return a;
+        }
+        return pb <= pc ? b : c;
+    }
+
+    private static byte[] AsciiHex(byte[] data)
+    {
+        var output = new List<byte>();
+        int high = -1;
+        foreach (byte c in data)
+        {
+            if (c == '>')
+            {
+                break;
+            }
+            if (Parser.IsWhitespace(c))
+            {
+                continue;
+            }
+            int value = Parser.HexValue(c);
+            if (value < 0)
+            {
+                throw new PdfSyntaxException($"invalid character '{(char)c}' in ASCIIHexDecode data");
+            }
+            if (high < 0)
+            {
+                high = value;
+            }
+            else
+            {
+                output.Add((byte)(high * 16 + value));
+                high = -1;
+            }
+        }
+        if (high >= 0)
+        {
+            output.Add((byte)(high * 16));
+        }
+        return output.ToArray();
+    }
+
+    private static byte[] Ascii85(byte[] data)
+    {
+        var output = new List<byte>();
+        int start = 0;
+        while (start < data.Length && Parser.IsWhitespace(data[start]))
+        {
+            start++;
+        }
+        if (start + 1 < data.Length && data[start] == '<' && data[start + 1] == '~')
+        {
+            start += 2;
+        }
+        else
+        {
+            start = 0;
+        }
+        var group = new List<int>(5);
+        for (int i = start; i < data.Length; i++)
+        {
+            int c = data[i];
+            if (Parser.IsWhitespace(c))
+            {
+                continue;
+            }
+            if (c == '~') // starts the '~>' end marker
+            {
+                break;
+            }
+            if (c == 'z') // stands for four zero bytes
+            {
+                if (group.Count > 0)
+                {
+                    throw new PdfSyntaxException("'z' inside an ASCII85 group");
+                }
+                output.AddRange(new byte[4]);
+                continue;
+            }
+            if (c is < '!' or > 'u')
+            {
+                throw new PdfSyntaxException($"invalid character '{(char)c}' in ASCII85Decode data");
+            }
+            group.Add(c - '!');
+            if (group.Count == 5)
+            {
+                Ascii85Group(group, 4, output);
+                group.Clear();
+            }
+        }
+        if (group.Count > 0)
+        {
+            if (group.Count == 1)
+            {
+                throw new PdfSyntaxException("ASCII85 data ends with a single character");
+            }
+            int count = group.Count - 1;
+            while (group.Count < 5)
+            {
+                group.Add(84);
+            }
+            Ascii85Group(group, count, output);
+        }
+        return output.ToArray();
+    }
+
+    private static void Ascii85Group(List<int> group, int count, List<byte> output)
+    {
+        long value = 0;
+        foreach (int digit in group)
+        {
+            value = value * 85 + digit;
+        }
+        if (value > 0xFFFFFFFFL)
+        {
+            throw new PdfSyntaxException("ASCII85 group out of range");
+        }
+        for (int i = 0; i < count; i++)
+        {
+            output.Add((byte)(value >> (24 - 8 * i)));
+        }
+    }
+
+    private static byte[] RunLength(byte[] data)
+    {
+        var output = new List<byte>();
+        int i = 0;
+        int n = data.Length;
+        while (i < n)
+        {
+            int length = data[i++];
+            if (length == 128) // end of data
+            {
+                break;
+            }
+            if (length < 128)
+            {
+                int count = Math.Min(length + 1, n - i);
+                output.AddRange(data.AsSpan(i, count).ToArray());
+                i += length + 1;
+            }
+            else
+            {
+                if (i >= n)
+                {
+                    break;
+                }
+                for (int k = 0; k < 257 - length; k++)
+                {
+                    output.Add(data[i]);
+                }
+                i++;
+            }
+        }
+        return output.ToArray();
+    }
+}
