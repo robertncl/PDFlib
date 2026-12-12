@@ -1,0 +1,168 @@
+namespace PdfLib;
+
+/// <summary>
+/// Copies pages, with everything they use, from a <see cref="PdfReader"/> into a
+/// <see cref="PdfWriter"/>. Internal: the public API is <see cref="Assembler"/>.
+/// </summary>
+/// <remarks>
+/// The copy follows references from the page (content streams, resources, annotations) and
+/// gives every object it reaches a new number in the output, copying each object once. It does
+/// not follow the page's Parent, nor references to pages, page tree nodes or the catalog that are
+/// not being copied (such as link targets), which become null; otherwise one page would pull in
+/// the whole source document. Stream lengths are not copied: the writer sets them. Copying is
+/// iterative (a work queue, not recursion), so long chains of references cannot exhaust the stack.
+/// </remarks>
+internal sealed class PageCopier
+{
+    /// <summary>Page attributes a page can inherit from its ancestors in the page tree (7.7.3.4).</summary>
+    internal static readonly string[] Inheritable = { "Resources", "MediaBox", "CropBox", "Rotate" };
+
+    private static readonly HashSet<PdfName> SkippedTypes = new() { new("Page"), new("Pages"), new("Catalog") };
+
+    private readonly PdfReader _reader;
+    private readonly PdfWriter _writer;
+    private readonly Dictionary<int, PdfReference> _map = new();
+    private readonly Queue<(int Source, PdfReference Target)> _queue = new();
+
+    internal PageCopier(PdfReader reader, PdfWriter writer)
+    {
+        if (reader.IsEncrypted)
+        {
+            throw new PdfUnsupportedException("copying pages from encrypted documents is not supported yet");
+        }
+        _reader = reader;
+        _writer = writer;
+    }
+
+    /// <summary>Says that the source page will be copied to <paramref name="target"/>, so references to it point to the copy.</summary>
+    internal void RegisterPage(PdfReference? source, PdfReference target)
+    {
+        if (source is not null)
+        {
+            _map.TryAdd(source.Number, target); // a page copied twice: links go to the first copy
+        }
+    }
+
+    /// <summary>Copies <paramref name="page"/> into the object <paramref name="target"/> (reserved in the writer), under <paramref name="parent"/>.</summary>
+    internal void CopyPage(PdfDictionary page, PdfReference target, PdfReference parent)
+    {
+        var merged = new PdfDictionary();
+        foreach (var (key, value) in page)
+        {
+            if (key != "Parent")
+            {
+                merged.Set(key, value);
+            }
+        }
+        foreach (string key in Inheritable)
+        {
+            if (!merged.ContainsKey(key) && Inherited(page, key) is PdfObject inherited)
+            {
+                merged.Set(key, inherited);
+            }
+        }
+        if (!merged.ContainsKey("MediaBox"))
+        {
+            merged.Set("MediaBox", PdfArray.Of(0, 0, 612, 792)); // required; US Letter if missing
+        }
+        merged.Set("Type", new PdfName("Page"));
+        var copy = (PdfDictionary)CopyDirect(merged);
+        copy.Set("Parent", parent);
+        _writer.Set(target, copy);
+        Drain();
+    }
+
+    private PdfObject? Inherited(PdfDictionary page, string key)
+    {
+        var seen = new HashSet<int>();
+        PdfDictionary node = page;
+        while (true)
+        {
+            if (node.Get("Parent") is not PdfReference parentRef || !seen.Add(parentRef.Number))
+            {
+                return null;
+            }
+            if (_reader.Resolve(parentRef) is not PdfDictionary parent)
+            {
+                return null;
+            }
+            if (parent.ContainsKey(key))
+            {
+                return parent.Get(key);
+            }
+            node = parent;
+        }
+    }
+
+    private PdfObject CopyReference(PdfReference reference)
+    {
+        if (_map.TryGetValue(reference.Number, out PdfReference? mapped))
+        {
+            return mapped;
+        }
+        PdfObject target = _reader.Get(reference);
+        if (target is PdfNull)
+        {
+            return PdfNull.Instance;
+        }
+        if (target is PdfDictionary dict && dict.Get("Type") is PdfName type && SkippedTypes.Contains(type))
+        {
+            return PdfNull.Instance; // a page that is not being copied, the source page tree or catalog
+        }
+        PdfReference created = _writer.Reserve();
+        _map[reference.Number] = created;
+        _queue.Enqueue((reference.Number, created));
+        return created;
+    }
+
+    /// <summary>Copies a direct object; references in it are queued, not followed now.</summary>
+    private PdfObject CopyDirect(PdfObject obj)
+    {
+        switch (obj)
+        {
+            case PdfReference reference:
+                return CopyReference(reference);
+            case PdfStream stream:
+            {
+                var dictionary = new PdfDictionary();
+                foreach (var (key, value) in stream.Dictionary)
+                {
+                    if (key != "Length")
+                    {
+                        dictionary.Set(key, CopyDirect(value));
+                    }
+                }
+                return new PdfStream(stream.Data, dictionary);
+            }
+            case PdfDictionary dict:
+            {
+                var copy = new PdfDictionary();
+                foreach (var (key, value) in dict)
+                {
+                    copy.Set(key, CopyDirect(value));
+                }
+                return copy;
+            }
+            case PdfArray array:
+            {
+                var copy = new PdfArray();
+                foreach (PdfObject item in array)
+                {
+                    copy.Add(CopyDirect(item));
+                }
+                return copy;
+            }
+            default:
+                return obj; // numbers, strings, names, booleans and null are immutable
+        }
+    }
+
+    private void Drain()
+    {
+        while (_queue.Count > 0)
+        {
+            var (source, target) = _queue.Dequeue();
+            _writer.Set(target, CopyDirect(_reader.Get(source)));
+        }
+    }
+}

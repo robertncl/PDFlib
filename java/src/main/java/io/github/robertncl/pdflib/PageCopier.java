@@ -1,0 +1,149 @@
+package io.github.robertncl.pdflib;
+
+import java.util.ArrayDeque;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+
+/**
+ * Copies pages, with everything they use, from a {@link PdfReader} into a {@link PdfWriter}.
+ * Internal: the public API is {@link Assembler}.
+ *
+ * <p>The copy follows references from the page (content streams, resources, annotations) and
+ * gives every object it reaches a new number in the output, copying each object once. It does
+ * not follow the page's Parent, nor references to pages, page tree nodes or the catalog that
+ * are not being copied (such as link targets), which become null; otherwise one page would pull
+ * in the whole source document. Stream lengths are not copied: the writer sets them.
+ *
+ * <p>Copying is iterative (a work queue, not recursion), so long chains of references cannot
+ * exhaust the stack.
+ */
+final class PageCopier {
+
+    /** Page attributes a page can inherit from its ancestors in the page tree (7.7.3.4). */
+    static final List<String> INHERITABLE = List.of("Resources", "MediaBox", "CropBox", "Rotate");
+
+    private static final Set<PdfName> SKIPPED_TYPES =
+            Set.of(new PdfName("Page"), new PdfName("Pages"), new PdfName("Catalog"));
+
+    private final PdfReader reader;
+    private final PdfWriter writer;
+    private final Map<Integer, PdfReference> map = new HashMap<>();
+    private final ArrayDeque<int[]> queue = new ArrayDeque<>(); // {source number, new number}
+
+    PageCopier(PdfReader reader, PdfWriter writer) {
+        if (reader.isEncrypted()) {
+            throw new PdfUnsupportedException("copying pages from encrypted documents is not supported yet");
+        }
+        this.reader = reader;
+        this.writer = writer;
+    }
+
+    /** Says that the source page will be copied to {@code target}, so references to it point to the copy. */
+    void registerPage(PdfReference source, PdfReference target) {
+        if (source != null) {
+            map.putIfAbsent(source.getNumber(), target); // a page copied twice: links go to the first copy
+        }
+    }
+
+    /** Copies {@code page} into the object {@code target} (reserved in the writer), under {@code parent}. */
+    void copyPage(PdfDictionary page, PdfReference target, PdfReference parent) {
+        PdfDictionary merged = new PdfDictionary();
+        for (Map.Entry<String, PdfObject> entry : page.entries().entrySet()) {
+            if (!entry.getKey().equals("Parent")) {
+                merged.put(entry.getKey(), entry.getValue());
+            }
+        }
+        for (String key : INHERITABLE) {
+            if (!merged.containsKey(key)) {
+                PdfObject inherited = inherited(page, key);
+                if (inherited != null) {
+                    merged.put(key, inherited);
+                }
+            }
+        }
+        if (!merged.containsKey("MediaBox")) {
+            merged.put("MediaBox", PdfArray.of(0, 0, 612, 792)); // required; US Letter if missing
+        }
+        merged.put("Type", new PdfName("Page"));
+        PdfDictionary copy = (PdfDictionary) copyDirect(merged);
+        copy.put("Parent", parent);
+        writer.set(target, copy);
+        drain();
+    }
+
+    private PdfObject inherited(PdfDictionary page, String key) {
+        Set<Integer> seen = new HashSet<>();
+        PdfDictionary node = page;
+        while (true) {
+            if (!(node.get("Parent") instanceof PdfReference parentRef) || !seen.add(parentRef.getNumber())) {
+                return null;
+            }
+            if (!(reader.resolve(parentRef) instanceof PdfDictionary parent)) {
+                return null;
+            }
+            if (parent.containsKey(key)) {
+                return parent.get(key);
+            }
+            node = parent;
+        }
+    }
+
+    private PdfObject copyReference(PdfReference ref) {
+        PdfReference mapped = map.get(ref.getNumber());
+        if (mapped != null) {
+            return mapped;
+        }
+        PdfObject target = reader.get(ref);
+        if (target == PdfNull.INSTANCE) {
+            return PdfNull.INSTANCE;
+        }
+        if (target instanceof PdfDictionary dict && dict.get("Type") instanceof PdfName type && SKIPPED_TYPES.contains(type)) {
+            return PdfNull.INSTANCE; // a page that is not being copied, the source page tree or catalog
+        }
+        PdfReference created = writer.reserve();
+        map.put(ref.getNumber(), created);
+        queue.add(new int[] {ref.getNumber(), created.getNumber()});
+        return created;
+    }
+
+    /** Copies a direct object; references in it are queued, not followed now. */
+    private PdfObject copyDirect(PdfObject obj) {
+        if (obj instanceof PdfReference ref) {
+            return copyReference(ref);
+        }
+        if (obj instanceof PdfStream stream) {
+            PdfDictionary dictionary = new PdfDictionary();
+            for (Map.Entry<String, PdfObject> entry : stream.getDictionary().entries().entrySet()) {
+                if (!entry.getKey().equals("Length")) {
+                    dictionary.put(entry.getKey(), copyDirect(entry.getValue()));
+                }
+            }
+            return new PdfStream(stream.getData(), dictionary);
+        }
+        if (obj instanceof PdfDictionary dict) {
+            PdfDictionary copy = new PdfDictionary();
+            for (Map.Entry<String, PdfObject> entry : dict.entries().entrySet()) {
+                copy.put(entry.getKey(), copyDirect(entry.getValue()));
+            }
+            return copy;
+        }
+        if (obj instanceof PdfArray array) {
+            PdfArray copy = new PdfArray();
+            for (PdfObject item : array.items()) {
+                copy.add(copyDirect(item));
+            }
+            return copy;
+        }
+        return obj; // numbers, strings, names, booleans and null are immutable
+    }
+
+    private void drain() {
+        while (!queue.isEmpty()) {
+            int[] next = queue.poll();
+            writer.set(new PdfReference(next[1], 0), copyDirect(reader.get(next[0])));
+        }
+    }
+}

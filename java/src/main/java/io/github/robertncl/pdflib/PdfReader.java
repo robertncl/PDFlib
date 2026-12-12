@@ -201,6 +201,30 @@ public final class PdfReader {
     /** The page dictionaries, in document order. */
     public List<PdfDictionary> getPages() {
         List<PdfDictionary> pages = new ArrayList<>();
+        for (PageEntry entry : walkPages()) {
+            pages.add(entry.page());
+        }
+        return pages;
+    }
+
+    /**
+     * References to the page objects, in document order (null for a page stored directly in
+     * its parent's Kids array, which the spec does not allow).
+     */
+    public List<PdfReference> getPageReferences() {
+        List<PdfReference> refs = new ArrayList<>();
+        for (PageEntry entry : walkPages()) {
+            refs.add(entry.reference());
+        }
+        return refs;
+    }
+
+    /** A page and the reference it was reached by (null if stored directly). */
+    record PageEntry(PdfReference reference, PdfDictionary page) {
+    }
+
+    List<PageEntry> walkPages() {
+        List<PageEntry> pages = new ArrayList<>();
         Set<Integer> visited = new HashSet<>();
         Deque<PdfObject> stack = new ArrayDeque<>();
         PdfObject top = getCatalog().get("Pages");
@@ -226,7 +250,7 @@ public final class PdfReader {
                     }
                 }
             } else {
-                pages.add(dict);
+                pages.add(new PageEntry(item instanceof PdfReference ? (PdfReference) item : null, dict));
             }
         }
         return pages;

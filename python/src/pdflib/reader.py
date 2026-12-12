@@ -149,7 +149,16 @@ class PdfReader:
     @property
     def pages(self) -> list[PdfDictionary]:
         """The page dictionaries, in document order."""
-        pages: list[PdfDictionary] = []
+        return [page for _, page in self._walk_pages()]
+
+    @property
+    def page_references(self) -> list[PdfReference | None]:
+        """References to the page objects, in document order (None for a page
+        stored directly in its parent's Kids array, which the spec does not allow)."""
+        return [ref for ref, _ in self._walk_pages()]
+
+    def _walk_pages(self) -> list[tuple[PdfReference | None, PdfDictionary]]:
+        pages: list[tuple[PdfReference | None, PdfDictionary]] = []
         visited: set[int] = set()
         stack: list[PdfObject] = [self.catalog.get("Pages") or NULL]
         while stack:
@@ -167,7 +176,7 @@ class PdfReader:
                 if isinstance(kids, PdfArray):
                     stack.extend(reversed(list(kids)))
             else:
-                pages.append(node)
+                pages.append((item if isinstance(item, PdfReference) else None, node))
         return pages
 
     # -- loading objects ---------------------------------------------------

@@ -19,7 +19,7 @@ same calls produce byte-identical files in every language.
 | Parser and reader | ✅ | ✅ | ✅ |
 | Pages, text and standard 14 fonts | ✅ | ✅ | ✅ |
 | Images (JPEG, PNG) | ✅ | ✅ | ✅ |
-| Merge and split | planned | planned | planned |
+| Merge and split | ✅ | ✅ | ✅ |
 | Encryption | planned | planned | planned |
 
 ## Reading
@@ -86,6 +86,30 @@ Files are byte-identical across the three languages except where an image is
 recompressed (PNGs with alpha): each platform's zlib may compress differently.
 
 Font widths come from Adobe's AFM files: see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
+## Merging and splitting
+
+```python
+from pdflib import Assembler, PdfReader, merge, split
+
+data = merge([PdfReader.open("a.pdf"), PdfReader.open("b.pdf")])   # bytes
+parts = split(PdfReader.open("book.pdf"), 10)                        # 10 pages each
+
+out = Assembler()
+out.add_pages(PdfReader.open("a.pdf"), [2, 0])   # third page, then first (zero-based)
+out.add_pages(PdfReader.open("b.pdf"))           # every page
+out.save("picked.pdf")
+```
+
+Java: `Assembler.merge(List.of(...), null)`, `Assembler.split(reader, 10)`,
+`out.addPages(reader, 2, 0)`. .NET: `Assembler.Merge(...)`, `Assembler.Split(reader, 10)`,
+`output.AddPages(reader, 2, 0)`.
+
+Each page is copied with everything it uses, including the attributes it
+inherits from its source page tree. Fonts and images shared by pages of one
+source are copied once. Links between copied pages keep working; links to pages
+left out become null. Outlines, named destinations, forms and the structure
+tree are not copied.
 
 ## Low-level writing
 

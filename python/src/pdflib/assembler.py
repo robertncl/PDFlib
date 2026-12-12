@@ -1,0 +1,110 @@
+"""Merging and splitting: new documents built from pages of existing ones.
+
+Each page is copied with everything it uses: its content streams, fonts,
+images, annotations and the attributes it inherits from the source page tree.
+An object shared by several copied pages of one source (a font, an image) is
+copied once. Links from a copied page to another copied page are kept; links
+to pages left out become null.
+
+Document-level features (outlines, named destinations, forms, the structure
+tree) are not copied.
+"""
+
+from __future__ import annotations
+
+import os
+from typing import Iterable
+
+from ._copier import PageCopier
+from .document import DocumentInfo
+from .errors import PdfUnsupportedError
+from .objects import PdfDictionary, PdfName, PdfReference
+from .reader import PdfReader
+from .writer import PdfWriter
+
+__all__ = ["Assembler", "merge", "split"]
+
+
+class Assembler:
+    """Builds a document from pages of other documents.
+
+    Example::
+
+        out = Assembler()
+        out.add_pages(PdfReader.open("a.pdf"))            # every page
+        out.add_pages(PdfReader.open("b.pdf"), [2, 0])    # third page, then first
+        out.save("combined.pdf")
+    """
+
+    def __init__(self, version: str = "1.7") -> None:
+        PdfWriter(version)  # validates the version
+        self.version = version
+        self._pages: list[tuple[PdfReader, int]] = []
+
+    @property
+    def page_count(self) -> int:
+        return len(self._pages)
+
+    def add_pages(self, reader: PdfReader, pages: Iterable[int] | None = None) -> None:
+        """Append pages of ``reader``, by zero-based index (all of them, in
+        order, if ``pages`` is None). A page may be added more than once."""
+        if reader.is_encrypted:
+            raise PdfUnsupportedError("copying pages from encrypted documents is not supported yet")
+        count = len(reader.pages)
+        indexes = list(range(count)) if pages is None else list(pages)
+        for index in indexes:
+            if not isinstance(index, int) or not 0 <= index < count:
+                raise IndexError(f"page index {index!r} is out of range for a document of {count} pages")
+        self._pages.extend((reader, index) for index in indexes)
+
+    def to_bytes(self, info: DocumentInfo | None = None) -> bytes:
+        """Write the document.
+
+        Objects are numbered in a fixed order: the page tree root, the pages,
+        then each page's objects in the order the copy reaches them, then the
+        catalog and info dictionary.
+        """
+        if not self._pages:
+            raise ValueError("a document needs at least one page")
+        writer = PdfWriter(self.version)
+        root_pages = writer.reserve()
+        targets = [writer.reserve() for _ in self._pages]
+        sources: dict[int, tuple[PageCopier, list[tuple[PdfReference | None, PdfDictionary]]]] = {}
+        for (reader, index), target in zip(self._pages, targets):
+            if id(reader) not in sources:
+                sources[id(reader)] = (PageCopier(reader, writer), reader._walk_pages())
+            copier, pages = sources[id(reader)]
+            copier.register_page(pages[index][0], target)
+        for (reader, index), target in zip(self._pages, targets):
+            copier, pages = sources[id(reader)]
+            copier.copy_page(pages[index][1], target, root_pages)
+        writer.set(root_pages, {"Type": PdfName("Pages"), "Kids": targets, "Count": len(targets)})
+        catalog = writer.add({"Type": PdfName("Catalog"), "Pages": root_pages})
+        info_dict = info.to_dictionary() if info is not None else None
+        info_ref = writer.add(info_dict) if info_dict is not None else None
+        return writer.to_bytes(catalog, info_ref)
+
+    def save(self, path: str | os.PathLike[str], info: DocumentInfo | None = None) -> None:
+        with open(path, "wb") as f:
+            f.write(self.to_bytes(info))
+
+
+def merge(readers: Iterable[PdfReader], info: DocumentInfo | None = None) -> bytes:
+    """Return one document holding every page of ``readers``, in order."""
+    out = Assembler()
+    for reader in readers:
+        out.add_pages(reader)
+    return out.to_bytes(info)
+
+
+def split(reader: PdfReader, size: int = 1) -> list[bytes]:
+    """Return ``reader``'s pages as documents of ``size`` pages each (the last may have fewer)."""
+    if size < 1:
+        raise ValueError("size must be at least 1")
+    count = len(reader.pages)
+    parts = []
+    for start in range(0, count, size):
+        out = Assembler()
+        out.add_pages(reader, range(start, min(start + size, count)))
+        parts.append(out.to_bytes())
+    return parts
