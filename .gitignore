@@ -1,0 +1,22 @@
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.egg-info/
+build/
+dist/
+.venv/
+
+# Java
+target/
+
+# .NET
+bin/
+obj/
+.vs/
+TestResults/
+*.user
+
+# Editors
+.idea/
+.vscode/
