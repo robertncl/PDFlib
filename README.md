@@ -17,7 +17,7 @@ same calls produce byte-identical files in every language.
 | --- | :---: | :---: | :---: |
 | Object model and file writer | ✅ | ✅ | ✅ |
 | Parser and reader | ✅ | ✅ | ✅ |
-| Pages, text and standard 14 fonts | planned | planned | planned |
+| Pages, text and standard 14 fonts | ✅ | ✅ | ✅ |
 | Images | planned | planned | planned |
 | Merge and split | planned | planned | planned |
 | Encryption | planned | planned | planned |
@@ -45,7 +45,32 @@ codecs, LZWDecode and encryption raise `PdfUnsupportedError` for now.
 The shared test files in `testdata/` are built byte by byte by
 `testdata/generate.py`, without using this library.
 
-## Writing
+## Making documents
+
+```python
+from pdflib import Document, PageSize
+
+doc = Document()
+doc.info.title = "Report"
+page = doc.add_page(*PageSize.A4)
+page.draw_text("Quarterly report", 72, 770, font="Helvetica-Bold", size=24)
+bottom = page.draw_text_box(long_text, 72, 740, width=450, font="Times-Roman", size=11, align="left")
+page.draw_line(72, bottom - 10, 522, bottom - 10, width=0.5, color=(0.5, 0.5, 0.5))
+page.draw_rect(72, 100, 200, 50, fill=(0.9, 0.9, 1))
+doc.save("report.pdf")
+```
+
+Java and .NET have the same API (`page.drawTextBox(...)`, `page.DrawTextBox(...)`).
+Text uses the standard 14 fonts (Helvetica, Times, Courier, Symbol, ZapfDingbats
+and their variants), which every PDF viewer has, so no font is embedded. The Latin
+fonts cover ASCII, Latin-1 and common typographic characters (WinAnsiEncoding);
+other characters raise an error. `draw_text_box` wraps lines at spaces and aligns
+them left, center or right. For anything else, `page.content` gives direct access
+to the content stream operators.
+
+Font widths come from Adobe's AFM files: see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
+## Low-level writing
 
 ```python
 from pdflib import PdfName, PdfStream, PdfWriter

@@ -1,7 +1,10 @@
 """An MIT-licensed PDF library written from the PDF specification (ISO 32000)."""
 
+from .content import ContentBuilder
+from .document import Document, DocumentInfo, Page, PageSize
 from .errors import PdfError, PdfSyntaxError, PdfUnsupportedError
 from .filters import decode as decode_filters
+from .fonts import STANDARD_FONTS, StandardFont, standard_font
 from .objects import (
     FALSE,
     NULL,
@@ -27,6 +30,14 @@ from .writer import SUPPORTED_VERSIONS, PdfWriter
 __version__ = "0.1.0"
 
 __all__ = [
+    "ContentBuilder",
+    "Document",
+    "DocumentInfo",
+    "Page",
+    "PageSize",
+    "STANDARD_FONTS",
+    "StandardFont",
+    "standard_font",
     "FALSE",
     "NULL",
     "TRUE",
