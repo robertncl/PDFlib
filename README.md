@@ -45,7 +45,7 @@ Java (`io.github.robertncl.pdflib`) and .NET (`PdfLib`) have the same classes:
 
 | Directory | Build and test | Requires |
 | --- | --- | --- |
-| `python/` | `pip install -e '.[test]' && pytest` | Python 3.9+ |
+| `python/` | `pip install -e '.[test]' && pytest` | Python 3.10+ |
 | `java/` | `mvn test` | JDK 17+, Maven |
 | `dotnet/` | `dotnet test` | .NET 8 SDK |
 
