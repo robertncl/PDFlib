@@ -104,3 +104,32 @@ def test_predictor_through_flate():
 def test_bad_png_filter_type():
     with pytest.raises(PdfSyntaxError):
         apply_predictor(bytes([7, 0, 0, 0]), parms(Predictor=12, Columns=3))
+
+
+def test_flate_output_is_capped():
+    bomb = zlib.compress(bytes(1 << 20), 9)  # about 1 KB that inflates to 1 MiB
+    assert len(decode_filters(bomb, PdfName("FlateDecode"), None, max_size=1 << 20)) == 1 << 20
+    with pytest.raises(PdfSyntaxError, match="exceeds"):
+        decode_filters(bomb, PdfName("FlateDecode"), None, max_size=(1 << 20) - 1)
+
+
+def test_every_filter_in_a_chain_is_capped():
+    inner = zlib.compress(bytes(4096))
+    chained = zlib.compress(inner)
+    names = PdfArray([PdfName("FlateDecode"), PdfName("FlateDecode")])
+    assert decode_filters(chained, names, None, max_size=4096) == bytes(4096)
+    with pytest.raises(PdfSyntaxError):
+        decode_filters(chained, names, None, max_size=4095)
+
+
+def test_run_length_and_ascii85_output_is_capped():
+    with pytest.raises(PdfSyntaxError):
+        decode_filters(b"\x81\x00" * 100, PdfName("RunLengthDecode"), None, max_size=1000)  # 12800 bytes
+    with pytest.raises(PdfSyntaxError):
+        decode_filters(b"z" * 300 + b"~>", PdfName("ASCII85Decode"), None, max_size=1000)  # 1200 bytes
+
+
+def test_png_predictor_with_huge_columns_allocates_nothing():
+    # A 1 GiB row for 2 bytes of data: there is no complete row, so nothing comes out.
+    parms = PdfDictionary({"Predictor": 12, "Colors": 32, "BitsPerComponent": 16, "Columns": 1 << 24})
+    assert apply_predictor(b"\x00\x00", parms) == b""

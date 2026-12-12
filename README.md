@@ -43,6 +43,15 @@ TIFF predictors), ASCIIHexDecode, ASCII85Decode and RunLengthDecode. Image
 codecs and LZWDecode raise `PdfUnsupportedError` for now. Encrypted files are
 covered below.
 
+Limits for untrusted files: no filter may produce more than 256 MiB
+(`pdflib.filters.MAX_DECODED_SIZE`; pass `max_size` to `decode_filters`, or `maxSize` in Java
+and .NET, to change it), so a small, highly compressed stream cannot exhaust
+memory. A chain of indirect `/Length` or object-stream references more than 32
+objects deep stops being followed, so a hostile file cannot overflow the stack;
+the stream is then read up to its `endstream`. Malformed input raises
+`PdfSyntaxError` (`PdfSyntaxException`). The whole file is still read into
+memory, so cap the size of files you accept.
+
 The shared test files in `testdata/` are built byte by byte by
 `testdata/generate.py`, without using this library. The exceptions are the
 JPEGs (`make_jpegs.java`, Java's ImageIO) and the encrypted files
@@ -113,7 +122,8 @@ Each page is copied with everything it uses, including the attributes it
 inherits from its source page tree. Fonts and images shared by pages of one
 source are copied once. Links between copied pages keep working; links to pages
 left out become null. Outlines, named destinations, forms and the structure
-tree are not copied.
+tree are not copied. A form field's widget annotation is copied without its
+link to the field, so the source's field tree does not come along.
 
 ## Encryption
 
@@ -149,12 +159,17 @@ encrypted too.
 
 Permissions are advisory. The spec asks readers to respect them; nothing
 enforces them. `reader.permissions` reports them so applications can choose to.
+`Assembler` does not check them either: it copies pages from a file opened with
+the user password even if that file forbids copying or assembly.
 
 Notes:
 - Python has no AES in its standard library, so the Python package includes its
   own (FIPS-197, checked against the standard's test vectors). Opening or writing
   an AES-256 file takes about half a second in Python, because the password
-  hashing is deliberately slow. Java and .NET use their platforms' AES.
+  hashing is deliberately slow. Java and .NET use their platforms' AES. The
+  Python AES is table-based and not constant-time, so it can leak key bits
+  through cache timing to code running on the same machine. That rarely matters
+  for files at rest; avoid it where an attacker shares the CPU.
 - Passwords are UTF-8 for AES-256. The SASLprep normalization in the spec is not
   applied, so use the same Unicode form to open a file as to create it.
 - Signature `Contents`, cross-reference streams and Identity crypt filters are

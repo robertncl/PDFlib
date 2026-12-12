@@ -83,6 +83,11 @@ public class DocumentTests
         Assert.Throws<InvalidOperationException>(() => doc.ToBytes());
         var page = doc.AddPage();
         Assert.Throws<ArgumentException>(() => page.DrawText("日本", 0, 0));
+        foreach (double size in new[] { 0, -1, double.NaN })
+        {
+            Assert.Throws<ArgumentException>(() => page.DrawText("x", 0, 0, size: size));
+            Assert.Throws<ArgumentException>(() => page.DrawTextBox("x", 0, 0, 100, size: size));
+        }
         Assert.Throws<ArgumentException>(() => new Color(2, 0, 0));
         Assert.Throws<ArgumentException>(() => doc.AddPage(0, 100));
         Assert.Throws<ArgumentException>(() => new Document("9.9"));

@@ -95,6 +95,10 @@ class DocumentTest {
         assertThrows(IllegalStateException.class, doc::toBytes);
         Page page = doc.addPage();
         assertThrows(IllegalArgumentException.class, () -> page.drawText("日本", 0, 0));
+        for (double size : new double[] {0, -1, Double.NaN}) {
+            assertThrows(IllegalArgumentException.class, () -> page.drawText("x", 0, 0, "Helvetica", size));
+            assertThrows(IllegalArgumentException.class, () -> page.drawTextBox("x", 0, 0, 100, "Helvetica", size));
+        }
         assertThrows(IllegalArgumentException.class, () -> Color.rgb(2, 0, 0));
         assertThrows(IllegalArgumentException.class, () -> doc.addPage(0, 100));
         assertThrows(IllegalArgumentException.class, () -> new Document("9.9"));

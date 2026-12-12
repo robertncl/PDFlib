@@ -15,6 +15,13 @@ public static class Filters
     public static readonly IReadOnlyList<string> SupportedFilters =
         new[] { "FlateDecode", "ASCIIHexDecode", "ASCII85Decode", "RunLengthDecode" };
 
+    /// <summary>
+    /// The most bytes one filter may produce (256 MiB). A few kilobytes of Flate data can expand
+    /// to gigabytes, so decoding stops here instead of exhausting memory on a hostile file.
+    /// Pass a different <c>maxSize</c> to <see cref="Decode"/> to change it.
+    /// </summary>
+    public const int MaxDecodedSize = 256 * 1024 * 1024;
+
     // Full names and the abbreviations allowed in inline images (8.9.7).
     private static readonly Dictionary<string, string> Aliases = new()
     {
@@ -32,7 +39,10 @@ public static class Filters
     /// <param name="filters">The stream's Filter entry (a name or an array of names), or null.</param>
     /// <param name="parms">The stream's DecodeParms entry (a dictionary, or an array with one dictionary
     /// or null per filter), or null. Both must already be resolved.</param>
-    public static byte[] Decode(byte[] data, PdfObject? filters, PdfObject? parms = null)
+    /// <param name="maxSize">The most bytes any filter may produce; more throws
+    /// <see cref="PdfSyntaxException"/>.</param>
+    public static byte[] Decode(byte[] data, PdfObject? filters, PdfObject? parms = null,
+        int maxSize = MaxDecodedSize)
     {
         IReadOnlyList<PdfObject> names = AsList(filters);
         IReadOnlyList<PdfObject> parmList = AsList(parms);
@@ -43,7 +53,7 @@ public static class Filters
                 throw new PdfSyntaxException($"filter is not a name: {names[i]}");
             }
             PdfObject? parm = i < parmList.Count ? parmList[i] : null;
-            data = DecodeOne(data, name.Value, parm as PdfDictionary);
+            data = DecodeOne(data, name.Value, parm as PdfDictionary, maxSize);
         }
         return data;
     }
@@ -55,21 +65,27 @@ public static class Filters
         _ => new[] { value },
     };
 
-    private static byte[] DecodeOne(byte[] data, string name, PdfDictionary? parms)
+    private static byte[] DecodeOne(byte[] data, string name, PdfDictionary? parms, int maxSize)
     {
         name = Aliases.GetValueOrDefault(name, name);
         return name switch
         {
-            "FlateDecode" => ApplyPredictor(Flate(data), parms),
+            "FlateDecode" => ApplyPredictor(Flate(data, maxSize), parms),
             "ASCIIHexDecode" => AsciiHex(data),
-            "ASCII85Decode" => Ascii85(data),
-            "RunLengthDecode" => RunLength(data),
+            "ASCII85Decode" => CheckSize(Ascii85(data), maxSize),
+            "RunLengthDecode" => RunLength(data, maxSize),
             "Crypt" => data, // decryption has already happened in the reader (7.4.10)
             _ => throw new PdfUnsupportedException($"the {name} filter is not supported yet"),
         };
     }
 
-    private static byte[] Flate(byte[] data)
+    private static PdfSyntaxException TooLarge(int maxSize) =>
+        new($"decoded stream data exceeds {maxSize} bytes");
+
+    private static byte[] CheckSize(byte[] data, int maxSize) =>
+        data.Length > maxSize ? throw TooLarge(maxSize) : data;
+
+    private static byte[] Flate(byte[] data, int maxSize)
     {
         using var input = new MemoryStream(data);
         using var zlib = new ZLibStream(input, CompressionMode.Decompress);
@@ -80,6 +96,10 @@ public static class Filters
             int count;
             while ((count = zlib.Read(buffer, 0, buffer.Length)) > 0)
             {
+                if (output.Length + count > maxSize)
+                {
+                    throw TooLarge(maxSize);
+                }
                 output.Write(buffer, 0, count);
             }
         }
@@ -309,7 +329,7 @@ public static class Filters
         }
     }
 
-    private static byte[] RunLength(byte[] data)
+    private static byte[] RunLength(byte[] data, int maxSize)
     {
         var output = new List<byte>();
         int i = 0;
@@ -338,6 +358,10 @@ public static class Filters
                     output.Add(data[i]);
                 }
                 i++;
+            }
+            if (output.Count > maxSize)
+            {
+                throw TooLarge(maxSize);
             }
         }
         return output.ToArray();

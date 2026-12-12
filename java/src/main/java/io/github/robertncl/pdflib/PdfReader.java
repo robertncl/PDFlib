@@ -62,6 +62,8 @@ public final class PdfReader {
     private final Map<Integer, PdfObject> cache = new HashMap<>();
     private final Map<Integer, ObjectStream> objectStreams = new HashMap<>();
     private final Set<Integer> resolving = new HashSet<>();
+    // Objects being read at once; a few suffice for any real file.
+    private static final int MAX_NESTED_LOADS = 32;
     private PdfDictionary trailer = new PdfDictionary();
     private SecurityHandler security;
     private int encryptNumber;
@@ -215,6 +217,12 @@ public final class PdfReader {
         }
         if (!resolving.add(number)) {
             throw new PdfSyntaxException("object " + number + " refers to itself while being read");
+        }
+        if (resolving.size() > MAX_NESTED_LOADS) {
+            // Each indirect /Length or object stream read while another object loads
+            // adds a level; a hostile chain would overflow the stack.
+            resolving.remove(number);
+            throw new PdfSyntaxException("objects refer to each other too deeply while being read");
         }
         PdfObject obj;
         try {

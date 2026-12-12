@@ -320,13 +320,13 @@ internal sealed class SecurityHandler
             byte[] pw = PasswordBytes(password, revision);
             byte[] intermediate;
             byte[] wrapped;
-            if (HashR6(pw, o[32..40], u, revision).AsSpan().SequenceEqual(o.AsSpan(0, 32)))
+            if (CryptographicOperations.FixedTimeEquals(HashR6(pw, o[32..40], u, revision), o.AsSpan(0, 32)))
             {
                 owner = true;
                 intermediate = HashR6(pw, o[40..48], u, revision);
                 wrapped = StringBytes(encrypt, "OE", 32);
             }
-            else if (HashR6(pw, u[32..40], Array.Empty<byte>(), revision).AsSpan().SequenceEqual(u.AsSpan(0, 32)))
+            else if (CryptographicOperations.FixedTimeEquals(HashR6(pw, u[32..40], Array.Empty<byte>(), revision), u.AsSpan(0, 32)))
             {
                 owner = false;
                 intermediate = HashR6(pw, u[40..48], Array.Empty<byte>(), revision);
@@ -433,7 +433,9 @@ internal sealed class SecurityHandler
     {
         byte[] key = FileKey(pw, o, p, fileId, revision, n, encryptMetadata);
         byte[] computed = UValue(key, fileId, revision);
-        bool matches = revision == 2 ? computed.AsSpan().SequenceEqual(u) : computed.AsSpan(0, 16).SequenceEqual(u.AsSpan(0, 16));
+        bool matches = revision == 2
+            ? CryptographicOperations.FixedTimeEquals(computed, u)
+            : CryptographicOperations.FixedTimeEquals(computed.AsSpan(0, 16), u.AsSpan(0, 16));
         return matches ? key : null;
     }
 

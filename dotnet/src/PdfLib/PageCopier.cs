@@ -133,8 +133,15 @@ internal sealed class PageCopier
             case PdfDictionary dict:
             {
                 var copy = new PdfDictionary();
+                // A widget annotation's Parent is its form field: following it would pull in
+                // the whole AcroForm field tree, and forms are not copied.
+                bool widget = new PdfName("Widget").Equals(dict.Get("Subtype"));
                 foreach (var (key, value) in dict)
                 {
+                    if (widget && key == "Parent")
+                    {
+                        continue;
+                    }
                     copy.Set(key, CopyDirect(value));
                 }
                 return copy;

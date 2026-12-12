@@ -14,7 +14,7 @@ import os
 import zlib
 
 from .errors import PdfUnsupportedError
-from .filters import apply_predictor
+from .filters import MAX_DECODED_SIZE, apply_predictor
 from .objects import PdfArray, PdfDictionary, PdfName, PdfStream, PdfString
 
 __all__ = ["Image", "ImageFormatError"]
@@ -184,13 +184,21 @@ def _png(data: bytes) -> Image:
             d["Mask"] = [v for s in samples for v in (s, s)]
         return Image(width, height, PdfStream(bytes(idat), d))
 
+    # The alpha has to be split out, so the data is inflated here. Bound the
+    # work by what the declared size needs (one filter byte per row) so a
+    # small, highly compressed file cannot claim gigabytes.
+    row_length = (channels * depth * width + 7) // 8
+    expected = (row_length + 1) * height
+    if expected > MAX_DECODED_SIZE:
+        raise ImageFormatError(f"PNG image is too large to separate its alpha ({width}x{height})")
     try:
-        raw = zlib.decompressobj().decompress(bytes(idat))
+        raw = zlib.decompressobj().decompress(bytes(idat), expected + 1)
     except zlib.error as e:
         raise ImageFormatError(f"corrupt PNG image data: {e}") from None
+    if len(raw) > expected:
+        raise ImageFormatError("PNG image data is longer than its size allows")
     parms = PdfDictionary({"Predictor": 15, "Colors": channels, "BitsPerComponent": depth, "Columns": width})
     pixels = apply_predictor(raw, parms)
-    row_length = (channels * depth * width + 7) // 8
     if len(pixels) < row_length * height:
         raise ImageFormatError("PNG image data is too short")
 

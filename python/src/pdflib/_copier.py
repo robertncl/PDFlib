@@ -4,7 +4,9 @@ Internal: the public API is :class:`pdflib.Assembler`.
 
 The copy follows references from the page (content streams, resources,
 annotations) and gives every object it reaches a new number in the output,
-copying each object once. It does not follow the page's Parent, nor references
+copying each object once. A widget annotation's Parent (its form field) is
+dropped too: following it would pull in the whole AcroForm field tree, and
+forms are not copied. It does not follow the page's Parent, nor references
 to pages, page tree nodes or the catalog that are not being copied (such as link
 targets), which become null; otherwise one page would pull in the whole source
 document. Stream lengths are not copied: the writer sets them.
@@ -32,6 +34,7 @@ from .writer import PdfWriter
 __all__ = ["PageCopier", "INHERITABLE"]
 
 _SKIPPED_TYPES = (PdfName("Page"), PdfName("Pages"), PdfName("Catalog"))
+_WIDGET = PdfName("Widget")
 
 #: Page attributes a page can inherit from its ancestors in the page tree (7.7.3.4).
 INHERITABLE = ("Resources", "MediaBox", "CropBox", "Rotate")
@@ -116,7 +119,10 @@ class PageCopier:
             return PdfStream(obj.data, dictionary)
         if isinstance(obj, PdfDictionary):
             copy = PdfDictionary()
+            widget = obj.get("Subtype") == _WIDGET
             for key, value in obj.items():
+                if widget and key == "Parent":
+                    continue  # the form field; see the module docstring
                 copy[key] = self._copy_direct(value)
             return copy
         if isinstance(obj, PdfArray):

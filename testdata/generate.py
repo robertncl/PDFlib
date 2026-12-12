@@ -125,6 +125,24 @@ def no_xref():
     return b.out[:start]
 
 
+def length_chain(links=2000):
+    """Each content stream's /Length refers to the next stream, 2000 deep. Reading
+    one naively recurses once per link and overflows the stack; readers must
+    stop and fall back to scanning for endstream."""
+    b = Builder()
+    first = 4
+    last = first + links - 1
+    b.obj(1, b"<</Type/Catalog/Pages 2 0 R>>")
+    b.obj(2, b"<</Type/Pages/Kids[3 0 R]/Count 1/MediaBox[0 0 100 100]>>")
+    b.obj(3, b"<</Type/Page/Parent 2 0 R/Contents %d 0 R>>" % first)
+    for n in range(first, last):
+        b.obj(n, b"<</Length %d 0 R>>\nstream\nq Q\nendstream" % (n + 1))
+    b.obj(last, b"3")
+    trailer = b"<< /Size %d /Root 1 0 R >>" % (last + 1)
+    b.xref_table([(0, ["f"]), (1, list(range(1, last + 1)))], trailer)
+    return b.out
+
+
 def png_chunk(kind, data):
     return len(data).to_bytes(4, "big") + kind + data + zlib.crc32(kind + data).to_bytes(4, "big")
 
@@ -186,6 +204,11 @@ def png_files():
         "palette.png": png(4, 2, 2, 3, palette_rows,
                            png_chunk(b"PLTE", palette) + png_chunk(b"tRNS", bytes([0, 128]))),
         "gray-trns.png": png(2, 2, 8, 0, gray_rows, png_chunk(b"tRNS", bytes([0, 100]))),
+        # 2x2 RGBA whose image data inflates to 8 MiB: readers must stop at the
+        # 18 bytes the size allows instead of inflating it all.
+        "alpha-bomb.png": (b"\x89PNG\r\n\x1a\n"
+                           + png_chunk(b"IHDR", (2).to_bytes(4, "big") * 2 + bytes([8, 6, 0, 0, 0]))
+                           + png_chunk(b"IDAT", zlib.compress(bytes(8 << 20), 9)) + png_chunk(b"IEND", b"")),
         # Flagged as interlaced (the data is not): readers must reject it.
         "interlaced.png": png(3, 5, 8, 2, rgb_rows, interlace=1),
     }
@@ -198,6 +221,7 @@ def main():
         "xref-stream.pdf": xref_stream(),
         "broken-xref.pdf": classic(shift=13)[0].out,
         "no-xref.pdf": no_xref(),
+        "length-chain.pdf": length_chain(),
         **png_files(),
     }
     for name, data in files.items():

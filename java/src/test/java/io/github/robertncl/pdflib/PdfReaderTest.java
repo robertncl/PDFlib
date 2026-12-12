@@ -183,4 +183,15 @@ class PdfReaderTest {
         }
         return out;
     }
+
+    @Test
+    void longLengthChainDoesNotOverflowTheStack() throws Exception {
+        // Each stream's /Length refers to the next stream, 2000 deep.
+        PdfReader reader = fixture("length-chain.pdf");
+        PdfStream content = (PdfStream) reader.resolve(reader.getPages().get(0).get("Contents"));
+        assertArrayEquals(b("q Q"), content.getData());
+        for (int number : reader.getObjectNumbers()) {
+            reader.get(number);
+        }
+    }
 }

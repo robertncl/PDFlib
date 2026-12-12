@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import enum
 import hashlib
+import hmac
 import os
 from typing import Callable
 
@@ -204,11 +205,11 @@ class SecurityHandler:
             o = _string_bytes(encrypt, "O", 48)[:48]
             u = _string_bytes(encrypt, "U", 48)[:48]
             pw = _password_bytes(password, revision)
-            if _hash_r6(pw, o[32:40], u, revision) == o[:32]:
+            if hmac.compare_digest(_hash_r6(pw, o[32:40], u, revision), o[:32]):
                 owner = True
                 intermediate = _hash_r6(pw, o[40:48], u, revision)
                 wrapped = _string_bytes(encrypt, "OE", 32)[:32]
-            elif _hash_r6(pw, u[32:40], b"", revision) == u[:32]:
+            elif hmac.compare_digest(_hash_r6(pw, u[32:40], b"", revision), u[:32]):
                 owner = False
                 intermediate = _hash_r6(pw, u[40:48], b"", revision)
                 wrapped = _string_bytes(encrypt, "UE", 32)[:32]
@@ -268,7 +269,7 @@ class SecurityHandler:
         """Algorithm 6: the file key if ``pw`` is the user password."""
         key = cls._file_key(pw, o, p, file_id, revision, n, encrypt_metadata)
         computed = cls._u_value(key, file_id, revision)
-        matches = computed == u if revision == 2 else computed[:16] == u[:16]
+        matches = hmac.compare_digest(computed, u) if revision == 2 else hmac.compare_digest(computed[:16], u[:16])
         return key if matches else None
 
     @classmethod

@@ -15,7 +15,7 @@ from collections.abc import Sequence
 from .errors import PdfSyntaxError, PdfUnsupportedError
 from .objects import PdfArray, PdfDictionary, PdfInteger, PdfName, PdfNull, PdfObject
 
-__all__ = ["decode", "apply_predictor", "SUPPORTED_FILTERS"]
+__all__ = ["decode", "apply_predictor", "SUPPORTED_FILTERS", "MAX_DECODED_SIZE"]
 
 # Full names and the abbreviations allowed in inline images (8.9.7).
 _ALIASES = {
@@ -32,13 +32,26 @@ SUPPORTED_FILTERS = ("FlateDecode", "ASCIIHexDecode", "ASCII85Decode", "RunLengt
 
 _WHITESPACE = b"\x00\t\n\x0c\r "
 
+#: The most bytes one filter may produce (256 MiB). A few kilobytes of Flate
+#: data can expand to gigabytes, so decoding stops here instead of exhausting
+#: memory on a hostile file. Pass ``max_size`` to :func:`decode` to change it.
+MAX_DECODED_SIZE = 256 * 1024 * 1024
 
-def decode(data: bytes, filters: PdfObject | None, parms: PdfObject | None = None) -> bytes:
+
+def decode(
+    data: bytes,
+    filters: PdfObject | None,
+    parms: PdfObject | None = None,
+    max_size: int = MAX_DECODED_SIZE,
+) -> bytes:
     """Apply a stream's filters, in order, to ``data``.
 
     ``filters`` is the stream's ``Filter`` entry (a name or an array of names)
     and ``parms`` its ``DecodeParms`` entry (a dictionary, or an array with one
     dictionary or null per filter). Both must already be resolved.
+
+    Raises :class:`PdfSyntaxError` if any filter would produce more than
+    ``max_size`` bytes.
     """
     names = _as_list(filters)
     parm_list = _as_list(parms)
@@ -46,7 +59,7 @@ def decode(data: bytes, filters: PdfObject | None, parms: PdfObject | None = Non
         if not isinstance(name, PdfName):
             raise PdfSyntaxError(f"filter is not a name: {name!r}")
         parm = parm_list[i] if i < len(parm_list) else None
-        data = _decode_one(data, name.value, parm if isinstance(parm, PdfDictionary) else None)
+        data = _decode_one(data, name.value, parm if isinstance(parm, PdfDictionary) else None, max_size)
     return data
 
 
@@ -58,28 +71,40 @@ def _as_list(value: PdfObject | None) -> Sequence[PdfObject]:
     return (value,)
 
 
-def _decode_one(data: bytes, name: str, parms: PdfDictionary | None) -> bytes:
+def _decode_one(data: bytes, name: str, parms: PdfDictionary | None, max_size: int) -> bytes:
     name = _ALIASES.get(name, name)
     if name == "FlateDecode":
-        return apply_predictor(_flate(data), parms)
+        return apply_predictor(_flate(data, max_size), parms)
     if name == "ASCIIHexDecode":
         return _ascii_hex(data)
     if name == "ASCII85Decode":
-        return _ascii85(data)
+        return _check_size(_ascii85(data), max_size)
     if name == "Crypt":  # decryption has already happened in the reader (7.4.10)
         return data
     if name == "RunLengthDecode":
-        return _run_length(data)
+        return _run_length(data, max_size)
     raise PdfUnsupportedError(f"the {name} filter is not supported yet")
 
 
-def _flate(data: bytes) -> bytes:
+def _too_large(max_size: int) -> PdfSyntaxError:
+    return PdfSyntaxError(f"decoded stream data exceeds {max_size} bytes")
+
+
+def _check_size(data: bytes, max_size: int) -> bytes:
+    if len(data) > max_size:
+        raise _too_large(max_size)
+    return data
+
+
+def _flate(data: bytes, max_size: int) -> bytes:
     try:
         # A decompressor object returns what it could decode from truncated
-        # data instead of failing, which many damaged files need.
-        return zlib.decompressobj().decompress(data)
+        # data instead of failing, which many damaged files need. Asking for
+        # one byte more than allowed tells an oversized stream apart.
+        out = zlib.decompressobj().decompress(data, max_size + 1)
     except zlib.error as e:
         raise PdfSyntaxError(f"corrupt FlateDecode data: {e}") from None
+    return _check_size(out, max_size)
 
 
 def _int_parm(parms: PdfDictionary | None, key: str, default: int) -> int:
@@ -119,9 +144,11 @@ def _tiff_predictor(data: bytes, row_length: int, colors: int, bits: int) -> byt
 
 def _png_predictor(data: bytes, row_length: int, bpp: int) -> bytes:
     """Each row starts with a byte naming its PNG filter type (0-4)."""
+    stride = row_length + 1
+    if len(data) < stride:  # not one complete row; Columns may be huge, so allocate nothing
+        return b""
     out = bytearray()
     previous = bytearray(row_length)
-    stride = row_length + 1
     for start in range(0, len(data) - stride + 1, stride):
         kind = data[start]
         row = bytearray(data[start + 1 : start + stride])
@@ -207,7 +234,7 @@ def _a85_group(group: list[int], count: int) -> bytes:
     return value.to_bytes(4, "big")[:count]
 
 
-def _run_length(data: bytes) -> bytes:
+def _run_length(data: bytes, max_size: int) -> bytes:
     out = bytearray()
     i, n = 0, len(data)
     while i < n:
@@ -223,4 +250,6 @@ def _run_length(data: bytes) -> bytes:
                 break
             out += bytes([data[i]]) * (257 - length)
             i += 1
+        if len(out) > max_size:
+            raise _too_large(max_size)
     return bytes(out)

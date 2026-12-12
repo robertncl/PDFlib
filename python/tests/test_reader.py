@@ -116,6 +116,16 @@ def test_page_tree_cycle_is_ignored():
     assert len(PdfReader(writer.to_bytes(root)).pages) == 1
 
 
+def test_long_length_chain_does_not_overflow_the_stack():
+    # Each stream's /Length refers to the next stream, 2000 deep.
+    reader = open_fixture("length-chain.pdf")
+    content = reader.resolve(reader.pages[0]["Contents"])
+    assert isinstance(content, PdfStream)
+    assert content.data == b"q Q"
+    for number in reader.object_numbers:
+        reader.get(number)
+
+
 def test_round_trip_through_writer():
     writer = PdfWriter("1.6")
     pages = writer.reserve()

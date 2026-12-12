@@ -181,6 +181,29 @@ class AssemblerTest {
     }
 
     @Test
+    void widgetDoesNotPullInTheFormFieldTree() throws Exception {
+        // 1 catalog, 2 pages, 3 page, 4 widget, 5 its field, 6 the AcroForm, 7 another field.
+        PdfReader source = handMade(List.of(
+                dict("Type", n("Catalog"), "Pages", r(2), "AcroForm", r(6)),
+                dict("Type", n("Pages"), "Kids", PdfArray.of(r(3)), "Count", 1, "MediaBox", PdfArray.of(0, 0, 100, 100)),
+                dict("Type", n("Page"), "Parent", r(2), "Annots", PdfArray.of(r(4))),
+                dict("Type", n("Annot"), "Subtype", n("Widget"), "Rect", PdfArray.of(0, 0, 1, 1), "P", r(3),
+                        "Parent", r(5)),
+                dict("FT", n("Tx"), "T", new PdfString("name".getBytes()), "Kids", PdfArray.of(r(4)), "Form", r(6)),
+                dict("Fields", PdfArray.of(r(5), r(7))),
+                dict("FT", n("Tx"), "T", new PdfString("other".getBytes()))));
+        Assembler out = new Assembler();
+        out.addPages(source);
+        PdfReader reader = new PdfReader(out.toBytes());
+        PdfDictionary widget = (PdfDictionary) reader.resolve(((PdfArray) reader.getPages().get(0).get("Annots")).items().get(0));
+        assertEquals(n("Widget"), widget.get("Subtype"));
+        assertFalse(widget.containsKey("Parent"));
+        for (int number : reader.getObjectNumbers()) {
+            assertFalse(reader.get(number) instanceof PdfDictionary d && d.containsKey("FT"));
+        }
+    }
+
+    @Test
     void cyclesAndLongChains() throws Exception {
         // Resources whose form XObject uses the same resources (a cycle), and a chain of 5000
         // arrays each referring to the next.
