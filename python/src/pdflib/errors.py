@@ -24,3 +24,7 @@ class PdfSyntaxError(PdfError):
 
 class PdfUnsupportedError(PdfError):
     """The file uses a feature this version of pdflib does not support yet."""
+
+
+class PdfPasswordError(PdfError):
+    """The document is encrypted and the password given does not open it."""

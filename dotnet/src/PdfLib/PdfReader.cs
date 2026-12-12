@@ -43,9 +43,15 @@ public sealed class PdfReader
     private readonly Dictionary<int, PdfObject> _cache = new();
     private readonly Dictionary<int, ObjectStream> _objectStreams = new();
     private readonly HashSet<int> _resolving = new();
+    private SecurityHandler? _security;
+    private int _encryptNumber;
 
-    /// <summary>Reads a PDF file from its bytes.</summary>
-    public PdfReader(byte[] data)
+    /// <summary>
+    /// Reads a PDF file from its bytes. An encrypted document is opened with
+    /// <paramref name="password"/>, which may be its user or its owner password; a
+    /// <see cref="PdfPasswordException"/> is thrown if it is neither.
+    /// </summary>
+    public PdfReader(byte[] data, string password = "")
     {
         _data = (byte[])data.Clone();
         int header = Parser.IndexOf(_data, Encoding.ASCII.GetBytes("%PDF-"), 0);
@@ -68,16 +74,42 @@ public sealed class PdfReader
         {
             Rebuild();
         }
+        if (Trailer.ContainsKey("Encrypt"))
+        {
+            OpenSecurity(password ?? "");
+        }
     }
 
-    /// <summary>Reads a PDF file from a stream.</summary>
-    public PdfReader(Stream input)
-        : this(ReadAll(input))
+    /// <summary>Reads a PDF file from a stream; see <see cref="PdfReader(byte[], string)"/> for the password.</summary>
+    public PdfReader(Stream input, string password = "")
+        : this(ReadAll(input), password)
     {
     }
 
-    /// <summary>Reads the PDF file at <paramref name="path"/>.</summary>
-    public static PdfReader Open(string path) => new(File.ReadAllBytes(path));
+    /// <summary>Reads the PDF file at <paramref name="path"/>; see <see cref="PdfReader(byte[], string)"/> for the password.</summary>
+    public static PdfReader Open(string path, string password = "") => new(File.ReadAllBytes(path), password);
+
+    private void OpenSecurity(string password)
+    {
+        PdfObject? encryptRef = Trailer.Get("Encrypt");
+        if (encryptRef is PdfReference reference)
+        {
+            _encryptNumber = reference.Number;
+        }
+        if (Resolve(encryptRef) is not PdfDictionary encrypt)
+        {
+            throw new PdfSyntaxException("the encryption dictionary is missing");
+        }
+        byte[] fileId = Array.Empty<byte>();
+        if (Resolve(Trailer.Get("ID")) is PdfArray ids && ids.Count > 0 && ids[0] is PdfString first)
+        {
+            fileId = first.Value.ToArray();
+        }
+        _security = SecurityHandler.Open(encrypt, fileId, password);
+        // Objects read so far (to find the catalog or the encryption dictionary) were not decrypted.
+        _cache.Clear();
+        _objectStreams.Clear();
+    }
 
     private static byte[] ReadAll(Stream input)
     {
@@ -99,6 +131,12 @@ public sealed class PdfReader
 
     /// <summary>Whether the document is encrypted.</summary>
     public bool IsEncrypted => Trailer.ContainsKey("Encrypt");
+
+    /// <summary>
+    /// What the document allows: everything if it is not encrypted or was opened with the owner
+    /// password.
+    /// </summary>
+    public Permission Permissions => _security?.Permissions ?? Permission.All;
 
     /// <summary>The PDF version: the header's, unless the catalog declares a later one.</summary>
     public string Version =>
@@ -170,10 +208,6 @@ public sealed class PdfReader
     /// <summary>Returns a stream's data with its filters undone.</summary>
     public byte[] DecodeStream(PdfStream stream)
     {
-        if (IsEncrypted)
-        {
-            throw new PdfUnsupportedException("encrypted documents are not supported yet");
-        }
         return Decode(stream);
     }
 
@@ -263,6 +297,10 @@ public sealed class PdfReader
         {
             throw new PdfSyntaxException($"expected object {number}, found {found.Number}", offset);
         }
+        if (_security is not null && number != _encryptNumber)
+        {
+            return _security.DecryptObject(found.Object, number, found.Generation);
+        }
         return found.Object;
     }
 
@@ -317,10 +355,6 @@ public sealed class PdfReader
         if (Get(number) is not PdfStream stream)
         {
             throw new PdfSyntaxException($"object {number} is not an object stream");
-        }
-        if (IsEncrypted)
-        {
-            throw new PdfUnsupportedException("encrypted documents are not supported yet");
         }
         byte[] decoded = Decode(stream);
         if (Resolve(stream.Dictionary.Get("N")) is not PdfInteger count

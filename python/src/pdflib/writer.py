@@ -6,7 +6,8 @@ from __future__ import annotations
 
 from typing import Any, BinaryIO
 
-from .objects import PdfDictionary, PdfObject, PdfReference, PdfStream, to_pdf
+from .objects import PdfDictionary, PdfName, PdfObject, PdfReference, PdfStream, PdfString, to_pdf
+from .security import Permission, SecurityHandler
 
 __all__ = ["PdfWriter", "SUPPORTED_VERSIONS"]
 
@@ -36,6 +37,7 @@ class PdfWriter:
             raise ValueError(f"unsupported PDF version {version!r}")
         self.version = version
         self._objects: list[PdfObject | None] = []
+        self._security: SecurityHandler | None = None
 
     def reserve(self) -> PdfReference:
         """Allocate an object number now and supply its object later with :meth:`set`.
@@ -69,6 +71,20 @@ class PdfWriter:
         if ref.generation != 0 or not 1 <= ref.number <= len(self._objects):
             raise ValueError(f"{ref!r} was not allocated by this writer")
 
+    def encrypt(self, user_password: str = "", owner_password: str | None = None,
+                permissions: int = Permission.ALL) -> None:
+        """Encrypt the file with AES-256 (the standard security handler, revision 6).
+
+        Readers ask for a password unless ``user_password`` is empty. The owner
+        password gives full access; without one, a random password is used, so
+        nobody has owner access. ``permissions`` says what users may do (see
+        :class:`~pdflib.security.Permission`). Needs PDF 1.7 or later; 1.7 files
+        get Adobe's extension level 8 entry in the catalog, which marks AES-256.
+        """
+        if tuple(int(x) for x in self.version.split(".")) < (1, 7):
+            raise ValueError("AES-256 encryption needs PDF 1.7 or later")
+        self._security = SecurityHandler.create(user_password, owner_password, permissions)
+
     def to_bytes(self, root: PdfReference, info: PdfReference | None = None) -> bytes:
         """Return the complete file. ``root`` is the document catalog."""
         self._check(root)
@@ -82,8 +98,23 @@ class PdfWriter:
         out += b"%PDF-" + self.version.encode("ascii") + b"\n"
         out += _BINARY_MARKER
 
+        security = self._security
+        objects = list(self._objects)
+        if security is not None:
+            catalog = objects[root.number - 1]
+            if self.version == "1.7" and isinstance(catalog, PdfDictionary):
+                catalog = PdfDictionary(catalog)
+                extensions = catalog.get("Extensions")
+                extensions = PdfDictionary(extensions) if isinstance(extensions, PdfDictionary) else PdfDictionary()
+                extensions["ADBE"] = {"BaseVersion": PdfName("1.7"), "ExtensionLevel": 8}
+                catalog["Extensions"] = extensions
+                objects[root.number - 1] = catalog
+            objects = [security.encrypt_object(obj, number) for number, obj in enumerate(objects, start=1)]
+            assert security.dictionary is not None
+            objects.append(security.dictionary)
+
         offsets: list[int] = []
-        for number, obj in enumerate(self._objects, start=1):
+        for number, obj in enumerate(objects, start=1):
             offsets.append(len(out))
             out += b"%d 0 obj\n" % number
             if isinstance(obj, PdfStream):
@@ -94,7 +125,7 @@ class PdfWriter:
             out += b"\nendobj\n"
 
         xref_offset = len(out)
-        size = len(self._objects) + 1
+        size = len(objects) + 1
         out += b"xref\n0 %d\n" % size
         # Each entry is exactly 20 bytes, ending in a two-byte EOL (7.5.4).
         out += b"0000000000 65535 f\r\n"
@@ -104,6 +135,10 @@ class PdfWriter:
         trailer = PdfDictionary({"Size": size, "Root": root})
         if info is not None:
             trailer["Info"] = info
+        if security is not None:
+            trailer["Encrypt"] = PdfReference(len(objects))
+            file_id = PdfString(security.file_id, hex=True)
+            trailer["ID"] = [file_id, file_id]
         out += b"trailer\n"
         trailer.write_to(out)
         out += b"\nstartxref\n%d\n%%%%EOF\n" % xref_offset

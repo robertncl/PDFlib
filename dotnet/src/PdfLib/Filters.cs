@@ -5,8 +5,9 @@ namespace PdfLib;
 /// <summary>
 /// Stream filters (decoding), from ISO 32000-1:2008 section 7.4.
 /// Supported: FlateDecode (with PNG and TIFF predictors), ASCIIHexDecode, ASCII85Decode and
-/// RunLengthDecode. Image codecs (DCTDecode, JPXDecode, CCITTFaxDecode, JBIG2Decode),
-/// LZWDecode and Crypt throw <see cref="PdfUnsupportedException"/>.
+/// RunLengthDecode; Crypt passes data through, because the reader decrypts streams before
+/// decoding them. Image codecs (DCTDecode, JPXDecode, CCITTFaxDecode, JBIG2Decode) and
+/// LZWDecode throw <see cref="PdfUnsupportedException"/>.
 /// </summary>
 public static class Filters
 {
@@ -63,6 +64,7 @@ public static class Filters
             "ASCIIHexDecode" => AsciiHex(data),
             "ASCII85Decode" => Ascii85(data),
             "RunLengthDecode" => RunLength(data),
+            "Crypt" => data, // decryption has already happened in the reader (7.4.10)
             _ => throw new PdfUnsupportedException($"the {name} filter is not supported yet"),
         };
     }

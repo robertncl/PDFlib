@@ -57,9 +57,14 @@ def test_filter_chain():
 
 
 def test_unsupported_filters():
-    for name in ("LZWDecode", "DCTDecode", "JPXDecode", "CCITTFaxDecode", "JBIG2Decode", "Crypt"):
+    for name in ("LZWDecode", "DCTDecode", "JPXDecode", "CCITTFaxDecode", "JBIG2Decode"):
         with pytest.raises(PdfUnsupportedError):
             run(b"", name)
+
+
+def test_crypt_filter_passes_data_through():
+    # The reader decrypts before decoding, so Crypt has nothing left to do.
+    assert run(b"already decrypted", "Crypt") == b"already decrypted"
 
 
 def parms(**values):

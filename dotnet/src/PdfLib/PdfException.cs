@@ -40,3 +40,13 @@ public class PdfUnsupportedException : PdfException
     {
     }
 }
+
+/// <summary>The document is encrypted and the password given does not open it.</summary>
+public class PdfPasswordException : PdfException
+{
+    /// <summary>Makes an exception.</summary>
+    public PdfPasswordException(string message)
+        : base(message)
+    {
+    }
+}

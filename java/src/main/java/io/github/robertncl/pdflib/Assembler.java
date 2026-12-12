@@ -15,7 +15,8 @@ import java.util.Map;
  * annotations and the attributes it inherits from the source page tree. An object shared by
  * several copied pages of one source (a font, an image) is copied once. Links from a copied page
  * to another copied page are kept; links to pages left out become null. Document-level features
- * (outlines, named destinations, forms, the structure tree) are not copied.
+ * (outlines, named destinations, forms, the structure tree) are not copied. Pages of an encrypted
+ * source are copied decrypted; call {@link #encrypt} to encrypt the result.
  *
  * <pre>{@code
  * Assembler out = new Assembler();
@@ -31,6 +32,7 @@ public final class Assembler {
 
     private final String version;
     private final List<Selected> pages = new ArrayList<>();
+    private Object[] encryption; // user password, owner password, permissions
 
     public Assembler() {
         this("1.7");
@@ -68,10 +70,15 @@ public final class Assembler {
     }
 
     private static int checkedCount(PdfReader reader) {
-        if (reader.isEncrypted()) {
-            throw new PdfUnsupportedException("copying pages from encrypted documents is not supported yet");
-        }
         return reader.getPages().size();
+    }
+
+    /**
+     * Encrypts the file when it is written, with AES-256; see
+     * {@link PdfWriter#encrypt(String, String, int)}. New keys are made each time it is written.
+     */
+    public void encrypt(String userPassword, String ownerPassword, int permissions) {
+        encryption = new Object[] {userPassword == null ? "" : userPassword, ownerPassword, permissions};
     }
 
     public byte[] toBytes() {
@@ -114,6 +121,9 @@ public final class Assembler {
                 .put("Pages", rootPages));
         PdfDictionary infoDict = info == null ? null : info.toDictionary();
         PdfReference infoRef = infoDict == null ? null : writer.add(infoDict);
+        if (encryption != null) {
+            writer.encrypt((String) encryption[0], (String) encryption[1], (Integer) encryption[2]);
+        }
         return writer.toBytes(catalog, infoRef);
     }
 

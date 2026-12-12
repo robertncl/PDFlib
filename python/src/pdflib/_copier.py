@@ -17,7 +17,6 @@ from __future__ import annotations
 
 from collections import deque
 
-from .errors import PdfUnsupportedError
 from .objects import (
     NULL,
     PdfArray,
@@ -45,8 +44,6 @@ class PageCopier:
     """Copies pages of one reader into one writer, sharing objects between them."""
 
     def __init__(self, reader: PdfReader, writer: PdfWriter) -> None:
-        if reader.is_encrypted:
-            raise PdfUnsupportedError("copying pages from encrypted documents is not supported yet")
         self.reader = reader
         self.writer = writer
         self._map: dict[int, PdfReference] = {}

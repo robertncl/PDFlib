@@ -105,9 +105,15 @@ class FiltersTest {
 
     @Test
     void unsupportedFilters() {
-        for (String name : new String[] {"LZWDecode", "DCTDecode", "JPXDecode", "CCITTFaxDecode", "JBIG2Decode", "Crypt"}) {
+        for (String name : new String[] {"LZWDecode", "DCTDecode", "JPXDecode", "CCITTFaxDecode", "JBIG2Decode"}) {
             assertThrows(PdfUnsupportedException.class, () -> run(new byte[0], name));
         }
+    }
+
+    @Test
+    void cryptFilterPassesDataThrough() {
+        // The reader decrypts before decoding, so Crypt has nothing left to do.
+        assertArrayEquals(b("already decrypted"), run(b("already decrypted"), "Crypt"));
     }
 
     @Test

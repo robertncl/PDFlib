@@ -22,6 +22,8 @@ import java.util.Map;
  */
 public final class Document {
 
+    private Object[] encryption; // user password, owner password, permissions
+
     private final String version;
     private final DocumentInfo info = new DocumentInfo();
     private final List<Page> pages = new ArrayList<>();
@@ -79,6 +81,14 @@ public final class Document {
      * page tree root, fonts, images (each soft mask before its image), then per page its content
      * and page dictionary, then catalog and info.
      */
+    /**
+     * Encrypts the file when it is written, with AES-256; see
+     * {@link PdfWriter#encrypt(String, String, int)}. New keys are made each time it is written.
+     */
+    public void encrypt(String userPassword, String ownerPassword, int permissions) {
+        encryption = new Object[] {userPassword == null ? "" : userPassword, ownerPassword, permissions};
+    }
+
     public byte[] toBytes() {
         if (pages.isEmpty()) {
             throw new IllegalStateException("a document needs at least one page");
@@ -124,6 +134,9 @@ public final class Document {
         PdfReference root = writer.add(new PdfDictionary().put("Type", new PdfName("Catalog")).put("Pages", pagesRef));
         PdfDictionary infoDict = info.toDictionary();
         PdfReference infoRef = infoDict == null ? null : writer.add(infoDict);
+        if (encryption != null) {
+            writer.encrypt((String) encryption[0], (String) encryption[1], (Integer) encryption[2]);
+        }
         return writer.toBytes(root, infoRef);
     }
 
