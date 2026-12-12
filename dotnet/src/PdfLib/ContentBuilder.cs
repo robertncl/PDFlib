@@ -1,0 +1,129 @@
+namespace PdfLib;
+
+/// <summary>
+/// Builds page content streams (ISO 32000-1:2008, section 8 "Graphics" and 9.4 "Text Objects"),
+/// one operator per method. Coordinates are in points with the origin at the bottom left of the
+/// page. Numbers are written with <see cref="PdfReal.Format"/>, so the same calls give the same
+/// bytes in every language.
+/// </summary>
+public sealed class ContentBuilder
+{
+    private readonly MemoryStream _output = new();
+
+    /// <summary>The content stream so far.</summary>
+    public byte[] Data => _output.ToArray();
+
+    private ContentBuilder Op(string op, params double[] operands)
+    {
+        foreach (double operand in operands)
+        {
+            PdfObject.WriteAscii(_output, PdfReal.Format(operand));
+            _output.WriteByte((byte)' ');
+        }
+        PdfObject.WriteAscii(_output, op);
+        _output.WriteByte((byte)'\n');
+        return this;
+    }
+
+    /// <summary>Appends bytes as they are. The caller is responsible for their syntax.</summary>
+    public ContentBuilder Raw(byte[] bytes)
+    {
+        _output.Write(bytes);
+        if (bytes.Length == 0 || bytes[^1] != '\n')
+        {
+            _output.WriteByte((byte)'\n');
+        }
+        return this;
+    }
+
+    /// <summary>q</summary>
+    public ContentBuilder SaveState() => Op("q");
+
+    /// <summary>Q</summary>
+    public ContentBuilder RestoreState() => Op("Q");
+
+    /// <summary>cm</summary>
+    public ContentBuilder Transform(double a, double b, double c, double d, double e, double f) => Op("cm", a, b, c, d, e, f);
+
+    /// <summary>w</summary>
+    public ContentBuilder SetLineWidth(double width) => Op("w", width);
+
+    /// <summary>rg</summary>
+    public ContentBuilder SetFillRgb(double r, double g, double b) => Op("rg", r, g, b);
+
+    /// <summary>RG</summary>
+    public ContentBuilder SetStrokeRgb(double r, double g, double b) => Op("RG", r, g, b);
+
+    /// <summary>g</summary>
+    public ContentBuilder SetFillGray(double gray) => Op("g", gray);
+
+    /// <summary>G</summary>
+    public ContentBuilder SetStrokeGray(double gray) => Op("G", gray);
+
+    /// <summary>m</summary>
+    public ContentBuilder MoveTo(double x, double y) => Op("m", x, y);
+
+    /// <summary>l</summary>
+    public ContentBuilder LineTo(double x, double y) => Op("l", x, y);
+
+    /// <summary>c</summary>
+    public ContentBuilder CurveTo(double x1, double y1, double x2, double y2, double x3, double y3) =>
+        Op("c", x1, y1, x2, y2, x3, y3);
+
+    /// <summary>h</summary>
+    public ContentBuilder ClosePath() => Op("h");
+
+    /// <summary>re</summary>
+    public ContentBuilder Rectangle(double x, double y, double width, double height) => Op("re", x, y, width, height);
+
+    /// <summary>S</summary>
+    public ContentBuilder Stroke() => Op("S");
+
+    /// <summary>f</summary>
+    public ContentBuilder Fill() => Op("f");
+
+    /// <summary>B</summary>
+    public ContentBuilder FillAndStroke() => Op("B");
+
+    /// <summary>BT</summary>
+    public ContentBuilder BeginText() => Op("BT");
+
+    /// <summary>ET</summary>
+    public ContentBuilder EndText() => Op("ET");
+
+    /// <summary>Tf</summary>
+    public ContentBuilder SetFont(string resourceName, double size)
+    {
+        new PdfName(resourceName).WriteTo(_output);
+        _output.WriteByte((byte)' ');
+        return Op("Tf", size);
+    }
+
+    /// <summary>TL</summary>
+    public ContentBuilder SetLeading(double leading) => Op("TL", leading);
+
+    /// <summary>Tm</summary>
+    public ContentBuilder SetTextMatrix(double a, double b, double c, double d, double e, double f) => Op("Tm", a, b, c, d, e, f);
+
+    /// <summary>Td</summary>
+    public ContentBuilder MoveText(double tx, double ty) => Op("Td", tx, ty);
+
+    /// <summary>T*</summary>
+    public ContentBuilder NextLine() => Op("T*");
+
+    /// <summary>Tj: shows already-encoded character codes (see <see cref="StandardFont.Encode"/>).</summary>
+    public ContentBuilder ShowText(byte[] codes)
+    {
+        new PdfString(codes).WriteTo(_output);
+        _output.WriteByte((byte)' ');
+        return Op("Tj");
+    }
+
+    /// <summary>Do</summary>
+    public ContentBuilder DrawXObject(string resourceName)
+    {
+        new PdfName(resourceName).WriteTo(_output);
+        _output.WriteByte((byte)' ');
+        return Op("Do");
+    }
+}

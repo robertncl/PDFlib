@@ -1,0 +1,125 @@
+"""Builds page content streams (ISO 32000-1:2008, section 8 "Graphics" and
+section 9.4 "Text Objects"), one operator per method.
+
+Coordinates are in points (1/72 inch), with the origin at the bottom left of
+the page. Numbers are written with :func:`pdflib.objects.format_real`, so the
+same calls give the same bytes in every language.
+"""
+
+from __future__ import annotations
+
+from .objects import PdfName, PdfString, format_real
+
+__all__ = ["ContentBuilder"]
+
+
+def _num(value: float) -> bytes:
+    return format_real(float(value)).encode("ascii")
+
+
+class ContentBuilder:
+    """Accumulates content stream operators. ``data`` holds the result."""
+
+    def __init__(self) -> None:
+        self._out = bytearray()
+
+    @property
+    def data(self) -> bytes:
+        return bytes(self._out)
+
+    def _op(self, operator: bytes, *operands: float) -> "ContentBuilder":
+        for operand in operands:
+            self._out += _num(operand) + b" "
+        self._out += operator + b"\n"
+        return self
+
+    def raw(self, text: bytes) -> "ContentBuilder":
+        """Append bytes as they are. The caller is responsible for their syntax."""
+        self._out += text
+        if not text.endswith(b"\n"):
+            self._out += b"\n"
+        return self
+
+    # Graphics state (8.4)
+    def save_state(self) -> "ContentBuilder":
+        return self._op(b"q")
+
+    def restore_state(self) -> "ContentBuilder":
+        return self._op(b"Q")
+
+    def transform(self, a: float, b: float, c: float, d: float, e: float, f: float) -> "ContentBuilder":
+        return self._op(b"cm", a, b, c, d, e, f)
+
+    def set_line_width(self, width: float) -> "ContentBuilder":
+        return self._op(b"w", width)
+
+    # Colour (8.6.8): components from 0 to 1
+    def set_fill_rgb(self, r: float, g: float, b: float) -> "ContentBuilder":
+        return self._op(b"rg", r, g, b)
+
+    def set_stroke_rgb(self, r: float, g: float, b: float) -> "ContentBuilder":
+        return self._op(b"RG", r, g, b)
+
+    def set_fill_gray(self, gray: float) -> "ContentBuilder":
+        return self._op(b"g", gray)
+
+    def set_stroke_gray(self, gray: float) -> "ContentBuilder":
+        return self._op(b"G", gray)
+
+    # Path construction and painting (8.5)
+    def move_to(self, x: float, y: float) -> "ContentBuilder":
+        return self._op(b"m", x, y)
+
+    def line_to(self, x: float, y: float) -> "ContentBuilder":
+        return self._op(b"l", x, y)
+
+    def curve_to(self, x1: float, y1: float, x2: float, y2: float, x3: float, y3: float) -> "ContentBuilder":
+        return self._op(b"c", x1, y1, x2, y2, x3, y3)
+
+    def close_path(self) -> "ContentBuilder":
+        return self._op(b"h")
+
+    def rectangle(self, x: float, y: float, width: float, height: float) -> "ContentBuilder":
+        return self._op(b"re", x, y, width, height)
+
+    def stroke(self) -> "ContentBuilder":
+        return self._op(b"S")
+
+    def fill(self) -> "ContentBuilder":
+        return self._op(b"f")
+
+    def fill_and_stroke(self) -> "ContentBuilder":
+        return self._op(b"B")
+
+    # Text (9.4)
+    def begin_text(self) -> "ContentBuilder":
+        return self._op(b"BT")
+
+    def end_text(self) -> "ContentBuilder":
+        return self._op(b"ET")
+
+    def set_font(self, resource_name: str, size: float) -> "ContentBuilder":
+        self._out += PdfName(resource_name).to_bytes() + b" "
+        return self._op(b"Tf", size)
+
+    def set_leading(self, leading: float) -> "ContentBuilder":
+        return self._op(b"TL", leading)
+
+    def set_text_matrix(self, a: float, b: float, c: float, d: float, e: float, f: float) -> "ContentBuilder":
+        return self._op(b"Tm", a, b, c, d, e, f)
+
+    def move_text(self, tx: float, ty: float) -> "ContentBuilder":
+        return self._op(b"Td", tx, ty)
+
+    def next_line(self) -> "ContentBuilder":
+        return self._op(b"T*")
+
+    def show_text(self, codes: bytes) -> "ContentBuilder":
+        """Show already-encoded character codes (see :meth:`StandardFont.encode`)."""
+        self._out += PdfString(codes).to_bytes() + b" "
+        return self._op(b"Tj")
+
+    # External objects (8.8)
+    def draw_xobject(self, resource_name: str) -> "ContentBuilder":
+        self._out += PdfName(resource_name).to_bytes() + b" "
+        return self._op(b"Do")
