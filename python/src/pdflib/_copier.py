@@ -1,0 +1,132 @@
+"""Copies pages, with everything they use, from a PdfReader into a PdfWriter.
+
+Internal: the public API is :class:`pdflib.Assembler`.
+
+The copy follows references from the page (content streams, resources,
+annotations) and gives every object it reaches a new number in the output,
+copying each object once. It does not follow the page's Parent, nor references
+to pages, page tree nodes or the catalog that are not being copied (such as link
+targets), which become null; otherwise one page would pull in the whole source
+document. Stream lengths are not copied: the writer sets them.
+
+Copying is iterative (a work queue, not recursion), so long chains of
+references cannot exhaust the stack.
+"""
+
+from __future__ import annotations
+
+from collections import deque
+
+from .errors import PdfUnsupportedError
+from .objects import (
+    NULL,
+    PdfArray,
+    PdfDictionary,
+    PdfName,
+    PdfObject,
+    PdfReference,
+    PdfStream,
+)
+from .reader import PdfReader
+from .writer import PdfWriter
+
+__all__ = ["PageCopier", "INHERITABLE"]
+
+_SKIPPED_TYPES = (PdfName("Page"), PdfName("Pages"), PdfName("Catalog"))
+
+#: Page attributes a page can inherit from its ancestors in the page tree (7.7.3.4).
+INHERITABLE = ("Resources", "MediaBox", "CropBox", "Rotate")
+
+# Used when neither a page nor its ancestors give a MediaBox, which the spec requires.
+_DEFAULT_MEDIA_BOX = (0, 0, 612, 792)
+
+
+class PageCopier:
+    """Copies pages of one reader into one writer, sharing objects between them."""
+
+    def __init__(self, reader: PdfReader, writer: PdfWriter) -> None:
+        if reader.is_encrypted:
+            raise PdfUnsupportedError("copying pages from encrypted documents is not supported yet")
+        self.reader = reader
+        self.writer = writer
+        self._map: dict[int, PdfReference] = {}
+        self._queue: deque[tuple[int, PdfReference]] = deque()
+
+    def register_page(self, source: PdfReference | None, target: PdfReference) -> None:
+        """Say that the source page will be copied to ``target``, so references
+        to it (from annotations, say) point to the copy."""
+        if source is not None:
+            self._map.setdefault(source.number, target)  # a page copied twice: links go to the first copy
+
+    def copy_page(self, page: PdfDictionary, target: PdfReference, parent: PdfReference) -> None:
+        """Copy ``page`` into the object ``target`` (reserved in the writer), under ``parent``."""
+        merged = PdfDictionary()
+        for key, value in page.items():
+            if key != "Parent":
+                merged[key] = value
+        for key in INHERITABLE:
+            if key not in merged:
+                inherited = self._inherited(page, key)
+                if inherited is not None:
+                    merged[key] = inherited
+        if "MediaBox" not in merged:
+            merged["MediaBox"] = list(_DEFAULT_MEDIA_BOX)
+        merged["Type"] = PdfName("Page")
+        copy = self._copy_direct(merged)
+        assert isinstance(copy, PdfDictionary)
+        copy["Parent"] = parent
+        self.writer.set(target, copy)
+        self._drain()
+
+    def _inherited(self, page: PdfDictionary, key: str) -> PdfObject | None:
+        seen: set[int] = set()
+        node = page
+        while True:
+            parent_ref = node.get("Parent")
+            if not isinstance(parent_ref, PdfReference) or parent_ref.number in seen:
+                return None
+            seen.add(parent_ref.number)
+            parent = self.reader.resolve(parent_ref)
+            if not isinstance(parent, PdfDictionary):
+                return None
+            if key in parent:
+                return parent[key]
+            node = parent
+
+    def _copy_reference(self, ref: PdfReference) -> PdfObject:
+        mapped = self._map.get(ref.number)
+        if mapped is not None:
+            return mapped
+        target = self.reader.get(ref)
+        if target is NULL:
+            return NULL
+        if isinstance(target, PdfDictionary) and target.get("Type") in _SKIPPED_TYPES:
+            return NULL  # a page that is not being copied, the source page tree or catalog
+        new = self.writer.reserve()
+        self._map[ref.number] = new
+        self._queue.append((ref.number, new))
+        return new
+
+    def _copy_direct(self, obj: PdfObject) -> PdfObject:
+        """Copy a direct object; references in it are queued, not followed now."""
+        if isinstance(obj, PdfReference):
+            return self._copy_reference(obj)
+        if isinstance(obj, PdfStream):
+            dictionary = PdfDictionary()
+            for key, value in obj.dictionary.items():
+                if key != "Length":
+                    dictionary[key] = self._copy_direct(value)
+            return PdfStream(obj.data, dictionary)
+        if isinstance(obj, PdfDictionary):
+            copy = PdfDictionary()
+            for key, value in obj.items():
+                copy[key] = self._copy_direct(value)
+            return copy
+        if isinstance(obj, PdfArray):
+            return PdfArray([self._copy_direct(item) for item in obj])
+        return obj  # numbers, strings, names, booleans and null are immutable
+
+    def _drain(self) -> None:
+        while self._queue:
+            number, new = self._queue.popleft()
+            self.writer.set(new, self._copy_direct(self.reader.get(number)))

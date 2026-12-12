@@ -178,45 +178,53 @@ public sealed class PdfReader
     }
 
     /// <summary>The page dictionaries, in document order.</summary>
-    public IReadOnlyList<PdfDictionary> Pages
+    public IReadOnlyList<PdfDictionary> Pages => WalkPages().Select(p => p.Page).ToList();
+
+    /// <summary>
+    /// References to the page objects, in document order (null for a page stored directly in
+    /// its parent's Kids array, which the spec does not allow).
+    /// </summary>
+    public IReadOnlyList<PdfReference?> PageReferences => WalkPages().Select(p => p.Reference).ToList();
+
+    /// <summary>A page and the reference it was reached by (null if stored directly).</summary>
+    internal readonly record struct PageEntry(PdfReference? Reference, PdfDictionary Page);
+
+    internal List<PageEntry> WalkPages()
     {
-        get
+        var pages = new List<PageEntry>();
+        var visited = new HashSet<int>();
+        var stack = new Stack<PdfObject>();
+        stack.Push(Catalog.Get("Pages") ?? PdfNull.Instance);
+        var pagesType = new PdfName("Pages");
+        while (stack.Count > 0)
         {
-            var pages = new List<PdfDictionary>();
-            var visited = new HashSet<int>();
-            var stack = new Stack<PdfObject>();
-            stack.Push(Catalog.Get("Pages") ?? PdfNull.Instance);
-            var pagesType = new PdfName("Pages");
-            while (stack.Count > 0)
+            PdfObject item = stack.Pop();
+            if (item is PdfReference reference && !visited.Add(reference.Number))
             {
-                PdfObject item = stack.Pop();
-                if (item is PdfReference reference && !visited.Add(reference.Number))
+                continue; // a cycle in the page tree
+            }
+            if (Resolve(item) is not PdfDictionary node)
+            {
+                continue;
+            }
+            PdfObject? type = node.Get("Type");
+            PdfObject kids = Resolve(node.Get("Kids"));
+            if (pagesType.Equals(type) || (type is null && kids is PdfArray))
+            {
+                if (kids is PdfArray array)
                 {
-                    continue; // a cycle in the page tree
-                }
-                if (Resolve(item) is not PdfDictionary node)
-                {
-                    continue;
-                }
-                PdfObject? type = node.Get("Type");
-                PdfObject kids = Resolve(node.Get("Kids"));
-                if (pagesType.Equals(type) || (type is null && kids is PdfArray))
-                {
-                    if (kids is PdfArray array)
+                    for (int i = array.Count - 1; i >= 0; i--)
                     {
-                        for (int i = array.Count - 1; i >= 0; i--)
-                        {
-                            stack.Push(array[i]);
-                        }
+                        stack.Push(array[i]);
                     }
                 }
-                else
-                {
-                    pages.Add(node);
-                }
             }
-            return pages;
+            else
+            {
+                pages.Add(new PageEntry(item as PdfReference, node));
+            }
         }
+        return pages;
     }
 
     // -- loading objects ---------------------------------------------------

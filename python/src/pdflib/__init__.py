@@ -1,5 +1,6 @@
 """An MIT-licensed PDF library written from the PDF specification (ISO 32000)."""
 
+from .assembler import Assembler, merge, split
 from .content import ContentBuilder
 from .document import Document, DocumentInfo, Page, PageSize
 from .errors import PdfError, PdfSyntaxError, PdfUnsupportedError
@@ -31,6 +32,9 @@ from .writer import SUPPORTED_VERSIONS, PdfWriter
 __version__ = "0.1.0"
 
 __all__ = [
+    "Assembler",
+    "merge",
+    "split",
     "Image",
     "ImageFormatError",
     "ContentBuilder",
