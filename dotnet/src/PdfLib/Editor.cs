@@ -93,7 +93,8 @@ public sealed class Editor : IPageOwner
 
     private readonly IReadOnlyList<PdfReference?> _refs;
     private readonly SortedDictionary<int, EditPage> _pages = new();
-    private readonly List<string> _fonts = new(); // font names in order of first use; F1, F2, ...
+    private readonly List<Font> _fonts = new(); // in order of first use; F1, F2, ...
+    private readonly Dictionary<TrueTypeFont, Dictionary<int, string>> _glyphs = new(); // what each TrueType font draws
     private readonly List<Image> _images = new(); // images in order of first use; Im1, Im2, ...
 
     /// <summary>Edits the document <paramref name="reader"/> has read.</summary>
@@ -193,16 +194,7 @@ public sealed class Editor : IPageOwner
         return page;
     }
 
-    string IPageOwner.FontResource(StandardFont font)
-    {
-        int index = _fonts.IndexOf(font.Name);
-        if (index < 0)
-        {
-            _fonts.Add(font.Name);
-            index = _fonts.Count - 1;
-        }
-        return "F" + (index + 1);
-    }
+    string IPageOwner.FontResource(Font font, string text) => Font.Use(_fonts, _glyphs, font, text);
 
     string IPageOwner.ImageResource(Image image)
     {
@@ -253,13 +245,13 @@ public sealed class Editor : IPageOwner
     {
         var c = new Changes(start);
         List<EditPage> changed = _pages.Values.Where(p => p.Changed).ToList();
-        var fontRefs = new Dictionary<string, PdfReference>();
+        var fontRefs = new Dictionary<Font, PdfReference>(ReferenceEqualityComparer.Instance);
         var imageRefs = new Dictionary<Image, PdfReference>(ReferenceEqualityComparer.Instance);
         if (changed.Count > 0)
         {
-            foreach (string name in _fonts)
+            foreach (Font font in _fonts)
             {
-                fontRefs[name] = c.Add(StandardFont.Of(name).ToDictionary());
+                fontRefs[font] = Font.Write(c.Add, font, _glyphs);
             }
             foreach (Image image in _images)
             {
@@ -294,12 +286,12 @@ public sealed class Editor : IPageOwner
                 foreach (var (layer, prefix) in layers)
                 {
                     var own = new PdfDictionary();
-                    if (layer.Fonts.Count > 0)
+                    if (layer.FontMap.Count > 0)
                     {
                         var fontDict = new PdfDictionary();
-                        foreach (var (resource, name) in layer.Fonts)
+                        foreach (var (resource, font) in layer.FontMap)
                         {
-                            fontDict.Set(resource, fontRefs[name]);
+                            fontDict.Set(resource, fontRefs[font]);
                         }
                         own.Set("Font", fontDict);
                     }

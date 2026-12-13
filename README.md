@@ -25,6 +25,7 @@ same calls produce byte-identical files in every language.
 | Links and bookmarks (write and read) | ✅ | ✅ | ✅ |
 | Compressed output (FlateDecode), LZWDecode reading | ✅ | ✅ | ✅ |
 | Editing: stamps, watermarks, rotation, links, info; incremental update | ✅ | ✅ | ✅ |
+| TrueType fonts: embedding with subsetting, any Unicode text | ✅ | ✅ | ✅ |
 
 ## Reading
 
@@ -110,10 +111,11 @@ doc.save("report.pdf")
 ```
 
 Java and .NET have the same API (`page.drawTextBox(...)`, `page.DrawTextBox(...)`).
-Text uses the standard 14 fonts (Helvetica, Times, Courier, Symbol, ZapfDingbats
-and their variants), which every PDF viewer has, so no font is embedded. The Latin
+The standard 14 fonts (Helvetica, Times, Courier, Symbol, ZapfDingbats
+and their variants) are in every PDF viewer, so nothing is embedded for them. The Latin
 fonts cover ASCII, Latin-1 and common typographic characters (WinAnsiEncoding);
-other characters raise an error. `draw_text_box` wraps lines at spaces and aligns
+other characters raise an error. For other scripts, use a TrueType font (below).
+`draw_text_box` wraps lines at spaces and aligns
 them left, center or right. For anything else, `page.content` gives direct access
 to the content stream operators.
 
@@ -135,6 +137,38 @@ Files are byte-identical across the three languages except where an image is
 recompressed (PNGs with alpha): each platform's zlib may compress differently.
 
 Font widths come from Adobe's AFM files: see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
+TrueType fonts:
+
+```python
+from pdflib import TrueTypeFont
+
+font = TrueTypeFont.open("NotoSans-Regular.ttf")   # or TrueTypeFont(data)
+page.draw_text("Привет, мир — Γειά σου — 你好", 72, 700, font=font, size=14)
+page.draw_text_box(long_text, 72, 680, width=450, font=font, size=11)
+```
+
+Java: `TrueTypeFont.open(path)`, `page.drawText(text, x, y, font, size)`. .NET:
+`TrueTypeFont.Open(path)`, `page.DrawText(text, x, y, font, size)`. Both
+standard fonts and TrueType fonts extend `Font`.
+
+Each document embeds only the glyphs it draws. Composite glyphs bring their
+parts with them, and glyph numbers are kept, so the subset is still a valid
+font. The font is written as a Type 0 font with Identity-H encoding over a
+CIDFontType2 font (ISO 32000-1, 9.7), with a ToUnicode CMap, so the text can be
+copied, searched and extracted. Any character the font has a glyph for works,
+including characters past U+FFFF. One font object can be shared by any number
+of documents.
+
+The font's embedding permissions are honored (OS/2 `fsType`): a restricted
+font is refused, and a font that may not be subset is embedded whole. Fonts are
+read defensively: a damaged or hostile font raises `FontFormatError`
+(`FontFormatException` in Java and .NET), never reads out of bounds, and
+cannot loop through composite glyphs.
+
+Not yet: text shaping (ligatures, kerning, Arabic, Indic and other complex
+scripts, right-to-left order), vertical writing, OpenType fonts with CFF
+outlines (`.otf`) and font collections (`.ttc`).
 
 ## Links and bookmarks
 

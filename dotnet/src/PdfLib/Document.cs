@@ -3,8 +3,8 @@ namespace PdfLib;
 /// <summary>What a <see cref="Page"/>'s drawing methods need from the document it belongs to.</summary>
 internal interface IPageOwner
 {
-    /// <summary>The resource name for a font, the same for every page of the owner.</summary>
-    string FontResource(StandardFont font);
+    /// <summary>The resource name for a font, the same for every page of the owner; <paramref name="text"/> is drawn with it.</summary>
+    string FontResource(Font font, string text);
 
     /// <summary>The resource name for an image, the same for every page of the owner.</summary>
     string ImageResource(Image image);
@@ -20,7 +20,7 @@ internal interface IPageOwner
 public class Page
 {
     private readonly IPageOwner _document;
-    private readonly List<KeyValuePair<string, string>> _fonts = new(); // resource name -> font name
+    private readonly List<KeyValuePair<string, Font>> _fonts = new(); // resource name -> font
     private readonly List<KeyValuePair<string, Image>> _images = new(); // resource name -> image
     private readonly List<Link> _links = new();
 
@@ -91,7 +91,11 @@ public class Page
     public ContentBuilder Content { get; } = new();
 
     /// <summary>Resource names of the fonts this page uses, with font names, in order of first use.</summary>
-    public IReadOnlyList<KeyValuePair<string, string>> Fonts => _fonts;
+    public IReadOnlyList<KeyValuePair<string, string>> Fonts =>
+        _fonts.Select(f => new KeyValuePair<string, string>(f.Key, f.Value.Name)).ToList();
+
+    /// <summary>Resource names of the fonts this page uses, with the fonts.</summary>
+    internal IReadOnlyList<KeyValuePair<string, Font>> FontMap => _fonts;
 
     /// <summary>Resource names of the images this page uses, in order of first use.</summary>
     public IReadOnlyList<KeyValuePair<string, Image>> Images => _images;
@@ -137,12 +141,12 @@ public class Page
         Content.SaveState().Transform(w, 0, 0, h, x, y).DrawXObject(resource).RestoreState();
     }
 
-    private string FontResource(StandardFont font)
+    private string FontResource(Font font, string text)
     {
-        string resource = _document.FontResource(font);
+        string resource = _document.FontResource(font, text);
         if (!_fonts.Exists(f => f.Key == resource))
         {
-            _fonts.Add(new(resource, font.Name));
+            _fonts.Add(new(resource, font));
         }
         return resource;
     }
@@ -156,17 +160,24 @@ public class Page
     }
 
     /// <summary>Draws one line of text with its baseline starting at (x, y). Returns its width in points.</summary>
-    public double DrawText(string text, double x, double y, string font = "Helvetica", double size = 12, Color? color = null)
+    public double DrawText(string text, double x, double y, string font = "Helvetica", double size = 12, Color? color = null) =>
+        DrawText(text, x, y, StandardFont.Of(font), size, color);
+
+    /// <summary>
+    /// Draws one line of text with its baseline starting at (x, y), in a standard font or a
+    /// <see cref="TrueTypeFont"/>. Returns its width in points.
+    /// </summary>
+    public double DrawText(string text, double x, double y, Font font, double size = 12, Color? color = null)
     {
         CheckSize(size);
-        StandardFont f = StandardFont.Of(font);
+        Font f = font ?? throw new ArgumentNullException(nameof(font));
         byte[] codes = f.Encode(text);
         Content.SaveState();
         if (color is { } c)
         {
             Content.SetFillRgb(c.Red, c.Green, c.Blue);
         }
-        Content.BeginText().SetFont(FontResource(f), size).MoveText(x, y).ShowText(codes).EndText();
+        Content.BeginText().SetFont(FontResource(f, text), size).MoveText(x, y).ShowText(codes).EndText();
         Content.RestoreState();
         return f.CodeWidth(codes) * size / 1000;
     }
@@ -179,6 +190,11 @@ public class Page
     /// Returns the y coordinate of the bottom of the last line.
     /// </summary>
     public double DrawTextBox(string text, double x, double y, double width, string font = "Helvetica",
+        double size = 12, double? leading = null, Align align = Align.Left, Color? color = null) =>
+        DrawTextBox(text, x, y, width, StandardFont.Of(font), size, leading, align, color);
+
+    /// <summary>As the other <c>DrawTextBox</c>, in a standard font or a <see cref="TrueTypeFont"/>.</summary>
+    public double DrawTextBox(string text, double x, double y, double width, Font font,
         double size = 12, double? leading = null, Align align = Align.Left, Color? color = null)
     {
         if (!(width > 0))
@@ -186,10 +202,10 @@ public class Page
             throw new ArgumentException("width must be positive", nameof(width));
         }
         CheckSize(size);
-        StandardFont f = StandardFont.Of(font);
+        Font f = font ?? throw new ArgumentNullException(nameof(font));
         double lead = leading ?? size * 1.2;
         List<byte[]> lines = f.Wrap(text, size, width);
-        string resource = FontResource(f);
+        string resource = FontResource(f, text);
         Content.SaveState();
         if (color is { } c)
         {
@@ -282,7 +298,8 @@ public class Page
 public sealed class Document : IPageOwner
 {
     private readonly List<Page> _pages = new();
-    private readonly List<string> _fonts = new(); // font names in order of first use; F1, F2, ...
+    private readonly List<Font> _fonts = new(); // in order of first use; F1, F2, ...
+    private readonly Dictionary<TrueTypeFont, Dictionary<int, string>> _glyphs = new(); // what each TrueType font draws
     private readonly List<Image> _images = new(); // images in order of first use; Im1, Im2, ...
     private readonly List<Bookmark> _bookmarks = new();
     private (string User, string? Owner, Permission Permissions)? _encryption;
@@ -361,20 +378,9 @@ public sealed class Document : IPageOwner
         return page;
     }
 
-    string IPageOwner.FontResource(StandardFont font) => FontResource(font);
+    string IPageOwner.FontResource(Font font, string text) => Font.Use(_fonts, _glyphs, font, text);
 
     string IPageOwner.ImageResource(Image image) => ImageResource(image);
-
-    internal string FontResource(StandardFont font)
-    {
-        int index = _fonts.IndexOf(font.Name);
-        if (index < 0)
-        {
-            _fonts.Add(font.Name);
-            index = _fonts.Count - 1;
-        }
-        return $"F{index + 1}";
-    }
 
     internal string ImageResource(Image image)
     {
@@ -414,7 +420,11 @@ public sealed class Document : IPageOwner
         {
             pageRefs[page] = writer.Reserve();
         }
-        var fontRefs = _fonts.ToDictionary(name => name, name => writer.Add(StandardFont.Of(name).ToDictionary()));
+        var fontRefs = new Dictionary<Font, PdfReference>(ReferenceEqualityComparer.Instance);
+        foreach (Font font in _fonts)
+        {
+            fontRefs[font] = Font.Write(writer.Add, font, _glyphs);
+        }
         var imageRefs = new Dictionary<Image, PdfReference>(ReferenceEqualityComparer.Instance);
         foreach (Image image in _images)
         {
@@ -456,12 +466,12 @@ public sealed class Document : IPageOwner
                 annots.Add(writer.Add(annot));
             }
             var resources = new PdfDictionary();
-            if (page.Fonts.Count > 0)
+            if (page.FontMap.Count > 0)
             {
                 var fontDict = new PdfDictionary();
-                foreach (var (resource, name) in page.Fonts)
+                foreach (var (resource, font) in page.FontMap)
                 {
-                    fontDict.Set(resource, fontRefs[name]);
+                    fontDict.Set(resource, fontRefs[font]);
                 }
                 resources.Set("Font", fontDict);
             }
