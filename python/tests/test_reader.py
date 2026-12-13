@@ -161,3 +161,47 @@ def test_reads_pypdf_output():
     assert not reader.repaired
     assert [[v.value for v in p["MediaBox"]] for p in reader.pages] == [[0, 0, 300, 400], [0, 0, 500, 600]]
     assert reader.info["Title"] == PdfString(b"From pypdf")
+
+
+def _classic_xref(objects: list[bytes]) -> bytes:
+    out = bytearray(b"%PDF-1.7\n")
+    offsets = []
+    for number, body in enumerate(objects, start=1):
+        offsets.append(len(out))
+        out += b"%d 0 obj\n" % number + body + b"\nendobj\n"
+    xref = len(out)
+    out += b"xref\n0 %d\n0000000000 65535 f\r\n" % (len(objects) + 1)
+    for offset in offsets:
+        out += b"%010d 00000 n\r\n" % offset
+    out += b"trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n" % (len(objects) + 1, xref)
+    return bytes(out)
+
+
+def test_damaged_object_does_not_spill_into_the_next():
+    # Object 2 is an unterminated string; object 3 follows it and must still read.
+    data = _classic_xref([b"<< /Type /Catalog /Pages 4 0 R >>", b"(unterminated", b"(three)",
+                          b"<< /Type /Pages /Kids [] /Count 0 >>"])
+    reader = PdfReader(data)
+    assert reader.get(3) == PdfString(b"three")
+    with pytest.raises(PdfSyntaxError):
+        reader.get(2)
+
+
+def test_repairing_many_overlapping_objects_takes_linear_time():
+    # Each object opens a string that never closes, so without bounds every
+    # object would be read to the end of the file: quadratic, minutes here.
+    import time
+
+    data = b"%PDF-1.7\n" + b"".join(b"%d 0 obj (\n" % (i + 1) for i in range(20000))
+    started = time.monotonic()
+    with pytest.raises(PdfSyntaxError):
+        PdfReader(data)
+    assert time.monotonic() - started < 10
+
+
+def test_pages_are_found_once():
+    reader = open_fixture("classic.pdf")
+    first = reader.pages
+    assert reader.pages == first and reader.pages is not first  # a fresh list each time
+    first.clear()
+    assert len(reader.pages) == 2

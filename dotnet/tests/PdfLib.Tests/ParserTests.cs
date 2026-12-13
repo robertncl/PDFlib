@@ -208,4 +208,55 @@ public class ParserTests
             Assert.Throws<PdfSyntaxException>(() => new Parser(B(text)).ReadInt());
         }
     }
+
+    [Fact]
+    public void NullByteInNameIsASyntaxError()
+    {
+        Assert.Throws<PdfSyntaxException>(() => Parse("/A#00B"));
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(3)]
+    public void NumbersTooLargeForADouble(int which)
+    {
+        string nines = new('9', 400);
+        string text = new[] { nines, "-" + nines, nines + ".5", new string('9', 5000) }[which];
+        Assert.Throws<PdfSyntaxException>(() => Parse(text));
+    }
+
+    [Fact]
+    public void LongIntegerIsReadAsAReal()
+    {
+        Assert.Equal(new PdfReal(1e30), Parse("1" + new string('0', 30)));
+        Assert.Equal(new PdfInteger(7), Parse(new string('0', 40) + "7")); // leading zeros do not count
+    }
+
+    [Fact]
+    public void LimitEndsTheData()
+    {
+        byte[] data = B("(abc) (def)");
+        Assert.Equal(new PdfString(B("abc")), new Parser(data, 0, null, 5).ParseObject());
+        Assert.Throws<PdfSyntaxException>(() => new Parser(data, 6, null, 9).ParseObject());
+        Assert.Throws<PdfSyntaxException>(() => new Parser(B("<< /A 1 >>"), 0, null, 9).ParseObject());
+    }
+
+    [Fact]
+    public void StreamEndstreamSearchStopsAtLimit()
+    {
+        string text = "1 0 obj << >> stream\nab\n2 0 obj 5 endobj endstream";
+        byte[] data = B(text);
+        Assert.Throws<PdfSyntaxException>(() => new Parser(data, 0, null, text.IndexOf("2 0 obj", StringComparison.Ordinal)).ParseIndirect());
+        var stream = (PdfStream)new Parser(data).ParseIndirect().Object;
+        Assert.StartsWith("ab", System.Text.Encoding.Latin1.GetString(stream.Data));
+    }
+
+    [Fact]
+    public void ParseIndirectChecksTheNumberFirst()
+    {
+        var e = Assert.Throws<PdfSyntaxException>(() => new Parser(B("1 0 obj (never read")).ParseIndirect(2));
+        Assert.Contains("expected object 2", e.Message);
+    }
 }

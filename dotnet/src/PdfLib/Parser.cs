@@ -22,6 +22,7 @@ public sealed class Parser
 
     private readonly byte[] _data;
     private readonly Func<PdfReference, PdfObject>? _resolve;
+    private readonly int _end;
     private int _depth;
 
     /// <summary>Makes a parser over <paramref name="data"/>.</summary>
@@ -29,11 +30,15 @@ public sealed class Parser
     /// <param name="position">Where to start.</param>
     /// <param name="resolve">Looks up a stream's Length when it is an indirect reference;
     /// without it, such streams are delimited by searching for <c>endstream</c>.</param>
-    public Parser(byte[] data, int position = 0, Func<PdfReference, PdfObject>? resolve = null)
+    /// <param name="limit">Where the data ends for this parser (all of it by default). The reader
+    /// sets it to the start of the next object, so that a damaged object, such as an unterminated
+    /// string, cannot make each of many objects scan the rest of the file.</param>
+    public Parser(byte[] data, int position = 0, Func<PdfReference, PdfObject>? resolve = null, int limit = int.MaxValue)
     {
         _data = data;
         Position = position;
         _resolve = resolve;
+        _end = Math.Max(0, Math.Min(limit, data.Length));
     }
 
     /// <summary>The current position in the data.</summary>
@@ -64,7 +69,7 @@ public sealed class Parser
     /// <summary>Skips white-space characters and comments.</summary>
     public void SkipWhitespace()
     {
-        int n = _data.Length;
+        int n = _end;
         while (Position < n)
         {
             int c = _data[Position];
@@ -90,7 +95,7 @@ public sealed class Parser
     public bool AtEnd()
     {
         SkipWhitespace();
-        return Position >= _data.Length;
+        return Position >= _end;
     }
 
     /// <summary>Reads a run of regular characters (a number or keyword); empty if none.</summary>
@@ -98,7 +103,7 @@ public sealed class Parser
     {
         SkipWhitespace();
         int start = Position;
-        while (Position < _data.Length && IsRegular(_data[Position]))
+        while (Position < _end && IsRegular(_data[Position]))
         {
             Position++;
         }
@@ -139,7 +144,7 @@ public sealed class Parser
     public PdfObject ParseObject()
     {
         SkipWhitespace();
-        if (Position >= _data.Length)
+        if (Position >= _end)
         {
             throw Error("unexpected end of data");
         }
@@ -151,7 +156,7 @@ public sealed class Parser
             case '(':
                 return ParseLiteralString();
             case '<':
-                return Position + 1 < _data.Length && _data[Position + 1] == '<' ? ParseDictionary() : ParseHexString();
+                return Position + 1 < _end && _data[Position + 1] == '<' ? ParseDictionary() : ParseHexString();
             case '[':
                 return ParseArray();
             default:
@@ -181,6 +186,10 @@ public sealed class Parser
         {
             throw new PdfSyntaxException($"unexpected '{Clip(token)}'", start);
         }
+        if (ReferenceEquals(number, OutOfRange))
+        {
+            throw new PdfSyntaxException($"number out of range: {Clip(token)}", start);
+        }
         if (number is PdfInteger { Value: > 0 } integer && TryReference(integer.Value) is { } reference)
         {
             return reference;
@@ -202,7 +211,12 @@ public sealed class Parser
         return null;
     }
 
-    /// <summary>Parses <c>[+-]digits[.digits]</c>: either side of the point may be empty, not both.</summary>
+    /// <summary>What <see cref="ParseNumber"/> returns for a number too large for a double.</summary>
+    internal static readonly PdfObject OutOfRange = PdfNull.Instance;
+
+    /// <summary>Parses <c>[+-]digits[.digits]</c>: either side of the point may be empty, not both.
+    /// Returns null if the token is not a number, and <see cref="OutOfRange"/> if it is too large
+    /// for a double.</summary>
     internal static PdfObject? ParseNumber(string token)
     {
         string body = token.StartsWith('+') || token.StartsWith('-') ? token[1..] : token;
@@ -220,18 +234,20 @@ public sealed class Parser
             return new PdfInteger(value);
         }
         // A real, or an integer too large for 64 bits.
-        return new PdfReal(double.Parse(token, NumberStyles.AllowLeadingSign | NumberStyles.AllowDecimalPoint,
-            CultureInfo.InvariantCulture));
+        double real = double.Parse(token, NumberStyles.AllowLeadingSign | NumberStyles.AllowDecimalPoint,
+            CultureInfo.InvariantCulture);
+        return double.IsFinite(real) ? new PdfReal(real) : OutOfRange;
     }
 
     private PdfName ParseName()
     {
+        int start = Position;
         Position++; // skip '/'
         var raw = new List<byte>();
-        while (Position < _data.Length && IsRegular(_data[Position]))
+        while (Position < _end && IsRegular(_data[Position]))
         {
             int c = _data[Position];
-            if (c == '#' && Position + 2 < _data.Length && HexValue(_data[Position + 1]) >= 0 && HexValue(_data[Position + 2]) >= 0)
+            if (c == '#' && Position + 2 < _end && HexValue(_data[Position + 1]) >= 0 && HexValue(_data[Position + 2]) >= 0)
             {
                 raw.Add((byte)(HexValue(_data[Position + 1]) * 16 + HexValue(_data[Position + 2])));
                 Position += 3;
@@ -241,6 +257,10 @@ public sealed class Parser
                 raw.Add((byte)c);
                 Position++;
             }
+        }
+        if (raw.Contains(0))
+        {
+            throw new PdfSyntaxException("a name cannot contain a null byte (#00)", start);
         }
         return new PdfName(DecodeName(raw.ToArray()));
     }
@@ -260,7 +280,7 @@ public sealed class Parser
 
     private PdfString ParseLiteralString()
     {
-        int n = _data.Length;
+        int n = _end;
         int start = Position;
         Position++; // skip '('
         var output = new List<byte>();
@@ -344,7 +364,7 @@ public sealed class Parser
         int high = -1;
         while (true)
         {
-            if (Position >= _data.Length)
+            if (Position >= _end)
             {
                 throw new PdfSyntaxException("unterminated hex string", start);
             }
@@ -395,7 +415,7 @@ public sealed class Parser
         while (true)
         {
             SkipWhitespace();
-            if (Position >= _data.Length)
+            if (Position >= _end)
             {
                 throw new PdfSyntaxException("unterminated array", start);
             }
@@ -418,11 +438,11 @@ public sealed class Parser
         while (true)
         {
             SkipWhitespace();
-            if (Position >= _data.Length)
+            if (Position >= _end)
             {
                 throw new PdfSyntaxException("unterminated dictionary", start);
             }
-            if (_data[Position] == '>' && Position + 1 < _data.Length && _data[Position + 1] == '>')
+            if (_data[Position] == '>' && Position + 1 < _end && _data[Position + 1] == '>')
             {
                 Position += 2;
                 _depth--;
@@ -439,8 +459,9 @@ public sealed class Parser
 
     // -- indirect objects --------------------------------------------------
 
-    /// <summary>Parses <c>n g obj ... endobj</c>.</summary>
-    public IndirectObject ParseIndirect()
+    /// <summary>Parses <c>n g obj ... endobj</c>. With <paramref name="expected"/> zero or more,
+    /// a header for another object number is an error, raised before the object itself is read.</summary>
+    public IndirectObject ParseIndirect(long expected = -1)
     {
         int start = Position;
         long number = ReadInt();
@@ -448,6 +469,10 @@ public sealed class Parser
         if (number is < 0 or > int.MaxValue || generation is < 0 or > 65535)
         {
             throw new PdfSyntaxException("bad object number", start);
+        }
+        if (expected >= 0 && number != expected)
+        {
+            throw new PdfSyntaxException($"expected object {expected}, found {number}", start);
         }
         ExpectKeyword("obj");
         PdfObject obj = ParseObject();
@@ -472,7 +497,7 @@ public sealed class Parser
 
     private PdfStream ParseStreamBody(PdfDictionary dictionary)
     {
-        int n = _data.Length;
+        int n = _end;
         // The keyword is followed by CRLF or LF; a lone CR is tolerated.
         if (Position + 1 < n && _data[Position] == '\r' && _data[Position + 1] == '\n')
         {
@@ -488,7 +513,7 @@ public sealed class Parser
         if (length >= 0 && length <= n - start)
         {
             int end = start + (int)length;
-            var check = new Parser(_data, end);
+            var check = new Parser(_data, end, null, n);
             if (check.ReadToken() == "endstream")
             {
                 Position = check.Position;
@@ -497,7 +522,7 @@ public sealed class Parser
         }
 
         // Length is missing or wrong: the data runs up to the endstream keyword.
-        int found = IndexOf(_data, EndStream, start);
+        int found = IndexOf(_data, EndStream, start, n);
         if (found < 0)
         {
             throw new PdfSyntaxException("stream has no endstream", start);
@@ -529,17 +554,21 @@ public sealed class Parser
         return length is PdfInteger integer ? integer.Value : -1;
     }
 
-    internal static int IndexOf(byte[] haystack, byte[] needle, int from)
+    internal static int IndexOf(byte[] haystack, byte[] needle, int from) => IndexOf(haystack, needle, from, haystack.Length);
+
+    /// <summary>The first occurrence of <paramref name="needle"/> that lies wholly before <paramref name="to"/>.</summary>
+    internal static int IndexOf(byte[] haystack, byte[] needle, int from, int to)
     {
+        to = Math.Min(to, haystack.Length);
         if (from < 0)
         {
             from = 0;
         }
-        if (from > haystack.Length)
+        if (from > to)
         {
             return -1;
         }
-        int found = haystack.AsSpan(from).IndexOf(needle);
+        int found = haystack.AsSpan(from, to - from).IndexOf(needle);
         return found < 0 ? -1 : from + found;
     }
 

@@ -209,27 +209,36 @@ def wrap_text(font: StandardFont, text: str, size: float, width: float) -> list[
     space = font.encode(" ")
     space_width = font.code_width(space)
     for paragraph in text.split("\n"):
-        line = b""
+        line = bytearray()
         line_width = 0
         for word in paragraph.split(" "):
             codes = font.encode(word)
             word_width = font.code_width(codes)
             if line and line_width + space_width + word_width <= limit:
-                line += space + codes
+                line += space
+                line += codes
                 line_width += space_width + word_width
                 continue
             if line:
-                lines.append(line)
+                lines.append(bytes(line))
             # Start a new line with this word, breaking it if it is too wide alone.
-            while word_width > limit and len(codes) > 1:
-                cut = 1
-                while cut < len(codes) and font.code_width(codes[: cut + 1]) <= limit:
+            # Widths are integers, so a running total gives the same cuts as
+            # measuring each prefix, in linear rather than quadratic time.
+            start = 0
+            while word_width > limit and len(codes) - start > 1:
+                cut = start + 1
+                cut_width = font.code_width(codes[start:cut])
+                while cut < len(codes):
+                    next_width = cut_width + font.code_width(codes[cut : cut + 1])
+                    if next_width > limit:
+                        break
+                    cut_width = next_width
                     cut += 1
-                lines.append(codes[:cut])
-                codes = codes[cut:]
-                word_width = font.code_width(codes)
-            line, line_width = codes, word_width
-        lines.append(line)
+                lines.append(codes[start:cut])
+                start = cut
+                word_width -= cut_width
+            line, line_width = bytearray(codes[start:]), word_width
+        lines.append(bytes(line))
     return lines
 
 

@@ -206,4 +206,48 @@ class ParserTest {
             assertThrows(PdfSyntaxException.class, () -> new Parser(b(text)).readInt());
         }
     }
+
+    @Test
+    void nullByteInNameIsASyntaxError() {
+        assertThrows(PdfSyntaxException.class, () -> parse("/A#00B"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {0, 1, 2, 3})
+    void numbersTooLargeForADouble(int which) {
+        String nines = "9".repeat(400);
+        String text = new String[] {nines, "-" + nines, nines + ".5", "9".repeat(5000)}[which];
+        assertThrows(PdfSyntaxException.class, () -> parse(text));
+    }
+
+    @Test
+    void longIntegerIsReadAsAReal() {
+        assertEquals(new PdfReal(1e30), parse("1" + "0".repeat(30)));
+        assertEquals(new PdfInteger(7), parse("0".repeat(40) + "7")); // leading zeros do not count
+    }
+
+    @Test
+    void limitEndsTheData() {
+        byte[] data = b("(abc) (def)");
+        assertEquals(str("abc"), new Parser(data, 0, null, 5).parseObject());
+        assertThrows(PdfSyntaxException.class, () -> new Parser(data, 6, null, 9).parseObject());
+        assertThrows(PdfSyntaxException.class, () -> new Parser(b("<< /A 1 >>"), 0, null, 9).parseObject());
+    }
+
+    @Test
+    void streamEndstreamSearchStopsAtLimit() {
+        String text = "1 0 obj << >> stream\nab\n2 0 obj 5 endobj endstream";
+        byte[] data = b(text);
+        assertThrows(PdfSyntaxException.class,
+                () -> new Parser(data, 0, null, text.indexOf("2 0 obj")).parseIndirect());
+        PdfStream stream = (PdfStream) new Parser(data).parseIndirect().object();
+        assertTrue(new String(stream.getData(), StandardCharsets.ISO_8859_1).startsWith("ab"));
+    }
+
+    @Test
+    void parseIndirectChecksTheNumberFirst() {
+        PdfSyntaxException e = assertThrows(PdfSyntaxException.class,
+                () -> new Parser(b("1 0 obj (never read")).parseIndirect(2));
+        assertTrue(e.getMessage().contains("expected object 2"));
+    }
 }

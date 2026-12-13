@@ -7,6 +7,8 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.Deque;
 import java.util.HashMap;
@@ -15,6 +17,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -53,7 +56,8 @@ public final class PdfReader {
         }
     }
 
-    private record ObjectStream(byte[] data, List<long[]> offsets) {
+    /** A decoded object stream; {@code bounds} are where its objects start, then its length. */
+    private record ObjectStream(byte[] data, List<long[]> offsets, long[] bounds) {
     }
 
     private final byte[] data;
@@ -65,6 +69,11 @@ public final class PdfReader {
     // Objects being read at once; a few suffice for any real file.
     private static final int MAX_NESTED_LOADS = 32;
     private PdfDictionary trailer = new PdfDictionary();
+    // Sorted offsets where objects (or cross-reference sections) start. An object is parsed only
+    // up to the next one, so a damaged object cannot make every object scan the rest of the file.
+    private long[] bounds;
+    private List<PageEntry> pages;
+    private long xrefStreamBytes;
     private SecurityHandler security;
     private int encryptNumber;
     private boolean repaired;
@@ -88,12 +97,19 @@ public final class PdfReader {
         }
         int end = Math.min(this.data.length, header + 8);
         headerVersion = new String(this.data, header + 5, end - header - 5, StandardCharsets.ISO_8859_1);
+        bounds = new long[] {this.data.length};
 
         try {
-            readXrefChain(findStartxref());
+            List<Long> sections = readXrefChain(findStartxref());
             if (!(trailer.get("Root") instanceof PdfReference)) {
                 throw new PdfSyntaxException("trailer has no Root");
             }
+            for (Entry entry : entries.values()) {
+                if (entry.kind() == 'n') {
+                    sections.add(entry.offset());
+                }
+            }
+            setBounds(sections);
         } catch (PdfException e) {
             rebuild();
         }
@@ -135,6 +151,7 @@ public final class PdfReader {
         // Objects read so far (to find the catalog or the encryption dictionary) were not decrypted.
         cache.clear();
         objectStreams.clear();
+        pages = null;
     }
 
     // -- public API --------------------------------------------------------
@@ -279,7 +296,15 @@ public final class PdfReader {
     record PageEntry(PdfReference reference, PdfDictionary page) {
     }
 
+    /** The pages, found once and then remembered: the file does not change. */
     List<PageEntry> walkPages() {
+        if (pages == null) {
+            pages = findPages();
+        }
+        return new ArrayList<>(pages);
+    }
+
+    private List<PageEntry> findPages() {
         List<PageEntry> pages = new ArrayList<>();
         Set<Integer> visited = new HashSet<>();
         Deque<PdfObject> stack = new ArrayDeque<>();
@@ -338,11 +363,8 @@ public final class PdfReader {
         if (offset < 0 || offset >= data.length) {
             throw new PdfSyntaxException("object " + number + " offset is outside the file", offset);
         }
-        Parser parser = new Parser(data, (int) offset, this::resolveLength);
-        Parser.IndirectObject found = parser.parseIndirect();
-        if (found.number() != number) {
-            throw new PdfSyntaxException("expected object " + number + ", found " + found.number(), offset);
-        }
+        Parser parser = new Parser(data, (int) offset, this::resolveLength, (int) nextBound(bounds, offset));
+        Parser.IndirectObject found = parser.parseIndirect(number);
         if (security != null && number != encryptNumber) {
             return security.decryptObject(found.object(), number, found.generation());
         }
@@ -376,7 +398,8 @@ public final class PdfReader {
         if (position < 0 || position >= stream.data().length) {
             throw new PdfSyntaxException("object " + number + " lies outside its object stream");
         }
-        return new Parser(stream.data(), (int) (long) position).parseObject();
+        int limit = (int) nextBound(stream.bounds(), position);
+        return new Parser(stream.data(), (int) (long) position, null, limit).parseObject();
     }
 
     private ObjectStream objectStream(int number) {
@@ -402,7 +425,13 @@ public final class PdfReader {
             long offset = parser.readInt();
             offsets.add(new long[] {objectNumber, ((PdfInteger) first).getValue() + offset});
         }
-        ObjectStream result = new ObjectStream(decoded, offsets);
+        // Each object ends where the next one starts.
+        TreeSet<Long> starts = new TreeSet<>();
+        for (long[] pair : offsets) {
+            starts.add(pair[1]);
+        }
+        starts.add((long) decoded.length);
+        ObjectStream result = new ObjectStream(decoded, offsets, sortedBounds(starts, decoded.length));
         objectStreams.put(number, result);
         return result;
     }
@@ -423,15 +452,17 @@ public final class PdfReader {
         return new Parser(data, found + "startxref".length()).readInt();
     }
 
-    private void readXrefChain(long offset) {
+    /** Reads every section, newest first; returns the offsets of the sections read. */
+    private List<Long> readXrefChain(long offset) {
         Set<Long> seen = new HashSet<>();
+        xrefStreamBytes = 0;
         boolean first = true;
         Long next = offset;
         while (next != null) {
             if (!seen.add(next) || next < 0 || next >= data.length) {
                 throw new PdfSyntaxException("bad cross-reference offset", next);
             }
-            PdfDictionary sectionTrailer = readXrefSection((int) (long) next);
+            PdfDictionary sectionTrailer = readXrefSection((int) (long) next, seen);
             if (first) {
                 trailer = sectionTrailer;
                 first = false;
@@ -439,19 +470,22 @@ public final class PdfReader {
             PdfObject prev = sectionTrailer.get("Prev");
             next = prev instanceof PdfInteger ? ((PdfInteger) prev).getValue() : null;
         }
+        return new ArrayList<>(seen);
     }
 
     /** Reads one table or stream; entries already known (from newer sections) win. */
-    private PdfDictionary readXrefSection(int offset) {
+    private PdfDictionary readXrefSection(int offset, Set<Long> seen) {
         Parser parser = new Parser(data, offset);
         if (parser.readToken().equals("xref")) {
             PdfDictionary sectionTrailer = readXrefTable(parser);
             PdfObject hybrid = sectionTrailer.get("XRefStm");
-            if (hybrid instanceof PdfInteger) { // 7.5.8.4: hybrid-reference file
+            // 7.5.8.4: hybrid-reference file
+            if (hybrid instanceof PdfInteger && !seen.contains(((PdfInteger) hybrid).getValue())) {
                 long at = ((PdfInteger) hybrid).getValue();
                 if (at < 0 || at >= data.length) {
                     throw new PdfSyntaxException("bad XRefStm offset", at);
                 }
+                seen.add(at);
                 readXrefStream(new Parser(data, (int) at));
             }
             return sectionTrailer;
@@ -524,6 +558,12 @@ public final class PdfReader {
             }
         }
 
+        // Sections never overlap in a sound file, so together they hold no more than the file
+        // does; overlapping ones would make each read the same data.
+        xrefStreamBytes += stream.getData().length;
+        if (xrefStreamBytes > data.length) {
+            throw new PdfSyntaxException("cross-reference streams overlap");
+        }
         byte[] decoded = Filters.decode(stream.getData(), d.get("Filter"), d.get("DecodeParms"));
         int pos = 0;
         for (int r = 0; r + 1 < ranges.size(); r += 2) {
@@ -564,11 +604,14 @@ public final class PdfReader {
         entries.clear();
         cache.clear();
         objectStreams.clear();
+        pages = null;
         String text = new String(data, StandardCharsets.ISO_8859_1);
         // Keep file order (as Python's dict does), so later scans see objects in that order.
         Map<Integer, Entry> found = new LinkedHashMap<>();
+        List<Long> starts = new ArrayList<>();
         Matcher m = OBJECT_HEADER.matcher(text);
         while (m.find()) {
+            starts.add((long) m.start());
             long number = Long.parseLong(m.group(1));
             if (number >= 1 && number <= Integer.MAX_VALUE) {
                 // Later definitions win: they come from incremental updates.
@@ -576,11 +619,18 @@ public final class PdfReader {
             }
         }
         entries.putAll(found);
-
-        PdfDictionary newTrailer = null;
+        List<Long> trailers = new ArrayList<>();
         Matcher t = TRAILER.matcher(text);
         while (t.find()) {
-            Parser parser = new Parser(data, t.start() + "trailer".length());
+            trailers.add((long) t.start());
+        }
+        starts.addAll(trailers);
+        setBounds(starts);
+
+        PdfDictionary newTrailer = null;
+        for (long trailerStart : trailers) {
+            int limit = (int) nextBound(bounds, trailerStart);
+            Parser parser = new Parser(data, (int) trailerStart + "trailer".length(), null, limit);
             try {
                 PdfObject candidate = parser.parseObject();
                 if (candidate instanceof PdfDictionary && ((PdfDictionary) candidate).containsKey("Root")) {
@@ -638,6 +688,26 @@ public final class PdfReader {
             newTrailer.put("Root", catalog);
         }
         trailer = newTrailer;
+    }
+
+    private void setBounds(Collection<Long> offsets) {
+        bounds = sortedBounds(new TreeSet<>(offsets), data.length);
+    }
+
+    /** The offsets from 0 up to {@code length}, sorted, then {@code length} itself. */
+    private static long[] sortedBounds(TreeSet<Long> offsets, long length) {
+        long[] result = offsets.stream().filter(o -> o >= 0 && o < length)
+                .mapToLong(Long::longValue).toArray();
+        result = Arrays.copyOf(result, result.length + 1);
+        result[result.length - 1] = length;
+        return result;
+    }
+
+    /** The first bound after {@code offset} (bounds always end with the data's length). */
+    private static long nextBound(long[] bounds, long offset) {
+        int i = Arrays.binarySearch(bounds, offset);
+        i = i >= 0 ? i + 1 : -i - 1;
+        return i < bounds.length ? bounds[i] : bounds[bounds.length - 1];
     }
 
     private PdfReference findCatalog() {

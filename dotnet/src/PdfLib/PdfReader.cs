@@ -36,7 +36,8 @@ public sealed class PdfReader
         public static Entry Compressed(int stream, int index) => new('c', 0, stream, index);
     }
 
-    private sealed record ObjectStream(byte[] Data, List<(long Number, long Position)> Offsets);
+    /// <summary>A decoded object stream; <c>Bounds</c> are where its objects start, then its length.</summary>
+    private sealed record ObjectStream(byte[] Data, List<(long Number, long Position)> Offsets, long[] Bounds);
 
     private readonly byte[] _data;
     private readonly Dictionary<int, Entry> _entries = new();
@@ -47,6 +48,11 @@ public sealed class PdfReader
     private const int MaxNestedLoads = 32;
     private SecurityHandler? _security;
     private int _encryptNumber;
+    // Sorted offsets where objects (or cross-reference sections) start. An object is parsed only
+    // up to the next one, so a damaged object cannot make every object scan the rest of the file.
+    private long[] _bounds;
+    private List<PageEntry>? _pages;
+    private long _xrefStreamBytes;
 
     /// <summary>
     /// Reads a PDF file from its bytes. An encrypted document is opened with
@@ -63,14 +69,17 @@ public sealed class PdfReader
         }
         int end = Math.Min(_data.Length, header + 8);
         HeaderVersion = Encoding.Latin1.GetString(_data, header + 5, end - header - 5);
+        _bounds = new long[] { _data.Length };
 
         try
         {
-            ReadXrefChain(FindStartxref());
+            List<long> sections = ReadXrefChain(FindStartxref());
             if (Trailer.Get("Root") is not PdfReference)
             {
                 throw new PdfSyntaxException("trailer has no Root");
             }
+            sections.AddRange(_entries.Values.Where(e => e.Kind == 'n').Select(e => e.Offset));
+            SetBounds(sections);
         }
         catch (PdfException)
         {
@@ -111,6 +120,7 @@ public sealed class PdfReader
         // Objects read so far (to find the catalog or the encryption dictionary) were not decrypted.
         _cache.Clear();
         _objectStreams.Clear();
+        _pages = null;
     }
 
     private static byte[] ReadAll(Stream input)
@@ -232,7 +242,14 @@ public sealed class PdfReader
     /// <summary>A page and the reference it was reached by (null if stored directly).</summary>
     internal readonly record struct PageEntry(PdfReference? Reference, PdfDictionary Page);
 
+    /// <summary>The pages, found once and then remembered: the file does not change.</summary>
     internal List<PageEntry> WalkPages()
+    {
+        _pages ??= FindPages();
+        return new List<PageEntry>(_pages);
+    }
+
+    private List<PageEntry> FindPages()
     {
         var pages = new List<PageEntry>();
         var visited = new HashSet<int>();
@@ -300,12 +317,8 @@ public sealed class PdfReader
         {
             throw new PdfSyntaxException($"object {number} offset is outside the file", offset);
         }
-        var parser = new Parser(_data, (int)offset, ResolveLength);
-        IndirectObject found = parser.ParseIndirect();
-        if (found.Number != number)
-        {
-            throw new PdfSyntaxException($"expected object {number}, found {found.Number}", offset);
-        }
+        var parser = new Parser(_data, (int)offset, ResolveLength, (int)NextBound(_bounds, offset));
+        IndirectObject found = parser.ParseIndirect(number);
         if (_security is not null && number != _encryptNumber)
         {
             return _security.DecryptObject(found.Object, number, found.Generation);
@@ -352,7 +365,8 @@ public sealed class PdfReader
         {
             throw new PdfSyntaxException($"object {number} lies outside its object stream");
         }
-        return new Parser(stream.Data, (int)position.Value).ParseObject();
+        int limit = (int)NextBound(stream.Bounds, position.Value);
+        return new Parser(stream.Data, (int)position.Value, null, limit).ParseObject();
     }
 
     private ObjectStream GetObjectStream(int number)
@@ -379,7 +393,8 @@ public sealed class PdfReader
             long offset = parser.ReadInt();
             offsets.Add((objectNumber, first.Value + offset));
         }
-        var result = new ObjectStream(decoded, offsets);
+        // Each object ends where the next one starts.
+        var result = new ObjectStream(decoded, offsets, SortedBounds(offsets.Select(o => o.Item2), decoded.Length));
         _objectStreams[number] = result;
         return result;
     }
@@ -403,9 +418,11 @@ public sealed class PdfReader
         return new Parser(_data, found + "startxref".Length).ReadInt();
     }
 
-    private void ReadXrefChain(long offset)
+    /// <summary>Reads every section, newest first; returns the offsets of the sections read.</summary>
+    private List<long> ReadXrefChain(long offset)
     {
         var seen = new HashSet<long>();
+        _xrefStreamBytes = 0;
         bool first = true;
         long? next = offset;
         while (next is long current)
@@ -414,7 +431,7 @@ public sealed class PdfReader
             {
                 throw new PdfSyntaxException("bad cross-reference offset", current);
             }
-            PdfDictionary sectionTrailer = ReadXrefSection((int)current);
+            PdfDictionary sectionTrailer = ReadXrefSection((int)current, seen);
             if (first)
             {
                 Trailer = sectionTrailer;
@@ -422,21 +439,24 @@ public sealed class PdfReader
             }
             next = sectionTrailer.Get("Prev") is PdfInteger prev ? prev.Value : null;
         }
+        return seen.ToList();
     }
 
     /// <summary>Reads one table or stream; entries already known (from newer sections) win.</summary>
-    private PdfDictionary ReadXrefSection(int offset)
+    private PdfDictionary ReadXrefSection(int offset, HashSet<long> seen)
     {
         var parser = new Parser(_data, offset);
         if (parser.ReadToken() == "xref")
         {
             PdfDictionary sectionTrailer = ReadXrefTable(parser);
-            if (sectionTrailer.Get("XRefStm") is PdfInteger hybrid) // 7.5.8.4: hybrid-reference file
+            // 7.5.8.4: hybrid-reference file
+            if (sectionTrailer.Get("XRefStm") is PdfInteger hybrid && !seen.Contains(hybrid.Value))
             {
                 if (hybrid.Value < 0 || hybrid.Value >= _data.Length)
                 {
                     throw new PdfSyntaxException("bad XRefStm offset", hybrid.Value);
                 }
+                seen.Add(hybrid.Value);
                 ReadXrefStream(new Parser(_data, (int)hybrid.Value));
             }
             return sectionTrailer;
@@ -509,6 +529,13 @@ public sealed class PdfReader
             ranges = index.Select(v => v is PdfInteger x ? x.Value : 0L).ToList();
         }
 
+        // Sections never overlap in a sound file, so together they hold no more than the file
+        // does; overlapping ones would make each read the same data.
+        _xrefStreamBytes += stream.Data.Length;
+        if (_xrefStreamBytes > _data.Length)
+        {
+            throw new PdfSyntaxException("cross-reference streams overlap");
+        }
         byte[] decoded = Filters.Decode(stream.Data, d.Get("Filter"), d.Get("DecodeParms"));
         int pos = 0;
         for (int r = 0; r + 1 < ranges.Count; r += 2)
@@ -562,11 +589,14 @@ public sealed class PdfReader
         _entries.Clear();
         _cache.Clear();
         _objectStreams.Clear();
+        _pages = null;
         string text = Encoding.Latin1.GetString(_data);
         // Keep first-seen order, so later scans see objects in file order.
         var order = new List<int>();
+        var starts = new List<long>();
         foreach (Match m in ObjectHeader.Matches(text))
         {
+            starts.Add(m.Index);
             long number = long.Parse(m.Groups[1].Value, System.Globalization.CultureInfo.InvariantCulture);
             if (number is >= 1 and <= int.MaxValue)
             {
@@ -579,10 +609,14 @@ public sealed class PdfReader
             }
         }
 
+        var trailers = TrailerKeyword.Matches(text).Select(m => (long)m.Index).ToList();
+        starts.AddRange(trailers);
+        SetBounds(starts);
+
         PdfDictionary? newTrailer = null;
-        foreach (Match m in TrailerKeyword.Matches(text))
+        foreach (long trailerStart in trailers)
         {
-            var parser = new Parser(_data, m.Index + "trailer".Length);
+            var parser = new Parser(_data, (int)trailerStart + "trailer".Length, null, (int)NextBound(_bounds, trailerStart));
             try
             {
                 if (parser.ParseObject() is PdfDictionary candidate && candidate.ContainsKey("Root"))
@@ -705,5 +739,19 @@ public sealed class PdfReader
             }
         }
         return key;
+    }
+
+    private void SetBounds(IEnumerable<long> offsets) => _bounds = SortedBounds(offsets, _data.Length);
+
+    /// <summary>The offsets from 0 up to <paramref name="length"/>, sorted, then <paramref name="length"/> itself.</summary>
+    private static long[] SortedBounds(IEnumerable<long> offsets, long length) =>
+        offsets.Where(o => o >= 0 && o < length).Distinct().Order().Append(length).ToArray();
+
+    /// <summary>The first bound after <paramref name="offset"/> (bounds always end with the data's length).</summary>
+    private static long NextBound(long[] bounds, long offset)
+    {
+        int i = Array.BinarySearch(bounds, offset);
+        i = i >= 0 ? i + 1 : ~i;
+        return i < bounds.Length ? bounds[i] : bounds[^1];
     }
 }

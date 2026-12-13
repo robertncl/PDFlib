@@ -147,43 +147,46 @@ public final class StandardFont {
         byte[] space = encode(" ");
         int spaceWidth = codeWidth(space);
         for (String paragraph : text.split("\n", -1)) {
-            byte[] line = new byte[0];
+            Parser.ByteBuilder line = new Parser.ByteBuilder();
             int lineWidth = 0;
             for (String word : paragraph.split(" ", -1)) {
                 byte[] codes = encode(word);
                 int wordWidth = codeWidth(codes);
-                if (line.length > 0 && lineWidth + spaceWidth + wordWidth <= limit) {
-                    line = concat(line, space, codes);
+                if (line.size() > 0 && lineWidth + spaceWidth + wordWidth <= limit) {
+                    line.add(space, 0, space.length);
+                    line.add(codes, 0, codes.length);
                     lineWidth += spaceWidth + wordWidth;
                     continue;
                 }
-                if (line.length > 0) {
-                    lines.add(line);
+                if (line.size() > 0) {
+                    lines.add(line.toArray());
                 }
-                // Start a new line with this word, breaking it if it is too wide alone.
-                while (wordWidth > limit && codes.length > 1) {
-                    int cut = 1;
-                    while (cut < codes.length && codeWidth(codes, 0, cut + 1) <= limit) {
+                // Start a new line with this word, breaking it if it is too wide alone. Widths are
+                // integers, so a running total gives the same cuts as measuring each prefix, in
+                // linear rather than quadratic time.
+                int start = 0;
+                while (wordWidth > limit && codes.length - start > 1) {
+                    int cut = start + 1;
+                    int cutWidth = codeWidth(codes, start, cut);
+                    while (cut < codes.length) {
+                        int nextWidth = cutWidth + codeWidth(codes, cut, cut + 1);
+                        if (nextWidth > limit) {
+                            break;
+                        }
+                        cutWidth = nextWidth;
                         cut++;
                     }
-                    lines.add(java.util.Arrays.copyOf(codes, cut));
-                    codes = java.util.Arrays.copyOfRange(codes, cut, codes.length);
-                    wordWidth = codeWidth(codes);
+                    lines.add(java.util.Arrays.copyOfRange(codes, start, cut));
+                    start = cut;
+                    wordWidth -= cutWidth;
                 }
-                line = codes;
+                line = new Parser.ByteBuilder();
+                line.add(codes, start, codes.length - start);
                 lineWidth = wordWidth;
             }
-            lines.add(line);
+            lines.add(line.toArray());
         }
         return lines;
-    }
-
-    private static byte[] concat(byte[]... parts) {
-        Parser.ByteBuilder out = new Parser.ByteBuilder();
-        for (byte[] part : parts) {
-            out.add(part, 0, part.length);
-        }
-        return out.toArray();
     }
 
     @Override
