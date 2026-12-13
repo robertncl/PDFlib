@@ -26,6 +26,9 @@ class StandardFont:
 
     __slots__ = ("name", "symbolic", "ascent", "descent", "cap_height", "bbox", "_widths")
 
+    #: Bytes per character code.
+    code_size = 1
+
     def __init__(self, name: str) -> None:
         if name not in _FONTS:
             raise ValueError(f"{name!r} is not one of the standard 14 fonts: {', '.join(STANDARD_FONTS)}")

@@ -27,9 +27,10 @@ from __future__ import annotations
 
 import os
 
-from .document import DocumentInfo, Page, _destination
+from .document import DocumentInfo, Page, _destination, _use_font, _write_font
 from .errors import PdfSyntaxError, PdfUnsupportedError
-from .fonts import StandardFont, standard_font
+from .fonts import StandardFont
+from .truetype import TrueTypeFont
 from .images import Image
 from .objects import (
     NULL, PdfArray, PdfDictionary, PdfInteger, PdfName, PdfObject, PdfReal, PdfReference, PdfStream, PdfString, to_pdf,
@@ -122,7 +123,8 @@ class Editor:
         self.info = DocumentInfo()
         self._refs = reader.page_references
         self._pages: dict[int, EditPage] = {}
-        self._fonts: dict[str, str] = {}  # font name -> resource name, in order of first use
+        self._fonts: dict[str | TrueTypeFont, str] = {}  # font -> resource name, in order of first use
+        self._glyphs: dict[TrueTypeFont, dict[int, str]] = {}  # the glyphs each TrueType font draws
         self._images: dict[int, tuple[str, Image]] = {}  # id(image) -> (resource name, image)
 
     @classmethod
@@ -158,11 +160,8 @@ class Editor:
         return page
 
     # Used by the drawing methods of Page.
-    def _font_resource(self, font: StandardFont) -> str:
-        resource = self._fonts.get(font.name)
-        if resource is None:
-            resource = self._fonts[font.name] = f"F{len(self._fonts) + 1}"
-        return resource
+    def _use_font(self, font: StandardFont | TrueTypeFont, text: str) -> str:
+        return _use_font(self._fonts, self._glyphs, font, text)
 
     def _image_resource(self, image: Image) -> str:
         entry = self._images.get(id(image))
@@ -189,7 +188,7 @@ class Editor:
 
         reader = self.reader
         pages = [self._pages[i] for i in sorted(self._pages) if self._pages[i]._changed()]
-        font_refs = {name: add(standard_font(name).to_dictionary()) for name in self._fonts if pages}
+        font_refs = {key: _write_font(add, key, self._glyphs) for key in self._fonts if pages}
         image_refs: dict[int, PdfReference] = {}
         for _, image in self._images.values():
             if not pages:

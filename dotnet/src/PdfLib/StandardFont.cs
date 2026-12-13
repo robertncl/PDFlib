@@ -9,7 +9,7 @@ namespace PdfLib;
 /// ZapfDingbats use their own built-in encodings: text for them is taken as raw codes, one
 /// character (U+0000 to U+00FF) per code. Metrics are in thousandths of the font size.
 /// </summary>
-public sealed class StandardFont
+public sealed class StandardFont : Font
 {
     /// <summary>The names of the standard 14 fonts.</summary>
     public static readonly IReadOnlyList<string> Names = Standard14Data.Names;
@@ -53,26 +53,26 @@ public sealed class StandardFont
     });
 
     /// <summary>The font name.</summary>
-    public string Name { get; }
+    public override string Name { get; }
 
     /// <summary>Whether the font uses its own built-in encoding (Symbol and ZapfDingbats).</summary>
     public bool IsSymbolic { get; }
 
     /// <summary>Height above the baseline, in thousandths of the size.</summary>
-    public int Ascent => _metrics[0];
+    public override int Ascent => _metrics[0];
 
     /// <summary>Depth below the baseline (negative), in thousandths of the size.</summary>
-    public int Descent => _metrics[1];
+    public override int Descent => _metrics[1];
 
     /// <summary>Height of capital letters, in thousandths of the size.</summary>
-    public int CapHeight => _metrics[2];
+    public override int CapHeight => _metrics[2];
 
     /// <summary>The font bounding box: llx, lly, urx, ury.</summary>
     public IReadOnlyList<int> BBox => new[] { _metrics[3], _metrics[4], _metrics[5], _metrics[6] };
 
     /// <summary>Returns the character codes for <paramref name="text"/>.</summary>
     /// <exception cref="ArgumentException">A character is not in the font's encoding.</exception>
-    public byte[] Encode(string text)
+    public override byte[] Encode(string text)
     {
         var output = new List<byte>(text.Length);
         foreach (var rune in text.EnumerateRunes())
@@ -98,22 +98,11 @@ public sealed class StandardFont
         return output.ToArray();
     }
 
-    /// <summary>Whether every character of <paramref name="text"/> is in the font's encoding.</summary>
-    public bool CanEncode(string text)
-    {
-        try
-        {
-            Encode(text);
-            return true;
-        }
-        catch (ArgumentException)
-        {
-            return false;
-        }
-    }
-
     /// <summary>Total advance width of character codes, in thousandths of the font size.</summary>
-    public int CodeWidth(ReadOnlySpan<byte> codes)
+    internal override int CodeSize => 1;
+
+    /// <inheritdoc/>
+    public override int CodeWidth(ReadOnlySpan<byte> codes)
     {
         int total = 0;
         foreach (byte c in codes)
@@ -122,9 +111,6 @@ public sealed class StandardFont
         }
         return total;
     }
-
-    /// <summary>Advance width of <paramref name="text"/> at <paramref name="size"/> points, in points.</summary>
-    public double Width(string text, double size) => CodeWidth(Encode(text)) * size / 1000;
 
     /// <summary>The font dictionary to put in a PDF file.</summary>
     public PdfDictionary ToDictionary()
@@ -138,62 +124,6 @@ public sealed class StandardFont
             d.Set("Encoding", new PdfName("WinAnsiEncoding"));
         }
         return d;
-    }
-
-    /// <summary>Breaks <paramref name="text"/> into encoded lines no wider than <paramref name="width"/> points.</summary>
-    public List<byte[]> Wrap(string text, double size, double width)
-    {
-        double limit = width * 1000 / size; // in font units, to compare with integer widths
-        var lines = new List<byte[]>();
-        byte[] space = Encode(" ");
-        int spaceWidth = CodeWidth(space);
-        foreach (string paragraph in text.Split('\n'))
-        {
-            var line = new List<byte>();
-            int lineWidth = 0;
-            foreach (string word in paragraph.Split(' '))
-            {
-                byte[] codes = Encode(word);
-                int wordWidth = CodeWidth(codes);
-                if (line.Count > 0 && lineWidth + spaceWidth + wordWidth <= limit)
-                {
-                    line.AddRange(space);
-                    line.AddRange(codes);
-                    lineWidth += spaceWidth + wordWidth;
-                    continue;
-                }
-                if (line.Count > 0)
-                {
-                    lines.Add(line.ToArray());
-                }
-                // Start a new line with this word, breaking it if it is too wide alone. Widths are
-                // integers, so a running total gives the same cuts as measuring each prefix, in
-                // linear rather than quadratic time.
-                int start = 0;
-                while (wordWidth > limit && codes.Length - start > 1)
-                {
-                    int cut = start + 1;
-                    int cutWidth = CodeWidth(codes.AsSpan(start, 1));
-                    while (cut < codes.Length)
-                    {
-                        int nextWidth = cutWidth + CodeWidth(codes.AsSpan(cut, 1));
-                        if (nextWidth > limit)
-                        {
-                            break;
-                        }
-                        cutWidth = nextWidth;
-                        cut++;
-                    }
-                    lines.Add(codes[start..cut]);
-                    start = cut;
-                    wordWidth -= cutWidth;
-                }
-                line = new List<byte>(codes[start..]);
-                lineWidth = wordWidth;
-            }
-            lines.Add(line.ToArray());
-        }
-        return lines;
     }
 
     /// <inheritdoc/>

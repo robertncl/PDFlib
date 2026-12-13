@@ -15,7 +15,7 @@ classifiers = [
 ]
 
 [project.optional-dependencies]
-test = ["pytest>=7", "pypdf>=4", "cryptography>=41"]
+test = ["pytest>=7", "pypdf>=4", "cryptography>=41", "fonttools>=4"]
 
 [tool.setuptools.packages.find]
 where = ["src"]

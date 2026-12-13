@@ -48,7 +48,8 @@ public final class Editor implements PageOwner {
     private final DocumentInfo info = new DocumentInfo();
     private final List<PdfReference> refs;
     private final TreeMap<Integer, EditPage> pages = new TreeMap<>();
-    private final Map<String, String> fonts = new LinkedHashMap<>(); // font name -> resource name
+    private final Map<Font, String> fonts = new LinkedHashMap<>(); // font -> resource name, in order of first use
+    private final Map<TrueTypeFont, Map<Integer, String>> glyphs = new HashMap<>(); // what each TrueType font draws
     private final Map<Image, String> images = new IdentityHashMap<>(); // image -> resource name
     private final List<Image> imageOrder = new ArrayList<>();
 
@@ -140,8 +141,8 @@ public final class Editor implements PageOwner {
     }
 
     @Override
-    public String fontResource(StandardFont font) {
-        return fonts.computeIfAbsent(font.getName(), n -> "F" + (fonts.size() + 1));
+    public String fontResource(Font font, String text) {
+        return Font.use(fonts, glyphs, font, text);
     }
 
     @Override
@@ -197,11 +198,11 @@ public final class Editor implements PageOwner {
                 changed.add(page);
             }
         }
-        Map<String, PdfReference> fontRefs = new HashMap<>();
+        Map<Font, PdfReference> fontRefs = new HashMap<>();
         Map<Image, PdfReference> imageRefs = new IdentityHashMap<>();
         if (!changed.isEmpty()) {
-            for (String name : fonts.keySet()) {
-                fontRefs.put(name, c.add(StandardFont.of(name).toDictionary()));
+            for (Font font : fonts.keySet()) {
+                fontRefs.put(font, Font.write(c::add, font, glyphs));
             }
             for (Image image : imageOrder) {
                 PdfStream xobject = image.getXObject();
@@ -234,9 +235,9 @@ public final class Editor implements PageOwner {
                 for (int i = 0; i < layers.size(); i++) {
                     Page layer = layers.get(i);
                     PdfDictionary own = new PdfDictionary();
-                    if (!layer.getFonts().isEmpty()) {
+                    if (!layer.fontMap().isEmpty()) {
                         PdfDictionary fontDict = new PdfDictionary();
-                        layer.getFonts().forEach((resource, name) -> fontDict.put(resource, fontRefs.get(name)));
+                        layer.fontMap().forEach((resource, font) -> fontDict.put(resource, fontRefs.get(font)));
                         own.put("Font", fontDict);
                     }
                     if (!layer.getImages().isEmpty()) {

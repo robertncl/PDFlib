@@ -1,6 +1,5 @@
 package io.github.robertncl.pdflib;
 
-import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -15,7 +14,7 @@ import java.util.concurrent.ConcurrentHashMap;
  * ZapfDingbats use their own built-in encodings: text for them is taken as raw codes,
  * one character (U+0000 to U+00FF) per code. Metrics are in thousandths of the font size.
  */
-public final class StandardFont {
+public final class StandardFont extends Font {
 
     /** The names of the standard 14 fonts. */
     public static final List<String> NAMES = List.of(Standard14Data.NAMES);
@@ -53,6 +52,7 @@ public final class StandardFont {
         });
     }
 
+    @Override
     public String getName() {
         return name;
     }
@@ -61,14 +61,17 @@ public final class StandardFont {
         return symbolic;
     }
 
+    @Override
     public int getAscent() {
         return metrics[0];
     }
 
+    @Override
     public int getDescent() {
         return metrics[1];
     }
 
+    @Override
     public int getCapHeight() {
         return metrics[2];
     }
@@ -83,6 +86,7 @@ public final class StandardFont {
      *
      * @throws IllegalArgumentException for a character the font's encoding does not have
      */
+    @Override
     public byte[] encode(String text) {
         Parser.ByteBuilder out = new Parser.ByteBuilder();
         text.codePoints().forEach(cp -> {
@@ -101,36 +105,23 @@ public final class StandardFont {
         return out.toArray();
     }
 
-    public boolean canEncode(String text) {
-        try {
-            encode(text);
-            return true;
-        } catch (IllegalArgumentException e) {
-            return false;
-        }
-    }
-
     /** The WinAnsiEncoding code for a Unicode code point, or null. */
     static Integer winAnsiCode(int codePoint) {
         return WIN_ANSI.get(codePoint);
     }
 
-    /** Total advance width of character codes, in thousandths of the font size. */
-    public int codeWidth(byte[] codes) {
-        return codeWidth(codes, 0, codes.length);
+    @Override
+    int codeSize() {
+        return 1;
     }
 
+    @Override
     int codeWidth(byte[] codes, int from, int to) {
         int total = 0;
         for (int i = from; i < to; i++) {
             total += widths[codes[i] & 0xFF];
         }
         return total;
-    }
-
-    /** Advance width of {@code text} at {@code size} points, in points. */
-    public double width(String text, double size) {
-        return codeWidth(encode(text)) * size / 1000;
     }
 
     /** The font dictionary to put in a PDF file. */
@@ -143,55 +134,6 @@ public final class StandardFont {
             d.put("Encoding", new PdfName("WinAnsiEncoding"));
         }
         return d;
-    }
-
-    /** Breaks {@code text} into encoded lines no wider than {@code width} points. */
-    public List<byte[]> wrap(String text, double size, double width) {
-        double limit = width * 1000 / size; // in font units, to compare with integer widths
-        List<byte[]> lines = new ArrayList<>();
-        byte[] space = encode(" ");
-        int spaceWidth = codeWidth(space);
-        for (String paragraph : text.split("\n", -1)) {
-            Parser.ByteBuilder line = new Parser.ByteBuilder();
-            int lineWidth = 0;
-            for (String word : paragraph.split(" ", -1)) {
-                byte[] codes = encode(word);
-                int wordWidth = codeWidth(codes);
-                if (line.size() > 0 && lineWidth + spaceWidth + wordWidth <= limit) {
-                    line.add(space, 0, space.length);
-                    line.add(codes, 0, codes.length);
-                    lineWidth += spaceWidth + wordWidth;
-                    continue;
-                }
-                if (line.size() > 0) {
-                    lines.add(line.toArray());
-                }
-                // Start a new line with this word, breaking it if it is too wide alone. Widths are
-                // integers, so a running total gives the same cuts as measuring each prefix, in
-                // linear rather than quadratic time.
-                int start = 0;
-                while (wordWidth > limit && codes.length - start > 1) {
-                    int cut = start + 1;
-                    int cutWidth = codeWidth(codes, start, cut);
-                    while (cut < codes.length) {
-                        int nextWidth = cutWidth + codeWidth(codes, cut, cut + 1);
-                        if (nextWidth > limit) {
-                            break;
-                        }
-                        cutWidth = nextWidth;
-                        cut++;
-                    }
-                    lines.add(java.util.Arrays.copyOfRange(codes, start, cut));
-                    start = cut;
-                    wordWidth -= cutWidth;
-                }
-                line = new Parser.ByteBuilder();
-                line.add(codes, start, codes.length - start);
-                lineWidth = wordWidth;
-            }
-            lines.add(line.toArray());
-        }
-        return lines;
     }
 
     @Override

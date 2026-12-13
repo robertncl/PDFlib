@@ -10,6 +10,7 @@ reader is tested against input it did not produce itself. Run it with
 """
 
 import os
+import struct
 import zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -351,6 +352,149 @@ def lzw_pdf():
     return b.out
 
 
+# -- TrueType test fonts, built table by table from the OpenType specification.
+# They are made here, not taken from a real font, so no font license applies.
+
+FONT_TEXT = "Hello, world! Привет 中文 😀 ÄZ"
+
+
+def ttf_checksum(data):
+    data += b"\0" * (-len(data) % 4)
+    return sum(struct.unpack(">%dI" % (len(data) // 4), data)) & 0xFFFFFFFF
+
+
+def ttf_box(width, height):
+    """A simple glyph: one rectangular contour of four on-curve points."""
+    points = [(50, 0), (width - 50, 0), (width - 50, height), (50, height)]
+    out = struct.pack(">hhhhh", 1, 50, 0, width - 50, height)
+    out += struct.pack(">H", 3) + struct.pack(">H", 0)  # end point of the contour; no instructions
+    out += bytes([0x01] * 4)  # on-curve, two-byte coordinates
+    previous = 0
+    for x, _ in points:
+        out += struct.pack(">h", x - previous)
+        previous = x
+    previous = 0
+    for _, y in points:
+        out += struct.pack(">h", y - previous)
+        previous = y
+    return out
+
+
+def ttf_composite(components, more_flags=0):
+    """A composite glyph: (glyph index, dx, dy) components."""
+    out = struct.pack(">hhhhh", -1, 0, 0, 1000, 1400)
+    for i, (glyph, dx, dy) in enumerate(components):
+        flags = 0x0001 | 0x0002 | (0x0020 if i + 1 < len(components) else 0) | more_flags
+        out += struct.pack(">HHhh", flags, glyph, dx, dy)
+    return out
+
+
+def ttf_cmap(mapping, with_format_12=True):
+    bmp = sorted((c, g) for c, g in mapping.items() if c <= 0xFFFF)
+    # Format 4: one segment per character, plus the final 0xFFFF segment.
+    segments = [(c, c, (g - c) & 0xFFFF) for c, g in bmp] + [(0xFFFF, 0xFFFF, 1)]
+    count = len(segments)
+    search = 2 ** (count.bit_length() - 1)
+    body = struct.pack(">HHHH", count * 2, search * 2, search.bit_length() - 1, count * 2 - search * 2)
+    body += b"".join(struct.pack(">H", end) for _, end, _ in segments) + b"\0\0"
+    body += b"".join(struct.pack(">H", start) for start, _, _ in segments)
+    body += b"".join(struct.pack(">H", delta) for _, _, delta in segments)
+    body += b"\0\0" * count  # idRangeOffset: none
+    format4 = struct.pack(">HHH", 4, 6 + len(body), 0) + body
+    tables = [(3, 1, format4)]
+    if with_format_12:
+        groups = sorted(mapping.items())
+        format12 = struct.pack(">HHIII", 12, 0, 16 + 12 * len(groups), 0, len(groups))
+        format12 += b"".join(struct.pack(">III", c, c, g) for c, g in groups)
+        tables.append((3, 10, format12))
+    out = struct.pack(">HH", 0, len(tables))
+    offset = 4 + 8 * len(tables)
+    data = b""
+    for platform, encoding, table in tables:
+        out += struct.pack(">HHI", platform, encoding, offset + len(data))
+        data += table
+    return out + data
+
+
+def ttf_font(fs_type=0, with_format_12=True, cyclic=False):
+    """A TrueType font with a glyph for each character of FONT_TEXT, an
+    \u00c4 made of two components, and glyphs no character maps to."""
+    units = 2048
+    chars = sorted(set(FONT_TEXT) - {"\u00c4"})
+    glyphs = [ttf_box(1000, 1400)]  # .notdef
+    widths = [1000]
+    mapping = {}
+    for i, char in enumerate(chars):
+        mapping[ord(char)] = len(glyphs)
+        if char == " ":
+            glyphs.append(b"")
+            widths.append(569)
+        else:
+            width = 900 + 37 * i  # widths that do not divide evenly into thousandths
+            glyphs.append(ttf_box(width, 1400))
+            widths.append(width)
+    dieresis = len(glyphs)  # reached only through \u00c4
+    glyphs.append(ttf_box(400, 200))
+    widths.append(400)
+    a_umlaut = len(glyphs)
+    mapping[0xC4] = a_umlaut
+    if cyclic:  # \u00c4 includes itself and a glyph that includes it: hostile
+        glyphs.append(ttf_composite([(a_umlaut, 0, 0), (a_umlaut + 1, 0, 0)]))
+        glyphs.append(ttf_composite([(a_umlaut, 0, 0)]))
+        widths += [1200, 1200]
+    else:
+        glyphs.append(ttf_composite([(mapping[ord("H")], 0, 0), (dieresis, 300, 1500)]))
+        widths.append(1200)
+    glyphs.append(ttf_box(700, 700))  # unused, unmapped
+    widths.append(700)
+    count = len(glyphs)
+
+    glyf = b""
+    loca = []
+    for glyph in glyphs:
+        loca.append(len(glyf))
+        glyf += glyph + b"\0" * (-len(glyph) % 4)
+    loca.append(len(glyf))
+    tables = {
+        b"head": struct.pack(">IIIIHHqqhhhhHHhhh", 0x00010000, 0x00010000, 0, 0x5F0F3CF5, 0x000B, units,
+                             0, 0, 0, -400, 2000, 1800, 0, 8, 2, 1, 0),
+        b"hhea": struct.pack(">IhhhHhhhhhhhhhhhH", 0x00010000, 1800, -400, 100, max(widths), 0, -400, 2000,
+                             1800, 1, 0, 0, 0, 0, 0, 0, count),
+        b"maxp": struct.pack(">IHHHHHHHHHHHHHH", 0x00010000, count, 4, 1, 8, 2, 2, 0, 0, 0, 0, 0, 0, 2, 1),
+        b"OS/2": struct.pack(">HhHHH", 4, 1000, 400, 5, fs_type) + bytes(58)
+                 + struct.pack(">hhhHH", 1700, -400, 100, 1800, 400) + bytes(8)
+                 + struct.pack(">hhHHH", 1000, 1400, 0, 32, 0),
+        b"hmtx": b"".join(struct.pack(">Hh", w, 50) for w in widths),
+        b"loca": b"".join(struct.pack(">I", offset) for offset in loca),
+        b"glyf": glyf,
+        b"cmap": ttf_cmap(mapping, with_format_12),
+        b"post": struct.pack(">IihhIIIII", 0x00030000, 0, -100, 50, 0, 0, 0, 0, 0),
+        b"GSUB": b"\0" * 16,  # a table subsetting drops
+    }
+    name = "PdfLib Test (Regular)".encode("utf-16-be")
+    ps_name = "PdfLibTest-Regular".encode("utf-16-be")
+    records = [(1, name), (6, ps_name)]
+    name_table = struct.pack(">HHH", 0, len(records), 6 + 12 * len(records))
+    strings = b""
+    for name_id, value in records:
+        name_table += struct.pack(">HHHHHH", 3, 1, 0x409, name_id, len(value), len(strings))
+        strings += value
+    tables[b"name"] = name_table + strings
+    tags = sorted(tables)
+    search = 2 ** (len(tags).bit_length() - 1)
+    out = struct.pack(">IHHHH", 0x00010000, len(tags), search * 16, search.bit_length() - 1, len(tags) * 16 - search * 16)
+    offset = 12 + 16 * len(tags)
+    body = b""
+    for tag in tags:
+        data = tables[tag]
+        out += struct.pack(">4sIII", tag, ttf_checksum(data), offset + len(body), len(data))
+        body += data + b"\0" * (-len(data) % 4)
+    font = bytearray(out + body)
+    head = offset + sum(len(tables[t]) + (-len(tables[t]) % 4) for t in tags[: tags.index(b"head")])
+    struct.pack_into(">I", font, head + 8, (0xB1B0AFBA - ttf_checksum(bytes(font))) & 0xFFFFFFFF)
+    return bytes(font)
+
+
 def main():
     files = {
         "classic.pdf": classic()[0].out,
@@ -361,6 +505,11 @@ def main():
         "length-chain.pdf": length_chain(),
         "text.pdf": text_pdf(),
         "lzw.pdf": lzw_pdf(),
+        "font.ttf": ttf_font(),
+        "font-bmp.ttf": ttf_font(with_format_12=False),
+        "font-restricted.ttf": ttf_font(fs_type=0x0002),
+        "font-no-subset.ttf": ttf_font(fs_type=0x0100),
+        "font-cyclic.ttf": ttf_font(cyclic=True),
         "lzw-zeros.bin": lzw_encode(bytes(2_000_000)),  # 2 MB from a few KB: for size limits
         **png_files(),
     }

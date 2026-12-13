@@ -50,7 +50,7 @@ public readonly record struct PageSize(double Width, double Height)
     public static readonly PageSize Legal = new(612, 1008);
 }
 
-/// <summary>Horizontal alignment for <see cref="Page.DrawTextBox"/>.</summary>
+/// <summary>Horizontal alignment for <c>Page.DrawTextBox</c>.</summary>
 public enum Align
 {
     /// <summary>Align to the left edge.</summary>

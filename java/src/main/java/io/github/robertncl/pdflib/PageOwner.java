@@ -3,8 +3,8 @@ package io.github.robertncl.pdflib;
 /** What a {@link Page}'s drawing methods need from the document it belongs to. */
 interface PageOwner {
 
-    /** The resource name for a font, the same for every page of the owner. */
-    String fontResource(StandardFont font);
+    /** The resource name for a font, the same for every page of the owner; {@code text} is drawn with it. */
+    String fontResource(Font font, String text);
 
     /** The resource name for an image, the same for every page of the owner. */
     String imageResource(Image image);

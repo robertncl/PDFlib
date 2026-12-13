@@ -5,6 +5,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -28,7 +29,8 @@ public final class Document implements PageOwner {
     private boolean compress;
     private final DocumentInfo info = new DocumentInfo();
     private final List<Page> pages = new ArrayList<>();
-    private final Map<String, String> fonts = new LinkedHashMap<>(); // font name -> resource name
+    private final Map<Font, String> fonts = new LinkedHashMap<>(); // font -> resource name, in order of first use
+    private final Map<TrueTypeFont, Map<Integer, String>> glyphs = new HashMap<>(); // what each TrueType font draws
     private final Map<Image, String> images = new java.util.IdentityHashMap<>(); // image -> resource name
     private final List<Image> imageOrder = new ArrayList<>();
     private final List<Bookmark> bookmarks = new ArrayList<>();
@@ -108,8 +110,8 @@ public final class Document implements PageOwner {
     }
 
     @Override
-    public String fontResource(StandardFont font) {
-        return fonts.computeIfAbsent(font.getName(), n -> "F" + (fonts.size() + 1));
+    public String fontResource(Font font, String text) {
+        return Font.use(fonts, glyphs, font, text);
     }
 
     @Override
@@ -156,9 +158,9 @@ public final class Document implements PageOwner {
         for (Page page : pages) {
             pageRefs.put(page, writer.reserve());
         }
-        Map<String, PdfReference> fontRefs = new LinkedHashMap<>();
-        for (String name : fonts.keySet()) {
-            fontRefs.put(name, writer.add(StandardFont.of(name).toDictionary()));
+        Map<Font, PdfReference> fontRefs = new LinkedHashMap<>();
+        for (Font font : fonts.keySet()) {
+            fontRefs.put(font, Font.write(writer::add, font, glyphs));
         }
         Map<Image, PdfReference> imageRefs = new java.util.IdentityHashMap<>();
         for (Image image : imageOrder) {
@@ -189,9 +191,9 @@ public final class Document implements PageOwner {
                 annots.add(writer.add(annot));
             }
             PdfDictionary resources = new PdfDictionary();
-            if (!page.getFonts().isEmpty()) {
+            if (!page.fontMap().isEmpty()) {
                 PdfDictionary fontDict = new PdfDictionary();
-                page.getFonts().forEach((resource, name) -> fontDict.put(resource, fontRefs.get(name)));
+                page.fontMap().forEach((resource, font) -> fontDict.put(resource, fontRefs.get(font)));
                 resources.put("Font", fontDict);
             }
             if (!page.getImages().isEmpty()) {

@@ -18,7 +18,7 @@ public class Page {
     private final double width;
     private final double height;
     private final ContentBuilder content = new ContentBuilder();
-    private final Map<String, String> fonts = new LinkedHashMap<>(); // resource name -> font name
+    private final Map<String, Font> fonts = new LinkedHashMap<>(); // resource name -> font
     private final Map<String, Image> images = new LinkedHashMap<>(); // resource name -> image
     private final List<Link> links = new java.util.ArrayList<>();
 
@@ -58,7 +58,14 @@ public class Page {
 
     /** Resource names of the fonts this page uses, mapped to font names, in order of first use. */
     public Map<String, String> getFonts() {
-        return Collections.unmodifiableMap(fonts);
+        Map<String, String> names = new LinkedHashMap<>();
+        fonts.forEach((resource, font) -> names.put(resource, font.getName()));
+        return Collections.unmodifiableMap(names);
+    }
+
+    /** Resource names of the fonts this page uses, mapped to the fonts. */
+    Map<String, Font> fontMap() {
+        return fonts;
     }
 
     /** Resource names of the images this page uses, in order of first use. */
@@ -66,9 +73,9 @@ public class Page {
         return Collections.unmodifiableMap(images);
     }
 
-    private String fontResource(StandardFont font) {
-        String resource = document.fontResource(font);
-        fonts.put(resource, font.getName());
+    private String fontResource(Font font, String text) {
+        String resource = document.fontResource(font, text);
+        fonts.put(resource, font);
         return resource;
     }
 
@@ -126,14 +133,29 @@ public class Page {
      * @return the text's width in points
      */
     public double drawText(String text, double x, double y, String font, double size, Color color) {
+        return drawText(text, x, y, StandardFont.of(font), size, color);
+    }
+
+    public double drawText(String text, double x, double y, Font font, double size) {
+        return drawText(text, x, y, font, size, null);
+    }
+
+    /**
+     * Draws one line of text with its baseline starting at (x, y), in a standard font or a
+     * {@link TrueTypeFont}.
+     *
+     * @param color the fill color, or null for the current color (black)
+     * @return the text's width in points
+     */
+    public double drawText(String text, double x, double y, Font font, double size, Color color) {
         checkSize(size);
-        StandardFont f = StandardFont.of(font);
+        Font f = java.util.Objects.requireNonNull(font, "font");
         byte[] codes = f.encode(text);
         content.saveState();
         if (color != null) {
             content.setFillRgb(color.red(), color.green(), color.blue());
         }
-        content.beginText().setFont(fontResource(f), size).moveText(x, y).showText(codes).endText();
+        content.beginText().setFont(fontResource(f, text), size).moveText(x, y).showText(codes).endText();
         content.restoreState();
         return f.codeWidth(codes) * size / 1000;
     }
@@ -158,14 +180,24 @@ public class Page {
      */
     public double drawTextBox(String text, double x, double y, double width, String font, double size,
             Double leading, Align align, Color color) {
+        return drawTextBox(text, x, y, width, StandardFont.of(font), size, leading, align, color);
+    }
+
+    public double drawTextBox(String text, double x, double y, double width, Font font, double size) {
+        return drawTextBox(text, x, y, width, font, size, null, Align.LEFT, null);
+    }
+
+    /** As {@link #drawTextBox(String, double, double, double, String, double, Double, Align, Color)}, in any font. */
+    public double drawTextBox(String text, double x, double y, double width, Font font, double size,
+            Double leading, Align align, Color color) {
         if (!(width > 0)) {
             throw new IllegalArgumentException("width must be positive");
         }
         checkSize(size);
-        StandardFont f = StandardFont.of(font);
+        Font f = java.util.Objects.requireNonNull(font, "font");
         double lead = leading == null ? size * 1.2 : leading;
         List<byte[]> lines = f.wrap(text, size, width);
-        String resource = fontResource(f);
+        String resource = fontResource(f, text);
         content.saveState();
         if (color != null) {
             content.setFillRgb(color.red(), color.green(), color.blue());

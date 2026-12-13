@@ -14,13 +14,14 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Sequence
+from typing import Callable, Sequence
 
 from .content import ContentBuilder
 from .fonts import StandardFont, standard_font
+from .truetype import TrueTypeFont
 from .images import Image
 from .security import Permission
-from .objects import PdfDictionary, PdfName, PdfReference, PdfStream, PdfString
+from .objects import PdfDictionary, PdfName, PdfObject, PdfReference, PdfStream, PdfString
 from .writer import PdfWriter
 
 __all__ = ["Bookmark", "Document", "Page", "PageSize", "DocumentInfo", "wrap_text"]
@@ -78,14 +79,16 @@ class Page:
         self.width = float(width)
         self.height = float(height)
         self.content = ContentBuilder()
-        self.fonts: dict[str, str] = {}  # resource name -> font name, in order of first use
+        # Resource name -> font (a standard font's name, or a TrueTypeFont), in order of first use.
+        self.fonts: dict[str, str | TrueTypeFont] = {}
         self.images: dict[str, Image] = {}  # resource name -> image, in order of first use
         # Link annotations (12.5.6.5): (rectangle, URI or None, target page or None, top or None).
         self.links: list[tuple[tuple[float, float, float, float], str | None, Page | None, float | None]] = []
 
-    def _font_resource(self, font: StandardFont) -> str:
-        resource = self.document._font_resource(font)
-        self.fonts[resource] = font.name
+    def _use_font(self, font: StandardFont | TrueTypeFont, text: str) -> str:
+        """The resource name of ``font``, which draws ``text`` on this page."""
+        resource = self.document._use_font(font, text)
+        self.fonts[resource] = font.name if isinstance(font, StandardFont) else font
         return resource
 
     def add_link(self, x: float, y: float, width: float, height: float, uri: str) -> None:
@@ -104,24 +107,25 @@ class Page:
         self.document._check_page(target)
         self.links.append((_link_rect(x, y, width, height), None, target, _check_top(top)))
 
-    def draw_text(self, text: str, x: float, y: float, font: str = "Helvetica", size: float = 12,
+    def draw_text(self, text: str, x: float, y: float, font: str | TrueTypeFont = "Helvetica", size: float = 12,
                   color: Color | None = None) -> float:
         """Draw one line of text with its baseline starting at (x, y).
 
+        ``font`` is the name of a standard font or a :class:`TrueTypeFont`.
         Returns the text's width in points.
         """
         _check_size(size)
-        f = standard_font(font)
+        f = _font(font)
         codes = f.encode(text)
         c = self.content
         c.save_state()
         if color is not None:
             c.set_fill_rgb(*_check_color(color))
-        c.begin_text().set_font(self._font_resource(f), size).move_text(x, y).show_text(codes).end_text()
+        c.begin_text().set_font(self._use_font(f, text), size).move_text(x, y).show_text(codes).end_text()
         c.restore_state()
         return f.code_width(codes) * size / 1000
 
-    def draw_text_box(self, text: str, x: float, y: float, width: float, font: str = "Helvetica",
+    def draw_text_box(self, text: str, x: float, y: float, width: float, font: str | TrueTypeFont = "Helvetica",
                       size: float = 12, leading: float | None = None, align: str = "left",
                       color: Color | None = None) -> float:
         """Draw text wrapped to ``width`` points.
@@ -139,11 +143,11 @@ class Page:
         if width <= 0:
             raise ValueError("width must be positive")
         _check_size(size)
-        f = standard_font(font)
+        f = _font(font)
         if leading is None:
             leading = size * 1.2
         lines = wrap_text(f, text, size, width)
-        resource = self._font_resource(f)
+        resource = self._use_font(f, text)
         c = self.content
         c.save_state()
         if color is not None:
@@ -263,8 +267,17 @@ def _check_size(size: float) -> None:
         raise ValueError(f"font size must be a positive finite number, got {size!r}")
 
 
-def wrap_text(font: StandardFont, text: str, size: float, width: float) -> list[bytes]:
+def _font(font: str | StandardFont | TrueTypeFont) -> StandardFont | TrueTypeFont:
+    if isinstance(font, str):
+        return standard_font(font)
+    if isinstance(font, (StandardFont, TrueTypeFont)):
+        return font
+    raise TypeError(f"font must be a standard font's name or a TrueTypeFont, not {type(font).__name__}")
+
+
+def wrap_text(font: StandardFont | TrueTypeFont, text: str, size: float, width: float) -> list[bytes]:
     """Break ``text`` into encoded lines no wider than ``width`` points."""
+    step = font.code_size
     limit = width * 1000 / size  # in font units, to compare with integer widths
     lines: list[bytes] = []
     space = font.encode(" ")
@@ -286,21 +299,41 @@ def wrap_text(font: StandardFont, text: str, size: float, width: float) -> list[
             # Widths are integers, so a running total gives the same cuts as
             # measuring each prefix, in linear rather than quadratic time.
             start = 0
-            while word_width > limit and len(codes) - start > 1:
-                cut = start + 1
+            while word_width > limit and len(codes) - start > step:
+                cut = start + step
                 cut_width = font.code_width(codes[start:cut])
                 while cut < len(codes):
-                    next_width = cut_width + font.code_width(codes[cut : cut + 1])
+                    next_width = cut_width + font.code_width(codes[cut : cut + step])
                     if next_width > limit:
                         break
                     cut_width = next_width
-                    cut += 1
+                    cut += step
                 lines.append(codes[start:cut])
                 start = cut
                 word_width -= cut_width
             line, line_width = bytearray(codes[start:]), word_width
         lines.append(bytes(line))
     return lines
+
+
+def _use_font(fonts: dict[str | TrueTypeFont, str], glyphs: dict[TrueTypeFont, dict[int, str]],
+              font: StandardFont | TrueTypeFont, text: str) -> str:
+    """The resource name for ``font`` (F1, F2, ... in order of first use), noting
+    the glyphs ``text`` draws if it is a TrueType font, to embed them."""
+    key: str | TrueTypeFont = font.name if isinstance(font, StandardFont) else font
+    resource = fonts.get(key)
+    if resource is None:
+        resource = fonts[key] = f"F{len(fonts) + 1}"
+    if isinstance(font, TrueTypeFont):
+        font._record(glyphs.setdefault(font, {}), text)
+    return resource
+
+
+def _write_font(add: Callable[[PdfObject], PdfReference], key: str | TrueTypeFont,
+                glyphs: dict[TrueTypeFont, dict[int, str]]) -> PdfReference:
+    if isinstance(key, str):
+        return add(standard_font(key).to_dictionary())
+    return key._write(add, glyphs.get(key, {}))
 
 
 class Document:
@@ -313,7 +346,9 @@ class Document:
         self.compress = compress
         self.info = DocumentInfo()
         self.pages: list[Page] = []
-        self._fonts: dict[str, str] = {}  # font name -> resource name, in order of first use
+        # Font (a standard font's name, or a TrueTypeFont) -> resource name, in order of first use.
+        self._fonts: dict[str | TrueTypeFont, str] = {}
+        self._glyphs: dict[TrueTypeFont, dict[int, str]] = {}  # the glyphs each TrueType font draws
         self._images: dict[int, tuple[str, Image]] = {}  # id(image) -> (resource name, image)
         self._encryption: tuple[str, str | None, int] | None = None
         self.bookmarks: list[Bookmark] = []
@@ -334,11 +369,8 @@ class Document:
         self.pages.append(page)
         return page
 
-    def _font_resource(self, font: StandardFont) -> str:
-        resource = self._fonts.get(font.name)
-        if resource is None:
-            resource = self._fonts[font.name] = f"F{len(self._fonts) + 1}"
-        return resource
+    def _use_font(self, font: StandardFont | TrueTypeFont, text: str) -> str:
+        return _use_font(self._fonts, self._glyphs, font, text)
 
     def _image_resource(self, image: Image) -> str:
         entry = self._images.get(id(image))
@@ -353,7 +385,7 @@ class Document:
         writer = PdfWriter(self.version, self.compress)
         pages_ref = writer.reserve()
         page_refs = {id(page): writer.reserve() for page in self.pages}  # links may point ahead
-        font_refs = {name: writer.add(standard_font(name).to_dictionary()) for name in self._fonts}
+        font_refs = {key: _write_font(writer.add, key, self._glyphs) for key in self._fonts}
         image_refs = {}
         for _, image in self._images.values():
             xobject = image.xobject
