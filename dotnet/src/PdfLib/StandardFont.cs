@@ -28,6 +28,9 @@ public sealed class StandardFont
         _widths = Standard14Data.Widths[index];
     }
 
+    /// <summary>The WinAnsiEncoding code for a Unicode code point, or null.</summary>
+    internal static int? WinAnsiCode(int codePoint) => WinAnsi.TryGetValue(codePoint, out int code) ? code : null;
+
     private static Dictionary<int, int> BuildWinAnsi()
     {
         var map = new Dictionary<int, int>();

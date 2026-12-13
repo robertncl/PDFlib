@@ -1,0 +1,205 @@
+using UglyToad.PdfPig;
+using static PdfLib.Tests.TestUtil;
+
+namespace PdfLib.Tests;
+
+[Collection("TextExtractor")] // tests change the operation limit, so they run one at a time
+public sealed class TextExtractorTests : IDisposable
+{
+    // The Python and Java suites check the same text.
+    private static readonly string TextPdfPage1 = string.Join("\n",
+        "Line one: Łﬁ€a",
+        "Kerned words",
+        "’quoted‘",
+        "ЖfiABC",
+        "Left column Right column",
+        "First",
+        "Second",
+        "Third",
+        "Fourth",
+        "In a form",
+        "After image",
+        "E = mc2",
+        "wide spaces",
+        "Rotated");
+
+    public void Dispose() => TextExtractor.OperationLimit = TextExtractor.MaxOperations;
+
+    [Fact]
+    public void TextPdf()
+    {
+        PdfReader reader = PdfReader.Open(TestData("text.pdf"));
+        Assert.Equal(TextPdfPage1, reader.ExtractText(0));
+        Assert.Equal("Second page", reader.ExtractText(1));
+    }
+
+    [Fact]
+    public void ChunksHavePositions()
+    {
+        PdfReader reader = PdfReader.Open(TestData("text.pdf"));
+        List<TextChunk> chunks = reader.ExtractChunks(0);
+        TextChunk first = chunks[0];
+        Assert.Equal("Line one: Łﬁ€a", first.Text);
+        Assert.Equal((72.0, 720.0, 12.0), (first.X, first.Y, first.Size));
+        // Text rise (4 Ts, set earlier) outlasts ET; the text is turned, so the rise moves it left.
+        TextChunk rotated = chunks[^1];
+        Assert.Equal("Rotated", rotated.Text);
+        Assert.Equal(496.0, rotated.X);
+        Assert.Equal(496.0, rotated.EndX);
+        Assert.True(rotated.EndY > 300.0);
+    }
+
+    [Fact]
+    public void PageIndexIsChecked()
+    {
+        PdfReader reader = PdfReader.Open(TestData("text.pdf"));
+        Assert.Throws<ArgumentOutOfRangeException>(() => reader.ExtractText(2));
+    }
+
+    [Fact]
+    public void RoundTripThroughDocument()
+    {
+        var doc = new Document();
+        Page page = doc.AddPage();
+        page.DrawText("Hello, world", 72, 770, font: "Helvetica-Bold", size: 24);
+        page.DrawTextBox("The quick brown fox jumps over the lazy dog. Café – “quotes” €5.", 72, 700, width: 200,
+            font: "Times-Roman", size: 11);
+        doc.AddPage().DrawText("Page two", 72, 700, font: "Courier");
+        var reader = new PdfReader(doc.ToBytes());
+        Assert.Equal("Hello, world\nThe quick brown fox jumps over the lazy\ndog. Café – “quotes” €5.", reader.ExtractText(0));
+        Assert.Equal("Page two", reader.ExtractText(1));
+    }
+
+    [Fact]
+    public void AgreesWithPdfPig()
+    {
+        // PdfPig, written separately, finds the same words.
+        var doc = new Document();
+        doc.AddPage().DrawTextBox("Pack my box with five dozen liquor jugs, then sail away.", 72, 700, width: 150, size: 12);
+        byte[] data = doc.ToBytes();
+        string[] ours = new PdfReader(data).ExtractText(0).Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+        using var pdf = PdfDocument.Open(data);
+        string[] theirs = pdf.GetPage(1).GetWords().Select(w => w.Text).ToArray();
+        Assert.Equal(theirs, ours);
+    }
+
+    [Fact]
+    public void EncryptedFile()
+    {
+        PdfReader reader = PdfReader.Open(TestData("aes-256.pdf"), "user");
+        Assert.Contains("Secret text", reader.ExtractText(0));
+    }
+
+    [Fact]
+    public void ParseContent()
+    {
+        var ops = TextExtractor.ParseContent(B("q 1 0 0 1 72 500 cm /F1 12 Tf [(a) -20 (b)] TJ BI /W 1 /H 1 ID \0ÿ EI Q"));
+        Assert.Equal(new[] { "q", "cm", "Tf", "TJ", "BI", "Q" }, ops.Select(o => o.Operator));
+        Assert.Equal(new PdfObject[] { new PdfInteger(1), new PdfInteger(0), new PdfInteger(0), new PdfInteger(1),
+            new PdfInteger(72), new PdfInteger(500) }, ops[1].Operands);
+        Assert.Equal(new PdfInteger(1), ((PdfDictionary)ops[4].Operands[0]).Get("W"));
+        // Parsing stops at malformed data and keeps what came before.
+        Assert.Equal(new[] { "BT" }, TextExtractor.ParseContent(B("BT (unterminated")).Select(o => o.Operator));
+        Assert.Equal(new[] { "q", "Q", "Tj" }, TextExtractor.ParseContent(B("q Q ) ] } (x) Tj")).Select(o => o.Operator));
+    }
+
+    [Fact]
+    public void CMapParsing()
+    {
+        var cmap = TextExtractor.CMap.Parse(B(
+            "2 begincodespacerange <00> <80> <8140> <FFFF> endcodespacerange\n"
+            + "1 beginbfrange <8141> <8143> [<0041> <0042>] endbfrange\n"
+            + "1 beginbfrange <20> <22> <0061> endbfrange\n"
+            + "1 beginbfrange <0000> <FFFF> <0041> endbfrange\n" // spans more than its last byte: ignored
+            + "1 begincidrange <8140> <817F> 633 endcidrange\n"));
+        byte[] data = { 0x20, 0x81, 0x41, 0x21 };
+        Assert.Equal(1, cmap.CodeLength(data, 0));
+        Assert.Equal(2, cmap.CodeLength(data, 1));
+        Assert.Equal("A", cmap.Unicode[(2, 0x8141)]);
+        Assert.Equal("B", cmap.Unicode[(2, 0x8142)]);
+        Assert.False(cmap.Unicode.ContainsKey((2, 0x8143)));
+        Assert.Equal("a", cmap.Unicode[(1, 0x20)]);
+        Assert.Equal("c", cmap.Unicode[(1, 0x22)]);
+        Assert.False(cmap.Unicode.ContainsKey((2, 0)));
+        Assert.Equal(634, cmap.Cid(2, 0x8141));
+    }
+
+    [Fact]
+    public void GlyphNames()
+    {
+        Assert.Equal("Á", TextExtractor.GlyphText("Aacute"));
+        Assert.Equal("a", TextExtractor.GlyphText("a.sc"));
+        Assert.Equal("AB", TextExtractor.GlyphText("uni00410042"));
+        Assert.Equal("\U0001F600", TextExtractor.GlyphText("u1F600"));
+        Assert.Null(TextExtractor.GlyphText("uniD800"));
+        Assert.Null(TextExtractor.GlyphText("nonsense"));
+    }
+
+    private static PdfDictionary Form(PdfDictionary? resources)
+    {
+        var d = new PdfDictionary().Set("Type", new PdfName("XObject")).Set("Subtype", new PdfName("Form"))
+            .Set("BBox", PdfArray.Of(0, 0, 1, 1));
+        return resources is null ? d : d.Set("Resources", resources);
+    }
+
+    private static byte[] OnePage(PdfWriter writer, byte[] content, PdfDictionary resources)
+    {
+        PdfReference pages = writer.Reserve();
+        PdfReference contentRef = writer.Add(new PdfStream(content));
+        PdfReference page = writer.Add(new PdfDictionary().Set("Type", new PdfName("Page")).Set("Parent", pages)
+            .Set("MediaBox", PdfArray.Of(0, 0, 100, 100)).Set("Contents", contentRef).Set("Resources", resources));
+        writer.Set(pages, new PdfDictionary().Set("Type", new PdfName("Pages")).Set("Kids", PdfArray.Of(page)).Set("Count", 1));
+        return writer.ToBytes(writer.Add(new PdfDictionary().Set("Type", new PdfName("Catalog")).Set("Pages", pages)));
+    }
+
+    /// <summary>Forms that each draw the next one fanOut times: fanOut^depth draws in all.</summary>
+    private static byte[] FormBomb(int fanOut, int depth)
+    {
+        var writer = new PdfWriter();
+        PdfReference previous = writer.Add(new PdfStream(B("BT ET"), Form(null)));
+        for (int i = 0; i < depth; i++)
+        {
+            string content = string.Concat(Enumerable.Repeat("/X Do ", fanOut));
+            previous = writer.Add(new PdfStream(B(content),
+                Form(new PdfDictionary().Set("XObject", new PdfDictionary().Set("X", previous)))));
+        }
+        return OnePage(writer, B("/X Do"), new PdfDictionary().Set("XObject", new PdfDictionary().Set("X", previous)));
+    }
+
+    [Fact]
+    public void FormsDrawingEachOtherAreCapped()
+    {
+        TextExtractor.OperationLimit = 10_000;
+        Assert.Equal("", new PdfReader(FormBomb(10, 3)).ExtractText(0)); // about 1,100 operators: fine
+        var reader = new PdfReader(FormBomb(10, 8)); // 10^8 operators
+        var e = Assert.Throws<PdfSyntaxException>(() => reader.ExtractText(0));
+        Assert.Contains("operators", e.Message);
+    }
+
+    [Fact]
+    public void FormThatDrawsItselfIsSkipped()
+    {
+        var writer = new PdfWriter();
+        PdfReference form = writer.Reserve();
+        writer.Set(form, new PdfStream(B("/Me Do"), Form(new PdfDictionary().Set("XObject", new PdfDictionary().Set("Me", form)))));
+        byte[] data = OnePage(writer, B("/Me Do"), new PdfDictionary().Set("XObject", new PdfDictionary().Set("Me", form)));
+        Assert.Equal("", new PdfReader(data).ExtractText(0));
+    }
+
+    [Fact]
+    public void Type3FontMatrixScalesWidths()
+    {
+        var writer = new PdfWriter();
+        PdfReference font = writer.Add(new PdfDictionary().Set("Type", new PdfName("Font"))
+            .Set("Subtype", new PdfName("Type3")).Set("FontMatrix", PdfArray.Of(0.01, 0, 0, 0.01, 0, 0))
+            .Set("FirstChar", 65).Set("Widths", PdfArray.Of(100, 100)).Set("CharProcs", new PdfDictionary())
+            .Set("FontBBox", PdfArray.Of(0, 0, 100, 100))
+            .Set("Encoding", new PdfDictionary().Set("Type", new PdfName("Encoding"))
+                .Set("Differences", PdfArray.Of(65, new PdfName("A"), new PdfName("B")))));
+        byte[] data = OnePage(writer, B("BT /T3 10 Tf 0 0 Td (AB) Tj ET"),
+            new PdfDictionary().Set("Font", new PdfDictionary().Set("T3", font)));
+        TextChunk chunk = new PdfReader(data).ExtractChunks(0)[0];
+        Assert.Equal("AB", chunk.Text);
+        Assert.Equal(20.0, chunk.EndX, 9); // two glyphs, each 100 * 0.01 * 10 points wide
+    }
+}

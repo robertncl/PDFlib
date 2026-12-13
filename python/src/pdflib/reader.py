@@ -191,6 +191,28 @@ class PdfReader:
         """Return a stream's data with its filters undone."""
         return self._decode(stream)
 
+    def extract_text(self, page: int) -> str:
+        """The text on a page (zero-based index), in reading order, a line of text per line.
+
+        See :mod:`pdflib.text` for how the text is found and ordered.
+        """
+        from .text import extract_text
+
+        return extract_text(self, self._page(page))
+
+    def extract_chunks(self, page: int) -> list:
+        """The text on a page as :class:`pdflib.text.TextChunk` objects, with their
+        positions, in the order the page draws them."""
+        from .text import extract_chunks
+
+        return extract_chunks(self, self._page(page))
+
+    def _page(self, index: int) -> PdfDictionary:
+        pages = self._walk_pages()
+        if not isinstance(index, int) or not 0 <= index < len(pages):
+            raise IndexError(f"page index {index!r} is out of range for a document of {len(pages)} pages")
+        return pages[index][1]
+
     @property
     def pages(self) -> list[PdfDictionary]:
         """The page dictionaries, in document order."""

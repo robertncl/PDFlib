@@ -1,0 +1,174 @@
+import io
+from pathlib import Path
+
+import pytest
+
+from pdflib import Document, PdfName, PdfReader, PdfStream, PdfSyntaxError, PdfWriter
+from pdflib import text as text_module
+from pdflib.objects import PdfDictionary, PdfInteger, PdfString
+from pdflib.text import CMap, _glyph_text, parse_content
+
+TESTDATA = Path(__file__).resolve().parents[2] / "testdata"
+
+# The Java and .NET suites check the same text.
+TEXT_PDF_PAGE_1 = "\n".join([
+    "Line one: Łﬁ€a",
+    "Kerned words",
+    "’quoted‘",
+    "ЖfiABC",
+    "Left column Right column",
+    "First",
+    "Second",
+    "Third",
+    "Fourth",
+    "In a form",
+    "After image",
+    "E = mc2",
+    "wide spaces",
+    "Rotated",
+])
+
+
+def test_text_pdf():
+    reader = PdfReader(TESTDATA / "text.pdf")
+    assert reader.extract_text(0) == TEXT_PDF_PAGE_1
+    assert reader.extract_text(1) == "Second page"
+
+
+def test_chunks_have_positions():
+    reader = PdfReader(TESTDATA / "text.pdf")
+    chunks = reader.extract_chunks(0)
+    first = chunks[0]
+    assert first.text == "Line one: Łﬁ€a"
+    assert (first.x, first.y, first.size) == (72.0, 720.0, 12.0)
+    # Text rise (4 Ts, set earlier) is part of the text state and outlasts ET; the
+    # text is turned 90 degrees, so the rise moves it left.
+    rotated = chunks[-1]
+    assert rotated.text == "Rotated" and rotated.x == 496.0 and rotated.end_x == 496.0 and rotated.end_y > 300.0
+
+
+def test_page_index_is_checked():
+    reader = PdfReader(TESTDATA / "text.pdf")
+    with pytest.raises(IndexError):
+        reader.extract_text(2)
+
+
+def test_round_trip_through_document():
+    doc = Document()
+    page = doc.add_page()
+    page.draw_text("Hello, world", 72, 770, font="Helvetica-Bold", size=24)
+    page.draw_text_box("The quick brown fox jumps over the lazy dog. Café – “quotes” €5.",
+                       72, 700, width=200, font="Times-Roman", size=11)
+    doc.add_page().draw_text("Page two", 72, 700, font="Courier")
+    reader = PdfReader(doc.to_bytes())
+    assert reader.extract_text(0) == ("Hello, world\nThe quick brown fox jumps over the lazy\n"
+                                      "dog. Café – “quotes” €5.")
+    assert reader.extract_text(1) == "Page two"
+
+
+def test_agrees_with_pypdf():
+    """pypdf, written separately, finds the same words."""
+    pypdf = pytest.importorskip("pypdf")
+    doc = Document()
+    doc.add_page().draw_text_box("Pack my box with five dozen liquor jugs, then sail away.", 72, 700,
+                                 width=150, size=12)
+    data = doc.to_bytes()
+    ours = PdfReader(data).extract_text(0).split()
+    theirs = pypdf.PdfReader(io.BytesIO(data)).pages[0].extract_text().split()
+    assert ours == theirs
+
+
+def test_encrypted_file():
+    reader = PdfReader(TESTDATA / "aes-256.pdf", password="user")
+    assert "Secret text" in reader.extract_text(0)
+
+
+def test_parse_content():
+    ops = list(parse_content(b"q 1 0 0 1 72 500 cm /F1 12 Tf [(a) -20 (b)] TJ BI /W 1 /H 1 ID \x00\xff EI Q"))
+    assert [op for op, _ in ops] == ["q", "cm", "Tf", "TJ", "BI", "Q"]
+    assert ops[1][1] == [PdfInteger(1), PdfInteger(0), PdfInteger(0), PdfInteger(1), PdfInteger(72), PdfInteger(500)]
+    assert ops[4][1][0]["W"] == PdfInteger(1)
+    # Parsing stops at malformed data and keeps what came before.
+    assert [op for op, _ in parse_content(b"BT (unterminated")] == ["BT"]
+    assert [op for op, _ in parse_content(b"q Q ) ] } (x) Tj")] == ["q", "Q", "Tj"]
+
+
+def test_cmap():
+    cmap = CMap.parse(
+        b"2 begincodespacerange <00> <80> <8140> <FFFF> endcodespacerange\n"
+        b"1 beginbfrange <8141> <8143> [<0041> <0042>] endbfrange\n"
+        b"1 beginbfrange <20> <22> <0061> endbfrange\n"
+        b"1 beginbfrange <0000> <FFFF> <0041> endbfrange\n"  # spans more than its last byte: ignored
+        b"1 begincidrange <8140> <817F> 633 endcidrange\n")
+    data = b"\x20\x81\x41\x21"
+    assert cmap.code_length(data, 0) == 1 and cmap.code_length(data, 1) == 2
+    assert cmap.unicode[(2, 0x8141)] == "A" and cmap.unicode[(2, 0x8142)] == "B"
+    assert (2, 0x8143) not in cmap.unicode  # the array is shorter than the range
+    assert [cmap.unicode[(1, c)] for c in (0x20, 0x21, 0x22)] == ["a", "b", "c"]
+    assert (2, 0x0000) not in cmap.unicode
+    assert cmap.cid(2, 0x8141) == 634
+
+
+def test_glyph_names():
+    assert _glyph_text("Aacute") == "Á"
+    assert _glyph_text("a.sc") == "a"
+    assert _glyph_text("uni00410042") == "AB"
+    assert _glyph_text("u1F600") == "\U0001F600"
+    assert _glyph_text("uniD800") is None
+    assert _glyph_text("nonsense") is None
+
+
+def _form_bomb(fan_out: int, depth: int) -> bytes:
+    """Forms that each draw the next one fan_out times: fan_out ** depth draws in all."""
+    writer = PdfWriter()
+    previous = writer.add(PdfStream(b"BT ET", {"Type": PdfName("XObject"), "Subtype": PdfName("Form"),
+                                               "BBox": [0, 0, 1, 1]}))
+    for _ in range(depth):
+        previous = writer.add(PdfStream(b"/X Do " * fan_out, {
+            "Type": PdfName("XObject"), "Subtype": PdfName("Form"), "BBox": [0, 0, 1, 1],
+            "Resources": {"XObject": {"X": previous}}}))
+    pages = writer.reserve()
+    content = writer.add(PdfStream(b"/X Do"))
+    page = writer.add({"Type": PdfName("Page"), "Parent": pages, "MediaBox": [0, 0, 1, 1],
+                       "Contents": content, "Resources": {"XObject": {"X": previous}}})
+    writer.set(pages, {"Type": PdfName("Pages"), "Kids": [page], "Count": 1})
+    return writer.to_bytes(writer.add({"Type": PdfName("Catalog"), "Pages": pages}))
+
+
+def test_forms_drawing_each_other_are_capped(monkeypatch):
+    monkeypatch.setattr(text_module, "MAX_OPERATIONS", 10_000)
+    reader = PdfReader(_form_bomb(10, 3))  # about 1,100 operators: fine
+    assert reader.extract_text(0) == ""
+    reader = PdfReader(_form_bomb(10, 8))  # 10**8 operators
+    with pytest.raises(PdfSyntaxError, match="operators"):
+        reader.extract_text(0)
+
+
+def test_form_that_draws_itself_is_skipped():
+    writer = PdfWriter()
+    form = writer.reserve()
+    writer.set(form, PdfStream(b"/Me Do", {"Type": PdfName("XObject"), "Subtype": PdfName("Form"),
+                                           "BBox": [0, 0, 1, 1], "Resources": {"XObject": {"Me": form}}}))
+    pages = writer.reserve()
+    content = writer.add(PdfStream(b"/Me Do"))
+    page = writer.add({"Type": PdfName("Page"), "Parent": pages, "MediaBox": [0, 0, 1, 1],
+                       "Contents": content, "Resources": {"XObject": {"Me": form}}})
+    writer.set(pages, {"Type": PdfName("Pages"), "Kids": [page], "Count": 1})
+    reader = PdfReader(writer.to_bytes(writer.add({"Type": PdfName("Catalog"), "Pages": pages})))
+    assert reader.extract_text(0) == ""
+
+
+def test_type3_font_matrix_scales_widths():
+    writer = PdfWriter()
+    font = writer.add({"Type": PdfName("Font"), "Subtype": PdfName("Type3"), "FontMatrix": [0.01, 0, 0, 0.01, 0, 0],
+                       "FirstChar": 65, "Widths": [100, 100], "CharProcs": {}, "FontBBox": [0, 0, 100, 100],
+                       "Encoding": {"Type": PdfName("Encoding"), "Differences": [65, PdfName("A"), PdfName("B")]}})
+    pages = writer.reserve()
+    content = writer.add(PdfStream(b"BT /T3 10 Tf 0 0 Td (AB) Tj ET"))
+    page = writer.add({"Type": PdfName("Page"), "Parent": pages, "MediaBox": [0, 0, 100, 100],
+                       "Contents": content, "Resources": {"Font": {"T3": font}}})
+    writer.set(pages, {"Type": PdfName("Pages"), "Kids": [page], "Count": 1})
+    reader = PdfReader(writer.to_bytes(writer.add({"Type": PdfName("Catalog"), "Pages": pages})))
+    chunk = reader.extract_chunks(0)[0]
+    assert chunk.text == "AB"
+    assert chunk.end_x == pytest.approx(20.0)  # two glyphs, each 100 * 0.01 * 10 points wide

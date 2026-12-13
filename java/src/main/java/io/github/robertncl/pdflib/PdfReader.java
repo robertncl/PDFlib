@@ -271,6 +271,28 @@ public final class PdfReader {
         return decode(stream);
     }
 
+    /**
+     * The text on a page (zero-based index), in reading order, a line of text per line. See
+     * {@link TextExtractor} for how the text is found and ordered.
+     */
+    public String extractText(int page) {
+        return TextExtractor.extractText(this, page(page));
+    }
+
+    /** The text on a page as chunks with their positions, in the order the page draws them. */
+    public List<TextChunk> extractChunks(int page) {
+        return TextExtractor.extractChunks(this, page(page));
+    }
+
+    private PdfDictionary page(int index) {
+        List<PageEntry> pages = walkPages();
+        if (index < 0 || index >= pages.size()) {
+            throw new IndexOutOfBoundsException(
+                    "page index " + index + " is out of range for a document of " + pages.size() + " pages");
+        }
+        return pages.get(index).page();
+    }
+
     /** The page dictionaries, in document order. */
     public List<PdfDictionary> getPages() {
         List<PdfDictionary> pages = new ArrayList<>();

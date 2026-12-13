@@ -21,6 +21,7 @@ same calls produce byte-identical files in every language.
 | Images (JPEG, PNG) | ✅ | ✅ | ✅ |
 | Merge and split | ✅ | ✅ | ✅ |
 | Encryption (passwords: RC4, AES-128, AES-256) | ✅ | ✅ | ✅ |
+| Text extraction | ✅ | ✅ | ✅ |
 
 ## Reading
 
@@ -62,6 +63,33 @@ The shared test files in `testdata/` are built byte by byte by
 JPEGs (`make_jpegs.java`, Java's ImageIO) and the encrypted files
 (`make_encrypted.java` with PDFBox, `make_encrypted_pypdf.py` with pypdf), which
 come from independent implementations on purpose.
+
+## Extracting text
+
+```python
+reader = PdfReader("input.pdf")
+print(reader.extract_text(0))            # first page, a line of text per line
+for chunk in reader.extract_chunks(0):   # the same text with positions, as drawn
+    print(chunk.text, chunk.x, chunk.y, chunk.size)
+```
+
+Java: `reader.extractText(0)`, `reader.extractChunks(0)`. .NET: `reader.ExtractText(0)`,
+`reader.ExtractChunks(0)`.
+
+The extractor runs the page's content stream, places each piece of text on the
+page, and reads the pieces back in lines, top to bottom and left to right; it
+adds a space where a gap is wider than about half a space. It follows form
+XObjects, and handles rotated text, text rise, kerning and word spacing. Text
+comes from ToUnicode maps when a font has one; otherwise from the font's
+encoding (Standard, WinAnsi, MacRoman, the Symbol font's, with `Differences`
+and Adobe glyph names, including `uniXXXX` and `uXXXXX`). Composite (Type 0)
+fonts are read through their embedded CMaps, Identity-H/V, and the predefined
+UCS-2 and UTF-16 CMaps. The three languages give the same text.
+
+Not yet: other predefined CJK CMaps (such as `90ms-RKSJ-H`), Type 3 glyph
+procedures, marked-content `ActualText`, and text in annotations. For untrusted
+files, the work for one page is capped at two million content operators, so
+forms that draw each other many times over cannot run for hours.
 
 ## Making documents
 
