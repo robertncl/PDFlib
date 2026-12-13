@@ -8,6 +8,7 @@ rebuilds it by scanning the file for objects, as other readers do.
 
 from __future__ import annotations
 
+import bisect
 import os
 import re
 from typing import BinaryIO, Union
@@ -69,16 +70,22 @@ class PdfReader:
 
         self._entries: dict[int, _Entry] = {}
         self._cache: dict[int, PdfObject] = {}
-        self._object_streams: dict[int, tuple[bytes, list[tuple[int, int]]]] = {}
+        self._object_streams: dict[int, tuple[bytes, list[tuple[int, int]], list[int]]] = {}
         self._resolving: set[int] = set()
+        # Sorted offsets where objects (or cross-reference sections) start. An
+        # object is parsed only up to the next one, so a damaged object cannot
+        # make every object scan the rest of the file.
+        self._bounds: list[int] = [len(self.data)]
+        self._pages: list[tuple[PdfReference | None, PdfDictionary]] | None = None
         self.trailer = PdfDictionary()
         #: True when the cross-reference information had to be rebuilt.
         self.repaired = False
 
         try:
-            self._read_xref_chain(self._find_startxref())
+            sections = self._read_xref_chain(self._find_startxref())
             if not isinstance(self.trailer.get("Root"), PdfReference):
                 raise PdfSyntaxError("trailer has no Root")
+            self._set_bounds([e[1] for e in self._entries.values() if e[0] == "n"] + sections)
         except PdfError:
             self._rebuild()
 
@@ -100,6 +107,7 @@ class PdfReader:
         # Objects read so far (to find the catalog or the encryption dictionary) were not decrypted.
         self._cache.clear()
         self._object_streams.clear()
+        self._pages = None
 
     @classmethod
     def open(cls, path: str | os.PathLike[str]) -> "PdfReader":
@@ -195,6 +203,12 @@ class PdfReader:
         return [ref for ref, _ in self._walk_pages()]
 
     def _walk_pages(self) -> list[tuple[PdfReference | None, PdfDictionary]]:
+        """The pages, found once and then remembered: the file does not change."""
+        if self._pages is None:
+            self._pages = self._find_pages()
+        return list(self._pages)
+
+    def _find_pages(self) -> list[tuple[PdfReference | None, PdfDictionary]]:
         pages: list[tuple[PdfReference | None, PdfDictionary]] = []
         visited: set[int] = set()
         stack: list[PdfObject] = [self.catalog.get("Pages") or NULL]
@@ -236,10 +250,8 @@ class PdfReader:
     def _parse_at(self, offset: int, number: int) -> PdfObject:
         if not 0 <= offset < len(self.data):
             raise PdfSyntaxError(f"object {number} offset is outside the file", offset)
-        parser = Parser(self.data, offset, self._resolve_length)
-        found, generation, obj = parser.parse_indirect()
-        if found != number:
-            raise PdfSyntaxError(f"expected object {number}, found {found}", offset)
+        parser = Parser(self.data, offset, self._resolve_length, limit=_next_bound(self._bounds, offset))
+        _, generation, obj = parser.parse_indirect(expected=number)
         security = getattr(self, "_security", None)
         if security is not None and number != self._encrypt_number:
             obj = security.decrypt_object(obj, number, generation)
@@ -252,7 +264,7 @@ class PdfReader:
             return NULL
 
     def _load_compressed(self, number: int, stream_number: int, index: int) -> PdfObject:
-        data, offsets = self._object_stream(stream_number)
+        data, offsets, bounds = self._object_stream(stream_number)
         position = None
         if index < len(offsets) and offsets[index][0] == number:
             position = offsets[index][1]
@@ -265,9 +277,9 @@ class PdfReader:
             return NULL
         if not 0 <= position < len(data):
             raise PdfSyntaxError(f"object {number} lies outside its object stream")
-        return Parser(data, position).parse_object()
+        return Parser(data, position, limit=_next_bound(bounds, position)).parse_object()
 
-    def _object_stream(self, number: int) -> tuple[bytes, list[tuple[int, int]]]:
+    def _object_stream(self, number: int) -> tuple[bytes, list[tuple[int, int]], list[int]]:
         cached = self._object_streams.get(number)
         if cached is not None:
             return cached
@@ -283,8 +295,10 @@ class PdfReader:
         offsets = []
         for _ in range(count.value):
             offsets.append((parser.read_int(), first.value + parser.read_int()))
-        self._object_streams[number] = (data, offsets)
-        return data, offsets
+        # Each object ends where the next one starts.
+        bounds = sorted({pos for _, pos in offsets} | {len(data)})
+        self._object_streams[number] = (data, offsets, bounds)
+        return data, offsets, bounds
 
     def _decode(self, stream: PdfStream) -> bytes:
         d = stream.dictionary
@@ -300,31 +314,35 @@ class PdfReader:
         parser = Parser(self.data, found + len(b"startxref"))
         return parser.read_int()
 
-    def _read_xref_chain(self, offset: int) -> None:
+    def _read_xref_chain(self, offset: int) -> list[int]:
+        """Read every section, newest first; return the offsets of the sections read."""
         seen: set[int] = set()
+        self._xref_stream_bytes = 0
         first = True
         next_offset: int | None = offset
         while next_offset is not None:
             if next_offset in seen or not 0 <= next_offset < len(self.data):
                 raise PdfSyntaxError("bad cross-reference offset", next_offset)
             seen.add(next_offset)
-            trailer = self._read_xref_section(next_offset)
+            trailer = self._read_xref_section(next_offset, seen)
             if first:
                 self.trailer = trailer
                 first = False
             prev = trailer.get("Prev")
             next_offset = prev.value if isinstance(prev, PdfInteger) else None
+        return list(seen)
 
-    def _read_xref_section(self, offset: int) -> PdfDictionary:
+    def _read_xref_section(self, offset: int, seen: set[int]) -> PdfDictionary:
         """Read one table or stream; entries already known (from newer sections) win."""
         parser = Parser(self.data, offset)
         saved = parser.pos
         if parser.read_token() == b"xref":
             trailer = self._read_xref_table(parser)
             hybrid = trailer.get("XRefStm")
-            if isinstance(hybrid, PdfInteger):  # 7.5.8.4: hybrid-reference file
+            if isinstance(hybrid, PdfInteger) and hybrid.value not in seen:  # 7.5.8.4: hybrid-reference file
                 if not 0 <= hybrid.value < len(self.data):
                     raise PdfSyntaxError("bad XRefStm offset", hybrid.value)
+                seen.add(hybrid.value)
                 self._read_xref_stream(Parser(self.data, hybrid.value))
             return trailer
         parser.pos = saved
@@ -374,6 +392,11 @@ class PdfReader:
         if isinstance(index, PdfArray):
             ranges = [v.value if isinstance(v, PdfInteger) else 0 for v in index]
 
+        # Sections never overlap in a sound file, so together they hold no more
+        # than the file does; overlapping ones would make each read the same data.
+        self._xref_stream_bytes += len(stream.data)
+        if self._xref_stream_bytes > len(self.data):
+            raise PdfSyntaxError("cross-reference streams overlap")
         data = filters.decode(stream.data, d.get("Filter"), d.get("DecodeParms"))
         row = sum(w)
         if row == 0:
@@ -406,15 +429,20 @@ class PdfReader:
         self._entries.clear()
         self._cache.clear()
         self._object_streams.clear()
+        self._pages = None
+        starts = []
         for match in _OBJECT_HEADER.finditer(self.data):
+            starts.append(match.start())
             number = int(match.group(1))
             if 1 <= number <= _MAX_OBJECT_NUMBER:
                 # Later definitions win: they come from incremental updates.
                 self._entries[number] = ("n", match.start())
+        trailers = [m.start() for m in re.finditer(rb"trailer[\x00\t\n\x0c\r ]*<<", self.data)]
+        self._set_bounds(starts + trailers)
 
         trailer = None
-        for match in re.finditer(rb"trailer[\x00\t\n\x0c\r ]*<<", self.data):
-            parser = Parser(self.data, match.start() + len(b"trailer"))
+        for start in trailers:
+            parser = Parser(self.data, start + len(b"trailer"), limit=_next_bound(self._bounds, start))
             try:
                 candidate = parser.parse_object()
             except PdfError:
@@ -438,7 +466,7 @@ class PdfReader:
 
         for stream_number in streams:
             try:
-                _, offsets = self._object_stream(stream_number)
+                _, offsets, _ = self._object_stream(stream_number)
             except PdfError:
                 continue
             for index, (number, _) in enumerate(offsets):
@@ -453,6 +481,9 @@ class PdfReader:
             trailer["Root"] = catalog
         self.trailer = trailer
 
+    def _set_bounds(self, offsets: list[int]) -> None:
+        self._bounds = sorted({o for o in offsets if 0 <= o < len(self.data)} | {len(self.data)})
+
     def _find_catalog(self) -> PdfReference | None:
         for number in sorted(self._entries):
             try:
@@ -462,6 +493,12 @@ class PdfReader:
             if isinstance(obj, PdfDictionary) and obj.get("Type") == PdfName("Catalog"):
                 return PdfReference(number)
         return None
+
+
+def _next_bound(bounds: list[int], offset: int) -> int:
+    """The first bound after ``offset`` (bounds always end with the data's length)."""
+    i = bisect.bisect_right(bounds, offset)
+    return bounds[i] if i < len(bounds) else bounds[-1]
 
 
 def _read_source(source: Source) -> bytes:

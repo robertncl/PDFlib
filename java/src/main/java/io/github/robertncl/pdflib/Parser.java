@@ -25,6 +25,7 @@ public final class Parser {
 
     private final byte[] data;
     private final Function<PdfReference, PdfObject> resolve;
+    private final int end;
     private int pos;
     private int depth;
 
@@ -41,9 +42,19 @@ public final class Parser {
      *     without it, such streams are delimited by searching for {@code endstream}
      */
     public Parser(byte[] data, int pos, Function<PdfReference, PdfObject> resolve) {
+        this(data, pos, resolve, data.length);
+    }
+
+    /**
+     * @param limit where the data ends for this parser. The reader sets it to the start of the
+     *     next object, so that a damaged object, such as an unterminated string, cannot make each
+     *     of many objects scan the rest of the file.
+     */
+    public Parser(byte[] data, int pos, Function<PdfReference, PdfObject> resolve, int limit) {
         this.data = data;
         this.pos = pos;
         this.resolve = resolve;
+        this.end = Math.max(0, Math.min(limit, data.length));
     }
 
     public int getPosition() {
@@ -105,7 +116,7 @@ public final class Parser {
 
     /** Skips white-space characters and comments. */
     public void skipWhitespace() {
-        int n = data.length;
+        int n = end;
         while (pos < n) {
             int c = at(pos);
             if (isWhitespace(c)) {
@@ -122,14 +133,14 @@ public final class Parser {
 
     public boolean atEnd() {
         skipWhitespace();
-        return pos >= data.length;
+        return pos >= end;
     }
 
     /** Reads a run of regular characters (a number or keyword); empty if none. */
     public String readToken() {
         skipWhitespace();
         int start = pos;
-        while (pos < data.length && isRegular(at(pos))) {
+        while (pos < end && isRegular(at(pos))) {
             pos++;
         }
         return new String(data, start, pos - start, StandardCharsets.ISO_8859_1);
@@ -166,7 +177,7 @@ public final class Parser {
     /** Parses one direct object (which may be an {@code n g R} reference). */
     public PdfObject parseObject() {
         skipWhitespace();
-        if (pos >= data.length) {
+        if (pos >= end) {
             throw error("unexpected end of data");
         }
         int c = at(pos);
@@ -176,7 +187,7 @@ public final class Parser {
             case '(':
                 return parseLiteralString();
             case '<':
-                if (pos + 1 < data.length && at(pos + 1) == '<') {
+                if (pos + 1 < end && at(pos + 1) == '<') {
                     return parseDictionary();
                 }
                 return parseHexString();
@@ -207,6 +218,9 @@ public final class Parser {
         if (number == null) {
             throw new PdfSyntaxException("unexpected '" + clip(token) + "'", start);
         }
+        if (number == OUT_OF_RANGE) {
+            throw new PdfSyntaxException("number out of range: " + clip(token), start);
+        }
         if (number instanceof PdfInteger && ((PdfInteger) number).getValue() > 0) {
             PdfReference ref = tryReference(((PdfInteger) number).getValue());
             if (ref != null) {
@@ -228,7 +242,14 @@ public final class Parser {
         return null;
     }
 
-    /** Parses {@code [+-]digits[.digits]}: either side of the point may be empty, not both. */
+    /** What {@link #parseNumber} returns for a number too large for a double. */
+    static final PdfObject OUT_OF_RANGE = PdfNull.INSTANCE;
+
+    /**
+     * Parses {@code [+-]digits[.digits]}: either side of the point may be empty, not both.
+     * Returns null if the token is not a number, and {@link #OUT_OF_RANGE} if it is too large
+     * for a double.
+     */
     static PdfObject parseNumber(String token) {
         String body = token.startsWith("+") || token.startsWith("-") ? token.substring(1) : token;
         int dot = body.indexOf('.');
@@ -243,20 +264,23 @@ public final class Parser {
             try {
                 return new PdfInteger(Long.parseLong(token));
             } catch (NumberFormatException e) {
-                return new PdfReal(Double.parseDouble(token)); // too large for a 64-bit integer
+                // too large for a 64-bit integer: read as a real, below
             }
         }
-        return new PdfReal(Double.parseDouble(token));
+        double value = Double.parseDouble(token);
+        return Double.isFinite(value) ? new PdfReal(value) : OUT_OF_RANGE;
     }
 
     private PdfName parseName() {
+        int start = pos;
         pos++; // skip '/'
         byte[] raw = new byte[16];
         int length = 0;
-        while (pos < data.length && isRegular(at(pos))) {
+        boolean nullByte = false;
+        while (pos < end && isRegular(at(pos))) {
             int c = at(pos);
             int value;
-            if (c == '#' && pos + 2 < data.length && hexValue(at(pos + 1)) >= 0 && hexValue(at(pos + 2)) >= 0) {
+            if (c == '#' && pos + 2 < end && hexValue(at(pos + 1)) >= 0 && hexValue(at(pos + 2)) >= 0) {
                 value = hexValue(at(pos + 1)) * 16 + hexValue(at(pos + 2));
                 pos += 3;
             } else {
@@ -266,7 +290,11 @@ public final class Parser {
             if (length == raw.length) {
                 raw = Arrays.copyOf(raw, length * 2);
             }
+            nullByte |= value == 0;
             raw[length++] = (byte) value;
+        }
+        if (nullByte) {
+            throw new PdfSyntaxException("a name cannot contain a null byte (#00)", start);
         }
         return new PdfName(decodeName(Arrays.copyOf(raw, length)));
     }
@@ -285,7 +313,7 @@ public final class Parser {
     }
 
     private PdfString parseLiteralString() {
-        int n = data.length;
+        int n = end;
         int start = pos;
         pos++; // skip '('
         ByteBuilder out = new ByteBuilder();
@@ -350,7 +378,7 @@ public final class Parser {
         ByteBuilder out = new ByteBuilder();
         int high = -1;
         while (true) {
-            if (pos >= data.length) {
+            if (pos >= end) {
                 throw new PdfSyntaxException("unterminated hex string", start);
             }
             int c = at(pos++);
@@ -388,7 +416,7 @@ public final class Parser {
         PdfArray array = new PdfArray();
         while (true) {
             skipWhitespace();
-            if (pos >= data.length) {
+            if (pos >= end) {
                 throw new PdfSyntaxException("unterminated array", start);
             }
             if (at(pos) == ']') {
@@ -407,10 +435,10 @@ public final class Parser {
         PdfDictionary dictionary = new PdfDictionary();
         while (true) {
             skipWhitespace();
-            if (pos >= data.length) {
+            if (pos >= end) {
                 throw new PdfSyntaxException("unterminated dictionary", start);
             }
-            if (at(pos) == '>' && pos + 1 < data.length && at(pos + 1) == '>') {
+            if (at(pos) == '>' && pos + 1 < end && at(pos + 1) == '>') {
                 pos += 2;
                 depth--;
                 return dictionary;
@@ -427,11 +455,22 @@ public final class Parser {
 
     /** Parses {@code n g obj ... endobj}. */
     public IndirectObject parseIndirect() {
+        return parseIndirect(-1);
+    }
+
+    /**
+     * Parses {@code n g obj ... endobj}. With {@code expected} zero or more, a header for another
+     * object number is an error, raised before the object itself is read.
+     */
+    public IndirectObject parseIndirect(long expected) {
         int start = pos;
         long number = readInt();
         long generation = readInt();
         if (number < 0 || number > Integer.MAX_VALUE || generation < 0 || generation > 65535) {
             throw new PdfSyntaxException("bad object number", start);
+        }
+        if (expected >= 0 && number != expected) {
+            throw new PdfSyntaxException("expected object " + expected + ", found " + number, start);
         }
         expectKeyword("obj");
         PdfObject obj = parseObject();
@@ -452,7 +491,7 @@ public final class Parser {
     }
 
     private PdfStream parseStreamBody(PdfDictionary dictionary) {
-        int n = data.length;
+        int n = end;
         // The keyword is followed by CRLF or LF; a lone CR is tolerated.
         if (pos + 1 < n && at(pos) == '\r' && at(pos + 1) == '\n') {
             pos += 2;
@@ -464,7 +503,7 @@ public final class Parser {
         long length = declaredLength(dictionary);
         if (length >= 0 && length <= n - start) {
             int end = start + (int) length;
-            Parser check = new Parser(data, end);
+            Parser check = new Parser(data, end, null, n);
             if (check.readToken().equals("endstream")) {
                 pos = check.pos;
                 return new PdfStream(Arrays.copyOfRange(data, start, end), dictionary);
@@ -472,7 +511,7 @@ public final class Parser {
         }
 
         // Length is missing or wrong: the data runs up to the endstream keyword.
-        int found = indexOf(data, "endstream".getBytes(StandardCharsets.US_ASCII), start);
+        int found = indexOf(data, "endstream".getBytes(StandardCharsets.US_ASCII), start, n);
         if (found < 0) {
             throw new PdfSyntaxException("stream has no endstream", start);
         }
@@ -498,8 +537,13 @@ public final class Parser {
     }
 
     static int indexOf(byte[] haystack, byte[] needle, int from) {
+        return indexOf(haystack, needle, from, haystack.length);
+    }
+
+    /** The first occurrence of {@code needle} that lies wholly before {@code to}. */
+    static int indexOf(byte[] haystack, byte[] needle, int from, int to) {
         outer:
-        for (int i = Math.max(0, from); i <= haystack.length - needle.length; i++) {
+        for (int i = Math.max(0, from); i <= Math.min(to, haystack.length) - needle.length; i++) {
             for (int j = 0; j < needle.length; j++) {
                 if (haystack[i + j] != needle[j]) {
                     continue outer;

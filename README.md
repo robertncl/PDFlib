@@ -48,9 +48,14 @@ Limits for untrusted files: no filter may produce more than 256 MiB
 and .NET, to change it), so a small, highly compressed stream cannot exhaust
 memory. A chain of indirect `/Length` or object-stream references more than 32
 objects deep stops being followed, so a hostile file cannot overflow the stack;
-the stream is then read up to its `endstream`. Malformed input raises
-`PdfSyntaxError` (`PdfSyntaxException`). The whole file is still read into
-memory, so cap the size of files you accept.
+the stream is then read up to its `endstream`. Each object is parsed only up
+to the start of the next one (by the cross-reference offsets, or by the object
+headers found when the file is repaired), so a damaged object such as an
+unterminated string cannot make every object scan the rest of the file; reading
+or repairing a file takes time linear in its size. Malformed input raises
+`PdfSyntaxError` (`PdfSyntaxException`), including names containing `#00` and
+numbers too large for a double. The whole file is still read into memory, so
+cap the size of files you accept.
 
 The shared test files in `testdata/` are built byte by byte by
 `testdata/generate.py`, without using this library. The exceptions are the

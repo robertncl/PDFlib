@@ -194,3 +194,40 @@ def test_read_int():
     for text in (b"+-5", b"5.0", b"x", b"99999999999999999999"):
         with pytest.raises(PdfSyntaxError):
             Parser(text).read_int()
+
+
+def test_null_byte_in_name_is_a_syntax_error():
+    with pytest.raises(PdfSyntaxError):
+        parse(b"/A#00B")
+
+
+@pytest.mark.parametrize("text", [b"9" * 400, b"-" + b"9" * 400, b"9" * 400 + b".5", b"9" * 5000])
+def test_numbers_too_large_for_a_double(text):
+    with pytest.raises(PdfSyntaxError):
+        parse(text)
+
+
+def test_long_integer_is_read_as_a_real():
+    assert parse(b"1" + b"0" * 30) == PdfReal(1e30)
+    assert parse(b"0" * 40 + b"7") == PdfInteger(7)  # leading zeros do not count
+
+
+def test_limit_ends_the_data():
+    data = b"(abc) (def)"
+    assert Parser(data, limit=5).parse_object() == PdfString(b"abc")
+    with pytest.raises(PdfSyntaxError):
+        Parser(data, 6, limit=9).parse_object()  # "(de" is unterminated within the limit
+    with pytest.raises(PdfSyntaxError):
+        Parser(b"<< /A 1 >>", limit=9).parse_object()  # ">>" is cut in half
+
+
+def test_stream_endstream_search_stops_at_limit():
+    data = b"1 0 obj << >> stream\nab\n2 0 obj 5 endobj endstream"
+    with pytest.raises(PdfSyntaxError):
+        Parser(data, limit=data.index(b"2 0 obj")).parse_indirect()
+    assert Parser(data).parse_indirect()[2].data.startswith(b"ab")
+
+
+def test_parse_indirect_checks_the_number_first():
+    with pytest.raises(PdfSyntaxError, match="expected object 2"):
+        Parser(b"1 0 obj (never read").parse_indirect(expected=2)

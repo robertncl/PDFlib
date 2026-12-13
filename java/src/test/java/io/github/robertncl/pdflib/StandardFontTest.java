@@ -80,4 +80,16 @@ class StandardFontTest {
         assertEquals(List.of("a", "b"), wrap(f, "ab", 10, 1));
         assertEquals(List.of(""), wrap(f, "", 10, 100));
     }
+
+    @Test
+    void wrapBreaksALongWordInLinearTime() {
+        StandardFont f = StandardFont.of("Courier"); // every character is 600 units wide
+        long started = System.nanoTime();
+        List<byte[]> lines = f.wrap("x".repeat(300000), 10, 60); // ten characters a line
+        assertTrue(System.nanoTime() - started < 10_000_000_000L);
+        assertEquals(30000, lines.size());
+        for (byte[] line : lines) {
+            assertEquals("x".repeat(10), new String(line, StandardCharsets.ISO_8859_1));
+        }
+    }
 }

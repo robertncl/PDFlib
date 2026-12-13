@@ -173,4 +173,59 @@ public class PdfReaderTests
             reader.Get(number);
         }
     }
+
+    private static byte[] ClassicXref(params string[] objects)
+    {
+        var output = new System.Text.StringBuilder("%PDF-1.7\n");
+        var offsets = new List<int>();
+        for (int i = 0; i < objects.Length; i++)
+        {
+            offsets.Add(output.Length);
+            output.Append(i + 1).Append(" 0 obj\n").Append(objects[i]).Append("\nendobj\n");
+        }
+        int xref = output.Length;
+        output.Append("xref\n0 ").Append(objects.Length + 1).Append("\n0000000000 65535 f\r\n");
+        foreach (int offset in offsets)
+        {
+            output.Append(offset.ToString("D10", System.Globalization.CultureInfo.InvariantCulture)).Append(" 00000 n\r\n");
+        }
+        output.Append("trailer\n<< /Size ").Append(objects.Length + 1).Append(" /Root 1 0 R >>\nstartxref\n")
+            .Append(xref).Append("\n%%EOF\n");
+        return B(output.ToString());
+    }
+
+    [Fact]
+    public void DamagedObjectDoesNotSpillIntoTheNext()
+    {
+        // Object 2 is an unterminated string; object 3 follows it and must still read.
+        var reader = new PdfReader(ClassicXref("<< /Type /Catalog /Pages 4 0 R >>", "(unterminated",
+            "(three)", "<< /Type /Pages /Kids [] /Count 0 >>"));
+        Assert.Equal(new PdfString(B("three")), reader.Get(3));
+        Assert.Throws<PdfSyntaxException>(() => reader.Get(2));
+    }
+
+    [Fact]
+    public void RepairingManyOverlappingObjectsTakesLinearTime()
+    {
+        // Each object opens a string that never closes, so without bounds every object would be
+        // read to the end of the file: quadratic.
+        var text = new System.Text.StringBuilder("%PDF-1.7\n");
+        for (int i = 1; i <= 20000; i++)
+        {
+            text.Append(i).Append(" 0 obj (\n");
+        }
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        Assert.Throws<PdfSyntaxException>(() => new PdfReader(B(text.ToString())));
+        Assert.True(watch.Elapsed < TimeSpan.FromSeconds(10));
+    }
+
+    [Fact]
+    public void PagesAreFoundOnce()
+    {
+        PdfReader reader = Fixture("classic.pdf");
+        var first = reader.Pages;
+        Assert.Equal(first, reader.Pages);
+        Assert.NotSame(first, reader.Pages);
+        Assert.Equal(2, reader.Pages.Count);
+    }
 }

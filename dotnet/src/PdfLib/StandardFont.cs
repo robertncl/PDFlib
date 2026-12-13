@@ -146,38 +146,49 @@ public sealed class StandardFont
         int spaceWidth = CodeWidth(space);
         foreach (string paragraph in text.Split('\n'))
         {
-            byte[] line = Array.Empty<byte>();
+            var line = new List<byte>();
             int lineWidth = 0;
             foreach (string word in paragraph.Split(' '))
             {
                 byte[] codes = Encode(word);
                 int wordWidth = CodeWidth(codes);
-                if (line.Length > 0 && lineWidth + spaceWidth + wordWidth <= limit)
+                if (line.Count > 0 && lineWidth + spaceWidth + wordWidth <= limit)
                 {
-                    line = [.. line, .. space, .. codes];
+                    line.AddRange(space);
+                    line.AddRange(codes);
                     lineWidth += spaceWidth + wordWidth;
                     continue;
                 }
-                if (line.Length > 0)
+                if (line.Count > 0)
                 {
-                    lines.Add(line);
+                    lines.Add(line.ToArray());
                 }
-                // Start a new line with this word, breaking it if it is too wide alone.
-                while (wordWidth > limit && codes.Length > 1)
+                // Start a new line with this word, breaking it if it is too wide alone. Widths are
+                // integers, so a running total gives the same cuts as measuring each prefix, in
+                // linear rather than quadratic time.
+                int start = 0;
+                while (wordWidth > limit && codes.Length - start > 1)
                 {
-                    int cut = 1;
-                    while (cut < codes.Length && CodeWidth(codes.AsSpan(0, cut + 1)) <= limit)
+                    int cut = start + 1;
+                    int cutWidth = CodeWidth(codes.AsSpan(start, 1));
+                    while (cut < codes.Length)
                     {
+                        int nextWidth = cutWidth + CodeWidth(codes.AsSpan(cut, 1));
+                        if (nextWidth > limit)
+                        {
+                            break;
+                        }
+                        cutWidth = nextWidth;
                         cut++;
                     }
-                    lines.Add(codes[..cut]);
-                    codes = codes[cut..];
-                    wordWidth = CodeWidth(codes);
+                    lines.Add(codes[start..cut]);
+                    start = cut;
+                    wordWidth -= cutWidth;
                 }
-                line = codes;
+                line = new List<byte>(codes[start..]);
                 lineWidth = wordWidth;
             }
-            lines.Add(line);
+            lines.Add(line.ToArray());
         }
         return lines;
     }

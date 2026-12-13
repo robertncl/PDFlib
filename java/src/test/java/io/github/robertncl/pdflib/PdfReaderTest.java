@@ -194,4 +194,52 @@ class PdfReaderTest {
             reader.get(number);
         }
     }
+
+    static byte[] classicXref(String... objects) {
+        StringBuilder out = new StringBuilder("%PDF-1.7\n");
+        List<Integer> offsets = new java.util.ArrayList<>();
+        for (int i = 0; i < objects.length; i++) {
+            offsets.add(out.length());
+            out.append(i + 1).append(" 0 obj\n").append(objects[i]).append("\nendobj\n");
+        }
+        int xref = out.length();
+        out.append("xref\n0 ").append(objects.length + 1).append("\n0000000000 65535 f\r\n");
+        for (int offset : offsets) {
+            out.append(String.format("%010d 00000 n\r\n", offset));
+        }
+        out.append("trailer\n<< /Size ").append(objects.length + 1).append(" /Root 1 0 R >>\nstartxref\n")
+                .append(xref).append("\n%%EOF\n");
+        return b(out.toString());
+    }
+
+    @Test
+    void damagedObjectDoesNotSpillIntoTheNext() {
+        // Object 2 is an unterminated string; object 3 follows it and must still read.
+        PdfReader reader = new PdfReader(classicXref("<< /Type /Catalog /Pages 4 0 R >>", "(unterminated",
+                "(three)", "<< /Type /Pages /Kids [] /Count 0 >>"));
+        assertEquals(new PdfString(b("three")), reader.get(3));
+        assertThrows(PdfSyntaxException.class, () -> reader.get(2));
+    }
+
+    @Test
+    void repairingManyOverlappingObjectsTakesLinearTime() {
+        // Each object opens a string that never closes, so without bounds every object would be
+        // read to the end of the file: quadratic.
+        StringBuilder text = new StringBuilder("%PDF-1.7\n");
+        for (int i = 1; i <= 20000; i++) {
+            text.append(i).append(" 0 obj (\n");
+        }
+        long started = System.nanoTime();
+        assertThrows(PdfSyntaxException.class, () -> new PdfReader(b(text.toString())));
+        assertTrue(System.nanoTime() - started < 10_000_000_000L);
+    }
+
+    @Test
+    void pagesAreFoundOnce() throws Exception {
+        PdfReader reader = fixture("classic.pdf");
+        List<PdfDictionary> first = reader.getPages();
+        assertEquals(first, reader.getPages());
+        first.clear();
+        assertEquals(2, reader.getPages().size());
+    }
 }

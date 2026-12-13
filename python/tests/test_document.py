@@ -76,6 +76,16 @@ def test_wrap_text():
     assert wrap_text(f, "", 10, 100) == [b""]
 
 
+def test_wrap_text_breaks_a_long_word_in_linear_time():
+    import time
+
+    f = standard_font("Courier")  # every character is 600 units wide
+    started = time.monotonic()
+    lines = wrap_text(f, "x" * 300000, 10, 60)  # ten characters a line
+    assert time.monotonic() - started < 10
+    assert len(lines) == 30000 and all(line == b"x" * 10 for line in lines)
+
+
 def test_text_box_returns_bottom():
     doc = Document()
     page = doc.add_page()

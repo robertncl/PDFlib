@@ -78,4 +78,15 @@ public class StandardFontTests
         Assert.Equal(new[] { "a", "b" }, Wrap(f, "ab", 10, 1));
         Assert.Equal(new[] { "" }, Wrap(f, "", 10, 100));
     }
+
+    [Fact]
+    public void WrapBreaksALongWordInLinearTime()
+    {
+        StandardFont f = StandardFont.Of("Courier"); // every character is 600 units wide
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        List<byte[]> lines = f.Wrap(new string('x', 300000), 10, 60); // ten characters a line
+        Assert.True(watch.Elapsed < TimeSpan.FromSeconds(10));
+        Assert.Equal(30000, lines.Count);
+        Assert.All(lines, line => Assert.Equal("xxxxxxxxxx", Encoding.Latin1.GetString(line)));
+    }
 }
