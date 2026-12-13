@@ -24,6 +24,7 @@ same calls produce byte-identical files in every language.
 | Text extraction | ✅ | ✅ | ✅ |
 | Links and bookmarks (write and read) | ✅ | ✅ | ✅ |
 | Compressed output (FlateDecode), LZWDecode reading | ✅ | ✅ | ✅ |
+| Editing: stamps, watermarks, rotation, links, info; incremental update | ✅ | ✅ | ✅ |
 
 ## Reading
 
@@ -169,6 +170,41 @@ name tree end the walk, and the outline is read at most 64 levels deep and
 
 Merging and splitting keep links between the pages that are copied. They do
 not yet carry over the outline.
+
+## Editing existing documents
+
+```python
+editor = Editor(PdfReader.open("report.pdf"))
+page = editor.page(0)
+page.draw_text("DRAFT", 150, 400, font="Helvetica-Bold", size=60, color=(1, 0, 0))   # over the content
+page.under.draw_rect(0, 0, page.width, page.height, fill=(1, 1, 0.9), stroke=None)   # under it
+page.rotate(90)
+page.add_link(36, 36, 100, 20, "https://example.com")
+editor.info.title = "Report (draft)"
+editor.save("report-draft.pdf", incremental=True)    # or incremental=False to write it anew
+```
+
+Java: `new Editor(reader)`, `editor.page(0)`, `page.getUnder()`, `page.rotate(90)`,
+`editor.toBytes(true)`. .NET: `new Editor(reader)`, `editor.Page(0)`, `page.Under`,
+`page.Rotate(90)`, `editor.ToBytes(incremental: true)`.
+
+Every drawing method of a new page also works on an edited page. Coordinates
+are the page's default user space, before rotation. Drawings go into a form
+XObject with its own resources, so their names cannot clash with the page's.
+The page's own content is wrapped in `q`/`Q`, so the graphics state it leaves
+behind cannot move or recolor the stamp. Resources inherited from the page tree
+or shared with other pages are copied, never changed.
+
+An incremental update (ISO 32000-1, 7.5.6) keeps the original file byte for
+byte and appends the changed objects after it. That keeps earlier revisions
+and signatures intact. The update uses a cross-reference stream if the file
+does, and a table otherwise. A file whose cross-reference information had to be
+repaired cannot be updated in place: save it whole instead. A whole save writes
+only the objects the document still uses, under their original numbers. All
+three languages write the same bytes for the same edits.
+
+Not yet: editing encrypted files (refused rather than silently decrypted),
+removing pages, and filling forms.
 
 ## Merging and splitting
 

@@ -20,7 +20,7 @@ import java.util.Map;
  * doc.save(Path.of("hello.pdf"));
  * }</pre>
  */
-public final class Document {
+public final class Document implements PageOwner {
 
     private Object[] encryption; // user password, owner password, permissions
 
@@ -71,8 +71,9 @@ public final class Document {
         return bookmark;
     }
 
-    void checkPage(Page page) {
-        if (page == null || page.getDocument() != this) {
+    @Override
+    public void checkPage(Page page) {
+        if (page == null || page.owner() != this) {
             throw new IllegalArgumentException("the page belongs to another document");
         }
     }
@@ -85,7 +86,7 @@ public final class Document {
     }
 
     /** An explicit destination (12.3.2.2): the top of the view at {@code top}, or the whole page. */
-    private static PdfArray destination(PdfReference page, Double top) {
+    static PdfArray destination(PdfReference page, Double top) {
         if (top == null) {
             return PdfArray.of(page, new PdfName("Fit"));
         }
@@ -106,11 +107,13 @@ public final class Document {
         return page;
     }
 
-    String fontResource(StandardFont font) {
+    @Override
+    public String fontResource(StandardFont font) {
         return fonts.computeIfAbsent(font.getName(), n -> "F" + (fonts.size() + 1));
     }
 
-    String imageResource(Image image) {
+    @Override
+    public String imageResource(Image image) {
         String resource = images.get(image);
         if (resource == null) {
             resource = "Im" + (images.size() + 1);

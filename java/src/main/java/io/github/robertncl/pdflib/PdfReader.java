@@ -69,6 +69,10 @@ public final class PdfReader {
     // Objects being read at once; a few suffice for any real file.
     private static final int MAX_NESTED_LOADS = 32;
     private PdfDictionary trailer = new PdfDictionary();
+    // The newest cross-reference section, for incremental updates (7.5.6): its offset (null after
+    // a rebuild) and whether it is a stream.
+    Long startxref;
+    boolean xrefIsStream;
     // Sorted offsets where objects (or cross-reference sections) start. An object is parsed only
     // up to the next one, so a damaged object cannot make every object scan the rest of the file.
     private long[] bounds;
@@ -100,7 +104,8 @@ public final class PdfReader {
         bounds = new long[] {this.data.length};
 
         try {
-            List<Long> sections = readXrefChain(findStartxref());
+            long start = findStartxref();
+            List<Long> sections = readXrefChain(start);
             if (!(trailer.get("Root") instanceof PdfReference)) {
                 throw new PdfSyntaxException("trailer has no Root");
             }
@@ -110,6 +115,8 @@ public final class PdfReader {
                 }
             }
             setBounds(sections);
+            startxref = start;
+            xrefIsStream = !"xref".equals(new Parser(data, (int) start).readToken());
         } catch (PdfException e) {
             rebuild();
         }
@@ -157,6 +164,11 @@ public final class PdfReader {
     // -- public API --------------------------------------------------------
 
     /** The version in the file header. */
+    /** The file's bytes, as read. */
+    byte[] rawData() {
+        return data;
+    }
+
     public String getHeaderVersion() {
         return headerVersion;
     }
@@ -628,6 +640,7 @@ public final class PdfReader {
     /** Rebuilds the cross-reference information by scanning the whole file. */
     private void rebuild() {
         repaired = true;
+        startxref = null; // the file's own sections are wrong: nothing to update
         entries.clear();
         cache.clear();
         objectStreams.clear();

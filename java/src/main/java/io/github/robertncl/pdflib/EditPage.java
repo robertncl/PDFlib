@@ -1,0 +1,92 @@
+package io.github.robertncl.pdflib;
+
+/**
+ * A page of a document being edited with an {@link Editor}. The {@code draw} methods draw over the
+ * page's content and {@link #getUnder()} draws beneath it, in the page's default coordinates
+ * (points from the lower left corner of the media box's coordinate system, before any rotation).
+ */
+public final class EditPage extends Page {
+
+    /** What is drawn here goes under the page's content. Links go to the page. */
+    private static final class Under extends Page {
+        private final EditPage page;
+
+        Under(EditPage page) {
+            super(page.owner(), page.getWidth(), page.getHeight());
+            this.page = page;
+        }
+
+        @Override
+        public void addLink(double x, double y, double width, double height, String uri) {
+            page.addLink(x, y, width, height, uri);
+        }
+
+        @Override
+        public void addPageLink(double x, double y, double width, double height, Page target, Double top) {
+            page.addPageLink(x, y, width, height, target, top);
+        }
+    }
+
+    private final int index;
+    private final PdfReference ref;
+    private final PdfDictionary dictionary;
+    private final double[] box;
+    private final Under under;
+    private int rotation;
+    private boolean rotated;
+
+    EditPage(Editor editor, int index, PdfReference ref, PdfDictionary dictionary, double[] box, int rotation) {
+        super(editor, box[2] - box[0], box[3] - box[1]);
+        this.index = index;
+        this.ref = ref;
+        this.dictionary = dictionary;
+        this.box = box;
+        this.rotation = rotation;
+        this.under = new Under(this);
+    }
+
+    public int getIndex() {
+        return index;
+    }
+
+    /** The media box: lower left x and y, upper right x and y. */
+    public double[] getBox() {
+        return box.clone();
+    }
+
+    /** Draws under the page's content. */
+    public Page getUnder() {
+        return under;
+    }
+
+    /** How far the page is turned clockwise when shown: 0, 90, 180 or 270. */
+    public int getRotation() {
+        return rotation;
+    }
+
+    /** Turns the page clockwise by a multiple of 90 degrees (negative turns it back). */
+    public void rotate(int degrees) {
+        if (degrees % 90 != 0) {
+            throw new IllegalArgumentException("pages turn by multiples of 90 degrees");
+        }
+        rotation = Math.floorMod(rotation + degrees, 360);
+        rotated = true;
+    }
+
+    PdfReference ref() {
+        return ref;
+    }
+
+    PdfDictionary dictionary() {
+        return dictionary;
+    }
+
+    boolean rotated() {
+        return rotated;
+    }
+
+    boolean changed() {
+        return rotated || !getLinks().isEmpty() || getContent().getData().length > 0
+                || under.getContent().getData().length > 0;
+    }
+}

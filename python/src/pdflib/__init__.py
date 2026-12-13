@@ -3,6 +3,7 @@
 from .assembler import Assembler, merge, split
 from .content import ContentBuilder
 from .document import Bookmark, Document, DocumentInfo, Page, PageSize
+from .editor import EditPage, Editor
 from .errors import PdfError, PdfPasswordError, PdfSyntaxError, PdfUnsupportedError
 from .filters import decode as decode_filters
 from .images import Image, ImageFormatError
@@ -45,6 +46,8 @@ __all__ = [
     "ContentBuilder",
     "Bookmark",
     "Document",
+    "EditPage",
+    "Editor",
     "DocumentInfo",
     "Page",
     "PageSize",

@@ -1,0 +1,14 @@
+package io.github.robertncl.pdflib;
+
+/** What a {@link Page}'s drawing methods need from the document it belongs to. */
+interface PageOwner {
+
+    /** The resource name for a font, the same for every page of the owner. */
+    String fontResource(StandardFont font);
+
+    /** The resource name for an image, the same for every page of the owner. */
+    String imageResource(Image image);
+
+    /** Throws IllegalArgumentException unless {@code page} belongs to this owner and can be linked to. */
+    void checkPage(Page page);
+}

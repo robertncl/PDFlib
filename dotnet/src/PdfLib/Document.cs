@@ -1,12 +1,25 @@
 namespace PdfLib;
 
+/// <summary>What a <see cref="Page"/>'s drawing methods need from the document it belongs to.</summary>
+internal interface IPageOwner
+{
+    /// <summary>The resource name for a font, the same for every page of the owner.</summary>
+    string FontResource(StandardFont font);
+
+    /// <summary>The resource name for an image, the same for every page of the owner.</summary>
+    string ImageResource(Image image);
+
+    /// <summary>Throws ArgumentException unless <paramref name="page"/> belongs to this owner and can be linked to.</summary>
+    void CheckPage(Page page);
+}
+
 /// <summary>
 /// A page of a <see cref="Document"/>. Draw on it with the <c>Draw</c> methods, or use
 /// <see cref="Content"/> for direct access to the content stream.
 /// </summary>
-public sealed class Page
+public class Page
 {
-    private readonly Document _document;
+    private readonly IPageOwner _document;
     private readonly List<KeyValuePair<string, string>> _fonts = new(); // resource name -> font name
     private readonly List<KeyValuePair<string, Image>> _images = new(); // resource name -> image
     private readonly List<Link> _links = new();
@@ -14,7 +27,7 @@ public sealed class Page
     /// <summary>A link annotation (12.5.6.5): a URI, or a page of the document and the top of the view.</summary>
     internal sealed record Link(double[] Rect, string? Uri, Page? Target, double? Top);
 
-    internal Page(Document document, double width, double height)
+    internal Page(IPageOwner document, double width, double height)
     {
         if (!(width > 0 && height > 0))
         {
@@ -26,7 +39,9 @@ public sealed class Page
     }
 
     /// <summary>The document this page belongs to.</summary>
-    public Document Document => _document;
+    public Document? Document => _document as Document;
+
+    internal IPageOwner Owner => _document;
 
     internal IReadOnlyList<Link> Links => _links;
 
@@ -35,7 +50,7 @@ public sealed class Page
     /// <paramref name="uri"/>, such as a web address (a URI action, 12.6.4.7). The rectangle is
     /// not drawn; draw text or a shape there to show it.
     /// </summary>
-    public void AddLink(double x, double y, double width, double height, string uri)
+    public virtual void AddLink(double x, double y, double width, double height, string uri)
     {
         if (string.IsNullOrEmpty(uri) || uri.Any(c => c < 0x20 || c > 0x7E))
         {
@@ -49,7 +64,7 @@ public sealed class Page
     /// With <paramref name="top"/>, the view opens with that height of the page at its top edge;
     /// otherwise the whole page shows.
     /// </summary>
-    public void AddPageLink(double x, double y, double width, double height, Page target, double? top = null)
+    public virtual void AddPageLink(double x, double y, double width, double height, Page target, double? top = null)
     {
         _document.CheckPage(target);
         double[] rect = LinkRect(x, y, width, height);
@@ -264,7 +279,7 @@ public sealed class Page
 /// doc.Save("hello.pdf");
 /// </code>
 /// </example>
-public sealed class Document
+public sealed class Document : IPageOwner
 {
     private readonly List<Page> _pages = new();
     private readonly List<string> _fonts = new(); // font names in order of first use; F1, F2, ...
@@ -306,9 +321,11 @@ public sealed class Document
         return bookmark;
     }
 
+    void IPageOwner.CheckPage(Page page) => CheckPage(page);
+
     internal void CheckPage(Page page)
     {
-        if (page is null || page.Document != this)
+        if (page is null || page.Owner != this)
         {
             throw new ArgumentException("the page belongs to another document", nameof(page));
         }
@@ -324,7 +341,7 @@ public sealed class Document
     }
 
     /// <summary>An explicit destination (12.3.2.2): the top of the view at <paramref name="top"/>, or the whole page.</summary>
-    private static PdfArray Destination(PdfReference page, double? top) =>
+    internal static PdfArray Destination(PdfReference page, double? top) =>
         top is double value
             ? PdfArray.Of(page, new PdfName("XYZ"), null, value, null)
             : PdfArray.Of(page, new PdfName("Fit"));
@@ -343,6 +360,10 @@ public sealed class Document
         _pages.Add(page);
         return page;
     }
+
+    string IPageOwner.FontResource(StandardFont font) => FontResource(font);
+
+    string IPageOwner.ImageResource(Image image) => ImageResource(image);
 
     internal string FontResource(StandardFont font)
     {

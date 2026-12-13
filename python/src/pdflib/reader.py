@@ -81,12 +81,19 @@ class PdfReader:
         self.trailer = PdfDictionary()
         #: True when the cross-reference information had to be rebuilt.
         self.repaired = False
+        # The newest cross-reference section, for incremental updates (7.5.6):
+        # its offset (None after a rebuild) and whether it is a stream.
+        self._startxref: int | None = None
+        self._xref_is_stream = False
 
         try:
-            sections = self._read_xref_chain(self._find_startxref())
+            startxref = self._find_startxref()
+            sections = self._read_xref_chain(startxref)
             if not isinstance(self.trailer.get("Root"), PdfReference):
                 raise PdfSyntaxError("trailer has no Root")
             self._set_bounds([e[1] for e in self._entries.values() if e[0] == "n"] + sections)
+            self._startxref = startxref
+            self._xref_is_stream = Parser(self.data, startxref).read_token() != b"xref"
         except PdfError:
             self._rebuild()
 
@@ -453,6 +460,7 @@ class PdfReader:
     def _rebuild(self) -> None:
         """Rebuild the cross-reference information by scanning the whole file."""
         self.repaired = True
+        self._startxref = None  # the file's own sections are wrong: nothing to update
         self._entries.clear()
         self._cache.clear()
         self._object_streams.clear()

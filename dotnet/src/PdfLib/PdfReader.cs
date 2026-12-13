@@ -73,13 +73,16 @@ public sealed class PdfReader
 
         try
         {
-            List<long> sections = ReadXrefChain(FindStartxref());
+            long start = FindStartxref();
+            List<long> sections = ReadXrefChain(start);
             if (Trailer.Get("Root") is not PdfReference)
             {
                 throw new PdfSyntaxException("trailer has no Root");
             }
             sections.AddRange(_entries.Values.Where(e => e.Kind == 'n').Select(e => e.Offset));
             SetBounds(sections);
+            StartXref = start;
+            XrefIsStream = new Parser(_data, (int)start).ReadToken() != "xref";
         }
         catch (PdfException)
         {
@@ -137,6 +140,15 @@ public sealed class PdfReader
 
     /// <summary>The trailer dictionary (for a cross-reference stream, the stream's dictionary).</summary>
     public PdfDictionary Trailer { get; private set; } = new();
+
+    // The newest cross-reference section, for incremental updates (7.5.6): its offset (null after
+    // a rebuild) and whether it is a stream.
+    internal long? StartXref { get; private set; }
+
+    internal bool XrefIsStream { get; private set; }
+
+    /// <summary>The file's bytes, as read.</summary>
+    internal byte[] RawData => _data;
 
     /// <summary>True when the cross-reference information had to be rebuilt.</summary>
     public bool IsRepaired { get; private set; }
@@ -608,6 +620,7 @@ public sealed class PdfReader
     private void Rebuild()
     {
         IsRepaired = true;
+        StartXref = null; // the file's own sections are wrong: nothing to update
         _entries.Clear();
         _cache.Clear();
         _objectStreams.Clear();
