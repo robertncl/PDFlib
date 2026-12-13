@@ -26,7 +26,7 @@ class SecurityTest {
     static final Path TESTDATA = Path.of("..", "testdata");
 
     /** Same as the Python and .NET suites' encrypted sample. */
-    static final String ENCRYPTED_SAMPLE_SHA256 = "5db3788d0164a15639df4999bb8ffd932ec0246157de7b079a1a1f42286533b5";
+    static final String ENCRYPTED_SAMPLE_SHA256 = "62aea2cd93801c193412c0b5253dba417ab95628501e46d3ada04bd5a4001ac4";
 
     static final int NO_COPY = Permission.ALL & ~Permission.COPY;
 

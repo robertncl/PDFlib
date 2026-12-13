@@ -2,7 +2,7 @@
 
 from .assembler import Assembler, merge, split
 from .content import ContentBuilder
-from .document import Document, DocumentInfo, Page, PageSize
+from .document import Bookmark, Document, DocumentInfo, Page, PageSize
 from .errors import PdfError, PdfPasswordError, PdfSyntaxError, PdfUnsupportedError
 from .filters import decode as decode_filters
 from .images import Image, ImageFormatError
@@ -25,6 +25,7 @@ from .objects import (
     format_real,
     to_pdf,
 )
+from .outline import OutlineItem
 from .parser import Parser
 from .reader import PdfReader
 from .security import Permission
@@ -42,6 +43,7 @@ __all__ = [
     "Image",
     "ImageFormatError",
     "ContentBuilder",
+    "Bookmark",
     "Document",
     "DocumentInfo",
     "Page",
@@ -52,6 +54,7 @@ __all__ = [
     "FALSE",
     "NULL",
     "TRUE",
+    "OutlineItem",
     "PdfArray",
     "PdfBoolean",
     "PdfDictionary",

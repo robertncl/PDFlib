@@ -23,7 +23,7 @@ from .security import Permission
 from .objects import PdfDictionary, PdfName, PdfReference, PdfStream, PdfString
 from .writer import PdfWriter
 
-__all__ = ["Document", "Page", "PageSize", "DocumentInfo", "wrap_text"]
+__all__ = ["Bookmark", "Document", "Page", "PageSize", "DocumentInfo", "wrap_text"]
 
 Color = Sequence[float]
 
@@ -80,11 +80,29 @@ class Page:
         self.content = ContentBuilder()
         self.fonts: dict[str, str] = {}  # resource name -> font name, in order of first use
         self.images: dict[str, Image] = {}  # resource name -> image, in order of first use
+        # Link annotations (12.5.6.5): (rectangle, URI or None, target page or None, top or None).
+        self.links: list[tuple[tuple[float, float, float, float], str | None, Page | None, float | None]] = []
 
     def _font_resource(self, font: StandardFont) -> str:
         resource = self.document._font_resource(font)
         self.fonts[resource] = font.name
         return resource
+
+    def add_link(self, x: float, y: float, width: float, height: float, uri: str) -> None:
+        """Make the rectangle with its lower left corner at (x, y) a link that
+        opens ``uri``, such as a web address (a URI action, 12.6.4.7). The
+        rectangle is not drawn; draw text or a shape there to show it."""
+        if not uri or any(not 0x20 <= ord(c) <= 0x7E for c in uri):
+            raise ValueError("a link's URI is printable ASCII; percent-encode other characters")
+        self.links.append((_link_rect(x, y, width, height), uri, None, None))
+
+    def add_page_link(self, x: float, y: float, width: float, height: float, target: Page,
+                      top: float | None = None) -> None:
+        """Make the rectangle with its lower left corner at (x, y) a link to a
+        page of this document. With ``top``, the view opens with that height of
+        the page at its top edge; otherwise the whole page shows."""
+        self.document._check_page(target)
+        self.links.append((_link_rect(x, y, width, height), None, target, _check_top(top)))
 
     def draw_text(self, text: str, x: float, y: float, font: str = "Helvetica", size: float = 12,
                   color: Color | None = None) -> float:
@@ -197,6 +215,49 @@ class Page:
         c.restore_state()
 
 
+def _link_rect(x: float, y: float, width: float, height: float) -> tuple[float, float, float, float]:
+    values = (float(x), float(y), float(width), float(height))
+    if not all(math.isfinite(v) for v in values) or values[2] <= 0 or values[3] <= 0:
+        raise ValueError("a link needs a finite position and a positive width and height")
+    return values[0], values[1], values[0] + values[2], values[1] + values[3]
+
+
+def _check_top(top: float | None) -> float | None:
+    if top is None:
+        return None
+    if not math.isfinite(top):
+        raise ValueError("top must be a finite number")
+    return float(top)
+
+
+class Bookmark:
+    """An entry in the document outline, the bookmarks a viewer shows beside
+    the pages (12.3.3). Make one with :meth:`Document.add_bookmark` and add
+    entries under it with :meth:`add`."""
+
+    def __init__(self, document: "Document", title: str, page: Page, top: float | None, open: bool) -> None:
+        document._check_page(page)
+        self.document = document
+        self.title = str(title)
+        self.page = page
+        self.top = _check_top(top)
+        self.open = bool(open)
+        self.children: list[Bookmark] = []
+
+    def add(self, title: str, page: Page, top: float | None = None, open: bool = True) -> "Bookmark":
+        """Add an entry under this one; ``open`` says whether its own entries show at first."""
+        child = Bookmark(self.document, title, page, top, open)
+        self.children.append(child)
+        return child
+
+
+def _destination(page_ref: PdfReference, top: float | None) -> list:
+    """An explicit destination (12.3.2.2): the top of the view at ``top``, or the whole page."""
+    if top is None:
+        return [page_ref, PdfName("Fit")]
+    return [page_ref, PdfName("XYZ"), None, top, None]
+
+
 def _check_size(size: float) -> None:
     if not (math.isfinite(size) and size > 0):
         raise ValueError(f"font size must be a positive finite number, got {size!r}")
@@ -253,6 +314,18 @@ class Document:
         self._fonts: dict[str, str] = {}  # font name -> resource name, in order of first use
         self._images: dict[int, tuple[str, Image]] = {}  # id(image) -> (resource name, image)
         self._encryption: tuple[str, str | None, int] | None = None
+        self.bookmarks: list[Bookmark] = []
+
+    def add_bookmark(self, title: str, page: Page, top: float | None = None, open: bool = True) -> Bookmark:
+        """Add a top-level bookmark that opens ``page`` of this document (with
+        ``top``, at that height). Add entries under it with :meth:`Bookmark.add`."""
+        bookmark = Bookmark(self, title, page, top, open)
+        self.bookmarks.append(bookmark)
+        return bookmark
+
+    def _check_page(self, page: Page) -> None:
+        if not isinstance(page, Page) or page.document is not self:
+            raise ValueError("the page belongs to another document")
 
     def add_page(self, width: float = PageSize.A4[0], height: float = PageSize.A4[1]) -> Page:
         page = Page(self, width, height)
@@ -273,10 +346,11 @@ class Document:
 
     def _build(self) -> tuple[PdfWriter, PdfReference, PdfReference | None]:
         """Lay out the objects. The order is fixed so every language writes the same bytes:
-        page tree root, fonts, images (each soft mask before its image), then per
-        page its content and page dictionary, then catalog and info."""
+        page tree root, the pages, fonts, images (each soft mask before its image),
+        then per page its content and links, then the outline, catalog and info."""
         writer = PdfWriter(self.version)
         pages_ref = writer.reserve()
+        page_refs = {id(page): writer.reserve() for page in self.pages}  # links may point ahead
         font_refs = {name: writer.add(standard_font(name).to_dictionary()) for name in self._fonts}
         image_refs = {}
         for _, image in self._images.values():
@@ -288,23 +362,73 @@ class Document:
         kids = []
         for page in self.pages:
             content = writer.add(PdfStream(page.content.data))
+            annots = []
+            for rect, uri, target, top in page.links:
+                annot = {"Type": PdfName("Annot"), "Subtype": PdfName("Link"), "Rect": list(rect), "Border": [0, 0, 0]}
+                if uri is not None:
+                    annot["A"] = {"S": PdfName("URI"), "URI": PdfString(uri.encode("ascii"))}
+                else:
+                    annot["Dest"] = _destination(page_refs[id(target)], top)
+                annots.append(writer.add(annot))
             resources = PdfDictionary()
             if page.fonts:
                 resources["Font"] = PdfDictionary({r: font_refs[n] for r, n in page.fonts.items()})
             if page.images:
                 resources["XObject"] = PdfDictionary({r: image_refs[id(i)] for r, i in page.images.items()})
-            kids.append(writer.add({
+            page_dict = {
                 "Type": PdfName("Page"),
                 "Parent": pages_ref,
                 "MediaBox": [0, 0, page.width, page.height],
                 "Resources": resources,
                 "Contents": content,
-            }))
+            }
+            if annots:
+                page_dict["Annots"] = annots
+            kids.append(page_refs[id(page)])
+            writer.set(page_refs[id(page)], page_dict)
         writer.set(pages_ref, {"Type": PdfName("Pages"), "Kids": kids, "Count": len(kids)})
-        root = writer.add({"Type": PdfName("Catalog"), "Pages": pages_ref})
+        catalog = {"Type": PdfName("Catalog"), "Pages": pages_ref}
+        if self.bookmarks:
+            catalog["Outlines"] = self._write_outline(writer, page_refs)
+            catalog["PageMode"] = PdfName("UseOutlines")
+        root = writer.add(catalog)
         info_dict = self.info.to_dictionary()
         info = writer.add(info_dict) if info_dict is not None else None
         return writer, root, info
+
+    def _write_outline(self, writer: PdfWriter, page_refs: dict[int, PdfReference]) -> PdfReference:
+        """The outline (12.3.3): its root, then the items in order, each before its children."""
+        root = writer.reserve()
+        # (item, its reference, its parent's, its siblings, its place among them), each before its children
+        order: list[tuple[Bookmark, PdfReference, PdfReference, list[Bookmark], int]] = []
+        stack = [(self.bookmarks[i], root, self.bookmarks, i) for i in reversed(range(len(self.bookmarks)))]
+        while stack:
+            bookmark, parent, siblings, index = stack.pop()
+            ref = writer.reserve()
+            order.append((bookmark, ref, parent, siblings, index))
+            children = bookmark.children
+            stack.extend((children[i], ref, children, i) for i in reversed(range(len(children))))
+        refs = {id(item[0]): item[1] for item in order}
+        # Visible descendants of each item: for the Count entries, children before parents.
+        visible: dict[int, int] = {}
+        for item, *_ in reversed(order):
+            visible[id(item)] = sum(1 + (visible[id(c)] if c.open else 0) for c in item.children)
+        for item, ref, parent, siblings, index in order:
+            entry: dict = {"Title": PdfString.text(item.title), "Parent": parent}
+            if index > 0:
+                entry["Prev"] = refs[id(siblings[index - 1])]
+            if index + 1 < len(siblings):
+                entry["Next"] = refs[id(siblings[index + 1])]
+            if item.children:
+                entry["First"] = refs[id(item.children[0])]
+                entry["Last"] = refs[id(item.children[-1])]
+                entry["Count"] = visible[id(item)] if item.open else -visible[id(item)]
+            entry["Dest"] = _destination(page_refs[id(item.page)], item.top)
+            writer.set(ref, entry)
+        total = sum(1 + (visible[id(b)] if b.open else 0) for b in self.bookmarks)
+        writer.set(root, {"Type": PdfName("Outlines"), "First": refs[id(self.bookmarks[0])],
+                          "Last": refs[id(self.bookmarks[-1])], "Count": total})
+        return root
 
     def encrypt(self, user_password: str = "", owner_password: str | None = None,
                 permissions: int = Permission.ALL) -> None:

@@ -29,7 +29,7 @@ def sample_document():
 
 
 # The same document must produce these exact bytes in every language.
-SAMPLE_SHA256 = "dc4fb476c0b6af496778f131bb22c1277c1767c9e84b18bf7e40da439886a5fd"
+SAMPLE_SHA256 = "495c96c16f896b1676767f3f622d0f4f0878d890812bffd2762924c6918df92b"
 
 
 def test_sample_is_identical_across_languages():

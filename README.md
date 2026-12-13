@@ -22,6 +22,7 @@ same calls produce byte-identical files in every language.
 | Merge and split | ✅ | ✅ | ✅ |
 | Encryption (passwords: RC4, AES-128, AES-256) | ✅ | ✅ | ✅ |
 | Text extraction | ✅ | ✅ | ✅ |
+| Links and bookmarks (write and read) | ✅ | ✅ | ✅ |
 
 ## Reading
 
@@ -132,6 +133,41 @@ Files are byte-identical across the three languages except where an image is
 recompressed (PNGs with alpha): each platform's zlib may compress differently.
 
 Font widths come from Adobe's AFM files: see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
+## Links and bookmarks
+
+```python
+doc = Document()
+cover, chapter = doc.add_page(), doc.add_page()
+cover.draw_text("Read the docs", 72, 700)
+cover.add_link(72, 696, 90, 16, "https://example.com/docs")      # a web link
+cover.add_page_link(72, 650, 120, 16, chapter, top=792)         # a link to a page
+part = doc.add_bookmark("Part 1", cover)                        # the bookmarks panel
+part.add("Chapter 1", chapter, top=792, open=False)
+
+for item in PdfReader(doc.to_bytes()).outline():               # read them back
+    print(item.title, item.page, [c.title for c in item.children])
+```
+
+Java: `page.addLink`, `page.addPageLink`, `doc.addBookmark`, `bookmark.add`,
+`reader.getOutline()`. .NET: `AddLink`, `AddPageLink`, `AddBookmark`, `Add`,
+`reader.GetOutline()`.
+
+Links are link annotations (ISO 32000-1, 12.5.6.5). A link opens a URI action
+(12.6.4.7) or a destination in the document (12.3.2). A URI must be printable
+ASCII: percent-encode other characters. A destination with `top` opens the
+page with that height at the top of the window; otherwise it shows the whole
+page. Bookmarks are the document outline (12.3.3); the file opens with the
+bookmarks panel showing.
+
+Reading follows explicit destinations, named destinations (the catalog's
+`Dests` and the `Dests` name tree) and GoTo actions. Titles are decoded from
+PDFDocEncoding, UTF-16 or UTF-8. For untrusted files, loops in the outline or
+name tree end the walk, and the outline is read at most 64 levels deep and
+100,000 items in all.
+
+Merging and splitting keep links between the pages that are copied. They do
+not yet carry over the outline.
 
 ## Merging and splitting
 

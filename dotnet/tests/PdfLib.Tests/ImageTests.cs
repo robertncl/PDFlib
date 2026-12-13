@@ -8,7 +8,7 @@ namespace PdfLib.Tests;
 public class ImageTests
 {
     /// <summary>Same as the Python and Java suites' image document.</summary>
-    private const string ImageSampleSha256 = "7e632a874715a03be29b63ca0d0943d38c1c3f67237f548bf71c9f3aba2b3f6a";
+    private const string ImageSampleSha256 = "0270d737521fb08b04c49205ddc14f0a10a3a417eb0bf9236f05475be395ca73";
 
     private static Image Load(string name) => Image.Open(TestData(name));
 

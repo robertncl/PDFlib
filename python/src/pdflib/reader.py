@@ -26,6 +26,7 @@ from .objects import (
     PdfStream,
     PdfString,
 )
+from .outline import OutlineItem, read_outline
 from .parser import Parser
 from .security import Permission, SecurityHandler
 
@@ -190,6 +191,10 @@ class PdfReader:
     def decode_stream(self, stream: PdfStream) -> bytes:
         """Return a stream's data with its filters undone."""
         return self._decode(stream)
+
+    def outline(self) -> list[OutlineItem]:
+        """The document's bookmarks (12.3.3), top-level items first, each with its children."""
+        return read_outline(self)
 
     def extract_text(self, page: int) -> str:
         """The text on a page (zero-based index), in reading order, a line of text per line.

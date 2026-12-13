@@ -30,6 +30,7 @@ public final class Document {
     private final Map<String, String> fonts = new LinkedHashMap<>(); // font name -> resource name
     private final Map<Image, String> images = new java.util.IdentityHashMap<>(); // image -> resource name
     private final List<Image> imageOrder = new ArrayList<>();
+    private final List<Bookmark> bookmarks = new ArrayList<>();
 
     public Document() {
         this("1.7");
@@ -46,6 +47,48 @@ public final class Document {
 
     public List<Page> getPages() {
         return Collections.unmodifiableList(pages);
+    }
+
+    /** The top-level bookmarks, in order. */
+    public List<Bookmark> getBookmarks() {
+        return Collections.unmodifiableList(bookmarks);
+    }
+
+    public Bookmark addBookmark(String title, Page page) {
+        return addBookmark(title, page, null, true);
+    }
+
+    /**
+     * Adds a top-level bookmark that opens {@code page} of this document (with {@code top}, at
+     * that height; with null, the whole page). Add entries under it with {@link Bookmark#add}.
+     *
+     * @param open whether the entries under it show at first
+     */
+    public Bookmark addBookmark(String title, Page page, Double top, boolean open) {
+        Bookmark bookmark = new Bookmark(this, title, page, top, open);
+        bookmarks.add(bookmark);
+        return bookmark;
+    }
+
+    void checkPage(Page page) {
+        if (page == null || page.getDocument() != this) {
+            throw new IllegalArgumentException("the page belongs to another document");
+        }
+    }
+
+    static Double checkTop(Double top) {
+        if (top != null && !Double.isFinite(top)) {
+            throw new IllegalArgumentException("top must be a finite number");
+        }
+        return top;
+    }
+
+    /** An explicit destination (12.3.2.2): the top of the view at {@code top}, or the whole page. */
+    private static PdfArray destination(PdfReference page, Double top) {
+        if (top == null) {
+            return PdfArray.of(page, new PdfName("Fit"));
+        }
+        return PdfArray.of(page, new PdfName("XYZ"), null, top, null);
     }
 
     public Page addPage() {
@@ -77,11 +120,6 @@ public final class Document {
     }
 
     /**
-     * Lays out the objects. The order is fixed so every language writes the same bytes:
-     * page tree root, fonts, images (each soft mask before its image), then per page its content
-     * and page dictionary, then catalog and info.
-     */
-    /**
      * Encrypts the file when it is written, with AES-256; see
      * {@link PdfWriter#encrypt(String, String, int)}. New keys are made each time it is written.
      */
@@ -89,12 +127,21 @@ public final class Document {
         encryption = new Object[] {userPassword == null ? "" : userPassword, ownerPassword, permissions};
     }
 
+    /**
+     * Writes the document. The objects are laid out in a fixed order so every language writes the
+     * same bytes: page tree root, the pages, fonts, images (each soft mask before its image), then
+     * per page its content and links, then the outline, catalog and info.
+     */
     public byte[] toBytes() {
         if (pages.isEmpty()) {
             throw new IllegalStateException("a document needs at least one page");
         }
         PdfWriter writer = new PdfWriter(version);
         PdfReference pagesRef = writer.reserve();
+        Map<Page, PdfReference> pageRefs = new java.util.IdentityHashMap<>(); // links may point ahead
+        for (Page page : pages) {
+            pageRefs.put(page, writer.reserve());
+        }
         Map<String, PdfReference> fontRefs = new LinkedHashMap<>();
         for (String name : fonts.keySet()) {
             fontRefs.put(name, writer.add(StandardFont.of(name).toDictionary()));
@@ -111,6 +158,22 @@ public final class Document {
         PdfArray kids = new PdfArray();
         for (Page page : pages) {
             PdfReference content = writer.add(new PdfStream(page.getContent().getData()));
+            PdfArray annots = new PdfArray();
+            for (Page.Link link : page.getLinks()) {
+                double[] r = link.rect();
+                PdfDictionary annot = new PdfDictionary()
+                        .put("Type", new PdfName("Annot"))
+                        .put("Subtype", new PdfName("Link"))
+                        .put("Rect", PdfArray.of(r[0], r[1], r[2], r[3]))
+                        .put("Border", PdfArray.of(0, 0, 0));
+                if (link.uri() != null) {
+                    annot.put("A", new PdfDictionary().put("S", new PdfName("URI"))
+                            .put("URI", new PdfString(link.uri().getBytes(java.nio.charset.StandardCharsets.US_ASCII))));
+                } else {
+                    annot.put("Dest", destination(pageRefs.get(link.target()), link.top()));
+                }
+                annots.add(writer.add(annot));
+            }
             PdfDictionary resources = new PdfDictionary();
             if (!page.getFonts().isEmpty()) {
                 PdfDictionary fontDict = new PdfDictionary();
@@ -122,22 +185,94 @@ public final class Document {
                 page.getImages().forEach((resource, image) -> xobjects.put(resource, imageRefs.get(image)));
                 resources.put("XObject", xobjects);
             }
-            kids.add(writer.add(new PdfDictionary()
+            PdfDictionary pageDict = new PdfDictionary()
                     .put("Type", new PdfName("Page"))
                     .put("Parent", pagesRef)
                     .put("MediaBox", PdfArray.of(0, 0, page.getWidth(), page.getHeight()))
                     .put("Resources", resources)
-                    .put("Contents", content)));
+                    .put("Contents", content);
+            if (annots.size() > 0) {
+                pageDict.put("Annots", annots);
+            }
+            kids.add(pageRefs.get(page));
+            writer.set(pageRefs.get(page), pageDict);
         }
         writer.set(pagesRef, new PdfDictionary()
                 .put("Type", new PdfName("Pages")).put("Kids", kids).put("Count", kids.size()));
-        PdfReference root = writer.add(new PdfDictionary().put("Type", new PdfName("Catalog")).put("Pages", pagesRef));
+        PdfDictionary catalog = new PdfDictionary().put("Type", new PdfName("Catalog")).put("Pages", pagesRef);
+        if (!bookmarks.isEmpty()) {
+            catalog.put("Outlines", writeOutline(writer, pageRefs));
+            catalog.put("PageMode", new PdfName("UseOutlines"));
+        }
+        PdfReference root = writer.add(catalog);
         PdfDictionary infoDict = info.toDictionary();
         PdfReference infoRef = infoDict == null ? null : writer.add(infoDict);
         if (encryption != null) {
             writer.encrypt((String) encryption[0], (String) encryption[1], (Integer) encryption[2]);
         }
         return writer.toBytes(root, infoRef);
+    }
+
+    private record Placed(Bookmark item, PdfReference ref, PdfReference parent, List<Bookmark> siblings, int index) {
+    }
+
+    /** The outline (12.3.3): its root, then the items in order, each before its children. */
+    private PdfReference writeOutline(PdfWriter writer, Map<Page, PdfReference> pageRefs) {
+        PdfReference root = writer.reserve();
+        List<Placed> order = new ArrayList<>();
+        java.util.ArrayDeque<Placed> stack = new java.util.ArrayDeque<>();
+        for (int i = bookmarks.size() - 1; i >= 0; i--) {
+            stack.push(new Placed(bookmarks.get(i), null, root, bookmarks, i));
+        }
+        Map<Bookmark, PdfReference> refs = new java.util.IdentityHashMap<>();
+        while (!stack.isEmpty()) {
+            Placed next = stack.pop();
+            PdfReference ref = writer.reserve();
+            order.add(new Placed(next.item(), ref, next.parent(), next.siblings(), next.index()));
+            refs.put(next.item(), ref);
+            List<Bookmark> children = next.item().getChildren();
+            for (int i = children.size() - 1; i >= 0; i--) {
+                stack.push(new Placed(children.get(i), null, ref, children, i));
+            }
+        }
+        // Visible descendants of each item: for the Count entries, children before parents.
+        Map<Bookmark, Integer> visible = new java.util.IdentityHashMap<>();
+        for (int i = order.size() - 1; i >= 0; i--) {
+            Bookmark item = order.get(i).item();
+            int count = 0;
+            for (Bookmark child : item.getChildren()) {
+                count += 1 + (child.isOpen() ? visible.get(child) : 0);
+            }
+            visible.put(item, count);
+        }
+        for (Placed placed : order) {
+            Bookmark item = placed.item();
+            List<Bookmark> siblings = placed.siblings();
+            PdfDictionary entry = new PdfDictionary()
+                    .put("Title", PdfString.text(item.getTitle())).put("Parent", placed.parent());
+            if (placed.index() > 0) {
+                entry.put("Prev", refs.get(siblings.get(placed.index() - 1)));
+            }
+            if (placed.index() + 1 < siblings.size()) {
+                entry.put("Next", refs.get(siblings.get(placed.index() + 1)));
+            }
+            List<Bookmark> children = item.getChildren();
+            if (!children.isEmpty()) {
+                entry.put("First", refs.get(children.get(0)));
+                entry.put("Last", refs.get(children.get(children.size() - 1)));
+                entry.put("Count", item.isOpen() ? visible.get(item) : -visible.get(item));
+            }
+            entry.put("Dest", destination(pageRefs.get(item.getPage()), item.getTop()));
+            writer.set(placed.ref(), entry);
+        }
+        int total = 0;
+        for (Bookmark b : bookmarks) {
+            total += 1 + (b.isOpen() ? visible.get(b) : 0);
+        }
+        writer.set(root, new PdfDictionary().put("Type", new PdfName("Outlines"))
+                .put("First", refs.get(bookmarks.get(0))).put("Last", refs.get(bookmarks.get(bookmarks.size() - 1)))
+                .put("Count", total));
+        return root;
     }
 
     public void save(Path path) throws IOException {
