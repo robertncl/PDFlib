@@ -14,6 +14,14 @@ generated source files, re-indexed by character code:
 - `java/src/main/java/io/github/robertncl/pdflib/Standard14Data.java`
 - `dotnet/src/PdfLib/Standard14Data.cs`
 
+`tools/gen_encodings.py` reads the glyph names and codes in the same AFM files
+(StandardEncoding and the Symbol font's built-in encoding) and writes the
+tables that text extraction uses to turn character codes back into Unicode:
+
+- `python/src/pdflib/_encodings.py`
+- `java/src/main/java/io/github/robertncl/pdflib/EncodingData.java`
+- `dotnet/src/PdfLib/EncodingData.cs`
+
 Each generated file says that it was derived from the AFM files. No other
 third-party code or data is included in the libraries. pypdf, PDFBox and PdfPig
 are used only by the test suites and are not distributed with this project.

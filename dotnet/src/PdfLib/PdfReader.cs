@@ -230,6 +230,25 @@ public sealed class PdfReader
         return Decode(stream);
     }
 
+    /// <summary>
+    /// The text on a page (zero-based index), in reading order, a line of text per line. See
+    /// <see cref="TextExtractor"/> for how the text is found and ordered.
+    /// </summary>
+    public string ExtractText(int page) => TextExtractor.ExtractText(this, PageAt(page));
+
+    /// <summary>The text on a page as chunks with their positions, in the order the page draws them.</summary>
+    public List<TextChunk> ExtractChunks(int page) => TextExtractor.ExtractChunks(this, PageAt(page));
+
+    private PdfDictionary PageAt(int index)
+    {
+        List<PageEntry> pages = WalkPages();
+        if (index < 0 || index >= pages.Count)
+        {
+            throw new ArgumentOutOfRangeException(nameof(index), $"page index {index} is out of range for a document of {pages.Count} pages");
+        }
+        return pages[index].Page;
+    }
+
     /// <summary>The page dictionaries, in document order.</summary>
     public IReadOnlyList<PdfDictionary> Pages => WalkPages().Select(p => p.Page).ToList();
 

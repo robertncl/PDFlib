@@ -28,6 +28,7 @@ from .objects import (
 from .parser import Parser
 from .reader import PdfReader
 from .security import Permission
+from .text import TextChunk
 from .writer import SUPPORTED_VERSIONS, PdfWriter
 
 __version__ = "0.1.0"
@@ -69,6 +70,7 @@ __all__ = [
     "PdfWriter",
     "Parser",
     "SUPPORTED_VERSIONS",
+    "TextChunk",
     "decode_filters",
     "format_real",
     "to_pdf",

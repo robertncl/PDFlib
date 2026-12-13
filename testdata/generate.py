@@ -214,6 +214,60 @@ def png_files():
     }
 
 
+def text_pdf():
+    """Text in many forms, for text extraction: encodings with Differences,
+    a ToUnicode CMap, a Type0 font, kerning, forms, an inline image, rotated
+    text, text rise, and a page whose content is split over two Flate streams."""
+    b = Builder(b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n")
+    b.obj(1, b"<< /Type /Catalog /Pages 2 0 R >>")
+    b.obj(2, b"<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 /MediaBox [0 0 612 792]"
+             b" /Resources << /Font << /F1 10 0 R >> >> >>")
+    page1 = (
+        b"BT /F1 12 Tf 72 720 Td (Line one: \\200\\201\\202\\203) Tj ET\n"
+        b"BT /F1 12 Tf 72 700 Td [(Kern)-20(ed)-1000(words)] TJ ET\n"
+        b"BT /F2 12 Tf 72 680 Td (\\047quoted\\140) Tj ET\n"
+        b"BT /F3 12 Tf 72 660 Td <000100020010001100120005> Tj ET\n"
+        b"BT /F1 10 Tf 300 640 Td (Right column) Tj ET\n"
+        b"BT /F1 10 Tf 72 640 Td (Left column) Tj ET\n"
+        b"BT /F1 10 Tf 14 TL 72 600 Td (First) Tj T* (Second) Tj (Third) ' 2 0 (Fourth) \" ET\n"
+        b"q 1 0 0 1 72 500 cm /Fm1 Do Q\n"
+        b"q 10 0 0 10 72 480 cm BI /W 1 /H 1 /CS /G /BPC 8 ID \x00 EI Q\n"
+        b"BT /F1 10 Tf 90 480 Td (After image) Tj ET\n"
+        b"BT /F1 10 Tf 72 460 Td (E = mc) Tj 4 Ts (2) Tj ET\n"
+        b"BT /F1 10 Tf 20 Tw 72 440 Td (wide spaces) Tj ET\n"
+        b"BT /F1 10 Tf 0 1 -1 0 500 300 Tm (Rotated) Tj ET\n"
+    )
+    b.obj(3, b"<< /Type /Page /Parent 2 0 R /Contents 5 0 R /Resources << /Font << /F1 10 0 R"
+             b" /F2 11 0 R /F3 12 0 R >> /XObject << /Fm1 15 0 R >> >> >>")
+    b.obj(4, b"<< /Type /Page /Parent 2 0 R /Contents [6 0 R 7 0 R] >>")
+    b.obj(5, b"<< /Length %d >>\nstream\n" % len(page1) + page1 + b"\nendstream")
+    for number, part in ((6, b"BT /F1 12 Tf 72 720 Td"), (7, b"(Second page) Tj ET")):
+        data = zlib.compress(part, 9)
+        b.obj(number, b"<< /Length %d /Filter /FlateDecode >>\nstream\n" % len(data) + data + b"\nendstream")
+    b.obj(10, b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding << /BaseEncoding"
+              b" /WinAnsiEncoding /Differences [128 /Lslash /fi /uni20AC /a.sc] >> >>")
+    b.obj(11, b"<< /Type /Font /Subtype /Type1 /BaseFont /ABCDEF+Custom /FirstChar 32 /Widths ["
+              + b" ".join(b"500" for _ in range(96)) + b"] >>")
+    b.obj(12, b"<< /Type /Font /Subtype /Type0 /BaseFont /Custom-Identity /Encoding /Identity-H"
+              b" /DescendantFonts [13 0 R] /ToUnicode 14 0 R >>")
+    b.obj(13, b"<< /Type /Font /Subtype /CIDFontType2 /BaseFont /Custom-Identity"
+              b" /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >>"
+              b" /W [1 [500 600] 16 18 400] /DW 1000 >>")
+    cmap = (b"/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n"
+            b"/CMapName /Custom-UCS def\n/CMapType 2 def\n"
+            b"1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n"
+            b"2 beginbfchar\n<0001> <0416>\n<0002> <00660069>\nendbfchar\n"
+            b"1 beginbfrange\n<0010> <0012> <0041>\nendbfrange\n"
+            b"endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend")
+    b.obj(14, b"<< /Length %d >>\nstream\n" % len(cmap) + cmap + b"\nendstream")
+    form = b"BT /F1 10 Tf 0 0 Td (In a form) Tj ET"
+    b.obj(15, b"<< /Type /XObject /Subtype /Form /BBox [0 0 200 20] /Resources << /Font << /F1 10 0 R >> >>"
+              b" /Length %d >>\nstream\n" % len(form) + form + b"\nendstream")
+    numbers = [1, 2, 3, 4, 5, 6, 7, "f", "f", 10, 11, 12, 13, 14, 15]
+    b.xref_table([(0, ["f"]), (1, numbers)], b"<< /Size 16 /Root 1 0 R >>")
+    return b.out
+
+
 def main():
     files = {
         "classic.pdf": classic()[0].out,
@@ -222,6 +276,7 @@ def main():
         "broken-xref.pdf": classic(shift=13)[0].out,
         "no-xref.pdf": no_xref(),
         "length-chain.pdf": length_chain(),
+        "text.pdf": text_pdf(),
         **png_files(),
     }
     for name, data in files.items():

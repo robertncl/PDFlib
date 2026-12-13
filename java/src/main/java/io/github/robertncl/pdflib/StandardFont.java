@@ -110,6 +110,11 @@ public final class StandardFont {
         }
     }
 
+    /** The WinAnsiEncoding code for a Unicode code point, or null. */
+    static Integer winAnsiCode(int codePoint) {
+        return WIN_ANSI.get(codePoint);
+    }
+
     /** Total advance width of character codes, in thousandths of the font size. */
     public int codeWidth(byte[] codes) {
         return codeWidth(codes, 0, codes.length);
