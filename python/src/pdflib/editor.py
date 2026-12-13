@@ -1,0 +1,423 @@
+"""Editing an existing document: drawing over or under the content of its
+pages, rotating pages, adding links and changing the document information,
+then saving the result whole or as an incremental update.
+
+Implemented from ISO 32000-1:2008: incremental updates (7.5.6), page
+attributes and inheritance (7.7.3.3, 7.7.3.4), form XObjects (8.10) and link
+annotations (12.5.6.5).
+
+Example::
+
+    editor = Editor(PdfReader.open("report.pdf"))
+    page = editor.page(0)
+    page.draw_text("DRAFT", 200, 400, font="Helvetica-Bold", size=72, color=(1, 0, 0))
+    page.under.draw_rect(0, 0, page.width, page.height, fill=(1, 1, 0.9), stroke=None)
+    page.rotate(90)
+    editor.info.title = "Report (draft)"
+    editor.save("report-draft.pdf", incremental=True)
+
+What is drawn on a page goes into a form XObject with its own resources, so
+its font and image names cannot clash with the page's. The page's own content
+is wrapped in ``q`` and ``Q``, so whatever graphics state it leaves behind
+does not move or color the new drawing. Resources shared with other pages are
+copied, not changed.
+"""
+
+from __future__ import annotations
+
+import os
+
+from .document import DocumentInfo, Page, _destination
+from .errors import PdfSyntaxError, PdfUnsupportedError
+from .fonts import StandardFont, standard_font
+from .images import Image
+from .objects import (
+    NULL, PdfArray, PdfDictionary, PdfInteger, PdfName, PdfObject, PdfReal, PdfReference, PdfStream, PdfString, to_pdf,
+)
+from .reader import PdfReader
+
+__all__ = ["Editor", "EditPage"]
+
+_MAX_INHERIT_DEPTH = 64
+_DEFAULT_BOX = (0.0, 0.0, 612.0, 792.0)  # US Letter, for a page without a MediaBox
+
+
+def _inherited(reader: PdfReader, page: PdfDictionary, key: str) -> PdfObject:
+    """A page attribute, from the page or the nearest page tree node that has it (7.7.3.4)."""
+    node: PdfObject = page
+    seen: set[int] = set()
+    for _ in range(_MAX_INHERIT_DEPTH):
+        if not isinstance(node, PdfDictionary):
+            break
+        if key in node:
+            return reader.resolve(node[key])
+        parent = node.get("Parent")
+        if not isinstance(parent, PdfReference) or parent.number in seen:
+            break
+        seen.add(parent.number)
+        node = reader.resolve(parent)
+    return NULL
+
+
+def _number(obj: PdfObject) -> float | None:
+    return float(obj.value) if isinstance(obj, (PdfInteger, PdfReal)) else None
+
+
+class _Under(Page):
+    """What is drawn here goes under the page's content. Links go to the page."""
+
+    def __init__(self, page: "EditPage") -> None:
+        super().__init__(page.document, page.width, page.height)
+        self._page = page
+
+    def add_link(self, *args, **kwargs) -> None:
+        self._page.add_link(*args, **kwargs)
+
+    def add_page_link(self, *args, **kwargs) -> None:
+        self._page.add_page_link(*args, **kwargs)
+
+
+class EditPage(Page):
+    """A page of a document being edited. The ``draw_`` methods draw over the
+    page's content, :attr:`under` draws beneath it, in the page's default
+    coordinates (points from the lower left corner of the media box's
+    coordinate system, before any rotation)."""
+
+    def __init__(self, editor: "Editor", index: int, ref: PdfReference, dictionary: PdfDictionary,
+                 box: tuple[float, float, float, float], rotation: int) -> None:
+        super().__init__(editor, box[2] - box[0], box[3] - box[1])
+        self.index = index
+        self.box = box
+        self._ref = ref
+        self._dictionary = dictionary
+        self._rotation = rotation
+        self._rotated = False
+        #: Draws under the page's content.
+        self.under = _Under(self)
+
+    @property
+    def rotation(self) -> int:
+        """How far the page is turned clockwise when shown: 0, 90, 180 or 270."""
+        return self._rotation
+
+    def rotate(self, degrees: int) -> None:
+        """Turn the page clockwise by a multiple of 90 degrees (negative turns it back)."""
+        if not isinstance(degrees, int) or degrees % 90:
+            raise ValueError("pages turn by multiples of 90 degrees")
+        self._rotation = (self._rotation + degrees) % 360
+        self._rotated = True
+
+    def _changed(self) -> bool:
+        return bool(self._rotated or self.links or self.content.data or self.under.content.data)
+
+
+class Editor:
+    """Edits an existing document: see the module documentation."""
+
+    def __init__(self, reader: PdfReader) -> None:
+        if reader.is_encrypted:
+            raise PdfUnsupportedError("editing encrypted documents is not supported yet")
+        self.reader = reader
+        #: Fields set here replace the document's; the others are kept.
+        self.info = DocumentInfo()
+        self._refs = reader.page_references
+        self._pages: dict[int, EditPage] = {}
+        self._fonts: dict[str, str] = {}  # font name -> resource name, in order of first use
+        self._images: dict[int, tuple[str, Image]] = {}  # id(image) -> (resource name, image)
+
+    @classmethod
+    def open(cls, path: str | os.PathLike[str], password: str = "") -> "Editor":
+        return cls(PdfReader(path, password))
+
+    @property
+    def page_count(self) -> int:
+        return len(self._refs)
+
+    def page(self, index: int) -> EditPage:
+        """The page at ``index`` (from zero), to draw on, rotate or add links to."""
+        if not 0 <= index < len(self._refs):
+            raise IndexError(f"page index {index} is out of range for a document of {len(self._refs)} pages")
+        page = self._pages.get(index)
+        if page is None:
+            ref = self._refs[index]
+            if ref is None:
+                raise PdfUnsupportedError("the page is not an indirect object, so it cannot be replaced")
+            dictionary = self.reader.pages[index]
+            box = _inherited(self.reader, dictionary, "MediaBox")
+            values = [_number(self.reader.resolve(v)) for v in box] if isinstance(box, PdfArray) else []
+            if len(values) == 4 and all(v is not None for v in values):
+                x1, y1, x2, y2 = values  # type: ignore[misc]
+                corners = (min(x1, x2), min(y1, y2), max(x1, x2), max(y1, y2))
+            else:
+                corners = _DEFAULT_BOX
+            if corners[2] - corners[0] <= 0 or corners[3] - corners[1] <= 0:
+                raise PdfSyntaxError(f"page {index} has an empty media box")
+            rotate = _inherited(self.reader, dictionary, "Rotate")
+            rotation = rotate.value % 360 // 90 * 90 if isinstance(rotate, PdfInteger) else 0
+            page = self._pages[index] = EditPage(self, index, ref, dictionary, corners, rotation)
+        return page
+
+    # Used by the drawing methods of Page.
+    def _font_resource(self, font: StandardFont) -> str:
+        resource = self._fonts.get(font.name)
+        if resource is None:
+            resource = self._fonts[font.name] = f"F{len(self._fonts) + 1}"
+        return resource
+
+    def _image_resource(self, image: Image) -> str:
+        entry = self._images.get(id(image))
+        if entry is None:
+            entry = self._images[id(image)] = (f"Im{len(self._images) + 1}", image)
+        return entry[0]
+
+    def _check_page(self, page: Page) -> None:
+        if not isinstance(page, EditPage) or page.document is not self:
+            raise ValueError("the page belongs to another document")
+
+    # -- the changes ------------------------------------------------------------
+
+    def _changes(self, start: int) -> tuple[dict[int, tuple[PdfReference, PdfObject]], list[PdfObject], PdfObject | None]:
+        """The objects to write: replaced pages (by number), new objects (numbered
+        from ``start``, in this order: fonts, images, then for each changed page
+        its forms, content and links, then the information dictionary), and the
+        trailer's Info entry."""
+        new: list[PdfObject] = []
+
+        def add(obj: object) -> PdfReference:
+            new.append(to_pdf(obj))
+            return PdfReference(start + len(new) - 1)
+
+        reader = self.reader
+        pages = [self._pages[i] for i in sorted(self._pages) if self._pages[i]._changed()]
+        font_refs = {name: add(standard_font(name).to_dictionary()) for name in self._fonts if pages}
+        image_refs: dict[int, PdfReference] = {}
+        for _, image in self._images.values():
+            if not pages:
+                break
+            xobject = image.xobject
+            if image.smask is not None:
+                xobject = PdfStream(xobject.data, PdfDictionary(xobject.dictionary))
+                xobject.dictionary["SMask"] = add(image.smask)
+            image_refs[id(image)] = add(xobject)
+
+        replaced: dict[int, tuple[PdfReference, PdfObject]] = {}
+        for page in pages:
+            d = PdfDictionary(page._dictionary)
+            layers = [(layer, prefix) for layer, prefix in ((page.under, "Under"), (page, "Over"))
+                      if layer.content.data]
+            if layers:
+                resources = _inherited(reader, d, "Resources")
+                resources = PdfDictionary(resources) if isinstance(resources, PdfDictionary) else PdfDictionary()
+                xobjects = reader.resolve(resources.get("XObject"))
+                xobjects = PdfDictionary(xobjects) if isinstance(xobjects, PdfDictionary) else PdfDictionary()
+                names = {}
+                for layer, prefix in layers:
+                    own = PdfDictionary()
+                    if layer.fonts:
+                        own["Font"] = PdfDictionary({r: font_refs[n] for r, n in layer.fonts.items()})
+                    if layer.images:
+                        own["XObject"] = PdfDictionary({r: image_refs[id(i)] for r, i in layer.images.items()})
+                    form = add(PdfStream(layer.content.data, PdfDictionary({
+                        "Type": PdfName("XObject"), "Subtype": PdfName("Form"),
+                        "BBox": list(page.box), "Resources": own})))
+                    number = 1
+                    while f"{prefix}{number}" in xobjects:
+                        number += 1
+                    names[prefix] = f"{prefix}{number}"
+                    xobjects[names[prefix]] = form
+                resources["XObject"] = xobjects
+                d["Resources"] = resources
+                before = b"q /%s Do Q\nq\n" % names["Under"].encode() if "Under" in names else b"q\n"
+                after = b"\nQ\n" + (b"q /%s Do Q\n" % names["Over"].encode() if "Over" in names else b"")
+                contents = d.get("Contents")
+                resolved = reader.resolve(contents)
+                if isinstance(resolved, PdfArray):
+                    items = list(resolved)
+                elif isinstance(resolved, PdfStream):
+                    # Content streams are indirect objects (7.7.3.3); a direct one becomes one.
+                    items = [contents if isinstance(contents, PdfReference) else add(resolved)]
+                else:
+                    items = []
+                d["Contents"] = [add(PdfStream(before)), *items, add(PdfStream(after))]
+            if page._rotated:
+                d["Rotate"] = page.rotation
+            if page.links:
+                existing = reader.resolve(d.get("Annots"))
+                annots = list(existing) if isinstance(existing, PdfArray) else []
+                for rect, uri, target, top in page.links:
+                    annot: dict = {"Type": PdfName("Annot"), "Subtype": PdfName("Link"), "Rect": list(rect),
+                                   "Border": [0, 0, 0]}
+                    if uri is not None:
+                        annot["A"] = {"S": PdfName("URI"), "URI": PdfString(uri.encode("ascii"))}
+                    else:
+                        annot["Dest"] = _destination(target._ref, top)
+                    annots.append(add(annot))
+                d["Annots"] = annots
+            replaced[page._ref.number] = (page._ref, d)
+
+        info = reader.trailer.get("Info")
+        fields = self.info.to_dictionary()
+        if fields is not None:
+            merged = reader.resolve(info)
+            merged = PdfDictionary(merged) if isinstance(merged, PdfDictionary) else PdfDictionary()
+            for key, value in fields.items():
+                merged[key] = value
+            info = add(merged)
+        return replaced, new, info
+
+    def _first_new_number(self) -> int:
+        size = self.reader.trailer.get("Size")
+        numbers = self.reader.object_numbers
+        return max(size.value if isinstance(size, PdfInteger) else 1, (numbers[-1] + 1) if numbers else 1)
+
+    # -- writing --------------------------------------------------------------
+
+    def to_bytes(self, incremental: bool = False) -> bytes:
+        """The edited document. With ``incremental``, the original file is kept
+        byte for byte and the changes are appended to it as an update (7.5.6),
+        which keeps earlier versions and signatures intact; otherwise the
+        document is written anew, with only the objects it still uses."""
+        start = self._first_new_number()
+        replaced, new, info = self._changes(start)
+        if incremental:
+            return self._incremental(start, replaced, new, info)
+        return self._whole(start, replaced, new, info)
+
+    def save(self, path: str | os.PathLike[str], incremental: bool = False) -> None:
+        with open(path, "wb") as f:
+            f.write(self.to_bytes(incremental))
+
+    def _trailer(self, size: int, info: PdfObject | None) -> PdfDictionary:
+        trailer = PdfDictionary({"Size": size, "Root": self.reader.trailer["Root"]})
+        if info is not None:
+            trailer["Info"] = info
+        file_id = self.reader.trailer.get("ID")
+        if file_id is not None:
+            trailer["ID"] = file_id
+        return trailer
+
+    def _whole(self, start: int, replaced: dict[int, tuple[PdfReference, PdfObject]], new: list[PdfObject],
+               info: PdfObject | None) -> bytes:
+        reader = self.reader
+        objects: dict[int, tuple[int, PdfObject]] = {}  # number -> (generation, object)
+        stack: list[PdfObject] = [reader.trailer["Root"]]
+        if info is not None:
+            stack.append(info)
+        while stack:
+            obj = stack.pop()
+            if isinstance(obj, PdfReference):
+                if obj.number in objects:
+                    continue
+                if obj.number >= start:
+                    target, generation = new[obj.number - start], 0
+                elif obj.number in replaced:
+                    target, generation = replaced[obj.number][1], replaced[obj.number][0].generation
+                else:
+                    target, generation = reader.get(obj), obj.generation
+                if target is NULL:
+                    continue  # a reference to nothing means null (7.3.10)
+                objects[obj.number] = (generation, target)
+                stack.append(target)
+            elif isinstance(obj, PdfDictionary):
+                stack.extend(obj.values())
+            elif isinstance(obj, PdfArray):
+                stack.extend(obj)
+            elif isinstance(obj, PdfStream):
+                stack.extend(obj.dictionary.values())
+
+        out = bytearray(b"%PDF-" + reader.header_version.encode("latin-1") + b"\n%\xe2\xe3\xcf\xd3\n")
+        size = max(objects) + 1 if objects else 1
+        offsets: dict[int, int] = {}
+        for number in sorted(objects):
+            generation, obj = objects[number]
+            offsets[number] = len(out)
+            _write_object(out, number, generation, obj)
+        xref = len(out)
+        out += b"xref\n0 %d\n" % size
+        free = [n for n in range(1, size) if n not in offsets]
+        # The free entries form a list: entry 0 starts it, each points to the next (7.5.4).
+        next_free = dict(zip([0] + free, free + [0]))
+        for number in range(size):
+            if number in offsets:
+                out += b"%010d %05d n\r\n" % (offsets[number], objects[number][0])
+            else:
+                out += b"%010d %05d f\r\n" % (next_free[number], 65535 if number == 0 else 0)
+        out += b"trailer\n"
+        self._trailer(size, info).write_to(out)
+        out += b"\nstartxref\n%d\n%%%%EOF\n" % xref
+        return bytes(out)
+
+    def _incremental(self, start: int, replaced: dict[int, tuple[PdfReference, PdfObject]], new: list[PdfObject],
+                     info: PdfObject | None) -> bytes:
+        reader = self.reader
+        if reader._startxref is None:
+            raise PdfSyntaxError("the file's cross-reference information is damaged, so it cannot be "
+                                 "updated in place; save it whole instead")
+        out = bytearray(reader.data)
+        if not out.endswith(b"\n"):
+            out += b"\n"
+        entries: list[tuple[int, int, int]] = []  # number, generation, offset
+        for number in sorted(replaced):
+            ref, obj = replaced[number]
+            entries.append((number, ref.generation, len(out)))
+            _write_object(out, number, ref.generation, obj)
+        for i, obj in enumerate(new):
+            entries.append((start + i, 0, len(out)))
+            _write_object(out, start + i, 0, obj)
+        old_size = reader.trailer.get("Size")
+        size = max(start + len(new), old_size.value if isinstance(old_size, PdfInteger) else 0)
+        xref = len(out)
+        if reader._xref_is_stream:
+            # The update is a cross-reference stream too, which lists itself (7.5.8).
+            number = size
+            size += 1
+            entries.append((number, 0, xref))
+            trailer = self._trailer(size, info)
+            trailer["Prev"] = reader._startxref
+            width = max(1, (xref.bit_length() + 7) // 8)
+            data = bytearray()
+            for _, generation, offset in entries:
+                data += b"\x01" + offset.to_bytes(width, "big") + generation.to_bytes(2, "big")
+            stream = PdfStream(bytes(data), PdfDictionary({"Type": PdfName("XRef")}))
+            for key, value in trailer.items():
+                stream.dictionary[key] = value
+            stream.dictionary["Index"] = [v for run in _runs(entries) for v in run]
+            stream.dictionary["W"] = [1, width, 2]
+            _write_object(out, number, 0, stream)
+        else:
+            # Object 0 heads the list of free entries (7.5.4); listing it first
+            # also keeps readers from guessing that the numbering is shifted.
+            out += b"xref\n0 1\n0000000000 65535 f\r\n"
+            position = 0
+            for first, count in _runs(entries):
+                out += b"%d %d\n" % (first, count)
+                for _, generation, offset in entries[position:position + count]:
+                    out += b"%010d %05d n\r\n" % (offset, generation)
+                position += count
+            trailer = self._trailer(size, info)
+            trailer["Prev"] = reader._startxref
+            out += b"trailer\n"
+            trailer.write_to(out)
+        out += b"\nstartxref\n%d\n%%%%EOF\n" % xref
+        return bytes(out)
+
+
+def _runs(entries: list[tuple[int, int, int]]) -> list[tuple[int, int]]:
+    """Runs of consecutive object numbers, as (first, count), for xref subsections."""
+    runs: list[tuple[int, int]] = []
+    for number, _, _ in entries:
+        if runs and runs[-1][0] + runs[-1][1] == number:
+            runs[-1] = (runs[-1][0], runs[-1][1] + 1)
+        else:
+            runs.append((number, 1))
+    return runs
+
+
+def _write_object(out: bytearray, number: int, generation: int, obj: PdfObject) -> None:
+    out += b"%d %d obj\n" % (number, generation)
+    if isinstance(obj, PdfStream):
+        # A copy: writing fills in Length, and the reader's object stays as it was.
+        PdfStream(obj.data, PdfDictionary(obj.dictionary)).write_indirect(out)
+    else:
+        obj.write_to(out)
+    out += b"\nendobj\n"

@@ -9,12 +9,12 @@ import java.util.Map;
  * A page of a {@link Document}. Draw on it with the {@code draw} methods, or use
  * {@link #getContent()} for direct access to the content stream.
  */
-public final class Page {
+public class Page {
 
     /** Horizontal alignment for {@link #drawTextBox}. */
     public enum Align { LEFT, CENTER, RIGHT }
 
-    private final Document document;
+    private final PageOwner document;
     private final double width;
     private final double height;
     private final ContentBuilder content = new ContentBuilder();
@@ -26,7 +26,7 @@ public final class Page {
     record Link(double[] rect, String uri, Page target, Double top) {
     }
 
-    Page(Document document, double width, double height) {
+    Page(PageOwner document, double width, double height) {
         if (!(width > 0 && height > 0)) {
             throw new IllegalArgumentException("page width and height must be positive");
         }
@@ -35,8 +35,12 @@ public final class Page {
         this.height = height;
     }
 
-    /** The document this page belongs to. */
+    /** The document this page belongs to, or null for a page of an {@link Editor}. */
     public Document getDocument() {
+        return document instanceof Document d ? d : null;
+    }
+
+    PageOwner owner() {
         return document;
     }
 

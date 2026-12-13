@@ -1,0 +1,662 @@
+using System.Text;
+
+namespace PdfLib;
+
+/// <summary>
+/// A page of a document being edited with an <see cref="Editor"/>. The <c>Draw</c> methods draw
+/// over the page's content and <see cref="Under"/> draws beneath it, in the page's default
+/// coordinates (points from the lower left corner of the media box's coordinate system, before
+/// any rotation).
+/// </summary>
+public sealed class EditPage : Page
+{
+    /// <summary>What is drawn here goes under the page's content. Links go to the page.</summary>
+    private sealed class UnderLayer : Page
+    {
+        private readonly EditPage _page;
+
+        internal UnderLayer(EditPage page) : base(page.Owner, page.Width, page.Height)
+        {
+            _page = page;
+        }
+
+        public override void AddLink(double x, double y, double width, double height, string uri) =>
+            _page.AddLink(x, y, width, height, uri);
+
+        public override void AddPageLink(double x, double y, double width, double height, Page target, double? top = null) =>
+            _page.AddPageLink(x, y, width, height, target, top);
+    }
+
+    private readonly double[] _box;
+    private readonly UnderLayer _under;
+
+    internal EditPage(Editor editor, int index, PdfReference reference, PdfDictionary dictionary, double[] box, int rotation)
+        : base(editor, box[2] - box[0], box[3] - box[1])
+    {
+        Index = index;
+        Reference = reference;
+        Dictionary = dictionary;
+        _box = box;
+        Rotation = rotation;
+        _under = new UnderLayer(this);
+    }
+
+    /// <summary>The page's index, from zero.</summary>
+    public int Index { get; }
+
+    /// <summary>The media box: lower left x and y, upper right x and y.</summary>
+    public IReadOnlyList<double> Box => _box;
+
+    /// <summary>Draws under the page's content.</summary>
+    public Page Under => _under;
+
+    /// <summary>How far the page is turned clockwise when shown: 0, 90, 180 or 270.</summary>
+    public int Rotation { get; private set; }
+
+    internal PdfReference Reference { get; }
+
+    internal PdfDictionary Dictionary { get; }
+
+    internal bool Rotated { get; private set; }
+
+    /// <summary>Turns the page clockwise by a multiple of 90 degrees (negative turns it back).</summary>
+    public void Rotate(int degrees)
+    {
+        if (degrees % 90 != 0)
+        {
+            throw new ArgumentException("pages turn by multiples of 90 degrees", nameof(degrees));
+        }
+        Rotation = (((Rotation + degrees) % 360) + 360) % 360;
+        Rotated = true;
+    }
+
+    internal bool Changed => Rotated || Links.Count > 0 || Content.Data.Length > 0 || _under.Content.Data.Length > 0;
+}
+
+/// <summary>
+/// Edits an existing document: draws over or under the content of its pages, rotates pages, adds
+/// links and changes the document information, then saves the result whole or as an incremental
+/// update.
+/// </summary>
+/// <remarks>
+/// <para>Implemented from ISO 32000-1:2008: incremental updates (7.5.6), page attributes and
+/// inheritance (7.7.3.3, 7.7.3.4), form XObjects (8.10) and link annotations (12.5.6.5).</para>
+/// <para>What is drawn on a page goes into a form XObject with its own resources, so its font and
+/// image names cannot clash with the page's. The page's own content is wrapped in <c>q</c> and
+/// <c>Q</c>, so whatever graphics state it leaves behind does not move or color the new drawing.
+/// Resources shared with other pages are copied, not changed.</para>
+/// </remarks>
+public sealed class Editor : IPageOwner
+{
+    private const int MaxInheritDepth = 64;
+    private static readonly double[] DefaultBox = { 0, 0, 612, 792 }; // US Letter, for a page without a MediaBox
+
+    private readonly IReadOnlyList<PdfReference?> _refs;
+    private readonly SortedDictionary<int, EditPage> _pages = new();
+    private readonly List<string> _fonts = new(); // font names in order of first use; F1, F2, ...
+    private readonly List<Image> _images = new(); // images in order of first use; Im1, Im2, ...
+
+    /// <summary>Edits the document <paramref name="reader"/> has read.</summary>
+    public Editor(PdfReader reader)
+    {
+        if (reader.IsEncrypted)
+        {
+            throw new PdfUnsupportedException("editing encrypted documents is not supported yet");
+        }
+        Reader = reader;
+        _refs = reader.PageReferences;
+    }
+
+    /// <summary>The reader of the document being edited.</summary>
+    public PdfReader Reader { get; }
+
+    /// <summary>The document information: fields set here replace the document's; the others are kept.</summary>
+    public DocumentInfo Info { get; } = new();
+
+    /// <summary>The number of pages.</summary>
+    public int PageCount => _refs.Count;
+
+    /// <summary>A page attribute, from the page or the nearest page tree node that has it (7.7.3.4).</summary>
+    internal static PdfObject Inherited(PdfReader reader, PdfDictionary page, string key)
+    {
+        PdfObject node = page;
+        var seen = new HashSet<int>();
+        for (int i = 0; i < MaxInheritDepth; i++)
+        {
+            if (node is not PdfDictionary dict)
+            {
+                break;
+            }
+            if (dict.ContainsKey(key))
+            {
+                return reader.Resolve(dict.Get(key));
+            }
+            if (dict.Get("Parent") is not PdfReference parent || !seen.Add(parent.Number))
+            {
+                break;
+            }
+            node = reader.Resolve(parent);
+        }
+        return PdfNull.Instance;
+    }
+
+    private static double? Number(PdfObject obj) => obj switch
+    {
+        PdfInteger i => i.Value,
+        PdfReal r => r.Value,
+        _ => null,
+    };
+
+    private static PdfDictionary Copy(PdfDictionary source)
+    {
+        var copy = new PdfDictionary();
+        foreach (var (key, value) in source)
+        {
+            copy.Set(key, value);
+        }
+        return copy;
+    }
+
+    /// <summary>The page at <paramref name="index"/> (from zero), to draw on, rotate or add links to.</summary>
+    public EditPage Page(int index)
+    {
+        if (index < 0 || index >= _refs.Count)
+        {
+            throw new ArgumentOutOfRangeException(nameof(index), $"page index {index} is out of range for a document of {_refs.Count} pages");
+        }
+        if (!_pages.TryGetValue(index, out EditPage? page))
+        {
+            PdfReference reference = _refs[index]
+                ?? throw new PdfUnsupportedException("the page is not an indirect object, so it cannot be replaced");
+            PdfDictionary dictionary = Reader.Pages[index];
+            double[] corners = (double[])DefaultBox.Clone();
+            if (Inherited(Reader, dictionary, "MediaBox") is PdfArray box && box.Count == 4)
+            {
+                double?[] values = Enumerable.Range(0, 4).Select(i => Number(Reader.Resolve(box[i]))).ToArray();
+                if (values.All(v => v is not null))
+                {
+                    corners = new[]
+                    {
+                        Math.Min(values[0]!.Value, values[2]!.Value), Math.Min(values[1]!.Value, values[3]!.Value),
+                        Math.Max(values[0]!.Value, values[2]!.Value), Math.Max(values[1]!.Value, values[3]!.Value),
+                    };
+                }
+            }
+            if (corners[2] - corners[0] <= 0 || corners[3] - corners[1] <= 0)
+            {
+                throw new PdfSyntaxException($"page {index} has an empty media box");
+            }
+            int rotation = Inherited(Reader, dictionary, "Rotate") is PdfInteger r ? (int)(((r.Value % 360) + 360) % 360 / 90 * 90) : 0;
+            page = new EditPage(this, index, reference, dictionary, corners, rotation);
+            _pages[index] = page;
+        }
+        return page;
+    }
+
+    string IPageOwner.FontResource(StandardFont font)
+    {
+        int index = _fonts.IndexOf(font.Name);
+        if (index < 0)
+        {
+            _fonts.Add(font.Name);
+            index = _fonts.Count - 1;
+        }
+        return "F" + (index + 1);
+    }
+
+    string IPageOwner.ImageResource(Image image)
+    {
+        int index = _images.FindIndex(i => ReferenceEquals(i, image));
+        if (index < 0)
+        {
+            _images.Add(image);
+            index = _images.Count - 1;
+        }
+        return "Im" + (index + 1);
+    }
+
+    void IPageOwner.CheckPage(Page page)
+    {
+        if (page is not EditPage || page.Owner != this)
+        {
+            throw new ArgumentException("the page belongs to another document", nameof(page));
+        }
+    }
+
+    // -- the changes ------------------------------------------------------------
+
+    private sealed class Changes
+    {
+        internal Changes(int start) => Start = start;
+
+        internal int Start { get; }
+
+        internal SortedDictionary<int, (PdfReference Reference, PdfObject Object)> Replaced { get; } = new();
+
+        internal List<PdfObject> Added { get; } = new();
+
+        internal PdfObject? Info { get; set; }
+
+        internal PdfReference Add(PdfObject obj)
+        {
+            Added.Add(obj);
+            return new PdfReference(Start + Added.Count - 1);
+        }
+    }
+
+    /// <summary>
+    /// The objects to write: replaced pages (by number), new objects (numbered from
+    /// <paramref name="start"/>, in this order: fonts, images, then for each changed page its forms,
+    /// content and links, then the information dictionary), and the trailer's Info entry.
+    /// </summary>
+    private Changes GetChanges(int start)
+    {
+        var c = new Changes(start);
+        List<EditPage> changed = _pages.Values.Where(p => p.Changed).ToList();
+        var fontRefs = new Dictionary<string, PdfReference>();
+        var imageRefs = new Dictionary<Image, PdfReference>(ReferenceEqualityComparer.Instance);
+        if (changed.Count > 0)
+        {
+            foreach (string name in _fonts)
+            {
+                fontRefs[name] = c.Add(StandardFont.Of(name).ToDictionary());
+            }
+            foreach (Image image in _images)
+            {
+                PdfStream xobject = image.XObject;
+                if (image.SMask is not null)
+                {
+                    PdfDictionary dict = Copy(xobject.Dictionary);
+                    dict.Set("SMask", c.Add(image.SMask));
+                    xobject = new PdfStream(xobject.Data, dict);
+                }
+                imageRefs[image] = c.Add(xobject);
+            }
+        }
+
+        foreach (EditPage page in changed)
+        {
+            PdfDictionary d = Copy(page.Dictionary);
+            var layers = new List<(Page Layer, string Prefix)>();
+            if (page.Under.Content.Data.Length > 0)
+            {
+                layers.Add((page.Under, "Under"));
+            }
+            if (page.Content.Data.Length > 0)
+            {
+                layers.Add((page, "Over"));
+            }
+            if (layers.Count > 0)
+            {
+                PdfDictionary resources = Inherited(Reader, d, "Resources") is PdfDictionary r ? Copy(r) : new PdfDictionary();
+                PdfDictionary xobjects = Reader.Resolve(resources.Get("XObject")) is PdfDictionary x ? Copy(x) : new PdfDictionary();
+                var names = new Dictionary<string, string>();
+                foreach (var (layer, prefix) in layers)
+                {
+                    var own = new PdfDictionary();
+                    if (layer.Fonts.Count > 0)
+                    {
+                        var fontDict = new PdfDictionary();
+                        foreach (var (resource, name) in layer.Fonts)
+                        {
+                            fontDict.Set(resource, fontRefs[name]);
+                        }
+                        own.Set("Font", fontDict);
+                    }
+                    if (layer.Images.Count > 0)
+                    {
+                        var imageDict = new PdfDictionary();
+                        foreach (var (resource, image) in layer.Images)
+                        {
+                            imageDict.Set(resource, imageRefs[image]);
+                        }
+                        own.Set("XObject", imageDict);
+                    }
+                    IReadOnlyList<double> box = page.Box;
+                    PdfReference form = c.Add(new PdfStream(layer.Content.Data, new PdfDictionary()
+                        .Set("Type", new PdfName("XObject")).Set("Subtype", new PdfName("Form"))
+                        .Set("BBox", PdfArray.Of(box[0], box[1], box[2], box[3])).Set("Resources", own)));
+                    int n = 1;
+                    while (xobjects.ContainsKey(prefix + n))
+                    {
+                        n++;
+                    }
+                    names[prefix] = prefix + n;
+                    xobjects.Set(prefix + n, form);
+                }
+                resources.Set("XObject", xobjects);
+                d.Set("Resources", resources);
+                string before = names.TryGetValue("Under", out string? under) ? $"q /{under} Do Q\nq\n" : "q\n";
+                string after = "\nQ\n" + (names.TryGetValue("Over", out string? over) ? $"q /{over} Do Q\n" : "");
+                PdfObject? contents = d.Get("Contents");
+                PdfObject resolved = Reader.Resolve(contents);
+                var items = new List<PdfObject>();
+                if (resolved is PdfArray array)
+                {
+                    items.AddRange(array);
+                }
+                else if (resolved is PdfStream)
+                {
+                    // Content streams are indirect objects (7.7.3.3); a direct one becomes one.
+                    items.Add(contents is PdfReference ? contents : c.Add(resolved));
+                }
+                var newContents = new PdfArray();
+                newContents.Add(c.Add(new PdfStream(Encoding.Latin1.GetBytes(before))));
+                foreach (PdfObject item in items)
+                {
+                    newContents.Add(item);
+                }
+                newContents.Add(c.Add(new PdfStream(Encoding.Latin1.GetBytes(after))));
+                d.Set("Contents", newContents);
+            }
+            if (page.Rotated)
+            {
+                d.Set("Rotate", page.Rotation);
+            }
+            if (page.Links.Count > 0)
+            {
+                var annots = new PdfArray();
+                if (Reader.Resolve(d.Get("Annots")) is PdfArray existing)
+                {
+                    foreach (PdfObject item in existing)
+                    {
+                        annots.Add(item);
+                    }
+                }
+                foreach (Page.Link link in page.Links)
+                {
+                    double[] r = link.Rect;
+                    var annot = new PdfDictionary()
+                        .Set("Type", new PdfName("Annot"))
+                        .Set("Subtype", new PdfName("Link"))
+                        .Set("Rect", PdfArray.Of(r[0], r[1], r[2], r[3]))
+                        .Set("Border", PdfArray.Of(0, 0, 0));
+                    if (link.Uri is not null)
+                    {
+                        annot.Set("A", new PdfDictionary().Set("S", new PdfName("URI"))
+                            .Set("URI", new PdfString(Encoding.ASCII.GetBytes(link.Uri))));
+                    }
+                    else
+                    {
+                        annot.Set("Dest", Document.Destination(((EditPage)link.Target!).Reference, link.Top));
+                    }
+                    annots.Add(c.Add(annot));
+                }
+                d.Set("Annots", annots);
+            }
+            c.Replaced[page.Reference.Number] = (page.Reference, d);
+        }
+
+        c.Info = Reader.Trailer.Get("Info");
+        PdfDictionary? fields = Info.ToDictionary();
+        if (fields is not null)
+        {
+            PdfDictionary merged = Reader.Resolve(c.Info) is PdfDictionary existing ? Copy(existing) : new PdfDictionary();
+            foreach (var (key, value) in fields)
+            {
+                merged.Set(key, value);
+            }
+            c.Info = c.Add(merged);
+        }
+        return c;
+    }
+
+    private int FirstNewNumber()
+    {
+        int size = Reader.Trailer.Get("Size") is PdfInteger s ? (int)s.Value : 1;
+        IReadOnlyList<int> numbers = Reader.ObjectNumbers;
+        return Math.Max(size, numbers.Count == 0 ? 1 : numbers[^1] + 1);
+    }
+
+    // -- writing --------------------------------------------------------------
+
+    /// <summary>
+    /// The edited document. With <paramref name="incremental"/>, the original file is kept byte
+    /// for byte and the changes are appended to it as an update (7.5.6), which keeps earlier
+    /// versions and signatures intact; otherwise the document is written anew, with only the
+    /// objects it still uses.
+    /// </summary>
+    public byte[] ToBytes(bool incremental = false)
+    {
+        Changes c = GetChanges(FirstNewNumber());
+        return incremental ? Incremental(c) : Whole(c);
+    }
+
+    /// <summary>Writes the edited document to <paramref name="path"/>; see <see cref="ToBytes"/>.</summary>
+    public void Save(string path, bool incremental = false) => File.WriteAllBytes(path, ToBytes(incremental));
+
+    private PdfDictionary Trailer(int size, PdfObject? info)
+    {
+        var trailer = new PdfDictionary().Set("Size", size).Set("Root", Reader.Trailer.Get("Root"));
+        if (info is not null)
+        {
+            trailer.Set("Info", info);
+        }
+        if (Reader.Trailer.Get("ID") is PdfObject fileId)
+        {
+            trailer.Set("ID", fileId);
+        }
+        return trailer;
+    }
+
+    private byte[] Whole(Changes c)
+    {
+        var objects = new SortedDictionary<int, (int Generation, PdfObject Object)>();
+        var stack = new Stack<PdfObject?>();
+        stack.Push(Reader.Trailer.Get("Root"));
+        if (c.Info is not null)
+        {
+            stack.Push(c.Info);
+        }
+        while (stack.Count > 0)
+        {
+            PdfObject? obj = stack.Pop();
+            switch (obj)
+            {
+                case PdfReference reference:
+                {
+                    int number = reference.Number;
+                    if (objects.ContainsKey(number))
+                    {
+                        continue;
+                    }
+                    PdfObject target;
+                    int generation;
+                    if (number >= c.Start)
+                    {
+                        (target, generation) = (c.Added[number - c.Start], 0);
+                    }
+                    else if (c.Replaced.TryGetValue(number, out var replaced))
+                    {
+                        (target, generation) = (replaced.Object, replaced.Reference.Generation);
+                    }
+                    else
+                    {
+                        (target, generation) = (Reader.Get(reference), reference.Generation);
+                    }
+                    if (target is PdfNull)
+                    {
+                        continue; // a reference to nothing means null (7.3.10)
+                    }
+                    objects[number] = (generation, target);
+                    stack.Push(target);
+                    break;
+                }
+                case PdfDictionary d:
+                    foreach (var (_, value) in d)
+                    {
+                        stack.Push(value);
+                    }
+                    break;
+                case PdfArray a:
+                    foreach (PdfObject item in a)
+                    {
+                        stack.Push(item);
+                    }
+                    break;
+                case PdfStream s:
+                    foreach (var (_, value) in s.Dictionary)
+                    {
+                        stack.Push(value);
+                    }
+                    break;
+            }
+        }
+
+        using var output = new MemoryStream();
+        PdfObject.WriteAscii(output, "%PDF-" + Reader.HeaderVersion + "\n");
+        output.Write(new byte[] { (byte)'%', 0xE2, 0xE3, 0xCF, 0xD3, (byte)'\n' });
+        int size = objects.Count == 0 ? 1 : objects.Keys.Last() + 1;
+        var offsets = new Dictionary<int, long>();
+        foreach (var (number, (generation, obj)) in objects)
+        {
+            offsets[number] = output.Position;
+            WriteObject(output, number, generation, obj);
+        }
+        long xref = output.Position;
+        PdfObject.WriteAscii(output, $"xref\n0 {size}\n");
+        // The free entries form a list: entry 0 starts it, each points to the next (7.5.4).
+        var nextFree = new Dictionary<int, int>();
+        int previous = 0;
+        for (int number = 1; number < size; number++)
+        {
+            if (!offsets.ContainsKey(number))
+            {
+                nextFree[previous] = number;
+                previous = number;
+            }
+        }
+        nextFree[previous] = 0;
+        for (int number = 0; number < size; number++)
+        {
+            if (offsets.TryGetValue(number, out long offset))
+            {
+                PdfObject.WriteAscii(output, $"{offset:D10} {objects[number].Generation:D5} n\r\n");
+            }
+            else
+            {
+                PdfObject.WriteAscii(output, $"{nextFree[number]:D10} {(number == 0 ? 65535 : 0):D5} f\r\n");
+            }
+        }
+        PdfObject.WriteAscii(output, "trailer\n");
+        Trailer(size, c.Info).WriteTo(output);
+        PdfObject.WriteAscii(output, $"\nstartxref\n{xref}\n%%EOF\n");
+        return output.ToArray();
+    }
+
+    private byte[] Incremental(Changes c)
+    {
+        if (Reader.StartXref is not long startXref)
+        {
+            throw new PdfSyntaxException("the file's cross-reference information is damaged, so it cannot be "
+                + "updated in place; save it whole instead");
+        }
+        byte[] original = Reader.RawData;
+        using var output = new MemoryStream(original.Length + 4096);
+        output.Write(original);
+        if (original.Length == 0 || original[^1] != '\n')
+        {
+            output.WriteByte((byte)'\n');
+        }
+        var entries = new List<(int Number, int Generation, long Offset)>();
+        foreach (var (number, (reference, obj)) in c.Replaced)
+        {
+            entries.Add((number, reference.Generation, output.Position));
+            WriteObject(output, number, reference.Generation, obj);
+        }
+        for (int i = 0; i < c.Added.Count; i++)
+        {
+            entries.Add((c.Start + i, 0, output.Position));
+            WriteObject(output, c.Start + i, 0, c.Added[i]);
+        }
+        int oldSize = Reader.Trailer.Get("Size") is PdfInteger s ? (int)s.Value : 0;
+        int size = Math.Max(c.Start + c.Added.Count, oldSize);
+        long xref = output.Position;
+        if (Reader.XrefIsStream)
+        {
+            // The update is a cross-reference stream too, which lists itself (7.5.8).
+            int number = size;
+            size++;
+            entries.Add((number, 0, xref));
+            PdfDictionary trailer = Trailer(size, c.Info).Set("Prev", startXref);
+            int width = Math.Max(1, (64 - System.Numerics.BitOperations.LeadingZeroCount((ulong)xref) + 7) / 8);
+            using var data = new MemoryStream();
+            foreach (var (_, generation, offset) in entries)
+            {
+                data.WriteByte(1);
+                for (int shift = 8 * (width - 1); shift >= 0; shift -= 8)
+                {
+                    data.WriteByte((byte)(offset >> shift));
+                }
+                data.WriteByte((byte)(generation >> 8));
+                data.WriteByte((byte)generation);
+            }
+            var dict = new PdfDictionary().Set("Type", new PdfName("XRef"));
+            foreach (var (key, value) in trailer)
+            {
+                dict.Set(key, value);
+            }
+            var index = new PdfArray();
+            foreach (var (first, count) in Runs(entries))
+            {
+                index.Add(new PdfInteger(first));
+                index.Add(new PdfInteger(count));
+            }
+            dict.Set("Index", index).Set("W", PdfArray.Of(1, width, 2));
+            WriteObject(output, number, 0, new PdfStream(data.ToArray(), dict));
+        }
+        else
+        {
+            // Object 0 heads the list of free entries (7.5.4); listing it first also keeps readers
+            // from guessing that the numbering is shifted.
+            PdfObject.WriteAscii(output, "xref\n0 1\n0000000000 65535 f\r\n");
+            int position = 0;
+            foreach (var (first, count) in Runs(entries))
+            {
+                PdfObject.WriteAscii(output, $"{first} {count}\n");
+                foreach (var (_, generation, offset) in entries.GetRange(position, count))
+                {
+                    PdfObject.WriteAscii(output, $"{offset:D10} {generation:D5} n\r\n");
+                }
+                position += count;
+            }
+            PdfObject.WriteAscii(output, "trailer\n");
+            Trailer(size, c.Info).Set("Prev", startXref).WriteTo(output);
+        }
+        PdfObject.WriteAscii(output, $"\nstartxref\n{xref}\n%%EOF\n");
+        return output.ToArray();
+    }
+
+    /// <summary>Runs of consecutive object numbers, as (first, count), for xref subsections.</summary>
+    private static List<(int First, int Count)> Runs(List<(int Number, int Generation, long Offset)> entries)
+    {
+        var runs = new List<(int First, int Count)>();
+        foreach (var (number, _, _) in entries)
+        {
+            if (runs.Count > 0 && runs[^1].First + runs[^1].Count == number)
+            {
+                runs[^1] = (runs[^1].First, runs[^1].Count + 1);
+            }
+            else
+            {
+                runs.Add((number, 1));
+            }
+        }
+        return runs;
+    }
+
+    private static void WriteObject(Stream output, int number, int generation, PdfObject obj)
+    {
+        PdfObject.WriteAscii(output, $"{number} {generation} obj\n");
+        if (obj is PdfStream stream)
+        {
+            // A copy: writing fills in Length, and the reader's object stays as it was.
+            new PdfStream(stream.Data, Copy(stream.Dictionary)).WriteIndirect(output);
+        }
+        else
+        {
+            obj.WriteTo(output);
+        }
+        PdfObject.WriteAscii(output, "\nendobj\n");
+    }
+}
