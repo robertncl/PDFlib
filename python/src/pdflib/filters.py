@@ -1,10 +1,10 @@
 """Stream filters (decoding), implemented from ISO 32000-1:2008 section 7.4.
 
-Supported: FlateDecode (with PNG and TIFF predictors), ASCIIHexDecode,
-ASCII85Decode and RunLengthDecode; Crypt passes data through, because the
-reader decrypts streams before decoding them. Image codecs (DCTDecode,
-JPXDecode, CCITTFaxDecode, JBIG2Decode) and LZWDecode raise
-:class:`PdfUnsupportedError`.
+Supported: FlateDecode and LZWDecode (both with PNG and TIFF predictors),
+ASCIIHexDecode, ASCII85Decode and RunLengthDecode; Crypt passes data through,
+because the reader decrypts streams before decoding them. Image codecs
+(DCTDecode, JPXDecode, CCITTFaxDecode, JBIG2Decode) raise
+:class:`PdfUnsupportedError`. :func:`flate_encode` compresses data for writing.
 """
 
 from __future__ import annotations
@@ -15,7 +15,7 @@ from collections.abc import Sequence
 from .errors import PdfSyntaxError, PdfUnsupportedError
 from .objects import PdfArray, PdfDictionary, PdfInteger, PdfName, PdfNull, PdfObject
 
-__all__ = ["decode", "apply_predictor", "SUPPORTED_FILTERS", "MAX_DECODED_SIZE"]
+__all__ = ["decode", "apply_predictor", "flate_encode", "SUPPORTED_FILTERS", "MAX_DECODED_SIZE"]
 
 # Full names and the abbreviations allowed in inline images (8.9.7).
 _ALIASES = {
@@ -28,7 +28,7 @@ _ALIASES = {
     "CCF": "CCITTFaxDecode",
 }
 
-SUPPORTED_FILTERS = ("FlateDecode", "ASCIIHexDecode", "ASCII85Decode", "RunLengthDecode")
+SUPPORTED_FILTERS = ("FlateDecode", "LZWDecode", "ASCIIHexDecode", "ASCII85Decode", "RunLengthDecode")
 
 _WHITESPACE = b"\x00\t\n\x0c\r "
 
@@ -83,6 +83,8 @@ def _decode_one(data: bytes, name: str, parms: PdfDictionary | None, max_size: i
         return data
     if name == "RunLengthDecode":
         return _run_length(data, max_size)
+    if name == "LZWDecode":
+        return apply_predictor(_lzw(data, _int_parm(parms, "EarlyChange", 1), max_size), parms)
     raise PdfUnsupportedError(f"the {name} filter is not supported yet")
 
 
@@ -105,6 +107,59 @@ def _flate(data: bytes, max_size: int) -> bytes:
     except zlib.error as e:
         raise PdfSyntaxError(f"corrupt FlateDecode data: {e}") from None
     return _check_size(out, max_size)
+
+
+def flate_encode(data: bytes) -> bytes:
+    """Compress data for a FlateDecode stream (zlib format, RFC 1950)."""
+    return zlib.compress(data, 6)
+
+
+def _lzw(data: bytes, early_change: int, max_size: int) -> bytes:
+    """LZWDecode (7.4.4.2): codes of 9 to 12 bits, most significant bit first;
+    256 clears the table and 257 ends the data. With ``EarlyChange`` 1 (the
+    default) codes grow a bit one entry before the table needs it.
+
+    Each new table entry is one byte longer than an entry already written out,
+    so the work is bounded by the output, which ``max_size`` caps.
+    """
+    early = 0 if early_change == 0 else 1
+    table: list[bytes] = [bytes((i,)) for i in range(256)] + [b"", b""]
+    out = bytearray()
+    width = 9
+    previous: bytes | None = None
+    buffer = bits = 0
+    for byte in data:
+        buffer = (buffer << 8) | byte
+        bits += 8
+        while bits >= width:
+            bits -= width
+            code = buffer >> bits
+            buffer &= (1 << bits) - 1
+            if code == 256:
+                del table[258:]
+                width = 9
+                previous = None
+                continue
+            if code == 257:
+                return bytes(out)
+            if code < len(table) and code != 256 and code != 257:
+                entry = table[code]
+                if previous is not None:
+                    table.append(previous + entry[:1])
+            elif code == len(table) and previous is not None:
+                entry = previous + previous[:1]
+                table.append(entry)
+            else:
+                raise PdfSyntaxError(f"corrupt LZWDecode data: code {code} is not in the table")
+            out += entry
+            if len(out) > max_size:
+                raise _too_large(max_size)
+            previous = entry
+            if len(table) >= 4096:
+                del table[4096:]  # full: no entries are added until the next clear
+            elif len(table) + early >= 1 << width and width < 12:
+                width += 1
+    return bytes(out)  # data that ends without code 257, as damaged files do
 
 
 def _int_parm(parms: PdfDictionary | None, key: str, default: int) -> int:

@@ -37,9 +37,11 @@ class Assembler:
         out.save("combined.pdf")
     """
 
-    def __init__(self, version: str = "1.7") -> None:
+    def __init__(self, version: str = "1.7", compress: bool = False) -> None:
         PdfWriter(version)  # validates the version
         self.version = version
+        #: Compress streams that have no filter; see :attr:`PdfWriter.compress`.
+        self.compress = compress
         self._pages: list[tuple[PdfReader, int]] = []
         self._encryption: tuple[str, str | None, int] | None = None
 
@@ -72,7 +74,7 @@ class Assembler:
         """
         if not self._pages:
             raise ValueError("a document needs at least one page")
-        writer = PdfWriter(self.version)
+        writer = PdfWriter(self.version, self.compress)
         root_pages = writer.reserve()
         targets = [writer.reserve() for _ in self._pages]
         sources: dict[int, tuple[PageCopier, list[tuple[PdfReference | None, PdfDictionary]]]] = {}
@@ -97,22 +99,22 @@ class Assembler:
             f.write(self.to_bytes(info))
 
 
-def merge(readers: Iterable[PdfReader], info: DocumentInfo | None = None) -> bytes:
+def merge(readers: Iterable[PdfReader], info: DocumentInfo | None = None, compress: bool = False) -> bytes:
     """Return one document holding every page of ``readers``, in order."""
-    out = Assembler()
+    out = Assembler(compress=compress)
     for reader in readers:
         out.add_pages(reader)
     return out.to_bytes(info)
 
 
-def split(reader: PdfReader, size: int = 1) -> list[bytes]:
+def split(reader: PdfReader, size: int = 1, compress: bool = False) -> list[bytes]:
     """Return ``reader``'s pages as documents of ``size`` pages each (the last may have fewer)."""
     if size < 1:
         raise ValueError("size must be at least 1")
     count = len(reader.pages)
     parts = []
     for start in range(0, count, size):
-        out = Assembler()
+        out = Assembler(compress=compress)
         out.add_pages(reader, range(start, min(start + size, count)))
         parts.append(out.to_bytes())
     return parts

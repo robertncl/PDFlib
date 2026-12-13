@@ -25,6 +25,7 @@ public final class Document {
     private Object[] encryption; // user password, owner password, permissions
 
     private final String version;
+    private boolean compress;
     private final DocumentInfo info = new DocumentInfo();
     private final List<Page> pages = new ArrayList<>();
     private final Map<String, String> fonts = new LinkedHashMap<>(); // font name -> resource name
@@ -123,6 +124,16 @@ public final class Document {
      * Encrypts the file when it is written, with AES-256; see
      * {@link PdfWriter#encrypt(String, String, int)}. New keys are made each time it is written.
      */
+    /** Whether streams are compressed when written; see {@link PdfWriter#setCompress}. */
+    public boolean isCompress() {
+        return compress;
+    }
+
+    /** Compresses streams that have no filter with FlateDecode; see {@link PdfWriter#setCompress}. */
+    public void setCompress(boolean compress) {
+        this.compress = compress;
+    }
+
     public void encrypt(String userPassword, String ownerPassword, int permissions) {
         encryption = new Object[] {userPassword == null ? "" : userPassword, ownerPassword, permissions};
     }
@@ -136,7 +147,7 @@ public final class Document {
         if (pages.isEmpty()) {
             throw new IllegalStateException("a document needs at least one page");
         }
-        PdfWriter writer = new PdfWriter(version);
+        PdfWriter writer = new PdfWriter(version, compress);
         PdfReference pagesRef = writer.reserve();
         Map<Page, PdfReference> pageRefs = new java.util.IdentityHashMap<>(); // links may point ahead
         for (Page page : pages) {

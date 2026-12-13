@@ -36,13 +36,48 @@ public sealed class PdfWriter
     private SecurityHandler? _security;
 
     /// <summary>Makes a writer for the given PDF version.</summary>
-    public PdfWriter(string version = "1.7")
+    public PdfWriter(string version = "1.7", bool compress = false)
     {
         if (!SupportedVersions.Contains(version))
         {
             throw new ArgumentException($"unsupported PDF version {version}", nameof(version));
         }
         Version = version;
+        Compress = compress;
+    }
+
+    /// <summary>
+    /// Compresses streams that have no filter with FlateDecode when writing (7.4.4), keeping any
+    /// that would not get smaller, and XMP metadata (14.3.2). Off by default: the uncompressed
+    /// file is the same, byte for byte, in Python, Java and .NET, while each platform's zlib may
+    /// compress differently.
+    /// </summary>
+    public bool Compress { get; set; }
+
+    /// <summary>A FlateDecode copy of a stream that has no filter yet, if that is smaller.</summary>
+    private static PdfObject Compressed(PdfObject obj)
+    {
+        if (obj is not PdfStream stream)
+        {
+            return obj;
+        }
+        PdfDictionary d = stream.Dictionary;
+        if (d.ContainsKey("Filter") || new PdfName("Metadata").Equals(d.Get("Type")) || stream.Data.Length == 0)
+        {
+            return stream;
+        }
+        byte[] data = Filters.FlateEncode(stream.Data);
+        if (data.Length >= stream.Data.Length)
+        {
+            return stream;
+        }
+        var dictionary = new PdfDictionary();
+        foreach (var (key, value) in d)
+        {
+            dictionary.Set(key, value);
+        }
+        dictionary.Set("Filter", new PdfName("FlateDecode"));
+        return new PdfStream(data, dictionary);
     }
 
     /// <summary>The PDF version written in the file header.</summary>
@@ -129,7 +164,7 @@ public sealed class PdfWriter
         PdfObject.WriteAscii(output, "%PDF-" + Version + "\n");
         output.Write(BinaryMarker);
 
-        var objects = _objects.Select(o => o!).ToList();
+        var objects = _objects.Select(o => Compress ? Compressed(o!) : o!).ToList();
         if (_security is not null)
         {
             if (Version == "1.7" && objects[root.Number - 1] is PdfDictionary original)

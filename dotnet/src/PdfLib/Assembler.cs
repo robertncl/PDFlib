@@ -33,6 +33,9 @@ public sealed class Assembler
     /// <summary>The number of pages added so far.</summary>
     public int PageCount => _pages.Count;
 
+    /// <summary>Compresses streams that have no filter with FlateDecode; see <see cref="PdfWriter.Compress"/>.</summary>
+    public bool Compress { get; set; }
+
     /// <summary>Appends every page of <paramref name="reader"/>, in order.</summary>
     public void AddPages(PdfReader reader)
     {
@@ -82,7 +85,7 @@ public sealed class Assembler
         {
             throw new InvalidOperationException("a document needs at least one page");
         }
-        var writer = new PdfWriter(_version);
+        var writer = new PdfWriter(_version, Compress);
         PdfReference rootPages = writer.Reserve();
         var targets = new List<PdfReference>();
         for (int i = 0; i < _pages.Count; i++)
@@ -126,9 +129,9 @@ public sealed class Assembler
     public void Save(string path, DocumentInfo? info = null) => File.WriteAllBytes(path, ToBytes(info));
 
     /// <summary>Returns one document holding every page of <paramref name="readers"/>, in order.</summary>
-    public static byte[] Merge(IEnumerable<PdfReader> readers, DocumentInfo? info = null)
+    public static byte[] Merge(IEnumerable<PdfReader> readers, DocumentInfo? info = null, bool compress = false)
     {
-        var output = new Assembler();
+        var output = new Assembler { Compress = compress };
         foreach (PdfReader reader in readers)
         {
             output.AddPages(reader);
@@ -137,7 +140,7 @@ public sealed class Assembler
     }
 
     /// <summary>Returns <paramref name="reader"/>'s pages as documents of <paramref name="size"/> pages each (the last may have fewer).</summary>
-    public static List<byte[]> Split(PdfReader reader, int size = 1)
+    public static List<byte[]> Split(PdfReader reader, int size = 1, bool compress = false)
     {
         if (size < 1)
         {
@@ -147,7 +150,7 @@ public sealed class Assembler
         var parts = new List<byte[]>();
         for (int start = 0; start < count; start += size)
         {
-            var output = new Assembler();
+            var output = new Assembler { Compress = compress };
             output.AddPages(reader, Enumerable.Range(start, Math.Min(size, count - start)).ToArray());
             parts.Add(output.ToBytes());
         }

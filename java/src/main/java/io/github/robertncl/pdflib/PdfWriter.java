@@ -44,6 +44,7 @@ public final class PdfWriter {
     private final String version;
     private final List<PdfObject> objects = new ArrayList<>();
     private SecurityHandler security;
+    private boolean compress;
 
     public PdfWriter() {
         this("1.7");
@@ -54,6 +55,44 @@ public final class PdfWriter {
             throw new IllegalArgumentException("unsupported PDF version " + version);
         }
         this.version = version;
+    }
+
+    public PdfWriter(String version, boolean compress) {
+        this(version);
+        this.compress = compress;
+    }
+
+    /** Whether streams without a filter are compressed when written; see {@link #setCompress}. */
+    public boolean isCompress() {
+        return compress;
+    }
+
+    /**
+     * Compresses streams that have no filter with FlateDecode when writing (7.4.4), keeping any
+     * that would not get smaller, and XMP metadata (14.3.2). Off by default: the uncompressed
+     * file is the same, byte for byte, in Python, Java and .NET, while each platform's zlib may
+     * compress differently.
+     */
+    public void setCompress(boolean compress) {
+        this.compress = compress;
+    }
+
+    /** A FlateDecode copy of a stream that has no filter yet, if that is smaller. */
+    private static PdfObject compressed(PdfObject obj) {
+        if (!(obj instanceof PdfStream stream)) {
+            return obj;
+        }
+        PdfDictionary d = stream.getDictionary();
+        if (d.containsKey("Filter") || new PdfName("Metadata").equals(d.get("Type")) || stream.getData().length == 0) {
+            return stream;
+        }
+        byte[] data = Filters.flateEncode(stream.getData());
+        if (data.length >= stream.getData().length) {
+            return stream;
+        }
+        PdfDictionary dictionary = new PdfDictionary(d.entries());
+        dictionary.put("Filter", new PdfName("FlateDecode"));
+        return new PdfStream(data, dictionary);
     }
 
     public String getVersion() {
@@ -141,6 +180,9 @@ public final class PdfWriter {
         out.writeBytes(BINARY_MARKER);
 
         List<PdfObject> objects = new ArrayList<>(this.objects);
+        if (compress) {
+            objects.replaceAll(PdfWriter::compressed);
+        }
         if (security != null) {
             if (version.equals("1.7") && objects.get(root.getNumber() - 1) instanceof PdfDictionary original) {
                 PdfDictionary catalog = new PdfDictionary(original.entries());

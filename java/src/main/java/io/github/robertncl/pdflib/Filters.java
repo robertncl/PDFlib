@@ -9,15 +9,16 @@ import java.util.zip.Inflater;
 /**
  * Stream filters (decoding), from ISO 32000-1:2008 section 7.4.
  *
- * <p>Supported: FlateDecode (with PNG and TIFF predictors), ASCIIHexDecode,
- * ASCII85Decode and RunLengthDecode; Crypt passes data through, because the reader
- * decrypts streams before decoding them. Image codecs (DCTDecode, JPXDecode,
- * CCITTFaxDecode, JBIG2Decode) and LZWDecode throw {@link PdfUnsupportedException}.
+ * <p>Supported: FlateDecode and LZWDecode (both with PNG and TIFF predictors),
+ * ASCIIHexDecode, ASCII85Decode and RunLengthDecode; Crypt passes data through, because the
+ * reader decrypts streams before decoding them. Image codecs (DCTDecode, JPXDecode,
+ * CCITTFaxDecode, JBIG2Decode) throw {@link PdfUnsupportedException}.
+ * {@link #flateEncode} compresses data for writing.
  */
 public final class Filters {
 
     public static final List<String> SUPPORTED_FILTERS =
-            List.of("FlateDecode", "ASCIIHexDecode", "ASCII85Decode", "RunLengthDecode");
+            List.of("FlateDecode", "LZWDecode", "ASCIIHexDecode", "ASCII85Decode", "RunLengthDecode");
 
     /**
      * The most bytes one filter may produce (256 MiB). A few kilobytes of Flate data can
@@ -89,11 +90,101 @@ public final class Filters {
                 return ascii85(data, maxSize);
             case "RunLengthDecode":
                 return runLength(data, maxSize);
+            case "LZWDecode":
+                return applyPredictor(lzw(data, intParm(parms, "EarlyChange", 1), maxSize), parms);
             case "Crypt": // decryption has already happened in the reader (7.4.10)
                 return data;
             default:
                 throw new PdfUnsupportedException("the " + name + " filter is not supported yet");
         }
+    }
+
+    /** Compresses data for a FlateDecode stream (zlib format, RFC 1950). */
+    public static byte[] flateEncode(byte[] data) {
+        java.util.zip.Deflater deflater = new java.util.zip.Deflater(6);
+        try {
+            deflater.setInput(data);
+            deflater.finish();
+            java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream(data.length / 2 + 64);
+            byte[] buffer = new byte[16384];
+            while (!deflater.finished()) {
+                out.write(buffer, 0, deflater.deflate(buffer));
+            }
+            return out.toByteArray();
+        } finally {
+            deflater.end();
+        }
+    }
+
+    /**
+     * LZWDecode (7.4.4.2): codes of 9 to 12 bits, most significant bit first; 256 clears the
+     * table and 257 ends the data. With EarlyChange 1 (the default) codes grow a bit one entry
+     * before the table needs it.
+     *
+     * <p>Each new table entry is one byte longer than an entry already written out, so the work is
+     * bounded by the output, which {@code maxSize} caps.
+     */
+    static byte[] lzw(byte[] data, int earlyChange, int maxSize) {
+        int early = earlyChange == 0 ? 0 : 1;
+        byte[][] table = new byte[4096][];
+        for (int i = 0; i < 256; i++) {
+            table[i] = new byte[] {(byte) i};
+        }
+        int size = 258;
+        Parser.ByteBuilder out = new Parser.ByteBuilder();
+        int width = 9;
+        byte[] previous = null;
+        int buffer = 0;
+        int bits = 0;
+        for (byte value : data) {
+            buffer = (buffer << 8) | (value & 0xFF);
+            bits += 8;
+            while (bits >= width) {
+                bits -= width;
+                int code = buffer >>> bits;
+                buffer &= (1 << bits) - 1;
+                if (code == 256) {
+                    size = 258;
+                    width = 9;
+                    previous = null;
+                    continue;
+                }
+                if (code == 257) {
+                    return out.toArray();
+                }
+                byte[] entry;
+                byte[] added = null;
+                if (code < size) {
+                    entry = table[code];
+                    if (previous != null) {
+                        added = concat(previous, entry[0]);
+                    }
+                } else if (code == size && previous != null) {
+                    entry = concat(previous, previous[0]);
+                    added = entry;
+                } else {
+                    throw new PdfSyntaxException("corrupt LZWDecode data: code " + code + " is not in the table");
+                }
+                if (added != null && size < 4096) {
+                    table[size++] = added; // full: no entries are added until the next clear
+                }
+                out.add(entry, 0, entry.length);
+                if (out.size() > maxSize) {
+                    throw tooLarge(maxSize);
+                }
+                previous = entry;
+                if (size < 4096 && size + early >= 1 << width && width < 12) {
+                    width++;
+                }
+            }
+        }
+        return out.toArray(); // data that ends without code 257, as damaged files do
+    }
+
+    private static byte[] concat(byte[] head, byte last) {
+        byte[] result = java.util.Arrays.copyOf(head, head.length + 1);
+        result[head.length] = last;
+        return result;
     }
 
     private static PdfSyntaxException tooLarge(int maxSize) {

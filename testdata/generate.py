@@ -268,6 +268,89 @@ def text_pdf():
     return b.out
 
 
+def lzw_encode(data, early_change=1):
+    """LZW (ISO 32000-1 7.4.4.2), for test files: a clear code first, codes
+    growing from 9 to 12 bits, a clear code whenever the table fills, and the
+    end-of-data code last."""
+    out = bytearray()
+    buffer = bits = 0
+
+    def emit(code, width):
+        nonlocal buffer, bits
+        buffer = (buffer << width) | code
+        bits += width
+        while bits >= 8:
+            bits -= 8
+            out.append((buffer >> bits) & 0xFF)
+        buffer &= (1 << bits) - 1
+
+    def reset():
+        return {bytes((i,)): i for i in range(256)}, 258, 9
+
+    table, next_code, width = reset()
+    emit(256, width)
+    current = b""
+    for byte in data:
+        candidate = current + bytes((byte,))
+        if candidate in table:
+            current = candidate
+            continue
+        emit(table[current], width)
+        table[candidate] = next_code
+        next_code += 1
+        # The reader's table is one entry behind; it widens codes when its
+        # size plus EarlyChange reaches the next power of two.
+        if next_code == 4096:
+            emit(256, width)
+            table, next_code, width = reset()
+        elif next_code - 1 + early_change >= 1 << width:
+            width += 1
+        current = bytes((byte,))
+    if current:
+        emit(table[current], width)
+        next_code += 1
+        if next_code < 4096 and next_code - 1 + early_change >= 1 << width:
+            width += 1
+    emit(257, width)
+    if bits:
+        out.append((buffer << (8 - bits)) & 0xFF)
+    return bytes(out)
+
+
+def lzw_lines(first, count, word):
+    return b"".join(b"BT /F1 9 Tf 72 %d Td (%s line %d of %d) Tj ET\n" % (780 - 11 * i, word, first + i, count)
+                    for i in range(count))
+
+
+def lzw_pdf():
+    """Three pages with LZWDecode content: EarlyChange 1 (the default) with
+    codes up to 11 bits; EarlyChange 0 with a PNG predictor; and enough
+    content to fill the code table, so the encoder clears it."""
+    b = Builder(b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n")
+    b.obj(1, b"<< /Type /Catalog /Pages 2 0 R >>")
+    b.obj(2, b"<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R] /Count 3 /MediaBox [0 0 612 792]"
+             b" /Resources << /Font << /F1 9 0 R >> >> >>")
+    for number, content in ((3, 6), (4, 7), (5, 8)):
+        b.obj(number, b"<< /Type /Page /Parent 2 0 R /Contents %d 0 R >>" % content)
+    page1 = lzw_lines(1, 40, b"First")
+    data = lzw_encode(page1)
+    b.obj(6, b"<< /Length %d /Filter /LZWDecode >>\nstream\n" % len(data) + data + b"\nendstream")
+    page2 = lzw_lines(1, 30, b"Second")
+    page2 += b" " * (-len(page2) % 16)  # whole rows of 16 bytes
+    rows = b"".join(b"\x00" + page2[i:i + 16] for i in range(0, len(page2), 16))  # PNG filter None
+    data = lzw_encode(rows, early_change=0)
+    b.obj(7, b"<< /Length %d /Filter /LZWDecode /DecodeParms << /EarlyChange 0 /Predictor 10 /Columns 16 >> >>"
+             b"\nstream\n" % len(data) + data + b"\nendstream")
+    page3 = lzw_lines(1, 70, b"Third")
+    page3 += b"".join(b"%% %d %s\n" % (i, bytes(((i * 7 + j * 13) % 26 + 97) for j in range(40)))
+                      for i in range(400))  # comments: varied bytes that fill the table
+    data = lzw_encode(page3)
+    b.obj(8, b"<< /Length %d /Filter [/LZWDecode] >>\nstream\n" % len(data) + data + b"\nendstream")
+    b.obj(9, b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>")
+    b.xref_table([(0, ["f"]), (1, list(range(1, 10)))], b"<< /Size 10 /Root 1 0 R >>")
+    return b.out
+
+
 def main():
     files = {
         "classic.pdf": classic()[0].out,
@@ -277,6 +360,8 @@ def main():
         "no-xref.pdf": no_xref(),
         "length-chain.pdf": length_chain(),
         "text.pdf": text_pdf(),
+        "lzw.pdf": lzw_pdf(),
+        "lzw-zeros.bin": lzw_encode(bytes(2_000_000)),  # 2 MB from a few KB: for size limits
         **png_files(),
     }
     for name, data in files.items():

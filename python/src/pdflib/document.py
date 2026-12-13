@@ -306,9 +306,11 @@ def wrap_text(font: StandardFont, text: str, size: float, width: float) -> list[
 class Document:
     """A new PDF document built from pages. ``save`` or ``to_bytes`` writes it."""
 
-    def __init__(self, version: str = "1.7") -> None:
+    def __init__(self, version: str = "1.7", compress: bool = False) -> None:
         PdfWriter(version)  # validates the version
         self.version = version
+        #: Compress the page content with FlateDecode; see :attr:`PdfWriter.compress`.
+        self.compress = compress
         self.info = DocumentInfo()
         self.pages: list[Page] = []
         self._fonts: dict[str, str] = {}  # font name -> resource name, in order of first use
@@ -348,7 +350,7 @@ class Document:
         """Lay out the objects. The order is fixed so every language writes the same bytes:
         page tree root, the pages, fonts, images (each soft mask before its image),
         then per page its content and links, then the outline, catalog and info."""
-        writer = PdfWriter(self.version)
+        writer = PdfWriter(self.version, self.compress)
         pages_ref = writer.reserve()
         page_refs = {id(page): writer.reserve() for page in self.pages}  # links may point ahead
         font_refs = {name: writer.add(standard_font(name).to_dictionary()) for name in self._fonts}
