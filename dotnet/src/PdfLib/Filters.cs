@@ -4,16 +4,17 @@ namespace PdfLib;
 
 /// <summary>
 /// Stream filters (decoding), from ISO 32000-1:2008 section 7.4.
-/// Supported: FlateDecode (with PNG and TIFF predictors), ASCIIHexDecode, ASCII85Decode and
-/// RunLengthDecode; Crypt passes data through, because the reader decrypts streams before
-/// decoding them. Image codecs (DCTDecode, JPXDecode, CCITTFaxDecode, JBIG2Decode) and
-/// LZWDecode throw <see cref="PdfUnsupportedException"/>.
+/// Supported: FlateDecode and LZWDecode (both with PNG and TIFF predictors), ASCIIHexDecode,
+/// ASCII85Decode and RunLengthDecode; Crypt passes data through, because the reader decrypts
+/// streams before decoding them. Image codecs (DCTDecode, JPXDecode, CCITTFaxDecode,
+/// JBIG2Decode) throw <see cref="PdfUnsupportedException"/>. <see cref="FlateEncode"/>
+/// compresses data for writing.
 /// </summary>
 public static class Filters
 {
     /// <summary>The filters this version can decode.</summary>
     public static readonly IReadOnlyList<string> SupportedFilters =
-        new[] { "FlateDecode", "ASCIIHexDecode", "ASCII85Decode", "RunLengthDecode" };
+        new[] { "FlateDecode", "LZWDecode", "ASCIIHexDecode", "ASCII85Decode", "RunLengthDecode" };
 
     /// <summary>
     /// The most bytes one filter may produce (256 MiB). A few kilobytes of Flate data can expand
@@ -74,9 +75,110 @@ public static class Filters
             "ASCIIHexDecode" => AsciiHex(data),
             "ASCII85Decode" => Ascii85(data, maxSize),
             "RunLengthDecode" => RunLength(data, maxSize),
+            "LZWDecode" => ApplyPredictor(Lzw(data, IntParm(parms, "EarlyChange", 1), maxSize), parms),
             "Crypt" => data, // decryption has already happened in the reader (7.4.10)
             _ => throw new PdfUnsupportedException($"the {name} filter is not supported yet"),
         };
+    }
+
+    /// <summary>Compresses data for a FlateDecode stream (zlib format, RFC 1950).</summary>
+    public static byte[] FlateEncode(byte[] data)
+    {
+        using var output = new MemoryStream(data.Length / 2 + 64);
+        using (var zlib = new ZLibStream(output, CompressionLevel.Optimal, leaveOpen: true))
+        {
+            zlib.Write(data);
+        }
+        return output.ToArray();
+    }
+
+    /// <summary>
+    /// LZWDecode (7.4.4.2): codes of 9 to 12 bits, most significant bit first; 256 clears the
+    /// table and 257 ends the data. With EarlyChange 1 (the default) codes grow a bit one entry
+    /// before the table needs it.
+    /// </summary>
+    /// <remarks>
+    /// Each new table entry is one byte longer than an entry already written out, so the work is
+    /// bounded by the output, which <paramref name="maxSize"/> caps.
+    /// </remarks>
+    internal static byte[] Lzw(byte[] data, int earlyChange, int maxSize)
+    {
+        int early = earlyChange == 0 ? 0 : 1;
+        var table = new byte[4096][];
+        for (int i = 0; i < 256; i++)
+        {
+            table[i] = new[] { (byte)i };
+        }
+        int size = 258;
+        using var output = new MemoryStream();
+        int width = 9;
+        byte[]? previous = null;
+        int buffer = 0;
+        int bits = 0;
+        foreach (byte value in data)
+        {
+            buffer = (buffer << 8) | value;
+            bits += 8;
+            while (bits >= width)
+            {
+                bits -= width;
+                int code = buffer >> bits;
+                buffer &= (1 << bits) - 1;
+                if (code == 256)
+                {
+                    size = 258;
+                    width = 9;
+                    previous = null;
+                    continue;
+                }
+                if (code == 257)
+                {
+                    return output.ToArray();
+                }
+                byte[] entry;
+                byte[]? added = null;
+                if (code < size)
+                {
+                    entry = table[code];
+                    if (previous is not null)
+                    {
+                        added = Append(previous, entry[0]);
+                    }
+                }
+                else if (code == size && previous is not null)
+                {
+                    entry = Append(previous, previous[0]);
+                    added = entry;
+                }
+                else
+                {
+                    throw new PdfSyntaxException($"corrupt LZWDecode data: code {code} is not in the table");
+                }
+                if (added is not null && size < 4096)
+                {
+                    table[size++] = added; // full: no entries are added until the next clear
+                }
+                output.Write(entry);
+                if (output.Length > maxSize)
+                {
+                    throw TooLarge(maxSize);
+                }
+                previous = entry;
+                if (size < 4096 && size + early >= 1 << width && width < 12)
+                {
+                    width++;
+                }
+            }
+        }
+        return output.ToArray(); // data that ends without code 257, as damaged files do
+    }
+
+    private static byte[] Append(byte[] head, byte last)
+    {
+        var result = new byte[head.Length + 1];
+        head.CopyTo(result, 0);
+        result[^1] = last;
+        return result;
     }
 
     private static PdfSyntaxException TooLarge(int maxSize) =>

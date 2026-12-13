@@ -82,7 +82,6 @@ public class FiltersTests
     }
 
     [Theory]
-    [InlineData("LZWDecode")]
     [InlineData("DCTDecode")]
     [InlineData("JPXDecode")]
     [InlineData("CCITTFaxDecode")]

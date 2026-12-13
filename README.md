@@ -23,6 +23,7 @@ same calls produce byte-identical files in every language.
 | Encryption (passwords: RC4, AES-128, AES-256) | ✅ | ✅ | ✅ |
 | Text extraction | ✅ | ✅ | ✅ |
 | Links and bookmarks (write and read) | ✅ | ✅ | ✅ |
+| Compressed output (FlateDecode), LZWDecode reading | ✅ | ✅ | ✅ |
 
 ## Reading
 
@@ -40,9 +41,9 @@ print(reader.decode_stream(content))
 The reader handles cross-reference tables and streams, object streams,
 incremental updates and hybrid files. When a file's cross-reference information
 is damaged or missing, it rebuilds it by scanning the file (`reader.repaired`
-tells you this happened). Supported stream filters: FlateDecode (with PNG and
-TIFF predictors), ASCIIHexDecode, ASCII85Decode and RunLengthDecode. Image
-codecs and LZWDecode raise `PdfUnsupportedError` for now. Encrypted files are
+tells you this happened). Supported stream filters: FlateDecode and LZWDecode
+(both with PNG and TIFF predictors), ASCIIHexDecode, ASCII85Decode and
+RunLengthDecode. Image codecs raise `PdfUnsupportedError` for now. Encrypted files are
 covered below.
 
 Limits for untrusted files: no filter may produce more than 256 MiB
@@ -245,6 +246,26 @@ Notes:
   applied, so use the same Unicode form to open a file as to create it.
 - Signature `Contents`, cross-reference streams and Identity crypt filters are
   left unencrypted, as the spec requires.
+
+## Compression
+
+```python
+doc = Document(compress=True)                 # page content is FlateDecode-compressed
+merge(readers, compress=True)                 # also split(..., compress=True), Assembler(compress=True)
+writer = PdfWriter(compress=True)             # any stream without a filter
+```
+
+Java: `setCompress(true)` on `Document`, `Assembler` and `PdfWriter`, or
+`Assembler.merge(readers, info, true)`. .NET: `Compress = true`, or
+`Assembler.Merge(readers, compress: true)`.
+
+When it writes the file, the writer compresses each stream that has no filter
+yet, before encrypting it. It keeps a stream as it is if compressing would not
+make it smaller, and it leaves XMP metadata uncompressed so that other tools
+can find it. Your own objects are not changed. Compression is off by default.
+Uncompressed files are byte-for-byte the same in Python, Java and .NET, but
+each platform's zlib may compress differently. The decoded content is always
+the same.
 
 ## Low-level writing
 

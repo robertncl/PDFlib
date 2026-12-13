@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from typing import Any, BinaryIO
 
+from .filters import flate_encode
 from .objects import PdfDictionary, PdfName, PdfObject, PdfReference, PdfStream, PdfString, to_pdf
 from .security import Permission, SecurityHandler
 
@@ -32,10 +33,15 @@ class PdfWriter:
         data = writer.to_bytes(root)
     """
 
-    def __init__(self, version: str = "1.7") -> None:
+    def __init__(self, version: str = "1.7", compress: bool = False) -> None:
         if version not in SUPPORTED_VERSIONS:
             raise ValueError(f"unsupported PDF version {version!r}")
         self.version = version
+        #: Compress streams that have no filter with FlateDecode when writing
+        #: (7.4.4), keeping any that would not get smaller. Off by default:
+        #: the uncompressed file is the same, byte for byte, in Python, Java
+        #: and .NET, while each platform's zlib may compress differently.
+        self.compress = compress
         self._objects: list[PdfObject | None] = []
         self._security: SecurityHandler | None = None
 
@@ -100,6 +106,8 @@ class PdfWriter:
 
         security = self._security
         objects = list(self._objects)
+        if self.compress:
+            objects = [_compressed(obj) if isinstance(obj, PdfStream) else obj for obj in objects]
         if security is not None:
             catalog = objects[root.number - 1]
             if self.version == "1.7" and isinstance(catalog, PdfDictionary):
@@ -152,3 +160,18 @@ class PdfWriter:
         """Write the complete file to ``path``."""
         with open(path, "wb") as f:
             self.write(f, root, info)
+
+
+def _compressed(stream: PdfStream) -> PdfStream:
+    """A FlateDecode copy of a stream that has no filter yet, if that is smaller.
+    XMP metadata stays as it is, so that tools that do not read PDF can find it
+    (14.3.2)."""
+    d = stream.dictionary
+    if "Filter" in d or d.get("Type") == PdfName("Metadata") or not stream.data:
+        return stream
+    data = flate_encode(stream.data)
+    if len(data) >= len(stream.data):
+        return stream
+    dictionary = PdfDictionary(d)
+    dictionary["Filter"] = PdfName("FlateDecode")
+    return PdfStream(data, dictionary)

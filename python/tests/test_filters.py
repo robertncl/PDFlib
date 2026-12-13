@@ -58,7 +58,7 @@ def test_filter_chain():
 
 
 def test_unsupported_filters():
-    for name in ("LZWDecode", "DCTDecode", "JPXDecode", "CCITTFaxDecode", "JBIG2Decode"):
+    for name in ("DCTDecode", "JPXDecode", "CCITTFaxDecode", "JBIG2Decode"):
         with pytest.raises(PdfUnsupportedError):
             run(b"", name)
 

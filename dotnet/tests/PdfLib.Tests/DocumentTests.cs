@@ -10,7 +10,7 @@ public class DocumentTests
         + "Supercalifragilisticexpialidocious-extraordinarily-long-word";
 
     /// <summary>Must produce the same bytes as the Python and Java suites' sample document.</summary>
-    private const string SampleSha256 = "495c96c16f896b1676767f3f622d0f4f0878d890812bffd2762924c6918df92b";
+    internal const string SampleSha256 = "495c96c16f896b1676767f3f622d0f4f0878d890812bffd2762924c6918df92b";
 
     internal static Document SampleDocument()
     {

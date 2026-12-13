@@ -279,6 +279,9 @@ public sealed class Document
         Version = version;
     }
 
+    /// <summary>Compresses the page content with FlateDecode; see <see cref="PdfWriter.Compress"/>.</summary>
+    public bool Compress { get; set; }
+
     /// <summary>The PDF version written in the header.</summary>
     public string Version { get; }
 
@@ -383,7 +386,7 @@ public sealed class Document
         {
             throw new InvalidOperationException("a document needs at least one page");
         }
-        var writer = new PdfWriter(Version);
+        var writer = new PdfWriter(Version, Compress);
         PdfReference pagesRef = writer.Reserve();
         var pageRefs = new Dictionary<Page, PdfReference>(ReferenceEqualityComparer.Instance); // links may point ahead
         foreach (Page page in _pages)

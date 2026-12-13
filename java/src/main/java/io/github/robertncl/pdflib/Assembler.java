@@ -31,6 +31,7 @@ public final class Assembler {
     }
 
     private final String version;
+    private boolean compress;
     private final List<Selected> pages = new ArrayList<>();
     private Object[] encryption; // user password, owner password, permissions
 
@@ -41,6 +42,16 @@ public final class Assembler {
     public Assembler(String version) {
         new PdfWriter(version); // validates the version
         this.version = version;
+    }
+
+    /** Whether streams are compressed when written; see {@link PdfWriter#setCompress}. */
+    public boolean isCompress() {
+        return compress;
+    }
+
+    /** Compresses streams that have no filter with FlateDecode; see {@link PdfWriter#setCompress}. */
+    public void setCompress(boolean compress) {
+        this.compress = compress;
     }
 
     public int getPageCount() {
@@ -93,7 +104,7 @@ public final class Assembler {
         if (pages.isEmpty()) {
             throw new IllegalStateException("a document needs at least one page");
         }
-        PdfWriter writer = new PdfWriter(version);
+        PdfWriter writer = new PdfWriter(version, compress);
         PdfReference rootPages = writer.reserve();
         List<PdfReference> targets = new ArrayList<>();
         for (int i = 0; i < pages.size(); i++) {
@@ -137,7 +148,13 @@ public final class Assembler {
 
     /** Returns one document holding every page of {@code readers}, in order. */
     public static byte[] merge(List<PdfReader> readers, DocumentInfo info) {
+        return merge(readers, info, false);
+    }
+
+    /** Returns one document holding every page of {@code readers}, in order, compressed if asked. */
+    public static byte[] merge(List<PdfReader> readers, DocumentInfo info, boolean compress) {
         Assembler out = new Assembler();
+        out.setCompress(compress);
         for (PdfReader reader : readers) {
             out.addPages(reader);
         }
@@ -146,6 +163,11 @@ public final class Assembler {
 
     /** Returns {@code reader}'s pages as documents of {@code size} pages each (the last may have fewer). */
     public static List<byte[]> split(PdfReader reader, int size) {
+        return split(reader, size, false);
+    }
+
+    /** Returns {@code reader}'s pages as documents of {@code size} pages each, compressed if asked. */
+    public static List<byte[]> split(PdfReader reader, int size, boolean compress) {
         if (size < 1) {
             throw new IllegalArgumentException("size must be at least 1");
         }
@@ -153,6 +175,7 @@ public final class Assembler {
         List<byte[]> parts = new ArrayList<>();
         for (int start = 0; start < count; start += size) {
             Assembler out = new Assembler();
+            out.setCompress(compress);
             int end = Math.min(start + size, count);
             int[] indexes = new int[end - start];
             for (int i = 0; i < indexes.length; i++) {
