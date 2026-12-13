@@ -20,6 +20,11 @@ public final class Page {
     private final ContentBuilder content = new ContentBuilder();
     private final Map<String, String> fonts = new LinkedHashMap<>(); // resource name -> font name
     private final Map<String, Image> images = new LinkedHashMap<>(); // resource name -> image
+    private final List<Link> links = new java.util.ArrayList<>();
+
+    /** A link annotation (12.5.6.5): a URI, or a page of the document and the top of the view. */
+    record Link(double[] rect, String uri, Page target, Double top) {
+    }
 
     Page(Document document, double width, double height) {
         if (!(width > 0 && height > 0)) {
@@ -28,6 +33,11 @@ public final class Page {
         this.document = document;
         this.width = width;
         this.height = height;
+    }
+
+    /** The document this page belongs to. */
+    public Document getDocument() {
+        return document;
     }
 
     public double getWidth() {
@@ -56,6 +66,45 @@ public final class Page {
         String resource = document.fontResource(font);
         fonts.put(resource, font.getName());
         return resource;
+    }
+
+    List<Link> getLinks() {
+        return links;
+    }
+
+    /**
+     * Makes the rectangle with its lower left corner at (x, y) a link that opens {@code uri}, such
+     * as a web address (a URI action, 12.6.4.7). The rectangle is not drawn; draw text or a shape
+     * there to show it.
+     */
+    public void addLink(double x, double y, double width, double height, String uri) {
+        if (uri == null || uri.isEmpty() || !uri.chars().allMatch(c -> c >= 0x20 && c <= 0x7E)) {
+            throw new IllegalArgumentException("a link's URI is printable ASCII; percent-encode other characters");
+        }
+        links.add(new Link(linkRect(x, y, width, height), uri, null, null));
+    }
+
+    public void addPageLink(double x, double y, double width, double height, Page target) {
+        addPageLink(x, y, width, height, target, null);
+    }
+
+    /**
+     * Makes the rectangle with its lower left corner at (x, y) a link to a page of this document.
+     * With {@code top}, the view opens with that height of the page at its top edge; with null,
+     * the whole page shows.
+     */
+    public void addPageLink(double x, double y, double width, double height, Page target, Double top) {
+        document.checkPage(target);
+        double[] rect = linkRect(x, y, width, height);
+        links.add(new Link(rect, null, target, Document.checkTop(top)));
+    }
+
+    private static double[] linkRect(double x, double y, double width, double height) {
+        if (!(Double.isFinite(x) && Double.isFinite(y) && Double.isFinite(width) && Double.isFinite(height)
+                && width > 0 && height > 0)) {
+            throw new IllegalArgumentException("a link needs a finite position and a positive width and height");
+        }
+        return new double[] {x, y, x + width, y + height};
     }
 
     public double drawText(String text, double x, double y) {

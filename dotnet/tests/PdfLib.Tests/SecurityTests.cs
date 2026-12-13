@@ -8,7 +8,7 @@ namespace PdfLib.Tests;
 public class SecurityTests
 {
     /// <summary>Same as the Python and Java suites' encrypted sample.</summary>
-    private const string EncryptedSampleSha256 = "5db3788d0164a15639df4999bb8ffd932ec0246157de7b079a1a1f42286533b5";
+    private const string EncryptedSampleSha256 = "62aea2cd93801c193412c0b5253dba417ab95628501e46d3ada04bd5a4001ac4";
 
     private const Permission NoCopy = Permission.All & ~Permission.Copy;
 

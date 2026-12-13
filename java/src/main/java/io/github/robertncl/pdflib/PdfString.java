@@ -43,6 +43,42 @@ public final class PdfString extends PdfObject {
         return new PdfString(bytes);
     }
 
+    /** PDFDocEncoding (Annex D.3): Latin-1 except for these codes. */
+    private static final char[] PDF_DOC = pdfDocEncoding();
+
+    private static char[] pdfDocEncoding() {
+        char[] table = new char[256];
+        for (int i = 0; i < 256; i++) {
+            table[i] = (char) i;
+        }
+        "\u02d8\u02c7\u02c6\u02d9\u02dd\u02db\u02da\u02dc".getChars(0, 8, table, 0x18);
+        String upper = "\u2022\u2020\u2021\u2026\u2014\u2013\u0192\u2044\u2039\u203a\u2212\u2030\u201e\u201c\u201d"
+                + "\u2018\u2019\u201a\u2122\ufb01\ufb02\u0141\u0152\u0160\u0178\u017d\u0131\u0142\u0153\u0161"
+                + "\u017e\ufffd\u20ac";
+        upper.getChars(0, upper.length(), table, 0x80);
+        table[0x7F] = '\ufffd';
+        table[0xAD] = '\ufffd';
+        return table;
+    }
+
+    /**
+     * Reads a text string (7.9.2.2): UTF-16BE or UTF-8 after a byte order mark, otherwise
+     * PDFDocEncoding (Annex D.3). Bytes that are not valid become U+FFFD.
+     */
+    public String toText() {
+        if (value.length >= 2 && (value[0] & 0xFF) == 0xFE && (value[1] & 0xFF) == 0xFF) {
+            return new String(value, 2, value.length - 2, StandardCharsets.UTF_16BE);
+        }
+        if (value.length >= 3 && (value[0] & 0xFF) == 0xEF && (value[1] & 0xFF) == 0xBB && (value[2] & 0xFF) == 0xBF) {
+            return new String(value, 3, value.length - 3, StandardCharsets.UTF_8);
+        }
+        char[] chars = new char[value.length];
+        for (int i = 0; i < value.length; i++) {
+            chars[i] = PDF_DOC[value[i] & 0xFF];
+        }
+        return new String(chars);
+    }
+
     public byte[] getValue() {
         return value.clone();
     }

@@ -236,6 +236,9 @@ public sealed class PdfReader
     /// </summary>
     public string ExtractText(int page) => TextExtractor.ExtractText(this, PageAt(page));
 
+    /// <summary>The document's bookmarks (12.3.3), top-level items first, each with its children.</summary>
+    public List<OutlineItem> GetOutline() => new OutlineReader(this).Read();
+
     /// <summary>The text on a page as chunks with their positions, in the order the page draws them.</summary>
     public List<TextChunk> ExtractChunks(int page) => TextExtractor.ExtractChunks(this, PageAt(page));
 

@@ -164,6 +164,23 @@ _LITERAL_ESCAPES = {
 }
 
 
+def _pdf_doc_encoding() -> tuple[str, ...]:
+    """PDFDocEncoding (Annex D.3): Latin-1 except for these codes."""
+    table = [chr(i) for i in range(256)]
+    for code, char in zip(range(0x18, 0x20), "\u02d8\u02c7\u02c6\u02d9\u02dd\u02db\u02da\u02dc"):
+        table[code] = char
+    upper = ("\u2022\u2020\u2021\u2026\u2014\u2013\u0192\u2044\u2039\u203a\u2212\u2030\u201e\u201c\u201d"
+             "\u2018\u2019\u201a\u2122\ufb01\ufb02\u0141\u0152\u0160\u0178\u017d\u0131\u0142\u0153\u0161"
+             "\u017e\ufffd\u20ac")
+    for code, char in zip(range(0x80, 0xA1), upper):
+        table[code] = char
+    table[0x7F] = table[0xAD] = "\ufffd"
+    return tuple(table)
+
+
+_PDF_DOC = _pdf_doc_encoding()
+
+
 class PdfString(PdfObject):
     """A string object (7.3.4): a sequence of bytes.
 
@@ -190,6 +207,17 @@ class PdfString(PdfObject):
             return cls(text.encode("ascii"))
         except UnicodeEncodeError:
             return cls(b"\xfe\xff" + text.encode("utf-16-be"))
+
+    def to_text(self) -> str:
+        """Read a text string (7.9.2.2): UTF-16BE or UTF-8 after a byte order
+        mark, otherwise PDFDocEncoding (Annex D.3). Bytes that are not valid
+        become U+FFFD."""
+        value = self.value
+        if value[:2] == b"\xfe\xff":
+            return value[2:].decode("utf-16-be", "replace")
+        if value[:3] == b"\xef\xbb\xbf":
+            return value[3:].decode("utf-8", "replace")
+        return "".join(map(_PDF_DOC.__getitem__, value))
 
     def write_to(self, out: bytearray) -> None:
         if self.hex:

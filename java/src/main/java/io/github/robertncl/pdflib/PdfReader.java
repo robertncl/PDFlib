@@ -279,6 +279,11 @@ public final class PdfReader {
         return TextExtractor.extractText(this, page(page));
     }
 
+    /** The document's bookmarks (12.3.3), top-level items first, each with its children. */
+    public List<OutlineItem> getOutline() {
+        return new OutlineReader(this).read();
+    }
+
     /** The text on a page as chunks with their positions, in the order the page draws them. */
     public List<TextChunk> extractChunks(int page) {
         return TextExtractor.extractChunks(this, page(page));

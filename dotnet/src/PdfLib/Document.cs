@@ -9,6 +9,10 @@ public sealed class Page
     private readonly Document _document;
     private readonly List<KeyValuePair<string, string>> _fonts = new(); // resource name -> font name
     private readonly List<KeyValuePair<string, Image>> _images = new(); // resource name -> image
+    private readonly List<Link> _links = new();
+
+    /// <summary>A link annotation (12.5.6.5): a URI, or a page of the document and the top of the view.</summary>
+    internal sealed record Link(double[] Rect, string? Uri, Page? Target, double? Top);
 
     internal Page(Document document, double width, double height)
     {
@@ -19,6 +23,47 @@ public sealed class Page
         _document = document;
         Width = width;
         Height = height;
+    }
+
+    /// <summary>The document this page belongs to.</summary>
+    public Document Document => _document;
+
+    internal IReadOnlyList<Link> Links => _links;
+
+    /// <summary>
+    /// Makes the rectangle with its lower left corner at (x, y) a link that opens
+    /// <paramref name="uri"/>, such as a web address (a URI action, 12.6.4.7). The rectangle is
+    /// not drawn; draw text or a shape there to show it.
+    /// </summary>
+    public void AddLink(double x, double y, double width, double height, string uri)
+    {
+        if (string.IsNullOrEmpty(uri) || uri.Any(c => c < 0x20 || c > 0x7E))
+        {
+            throw new ArgumentException("a link's URI is printable ASCII; percent-encode other characters", nameof(uri));
+        }
+        _links.Add(new Link(LinkRect(x, y, width, height), uri, null, null));
+    }
+
+    /// <summary>
+    /// Makes the rectangle with its lower left corner at (x, y) a link to a page of this document.
+    /// With <paramref name="top"/>, the view opens with that height of the page at its top edge;
+    /// otherwise the whole page shows.
+    /// </summary>
+    public void AddPageLink(double x, double y, double width, double height, Page target, double? top = null)
+    {
+        _document.CheckPage(target);
+        double[] rect = LinkRect(x, y, width, height);
+        _links.Add(new Link(rect, null, target, Document.CheckTop(top)));
+    }
+
+    private static double[] LinkRect(double x, double y, double width, double height)
+    {
+        if (!(double.IsFinite(x) && double.IsFinite(y) && double.IsFinite(width) && double.IsFinite(height)
+            && width > 0 && height > 0))
+        {
+            throw new ArgumentException("a link needs a finite position and a positive width and height");
+        }
+        return new[] { x, y, x + width, y + height };
     }
 
     /// <summary>The page width in points.</summary>
@@ -224,6 +269,7 @@ public sealed class Document
     private readonly List<Page> _pages = new();
     private readonly List<string> _fonts = new(); // font names in order of first use; F1, F2, ...
     private readonly List<Image> _images = new(); // images in order of first use; Im1, Im2, ...
+    private readonly List<Bookmark> _bookmarks = new();
     private (string User, string? Owner, Permission Permissions)? _encryption;
 
     /// <summary>Makes an empty document of the given PDF version.</summary>
@@ -241,6 +287,44 @@ public sealed class Document
 
     /// <summary>The pages, in order.</summary>
     public IReadOnlyList<Page> Pages => _pages;
+
+    /// <summary>The top-level bookmarks, in order.</summary>
+    public IReadOnlyList<Bookmark> Bookmarks => _bookmarks;
+
+    /// <summary>
+    /// Adds a top-level bookmark that opens <paramref name="page"/> of this document (with
+    /// <paramref name="top"/>, at that height; otherwise the whole page). Add entries under it with
+    /// <see cref="Bookmark.Add"/>; <paramref name="open"/> says whether they show at first.
+    /// </summary>
+    public Bookmark AddBookmark(string title, Page page, double? top = null, bool open = true)
+    {
+        var bookmark = new Bookmark(this, title, page, top, open);
+        _bookmarks.Add(bookmark);
+        return bookmark;
+    }
+
+    internal void CheckPage(Page page)
+    {
+        if (page is null || page.Document != this)
+        {
+            throw new ArgumentException("the page belongs to another document", nameof(page));
+        }
+    }
+
+    internal static double? CheckTop(double? top)
+    {
+        if (top is double value && !double.IsFinite(value))
+        {
+            throw new ArgumentException("top must be a finite number", nameof(top));
+        }
+        return top;
+    }
+
+    /// <summary>An explicit destination (12.3.2.2): the top of the view at <paramref name="top"/>, or the whole page.</summary>
+    private static PdfArray Destination(PdfReference page, double? top) =>
+        top is double value
+            ? PdfArray.Of(page, new PdfName("XYZ"), null, value, null)
+            : PdfArray.Of(page, new PdfName("Fit"));
 
     /// <summary>Adds a page of the given size (A4 when none is given).</summary>
     public Page AddPage(PageSize? size = null)
@@ -290,8 +374,8 @@ public sealed class Document
 
     /// <summary>
     /// Writes the document. The object order is fixed so every language writes the same bytes:
-    /// page tree root, fonts, images (each soft mask before its image), then per page its content
-    /// and page dictionary, then catalog and info.
+    /// page tree root, the pages, fonts, images (each soft mask before its image), then per page
+    /// its content and links, then the outline, catalog and info.
     /// </summary>
     public byte[] ToBytes()
     {
@@ -301,6 +385,11 @@ public sealed class Document
         }
         var writer = new PdfWriter(Version);
         PdfReference pagesRef = writer.Reserve();
+        var pageRefs = new Dictionary<Page, PdfReference>(ReferenceEqualityComparer.Instance); // links may point ahead
+        foreach (Page page in _pages)
+        {
+            pageRefs[page] = writer.Reserve();
+        }
         var fontRefs = _fonts.ToDictionary(name => name, name => writer.Add(StandardFont.Of(name).ToDictionary()));
         var imageRefs = new Dictionary<Image, PdfReference>(ReferenceEqualityComparer.Instance);
         foreach (Image image in _images)
@@ -322,6 +411,26 @@ public sealed class Document
         foreach (Page page in _pages)
         {
             PdfReference content = writer.Add(new PdfStream(page.Content.Data));
+            var annots = new PdfArray();
+            foreach (Page.Link link in page.Links)
+            {
+                double[] r = link.Rect;
+                var annot = new PdfDictionary()
+                    .Set("Type", new PdfName("Annot"))
+                    .Set("Subtype", new PdfName("Link"))
+                    .Set("Rect", PdfArray.Of(r[0], r[1], r[2], r[3]))
+                    .Set("Border", PdfArray.Of(0, 0, 0));
+                if (link.Uri is not null)
+                {
+                    annot.Set("A", new PdfDictionary().Set("S", new PdfName("URI"))
+                        .Set("URI", new PdfString(System.Text.Encoding.ASCII.GetBytes(link.Uri))));
+                }
+                else
+                {
+                    annot.Set("Dest", Destination(pageRefs[link.Target!], link.Top));
+                }
+                annots.Add(writer.Add(annot));
+            }
             var resources = new PdfDictionary();
             if (page.Fonts.Count > 0)
             {
@@ -341,15 +450,27 @@ public sealed class Document
                 }
                 resources.Set("XObject", xobjects);
             }
-            kids.Add(writer.Add(new PdfDictionary()
+            var pageDict = new PdfDictionary()
                 .Set("Type", new PdfName("Page"))
                 .Set("Parent", pagesRef)
                 .Set("MediaBox", PdfArray.Of(0, 0, page.Width, page.Height))
                 .Set("Resources", resources)
-                .Set("Contents", content)));
+                .Set("Contents", content);
+            if (annots.Count > 0)
+            {
+                pageDict.Set("Annots", annots);
+            }
+            kids.Add(pageRefs[page]);
+            writer.Set(pageRefs[page], pageDict);
         }
         writer.Set(pagesRef, new PdfDictionary().Set("Type", new PdfName("Pages")).Set("Kids", kids).Set("Count", kids.Count));
-        PdfReference root = writer.Add(new PdfDictionary().Set("Type", new PdfName("Catalog")).Set("Pages", pagesRef));
+        var catalog = new PdfDictionary().Set("Type", new PdfName("Catalog")).Set("Pages", pagesRef);
+        if (_bookmarks.Count > 0)
+        {
+            catalog.Set("Outlines", WriteOutline(writer, pageRefs));
+            catalog.Set("PageMode", new PdfName("UseOutlines"));
+        }
+        PdfReference root = writer.Add(catalog);
         PdfDictionary? infoDict = Info.ToDictionary();
         PdfReference? info = infoDict is null ? null : writer.Add(infoDict);
         if (_encryption is var (user, owner, permissions))
@@ -357,6 +478,65 @@ public sealed class Document
             writer.Encrypt(user, owner, permissions);
         }
         return writer.ToBytes(root, info);
+    }
+
+    private sealed record Placed(Bookmark Item, PdfReference? Ref, PdfReference Parent, IReadOnlyList<Bookmark> Siblings, int Index);
+
+    /// <summary>The outline (12.3.3): its root, then the items in order, each before its children.</summary>
+    private PdfReference WriteOutline(PdfWriter writer, Dictionary<Page, PdfReference> pageRefs)
+    {
+        PdfReference root = writer.Reserve();
+        var order = new List<Placed>();
+        var stack = new Stack<Placed>();
+        for (int i = _bookmarks.Count - 1; i >= 0; i--)
+        {
+            stack.Push(new Placed(_bookmarks[i], null, root, _bookmarks, i));
+        }
+        var refs = new Dictionary<Bookmark, PdfReference>(ReferenceEqualityComparer.Instance);
+        while (stack.Count > 0)
+        {
+            Placed next = stack.Pop();
+            PdfReference reference = writer.Reserve();
+            order.Add(next with { Ref = reference });
+            refs[next.Item] = reference;
+            IReadOnlyList<Bookmark> children = next.Item.Children;
+            for (int i = children.Count - 1; i >= 0; i--)
+            {
+                stack.Push(new Placed(children[i], null, reference, children, i));
+            }
+        }
+        // Visible descendants of each item: for the Count entries, children before parents.
+        var visible = new Dictionary<Bookmark, int>(ReferenceEqualityComparer.Instance);
+        for (int i = order.Count - 1; i >= 0; i--)
+        {
+            Bookmark item = order[i].Item;
+            visible[item] = item.Children.Sum(c => 1 + (c.Open ? visible[c] : 0));
+        }
+        foreach (Placed placed in order)
+        {
+            Bookmark item = placed.Item;
+            var entry = new PdfDictionary().Set("Title", PdfString.Text(item.Title)).Set("Parent", placed.Parent);
+            if (placed.Index > 0)
+            {
+                entry.Set("Prev", refs[placed.Siblings[placed.Index - 1]]);
+            }
+            if (placed.Index + 1 < placed.Siblings.Count)
+            {
+                entry.Set("Next", refs[placed.Siblings[placed.Index + 1]]);
+            }
+            if (item.Children.Count > 0)
+            {
+                entry.Set("First", refs[item.Children[0]]);
+                entry.Set("Last", refs[item.Children[^1]]);
+                entry.Set("Count", item.Open ? visible[item] : -visible[item]);
+            }
+            entry.Set("Dest", Destination(pageRefs[item.Page], item.Top));
+            writer.Set(placed.Ref!, entry);
+        }
+        int total = _bookmarks.Sum(b => 1 + (b.Open ? visible[b] : 0));
+        writer.Set(root, new PdfDictionary().Set("Type", new PdfName("Outlines"))
+            .Set("First", refs[_bookmarks[0]]).Set("Last", refs[_bookmarks[^1]]).Set("Count", total));
+        return root;
     }
 
     /// <summary>Writes the document to <paramref name="path"/>.</summary>

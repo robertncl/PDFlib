@@ -27,7 +27,7 @@ class ImageTest {
     static final Path TESTDATA = Path.of("..", "testdata");
 
     /** Same as the Python and .NET suites' image document. */
-    static final String IMAGE_SAMPLE_SHA256 = "7e632a874715a03be29b63ca0d0943d38c1c3f67237f548bf71c9f3aba2b3f6a";
+    static final String IMAGE_SAMPLE_SHA256 = "0270d737521fb08b04c49205ddc14f0a10a3a417eb0bf9236f05475be395ca73";
 
     static Image load(String name) throws Exception {
         return Image.open(TESTDATA.resolve(name));
