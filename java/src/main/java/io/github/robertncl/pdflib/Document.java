@@ -209,6 +209,9 @@ public final class Document implements PageOwner {
                 }
                 annots.add(writer.add(annot));
             }
+            for (PdfReference ref : Annotation.write(writer::add, page.getAnnotations())) {
+                annots.add(ref);
+            }
             PdfDictionary resources = new PdfDictionary();
             if (!page.fontMap().isEmpty()) {
                 PdfDictionary fontDict = new PdfDictionary();

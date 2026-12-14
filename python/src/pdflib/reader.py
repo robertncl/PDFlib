@@ -11,7 +11,7 @@ from __future__ import annotations
 import bisect
 import os
 import re
-from typing import BinaryIO, Union
+from typing import TYPE_CHECKING, BinaryIO, Union
 
 from . import filters
 from .errors import PdfError, PdfSyntaxError
@@ -29,6 +29,9 @@ from .objects import (
 from .outline import OutlineItem, read_outline
 from .parser import Parser
 from .security import Permission, SecurityHandler
+
+if TYPE_CHECKING:
+    from .annotations import Annotation
 
 __all__ = ["PdfReader"]
 
@@ -198,6 +201,13 @@ class PdfReader:
     def decode_stream(self, stream: PdfStream) -> bytes:
         """Return a stream's data with its filters undone."""
         return self._decode(stream)
+
+    def annotations(self, page: int) -> list["Annotation"]:
+        """The annotations on a page (zero-based index), in the order the page
+        lists them: see :class:`~pdflib.annotations.Annotation`."""
+        from .annotations import read_annotations
+
+        return read_annotations(self, page)
 
     def outline(self) -> list[OutlineItem]:
         """The document's bookmarks (12.3.3), top-level items first, each with its children."""

@@ -1,5 +1,6 @@
 """An MIT-licensed PDF library written from the PDF specification (ISO 32000)."""
 
+from .annotations import Annotation
 from .assembler import Assembler, merge, split
 from .content import ContentBuilder
 from .document import Bookmark, Document, DocumentInfo, Page, PageSize
@@ -39,6 +40,7 @@ __version__ = "0.1.0"
 __all__ = [
     "PdfPasswordError",
     "Permission",
+    "Annotation",
     "Assembler",
     "merge",
     "split",

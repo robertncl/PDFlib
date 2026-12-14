@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import os
 
+from .annotations import write_annotations
 from .document import DocumentInfo, Page, _destination, _use_font, _write_font
 from .errors import PdfSyntaxError, PdfUnsupportedError
 from .fonts import StandardFont
@@ -77,6 +78,9 @@ class _Under(Page):
     def add_page_link(self, *args, **kwargs) -> None:
         self._page.add_page_link(*args, **kwargs)
 
+    def _annotate(self, annotation) -> None:
+        self._page._annotate(annotation)
+
 
 class EditPage(Page):
     """A page of a document being edited. The ``draw_`` methods draw over the
@@ -109,7 +113,8 @@ class EditPage(Page):
         self._rotated = True
 
     def _changed(self) -> bool:
-        return bool(self._rotated or self.links or self.content.data or self.under.content.data)
+        return bool(self._rotated or self.links or self.annotations or self.content.data
+                    or self.under.content.data)
 
 
 class Editor:
@@ -240,7 +245,7 @@ class Editor:
                 d["Contents"] = [add(PdfStream(before)), *items, add(PdfStream(after))]
             if page._rotated:
                 d["Rotate"] = page.rotation
-            if page.links:
+            if page.links or page.annotations:
                 existing = reader.resolve(d.get("Annots"))
                 annots = list(existing) if isinstance(existing, PdfArray) else []
                 for rect, uri, target, top in page.links:
@@ -251,6 +256,7 @@ class Editor:
                     else:
                         annot["Dest"] = _destination(target._ref, top)
                     annots.append(add(annot))
+                annots.extend(write_annotations(add, page.annotations))
                 d["Annots"] = annots
             replaced[page._ref.number] = (page._ref, d)
 

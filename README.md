@@ -23,6 +23,7 @@ same calls produce byte-identical files in every language.
 | Encryption (passwords: RC4, AES-128, AES-256) | ✅ | ✅ | ✅ |
 | Text extraction | ✅ | ✅ | ✅ |
 | Links and bookmarks (write and read) | ✅ | ✅ | ✅ |
+| Annotations: notes, markup, shapes, ink, free text, stamps (write and read) | ✅ | ✅ | ✅ |
 | Compressed output (FlateDecode), LZWDecode reading | ✅ | ✅ | ✅ |
 | Editing: stamps, watermarks, rotation, links, info; incremental update | ✅ | ✅ | ✅ |
 | TrueType fonts: embedding with subsetting, any Unicode text | ✅ | ✅ | ✅ |
@@ -203,8 +204,47 @@ PDFDocEncoding, UTF-16 or UTF-8. For untrusted files, loops in the outline or
 name tree end the walk, and the outline is read at most 64 levels deep and
 100,000 items in all.
 
-Merging and splitting keep links between the pages that are copied. They do
-not yet carry over the outline.
+Merging and splitting keep links between the pages that are copied, and the
+bookmarks that point at them: see "Merging and splitting".
+
+## Annotations
+
+Notes, text markup, shapes, freehand ink, text boxes and stamps are
+annotations (ISO 32000-1, 12.5): they sit on top of the page, a viewer can
+select, move and comment on them, and they are not part of the page text.
+Every one is written with an appearance stream (12.5.5) and the Print flag, so
+it looks the same in every viewer and prints.
+
+```python
+page.add_note(400, 700, "Check this figure", author="Ann")   # an icon with a pop-up
+page.add_highlight(72, 696, 140, 16)                          # yellow, over text
+page.add_underline(72, 676, 140, 16)                          # also add_strikeout, add_squiggly
+page.add_square(72, 500, 100, 60, fill=(0.9, 0.9, 1), opacity=0.5)
+page.add_circle(200, 500, 100, 60, color=None, fill=(0, 1, 0))
+page.add_line(72, 450, 300, 420, color=(0, 0, 1), line_width=2)
+page.add_ink([[(72, 380), (100, 400), (130, 370)]])           # freehand strokes
+page.add_free_text(72, 250, 200, 80, "Wrapped text in a box", border=(0, 0, 0))
+page.add_stamp(350, 250, 150, 50, "APPROVED")
+
+for a in PdfReader("in.pdf").annotations(0):                  # links included
+    print(a.subtype, a.rect, a.contents, a.author, a.color, a.uri)
+```
+
+The same calls work on a page of an `Editor`, and are then added to the
+annotations the page already has. Java: `page.addNote`, `addHighlight`,
+`addUnderline`, `addStrikeOut`, `addSquiggly`, `addSquare`, `addCircle`,
+`addLine`, `addInk`, `addFreeText`, `addStamp`, `reader.getAnnotations(i)`;
+short forms take the defaults, full forms take every option, with null for
+"none". .NET: the same names starting with a capital, with named optional
+arguments; `noOutline: true` gives a square or circle with no outline.
+
+Notes show one of the icons in `NOTE_ICONS` (Note, Comment, Key, Help,
+NewParagraph, Paragraph, Insert). Free text and stamps use the standard 14
+fonts; a stamp sizes its text to fit on one line. Reading gives the subtype,
+the rectangle, Contents, the author (T), the color (C), a link's URI and the
+whole dictionary, and reads at most 100,000 annotations a page. Not yet:
+replies and pop-up annotations, polygons and polylines, file attachments,
+sound, and editing or removing annotations a file already has.
 
 ## Editing existing documents
 

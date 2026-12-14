@@ -291,6 +291,11 @@ public final class PdfReader {
         return TextExtractor.extractText(this, page(page));
     }
 
+    /** The annotations on a page (zero-based index), in the order the page lists them. */
+    public List<Annotation> getAnnotations(int page) {
+        return Annotation.read(this, page);
+    }
+
     /** The document's bookmarks (12.3.3), top-level items first, each with its children. */
     public List<OutlineItem> getOutline() {
         return new OutlineReader(this).read();

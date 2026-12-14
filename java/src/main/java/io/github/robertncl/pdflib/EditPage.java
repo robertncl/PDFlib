@@ -25,6 +25,11 @@ public final class EditPage extends Page {
         public void addPageLink(double x, double y, double width, double height, Page target, Double top) {
             page.addPageLink(x, y, width, height, target, top);
         }
+
+        @Override
+        void annotate(Annotation.New annotation) {
+            page.annotate(annotation);
+        }
     }
 
     private final int index;
@@ -86,7 +91,7 @@ public final class EditPage extends Page {
     }
 
     boolean changed() {
-        return rotated || !getLinks().isEmpty() || getContent().getData().length > 0
+        return rotated || !getLinks().isEmpty() || !getAnnotations().isEmpty() || getContent().getData().length > 0
                 || under.getContent().getData().length > 0;
     }
 }
