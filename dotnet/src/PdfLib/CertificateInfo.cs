@@ -1,0 +1,263 @@
+using System.Numerics;
+using System.Text;
+
+namespace PdfLib;
+
+/// <summary>An X.509 certificate (RFC 5280), as far as signatures need it.</summary>
+public sealed class CertificateInfo : IEquatable<CertificateInfo>
+{
+    private static readonly Dictionary<string, string> Names = new()
+    {
+        ["2.5.4.3"] = "CN", ["2.5.4.6"] = "C", ["2.5.4.7"] = "L", ["2.5.4.8"] = "ST", ["2.5.4.10"] = "O",
+        ["2.5.4.11"] = "OU", ["2.5.4.5"] = "SERIALNUMBER", ["1.2.840.113549.1.9.1"] = "E",
+    };
+
+    internal const string Rsa = "1.2.840.113549.1.1.1";
+    private const string SubjectKeyId = "2.5.29.14";
+
+    private readonly byte[] _der;
+
+    private CertificateInfo(byte[] der, string subject, string issuer, string commonName, BigInteger serialNumber,
+        byte[] issuerRaw, byte[] serialRaw, BigInteger? modulus, BigInteger? exponent, byte[]? keyId)
+    {
+        _der = der;
+        Subject = subject;
+        Issuer = issuer;
+        CommonName = commonName;
+        SerialNumber = serialNumber;
+        IssuerRaw = issuerRaw;
+        SerialRaw = serialRaw;
+        RsaModulus = modulus;
+        RsaExponent = exponent;
+        KeyId = keyId;
+    }
+
+    /// <summary>The subject's distinguished name, as RFC 4514 writes it: <c>CN=Ann Example, O=Example</c>.</summary>
+    public string Subject { get; }
+
+    /// <summary>The issuer's distinguished name, the same way.</summary>
+    public string Issuer { get; }
+
+    /// <summary>The subject's common name (CN), or "" if it has none.</summary>
+    public string CommonName { get; }
+
+    /// <summary>The certificate's serial number.</summary>
+    public BigInteger SerialNumber { get; }
+
+    internal byte[] IssuerRaw { get; }
+
+    internal byte[] SerialRaw { get; }
+
+    internal BigInteger? RsaModulus { get; }
+
+    internal BigInteger? RsaExponent { get; }
+
+    internal byte[]? KeyId { get; }
+
+    internal byte[] Der => _der;
+
+    /// <summary>The certificate's DER encoding.</summary>
+    public byte[] GetEncoded() => (byte[])_der.Clone();
+
+    /// <summary>Reads a DER-encoded certificate.</summary>
+    public static CertificateInfo FromDer(byte[] der)
+    {
+        try
+        {
+            Asn1.Node cert = Asn1.Parse(der);
+            Asn1.Node tbs = cert.Child(0, Asn1.Sequence);
+            List<Asn1.Node> fields = tbs.Children();
+            int i = fields.Count > 0 && fields[0].Tag == 0xA0 ? 1 : 0; // [0] version, absent in version 1
+            Asn1.Node serial = tbs.Child(i, Asn1.Integer);
+            Asn1.Node issuer = tbs.Child(i + 2, Asn1.Sequence);
+            Asn1.Node subject = tbs.Child(i + 4, Asn1.Sequence);
+            Asn1.Node spki = tbs.Child(i + 5, Asn1.Sequence);
+            BigInteger? modulus = null;
+            BigInteger? exponent = null;
+            if (spki.Child(0, Asn1.Sequence).Child(0, Asn1.Oid).ToOid() == Rsa)
+            {
+                byte[] bits = spki.Child(1, Asn1.BitString).Content;
+                if (bits.Length == 0 || bits[0] != 0)
+                {
+                    throw new Asn1.Asn1Exception("bad public key");
+                }
+                Asn1.Node key = Asn1.Parse(bits[1..]);
+                modulus = key.Child(0, Asn1.Integer).ToBigInteger();
+                exponent = key.Child(1, Asn1.Integer).ToBigInteger();
+            }
+            byte[]? keyId = null;
+            foreach (Asn1.Node extra in fields.Skip(i + 6))
+            {
+                if (extra.Tag != 0xA3) // [3] extensions
+                {
+                    continue;
+                }
+                foreach (Asn1.Node extension in extra.Child(0, Asn1.Sequence).Children())
+                {
+                    if (extension.Child(0, Asn1.Oid).ToOid() == SubjectKeyId)
+                    {
+                        keyId = Asn1.Parse(extension.Children()[^1].ToOctets()).ToOctets();
+                    }
+                }
+            }
+            var (subjectText, common) = Name(subject);
+            var (issuerText, _) = Name(issuer);
+            return new CertificateInfo(cert.Raw, subjectText, issuerText, common, serial.ToBigInteger(), issuer.Raw,
+                serial.Raw, modulus, exponent, keyId);
+        }
+        catch (Exception e) when (e is Asn1.Asn1Exception or ArgumentOutOfRangeException or IndexOutOfRangeException)
+        {
+            throw new ArgumentException("not an X.509 certificate: " + e.Message);
+        }
+    }
+
+    /// <summary>The text of a directory string (X.520).</summary>
+    private static string Text(Asn1.Node node)
+    {
+        Encoding? codec = node.Tag switch
+        {
+            0x0C => Encoding.UTF8,
+            0x13 or 0x14 or 0x16 or 0x1A => Encoding.Latin1,
+            0x1E => Encoding.BigEndianUnicode,
+            0x1C => new UTF32Encoding(bigEndian: true, byteOrderMark: false),
+            _ => null,
+        };
+        return codec is null ? "#" + Convert.ToHexString(node.Raw).ToLowerInvariant() : codec.GetString(node.Content);
+    }
+
+    /// <summary>A name's attribute value, escaped as RFC 4514 asks.</summary>
+    private static string Escape(string value)
+    {
+        var output = new StringBuilder();
+        foreach (char c in value)
+        {
+            if (",+\"\\<>;".Contains(c))
+            {
+                output.Append('\\');
+            }
+            output.Append(c);
+        }
+        string s = output.ToString();
+        if (s.StartsWith('#') || s.StartsWith(' '))
+        {
+            s = "\\" + s;
+        }
+        if (s.EndsWith(' ') && s.Length > 1)
+        {
+            s = s[..^1] + "\\ ";
+        }
+        return s;
+    }
+
+    /// <summary>A distinguished name as text (RFC 4514: last part first), and its common name.</summary>
+    private static (string Text, string Common) Name(Asn1.Node node)
+    {
+        var parts = new List<string>();
+        string common = "";
+        foreach (Asn1.Node rdn in node.Children())
+        {
+            var values = new List<string>();
+            foreach (Asn1.Node attribute in rdn.Children())
+            {
+                string kind = attribute.Child(0, Asn1.Oid).ToOid();
+                string value = Text(attribute.Child(1));
+                if (kind == "2.5.4.3" && common.Length == 0)
+                {
+                    common = value;
+                }
+                values.Add((Names.TryGetValue(kind, out string? shortName) ? shortName : kind) + "=" + Escape(value));
+            }
+            parts.Add(string.Join("+", values));
+        }
+        parts.Reverse();
+        return (string.Join(", ", parts), common);
+    }
+
+    /// <inheritdoc/>
+    public bool Equals(CertificateInfo? other) => other is not null && _der.AsSpan().SequenceEqual(other._der);
+
+    /// <inheritdoc/>
+    public override bool Equals(object? obj) => Equals(obj as CertificateInfo);
+
+    /// <inheritdoc/>
+    public override int GetHashCode()
+    {
+        var hash = new HashCode();
+        hash.AddBytes(_der);
+        return hash.ToHashCode();
+    }
+
+    /// <inheritdoc/>
+    public override string ToString() => $"CertificateInfo {{ Subject = {Subject}, Issuer = {Issuer}, SerialNumber = {SerialNumber} }}";
+}
+
+/// <summary>
+/// A signature of a document, and what checking it found. <see cref="Valid"/> means the signed
+/// bytes are unchanged (<see cref="Intact"/>) and the signature was made with the key of
+/// <see cref="SignerCertificate"/>; it says nothing about whether that certificate deserves trust.
+/// <see cref="CoversDocument"/> is false when the file was changed after signing, by an incremental
+/// update: the signature then covers an earlier version, <see cref="SignedLength"/> bytes long.
+/// </summary>
+/// <param name="Name">The signature field's full name.</param>
+/// <param name="Signer">The signer's common name, or "" if the signer's certificate is not in the signature.</param>
+/// <param name="SigningTime">The time in the signature dictionary's M entry, or null.</param>
+/// <param name="Reason">Why the document was signed, if the signature says.</param>
+/// <param name="Location">Where it was signed, if the signature says.</param>
+/// <param name="ContactInfo">How to reach the signer, if the signature says.</param>
+/// <param name="SubFilter">The kind of signature, such as ETSI.CAdES.detached.</param>
+/// <param name="ByteRange">The signature dictionary's ByteRange.</param>
+/// <param name="SignedLength">The length of the version of the file that was signed.</param>
+/// <param name="CoversDocument">Whether nothing was added to the file after signing.</param>
+/// <param name="Intact">Whether the signed bytes are unchanged.</param>
+/// <param name="Valid">Whether the bytes are intact and the signature matches the signer's certificate.</param>
+/// <param name="Problem">Why the signature is not valid, or null if it is.</param>
+/// <param name="Certificates">The certificates the signature carries.</param>
+/// <param name="SignerCertificate">The signer's certificate, or null if it is not among them.</param>
+public sealed record SignatureInfo(string Name, string Signer, DateTimeOffset? SigningTime, string? Reason,
+    string? Location, string? ContactInfo, string SubFilter, IReadOnlyList<long> ByteRange, long SignedLength,
+    bool CoversDocument, bool Intact, bool Valid, string? Problem, IReadOnlyList<CertificateInfo> Certificates,
+    CertificateInfo? SignerCertificate);
+
+/// <summary>
+/// How <see cref="Editor.Sign(PdfLib.Signer, SignatureOptions?)"/> signs: the field, where a new
+/// one goes, and what is recorded with the signature.
+/// </summary>
+public sealed class SignatureOptions
+{
+    private (double X, double Y, double Width, double Height)? _rect;
+
+    /// <summary>
+    /// An empty signature field of the document to sign, or the new field to make; by default a new
+    /// field named Signature1, Signature2...
+    /// </summary>
+    public string? Field { get; init; }
+
+    /// <summary>The page (from zero) of a new field; the first by default.</summary>
+    public int Page { get; init; }
+
+    /// <summary>Makes a new field visible, showing who signed and when; it is invisible by default.</summary>
+    public (double X, double Y, double Width, double Height)? Rect
+    {
+        get => _rect;
+        init
+        {
+            if (value is var (x, y, w, h))
+            {
+                Annotation.Box(x, y, w, h);
+            }
+            _rect = value;
+        }
+    }
+
+    /// <summary>Why the document is signed.</summary>
+    public string? Reason { get; init; }
+
+    /// <summary>Where it is signed.</summary>
+    public string? Location { get; init; }
+
+    /// <summary>How to reach the signer.</summary>
+    public string? ContactInfo { get; init; }
+
+    /// <summary>The signing time; now by default.</summary>
+    public DateTimeOffset? Time { get; init; }
+}

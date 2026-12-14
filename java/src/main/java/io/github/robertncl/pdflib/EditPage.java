@@ -45,6 +45,7 @@ public final class EditPage extends Page {
     private int rotation;
     private boolean rotated;
     boolean flatten; // set by the editor when the page's fields are flattened
+    boolean signature; // set by the editor when a new signature field goes on the page
 
     EditPage(Editor editor, int index, PdfReference ref, PdfDictionary dictionary, double[] box, int rotation) {
         super(editor, box[2] - box[0], box[3] - box[1]);
@@ -98,7 +99,7 @@ public final class EditPage extends Page {
 
     boolean changed() {
         return rotated || !getLinks().isEmpty() || !getAnnotations().isEmpty() || !getFields().isEmpty() || flatten
-                || getContent().getData().length > 0
+                || signature || getContent().getData().length > 0
                 || under.getContent().getData().length > 0;
     }
 }

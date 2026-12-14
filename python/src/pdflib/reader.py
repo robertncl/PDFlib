@@ -33,6 +33,7 @@ from .security import Permission, SecurityHandler
 if TYPE_CHECKING:
     from .annotations import Annotation
     from .forms import FormField
+    from .signatures import SignatureInfo
 
 __all__ = ["PdfReader"]
 
@@ -209,6 +210,13 @@ class PdfReader:
         from .forms import read_fields
 
         return read_fields(self)
+
+    def signatures(self) -> list["SignatureInfo"]:
+        """The document's signatures, each checked: see
+        :class:`~pdflib.signatures.SignatureInfo`. Empty signature fields are left out."""
+        from .signatures import read_signatures
+
+        return read_signatures(self)
 
     def annotations(self, page: int) -> list["Annotation"]:
         """The annotations on a page (zero-based index), in the order the page

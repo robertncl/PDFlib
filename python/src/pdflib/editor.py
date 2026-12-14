@@ -35,10 +35,13 @@ or "fill forms". Otherwise :class:`PdfPermissionError` is raised.
 from __future__ import annotations
 
 import os
+from dataclasses import dataclass
+from datetime import datetime, timezone
 
-from .annotations import write_annotations
+from .annotations import _box, write_annotations
 from .forms import (
-    _FieldFonts, _Fill, _Node, _Objects, _field_nodes, apply_fills, flatten_page, form_dictionary, plan_fill,
+    _FieldFonts, _Fill, _Node, _Objects, _check_name, _field_nodes, _form, _rect_of, apply_fills, flatten_page,
+    form_dictionary, plan_fill,
     write_fields,
 )
 from .document import DocumentInfo, Page, _destination, _use_font, _write_font
@@ -52,6 +55,7 @@ from .objects import (
 from .content import _num
 from .reader import PdfReader
 from .security import Permission
+from .signatures import Signer, appearance, appearance_lines, finish, signature_dictionary
 
 __all__ = ["Editor", "EditPage"]
 
@@ -116,6 +120,7 @@ class EditPage(Page):
         self._rotation = rotation
         self._rotated = False
         self._flatten = False  # set by the editor when the page's fields are flattened
+        self._signature = False  # set by the editor when a new signature field goes on the page
         #: Draws under the page's content.
         self.under = _Under(self)
 
@@ -133,7 +138,20 @@ class EditPage(Page):
 
     def _changed(self) -> bool:
         return bool(self._rotated or self.links or self.annotations or self.fields or self._flatten
-                    or self.content.data or self.under.content.data)
+                    or self._signature or self.content.data or self.under.content.data)
+
+
+@dataclass
+class _Signing:
+    signer: Signer
+    name: str
+    node: _Node | None  # the empty signature field to sign, or None for a new one
+    page: int
+    rect: tuple[float, float, float, float]
+    reason: str | None
+    location: str | None
+    contact_info: str | None
+    time: datetime
 
 
 class Editor:
@@ -152,6 +170,7 @@ class Editor:
         self._fills: dict[str, _Fill] = {}  # values set, by field name, in the order first set
         self._flatten = False
         self._field_names: set[str] | None = None
+        self._signing: _Signing | None = None
 
     @classmethod
     def open(cls, path: str | os.PathLike[str], password: str = "") -> "Editor":
@@ -223,6 +242,56 @@ class Editor:
         be filled in. Hidden widgets are dropped."""
         self._flatten = True
 
+    def sign(self, signer: Signer, field: str | None = None, *, page: int = 0,
+             rect: tuple[float, float, float, float] | None = None, reason: str | None = None,
+             location: str | None = None, contact_info: str | None = None, time: datetime | None = None) -> None:
+        """Sign the document when it is written (12.8). The signature covers the
+        whole file as written, so it is the last change: sign once an edit, and
+        write incrementally to keep earlier signatures valid.
+
+        ``field`` names an empty signature field of the document to sign, or the
+        new field to make (``Signature1``, ``Signature2``... by default) on page
+        ``page``. ``rect`` (x, y, width, height) makes the new field visible,
+        showing who signed and when; without it the signature is invisible.
+        ``time`` is the signing time (now by default; a time without a zone is
+        UTC); ``reason``, ``location`` and ``contact_info`` are recorded with it."""
+        if not isinstance(signer, Signer):
+            raise TypeError("signer must be a Signer")
+        if self._signing is not None:
+            raise ValueError("a document is signed once an edit: save it, then sign it again")
+        if time is None:
+            time = datetime.now(timezone.utc).replace(microsecond=0)
+        elif time.tzinfo is None:
+            time = time.replace(tzinfo=timezone.utc)
+        node = self._fields().get(field) if field is not None else None
+        if node is not None:
+            if node.kind(self.reader) != "signature":
+                raise ValueError(f"the field {field!r} is not a signature field")
+            if node.inherited.get("V") is not None:
+                raise ValueError(f"the field {field!r} is already signed")
+            if rect is not None:
+                raise ValueError("an existing field keeps its place: give no rect")
+            if node.ref is None or not node.widgets:
+                raise PdfUnsupportedError("the signature field is not an indirect object with a widget")
+            self._signing = _Signing(signer, node.name, node, 0, (0.0, 0.0, 0.0, 0.0), reason, location,
+                                     contact_info, time)
+            return
+        if field is None:
+            number = 1
+            while True:
+                field = f"Signature{number}"
+                try:
+                    self._claim_field_name(field)
+                    break
+                except ValueError:
+                    number += 1
+        else:
+            _check_name(field)
+            self._claim_field_name(field)
+        box = _box(*rect) if rect is not None else (0.0, 0.0, 0.0, 0.0)
+        self.page(page)._signature = True
+        self._signing = _Signing(signer, field, None, page, box, reason, location, contact_info, time)
+
     def _claim_field_name(self, name: str) -> None:
         if self._field_names is None:
             self._field_names = set()
@@ -270,6 +339,10 @@ class Editor:
                     return replaced[obj.number][1]
             return reader.resolve(obj)
 
+        signing = self._signing
+        if self._flatten and signing is not None:
+            raise ValueError("a document cannot be flattened and signed in one edit: flatten, save, then sign")
+        signature_widget: PdfReference | None = None
         if self._flatten:
             if any(p.fields for p in self._pages.values()):
                 raise ValueError("fields added in this edit cannot be flattened in it: save, then flatten")
@@ -355,7 +428,7 @@ class Editor:
                 d["Contents"] = [add(PdfStream(before)), *items, add(PdfStream(after))]
             if page._rotated:
                 d["Rotate"] = page.rotation
-            if page.links or page.annotations or page.fields or page._flatten:
+            if page.links or page.annotations or page.fields or page._flatten or page._signature:
                 for rect, uri, target, top in page.links:
                     annot: dict = {"Type": PdfName("Annot"), "Subtype": PdfName("Link"), "Rect": list(rect),
                                    "Border": [0, 0, 0]}
@@ -369,6 +442,10 @@ class Editor:
                     refs, widgets = write_fields(objects, page.fields, page._ref, field_fonts)
                     form_fields.extend(refs)
                     annots.extend(widgets)
+                if page._signature:
+                    signature_widget = reserve()  # written last, once the signature dictionary is
+                    form_fields.append(signature_widget)
+                    annots.append(signature_widget)
                 if annots:
                     d["Annots"] = annots
                 elif "Annots" in d:
@@ -380,8 +457,12 @@ class Editor:
             changed = PdfDictionary(current(catalog_ref))  # type: ignore[arg-type]
             del changed["AcroForm"]
             replaced[catalog_ref.number] = (catalog_ref, changed)
-        elif form_fields:
+        elif form_fields or signing is not None:
             form = form_dictionary(form_fields, field_fonts, acro, current)
+            if signing is not None:
+                # SignaturesExist and AppendOnly (12.7.2, Table 219).
+                flags = current(form.get("SigFlags"))
+                form["SigFlags"] = (flags.value if isinstance(flags, PdfInteger) else 0) | 3
             if isinstance(acro_entry, PdfReference) and acro is not None:
                 replaced[acro_entry.number] = (acro_entry, form)
             else:
@@ -397,7 +478,42 @@ class Editor:
             for key, value in fields.items():
                 merged[key] = value
             info = add(merged)
-        return replaced, new, info
+
+        # The signature: its dictionary, then its field or widgets.
+        signature: PdfReference | None = None
+        if signing is not None:
+            signature = add(signature_dictionary(signing.signer, signing.time, signing.reason, signing.location,
+                                                 signing.contact_info))
+            lines = appearance_lines(signing.signer, signing.time, signing.reason, signing.location)
+
+            def look(width: float, height: float) -> PdfReference:
+                if width <= 0 or height <= 0:
+                    return add(_form(b"", 0, 0))
+                font = add(StandardFont("Helvetica").to_dictionary())
+                return add(_form(appearance(lines, width, height), width, height,
+                                 PdfDictionary({"Font": PdfDictionary({"Helv": font})})))
+
+            if signing.node is None:
+                assert signature_widget is not None
+                x1, y1, x2, y2 = signing.rect
+                set_new(signature_widget, {
+                    "Type": PdfName("Annot"), "Subtype": PdfName("Widget"), "FT": PdfName("Sig"),
+                    "T": PdfString.text(signing.name), "V": signature, "F": 132, "Rect": list(signing.rect),
+                    "P": self._pages[signing.page]._ref, "AP": {"N": look(x2 - x1, y2 - y1)}})
+            else:
+                node = signing.node
+                assert node.ref is not None
+                field_dict = PdfDictionary(current(node.ref))  # type: ignore[arg-type]
+                field_dict["V"] = signature
+                replaced[node.ref.number] = (node.ref, field_dict)
+                for widget_ref, widget in node.widgets:
+                    rect = _rect_of(reader, widget)
+                    if widget_ref is None or rect is None:
+                        continue
+                    target = field_dict if widget_ref.number == node.ref.number else PdfDictionary(current(widget_ref))  # type: ignore[arg-type]
+                    target["AP"] = PdfDictionary({"N": look(rect[2] - rect[0], rect[3] - rect[1])})
+                    replaced[widget_ref.number] = (widget_ref, target)
+        return replaced, new, info, signature
 
     def _check_permissions(self) -> None:
         """Raises PdfPermissionError if the changes need a permission the document
@@ -415,6 +531,11 @@ class Editor:
                           Permission.MODIFY | Permission.ANNOTATE))
         if self._fills:
             needs.append((Permission.ANNOTATE | Permission.FILL_FORMS, "fill in its form", None))
+        if self._signing is not None and self._signing.node is None:
+            needs.append((Permission.MODIFY | Permission.ANNOTATE, "add a signature field",
+                          Permission.MODIFY | Permission.ANNOTATE))
+        elif self._signing is not None:
+            needs.append((Permission.ANNOTATE | Permission.FILL_FORMS, "sign it", None))
         for bits, what, all_of in needs:
             ok = (allowed & all_of) == all_of if all_of is not None else bool(allowed & bits)
             if not ok:
@@ -443,10 +564,13 @@ class Editor:
         document is written anew, with only the objects it still uses."""
         self._check_permissions()
         start = self._first_new_number()
-        replaced, new, info = self._changes(start)
-        if incremental:
-            return self._incremental(start, replaced, new, info)
-        return self._whole(start, replaced, new, info)
+        replaced, new, info, signature = self._changes(start)
+        write = self._incremental if incremental else self._whole
+        out, offsets = write(start, replaced, new, info)
+        if signature is not None:
+            assert self._signing is not None
+            finish(out, offsets[signature.number], self._signing.signer)
+        return bytes(out)
 
     def save(self, path: str | os.PathLike[str], incremental: bool = False) -> None:
         with open(path, "wb") as f:
@@ -465,7 +589,7 @@ class Editor:
         return trailer
 
     def _whole(self, start: int, replaced: dict[int, tuple[PdfReference, PdfObject]], new: list[PdfObject],
-               info: PdfObject | None) -> bytes:
+               info: PdfObject | None) -> tuple[bytearray, dict[int, int]]:
         reader = self.reader
         objects: dict[int, tuple[int, PdfObject]] = {}  # number -> (generation, object)
         stack: list[PdfObject] = [reader.trailer["Root"]]
@@ -515,10 +639,10 @@ class Editor:
         out += b"trailer\n"
         self._trailer(size, info).write_to(out)
         out += b"\nstartxref\n%d\n%%%%EOF\n" % xref
-        return bytes(out)
+        return out, offsets
 
     def _incremental(self, start: int, replaced: dict[int, tuple[PdfReference, PdfObject]], new: list[PdfObject],
-                     info: PdfObject | None) -> bytes:
+                     info: PdfObject | None) -> tuple[bytearray, dict[int, int]]:
         reader = self.reader
         if reader._startxref is None:
             raise PdfSyntaxError("the file's cross-reference information is damaged, so it cannot be "
@@ -569,7 +693,7 @@ class Editor:
             out += b"trailer\n"
             trailer.write_to(out)
         out += b"\nstartxref\n%d\n%%%%EOF\n" % xref
-        return bytes(out)
+        return out, {number: offset for number, _, offset in entries}
 
 
 def _runs(entries: list[tuple[int, int, int]]) -> list[tuple[int, int]]:

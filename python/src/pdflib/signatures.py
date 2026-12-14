@@ -1,0 +1,628 @@
+"""Digital signatures (ISO 32000-1, 12.8; PAdES, ETSI EN 319 142-1).
+
+A signature covers every byte of the file except its own value: the
+signature dictionary's ``ByteRange`` lists the two parts that are signed,
+around the ``Contents`` hexadecimal string that holds the signature, a CMS
+SignedData message (RFC 5652). pdflib writes ``ETSI.CAdES.detached``
+signatures (PAdES baseline B-B): RSA PKCS #1 v1.5 (RFC 8017) over signed
+attributes holding the content type, the message digest and the signing
+certificate (RFC 5035). The signing time is the dictionary's ``M`` entry.
+
+Reading checks that the signed bytes are unchanged and that the signature
+was made with the key of the certificate it names. It does not decide
+whether to trust that certificate: chains, revocation and time stamps are
+the application's business.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import math
+import secrets
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from typing import TYPE_CHECKING, Callable, Sequence
+
+from . import _asn1 as asn1
+from ._asn1 import Asn1Error, Node
+from .objects import PdfArray, PdfDictionary, PdfInteger, PdfName, PdfString
+
+if TYPE_CHECKING:
+    from .reader import PdfReader
+
+# Object identifiers.
+_DATA = "1.2.840.113549.1.7.1"
+_SIGNED_DATA = "1.2.840.113549.1.7.2"
+_CONTENT_TYPE = "1.2.840.113549.1.9.3"
+_MESSAGE_DIGEST = "1.2.840.113549.1.9.4"
+_SIGNING_CERTIFICATE_V2 = "1.2.840.113549.1.9.16.2.47"
+_RSA = "1.2.840.113549.1.1.1"
+_SUBJECT_KEY_ID = "2.5.29.14"
+_DIGESTS = {  # name -> (hashlib name, OID, OID of RSA with that digest)
+    "SHA-1": ("sha1", "1.3.14.3.2.26", "1.2.840.113549.1.1.5"),
+    "SHA-256": ("sha256", "2.16.840.1.101.3.4.2.1", "1.2.840.113549.1.1.11"),
+    "SHA-384": ("sha384", "2.16.840.1.101.3.4.2.2", "1.2.840.113549.1.1.12"),
+    "SHA-512": ("sha512", "2.16.840.1.101.3.4.2.3", "1.2.840.113549.1.1.13"),
+}
+_SIGNING_DIGESTS = ("SHA-256", "SHA-384", "SHA-512")
+_NAMES = {"2.5.4.3": "CN", "2.5.4.6": "C", "2.5.4.7": "L", "2.5.4.8": "ST", "2.5.4.10": "O", "2.5.4.11": "OU",
+          "2.5.4.5": "SERIALNUMBER", "1.2.840.113549.1.9.1": "E"}
+_MAX_RSA_BITS = 16384
+
+
+def _digest_name(name: str) -> str:
+    key = name.upper().replace("_", "-")
+    if not key.startswith("SHA-"):
+        key = key.replace("SHA", "SHA-", 1)
+    if key not in _SIGNING_DIGESTS:
+        raise ValueError(f"the digest is SHA-256, SHA-384 or SHA-512, not {name!r}")
+    return key
+
+
+def _digest_by_oid(identifier: str) -> str | None:
+    for name, (_, digest_oid, _) in _DIGESTS.items():
+        if digest_oid == identifier:
+            return name
+    return None
+
+
+def _hash(name: str, data: bytes) -> bytes:
+    return hashlib.new(_DIGESTS[name][0], data).digest()
+
+
+# -- certificates ----------------------------------------------------------------
+
+
+def _text(node: Node) -> str:
+    """The text of a directory string (X.520)."""
+    codec = {0x0C: "utf-8", 0x13: "latin-1", 0x14: "latin-1", 0x16: "latin-1", 0x1A: "latin-1",
+             0x1E: "utf-16-be", 0x1C: "utf-32-be"}.get(node.tag)
+    if codec is None:
+        return "#" + node.raw.hex()
+    return node.content.decode(codec, "replace")
+
+
+def _escape(value: str) -> str:
+    """A name's attribute value, escaped as RFC 4514 asks."""
+    out = "".join("\\" + c if c in ',+"\\<>;' else c for c in value)
+    if out.startswith(("#", " ")):
+        out = "\\" + out
+    if out.endswith(" ") and len(out) > 1:
+        out = out[:-1] + "\\ "
+    return out
+
+
+def _name(node: Node) -> tuple[str, str]:
+    """A distinguished name as text (RFC 4514: last part first), and its common name."""
+    parts = []
+    common = ""
+    for rdn in node.children():
+        values = []
+        for attribute in rdn.children():
+            kind = attribute.child(0, asn1.OID).to_oid()
+            value = _text(attribute.child(1))
+            if kind == "2.5.4.3" and not common:
+                common = value
+            values.append(f"{_NAMES.get(kind, kind)}={_escape(value)}")
+        parts.append("+".join(values))
+    return ", ".join(reversed(parts)), common
+
+
+@dataclass(frozen=True)
+class CertificateInfo:
+    """An X.509 certificate (RFC 5280), as far as signatures need it."""
+
+    der: bytes = field(repr=False)
+    #: The subject's distinguished name, as RFC 4514 writes it: ``CN=Ann Example, O=Example``.
+    subject: str
+    #: The issuer's distinguished name, the same way.
+    issuer: str
+    #: The subject's common name (CN), or "" if it has none.
+    common_name: str
+    serial_number: int
+    _issuer_raw: bytes = field(repr=False, compare=False)
+    _serial_raw: bytes = field(repr=False, compare=False)
+    _rsa: tuple[int, int] | None = field(repr=False, compare=False)  # modulus, exponent
+    _key_id: bytes | None = field(repr=False, compare=False)
+
+    @classmethod
+    def from_der(cls, der: bytes) -> "CertificateInfo":
+        try:
+            cert = asn1.parse(der)
+            der = cert.raw
+            tbs = cert.child(0, asn1.SEQUENCE)
+            fields = tbs.children()
+            i = 1 if fields and fields[0].tag == 0xA0 else 0  # [0] version, absent in version 1
+            serial = tbs.child(i, asn1.INTEGER)
+            issuer = tbs.child(i + 2, asn1.SEQUENCE)
+            subject = tbs.child(i + 4, asn1.SEQUENCE)
+            spki = tbs.child(i + 5, asn1.SEQUENCE)
+            rsa = None
+            if spki.child(0, asn1.SEQUENCE).child(0, asn1.OID).to_oid() == _RSA:
+                bits = spki.child(1, asn1.BIT_STRING).content
+                if bits[:1] != b"\x00":
+                    raise Asn1Error("bad public key")
+                key = asn1.parse(bits[1:])
+                rsa = (key.child(0, asn1.INTEGER).to_int(), key.child(1, asn1.INTEGER).to_int())
+            key_id = None
+            for extra in fields[i + 6:]:
+                if extra.tag != 0xA3:  # [3] extensions
+                    continue
+                for extension in extra.child(0, asn1.SEQUENCE).children():
+                    if extension.child(0, asn1.OID).to_oid() == _SUBJECT_KEY_ID:
+                        key_id = asn1.parse(extension.children()[-1].to_octets()).to_octets()
+            subject_text, common = _name(subject)
+            issuer_text, _ = _name(issuer)
+            return cls(der, subject_text, issuer_text, common, serial.to_int(), issuer.raw, serial.raw, rsa, key_id)
+        except (Asn1Error, IndexError) as e:
+            raise ValueError(f"not an X.509 certificate: {e}") from None
+
+
+def _certificates(source: bytes | str | Sequence[bytes]) -> list[CertificateInfo]:
+    if isinstance(source, (bytes, bytearray, str)):
+        items = [source]
+    else:
+        items = list(source)
+    out = []
+    for item in items:
+        blocks = asn1.pem_blocks(item) if isinstance(item, str) or b"-----BEGIN" in item else [("", bytes(item))]
+        for label, der in blocks:
+            if label in ("", "CERTIFICATE", "X509 CERTIFICATE"):
+                out.append(CertificateInfo.from_der(der))
+    if not out:
+        raise ValueError("no certificate given")
+    return out
+
+
+# -- RSA ---------------------------------------------------------------------------
+
+
+def _digest_info(digest: str, value: bytes, with_null: bool = True) -> bytes:
+    algorithm = asn1.oid(_DIGESTS[digest][1]) + (asn1.null() if with_null else b"")
+    return asn1.sequence(asn1.tlv(asn1.SEQUENCE, algorithm), asn1.octets(value))
+
+
+def _pkcs1(digest_info: bytes, size: int) -> bytes:
+    """EMSA-PKCS1-v1_5 (RFC 8017, 9.2): the encoded message to sign."""
+    if size < len(digest_info) + 11:
+        raise ValueError("the RSA key is too short for this digest")
+    return b"\x00\x01" + b"\xff" * (size - len(digest_info) - 3) + b"\x00" + digest_info
+
+
+class _RsaKey:
+    """An RSA private key (RFC 8017, A.1.2)."""
+
+    def __init__(self, der: bytes) -> None:
+        try:
+            node = asn1.parse(der)
+            if node.child(1).tag == asn1.SEQUENCE:  # PKCS #8 PrivateKeyInfo (RFC 5208)
+                if node.child(1).child(0, asn1.OID).to_oid() != _RSA:
+                    raise ValueError("only RSA keys can sign for now")
+                node = asn1.parse(node.child(2).to_octets())
+            n, e, d, p, q, dp, dq, qi = (node.child(i, asn1.INTEGER).to_int() for i in range(1, 9))
+        except (Asn1Error, IndexError):
+            raise ValueError("not an RSA private key (PKCS #1 or unencrypted PKCS #8)") from None
+        if n.bit_length() > _MAX_RSA_BITS or p * q != n:
+            raise ValueError("the RSA private key is not consistent")
+        self.n, self.e, self.d, self.p, self.q, self.dp, self.dq, self.qi = n, e, d, p, q, dp, dq, qi
+        self.size = (n.bit_length() + 7) // 8
+
+    def sign(self, digest: str, message: bytes) -> bytes:
+        m = int.from_bytes(_pkcs1(_digest_info(digest, _hash(digest, message)), self.size), "big")
+        # Blinding (r^e m)^d = r m^d hides the private exponent from timing.
+        while True:
+            r = secrets.randbelow(self.n - 2) + 2
+            if math.gcd(r, self.n) == 1:
+                break
+        blinded = m * pow(r, self.e, self.n) % self.n
+        s1 = pow(blinded, self.dp, self.p)
+        s2 = pow(blinded, self.dq, self.q)
+        s = (s2 + (self.qi * (s1 - s2) % self.p) * self.q) * pow(r, -1, self.n) % self.n
+        if pow(s, self.e, self.n) != m:  # a faulty computation must not leak the key
+            raise ValueError("RSA signing failed a self-check")
+        return s.to_bytes(self.size, "big")
+
+
+def _rsa_verify(key: tuple[int, int], digest: str, message: bytes, signature: bytes) -> bool:
+    n, e = key
+    size = (n.bit_length() + 7) // 8
+    if n.bit_length() > _MAX_RSA_BITS or e.bit_length() > _MAX_RSA_BITS or e < 3 or len(signature) != size:
+        return False
+    s = int.from_bytes(signature, "big")
+    if s >= n:
+        return False
+    em = pow(s, e, n).to_bytes(size, "big")
+    value = _hash(digest, message)
+    try:
+        return any(em == _pkcs1(_digest_info(digest, value, with_null), size) for with_null in (True, False))
+    except ValueError:
+        return False
+
+
+def _private_key(source: bytes | str) -> bytes:
+    if isinstance(source, str) or b"-----BEGIN" in source:
+        for label, der in asn1.pem_blocks(source):
+            if label in ("PRIVATE KEY", "RSA PRIVATE KEY"):
+                return der
+            if label == "ENCRYPTED PRIVATE KEY":
+                raise ValueError("the private key is encrypted: decrypt it first, for example with "
+                                 "'openssl pkey -in key.pem -out plain.pem'")
+        raise ValueError("no private key in the PEM text")
+    return bytes(source)
+
+
+# -- signing -------------------------------------------------------------------------
+
+
+class Signer:
+    """What makes a signature: the signer's certificate (first), the
+    certificates of its issuers, and either the RSA private key of the
+    signer's certificate or a function that signs with it.
+
+    ``key`` and ``certificates`` are PEM text or DER bytes; PEM text may hold
+    several certificates. The key is an RSA key in PKCS #1 or unencrypted
+    PKCS #8 form. ``digest`` is ``"SHA-256"``, ``"SHA-384"`` or ``"SHA-512"``.
+    """
+
+    def __init__(self, key: bytes | str, certificates: bytes | str | Sequence[bytes],
+                 digest: str = "SHA-256") -> None:
+        self._setup(certificates, digest)
+        private = _RsaKey(_private_key(key))
+        if self.certificate._rsa is None or self.certificate._rsa[0] != private.n:
+            raise ValueError("the private key does not belong to the first certificate")
+        self._sign: Callable[[bytes], bytes] = lambda data: private.sign(self.digest, data)
+
+    @classmethod
+    def external(cls, certificates: bytes | str | Sequence[bytes], sign: Callable[[bytes], bytes],
+                 digest: str = "SHA-256") -> "Signer":
+        """A signer whose key is elsewhere, such as in a hardware token: ``sign``
+        gets the bytes to sign and returns their RSA PKCS #1 v1.5 signature
+        with ``digest`` (it hashes them itself)."""
+        signer = cls.__new__(cls)
+        signer._setup(certificates, digest)
+        signer._sign = sign
+        return signer
+
+    def _setup(self, certificates: bytes | str | Sequence[bytes], digest: str) -> None:
+        self.certificates = tuple(_certificates(certificates))
+        self.certificate = self.certificates[0]
+        self.digest = _digest_name(digest)
+        if self.certificate._rsa is None:
+            raise ValueError("only RSA keys can sign for now")
+        self._size = (self.certificate._rsa[0].bit_length() + 7) // 8
+
+    def _attributes(self, digest_value: bytes) -> bytes:
+        """The signed attributes, as the SET that is signed (RFC 5652, 5.4)."""
+        cert = self.certificate
+        algorithm = b"" if self.digest == "SHA-256" else asn1.sequence(asn1.oid(_DIGESTS[self.digest][1]))
+        issuer_serial = asn1.sequence(asn1.sequence(asn1.tlv(0xA4, cert._issuer_raw)), cert._serial_raw)
+        ess_cert_id = asn1.sequence(algorithm, asn1.octets(_hash(self.digest, cert.der)), issuer_serial)
+        return asn1.set_of(
+            asn1.sequence(asn1.oid(_CONTENT_TYPE), asn1.set_of(asn1.oid(_DATA))),
+            asn1.sequence(asn1.oid(_MESSAGE_DIGEST), asn1.set_of(asn1.octets(digest_value))),
+            asn1.sequence(asn1.oid(_SIGNING_CERTIFICATE_V2),
+                          asn1.set_of(asn1.sequence(asn1.sequence(ess_cert_id)))))
+
+    def _cms(self, digest_value: bytes, signature: bytes | None = None) -> bytes:
+        """The CMS SignedData of a detached signature; without ``signature``, signs
+        the attributes (with one, only builds the message, to learn its size)."""
+        attributes = self._attributes(digest_value)
+        if signature is None:
+            signature = self._sign(attributes)
+            if len(signature) != self._size:
+                raise ValueError(f"the signature is {len(signature)} bytes, not the {self._size} of the key")
+        cert = self.certificate
+        digest_algorithm = asn1.sequence(asn1.oid(_DIGESTS[self.digest][1]))
+        signer_info = asn1.sequence(
+            asn1.integer(1),
+            asn1.sequence(cert._issuer_raw, cert._serial_raw),
+            digest_algorithm,
+            asn1.tlv(0xA0, asn1.parse(attributes).content),  # [0] IMPLICIT: the SET's content
+            asn1.sequence(asn1.oid(_RSA), asn1.null()),
+            asn1.octets(signature))
+        signed_data = asn1.sequence(
+            asn1.integer(1),
+            asn1.set_of(digest_algorithm),
+            asn1.sequence(asn1.oid(_DATA)),
+            asn1.tlv(0xA0, asn1.sorted_content({c.der for c in self.certificates})),
+            asn1.set_of(signer_info))
+        return asn1.sequence(asn1.oid(_SIGNED_DATA), asn1.tlv(0xA0, signed_data))
+
+    def _contents_size(self) -> int:
+        """The size of the CMS message: it does not depend on the bytes signed."""
+        return len(self._cms(bytes(len(_hash(self.digest, b""))), bytes(self._size)))
+
+
+def pdf_date(time: datetime) -> str:
+    """A date as PDF writes it (7.9.4): ``D:YYYYMMDDHHmmSS+HH'mm'``."""
+    if time.tzinfo is None:
+        time = time.replace(tzinfo=timezone.utc)
+    offset = time.utcoffset() or timedelta(0)
+    minutes = int(offset.total_seconds()) // 60
+    sign = "-" if minutes < 0 else "+"
+    minutes = abs(minutes)
+    return f"D:{time:%Y%m%d%H%M%S}{sign}{minutes // 60:02d}'{minutes % 60:02d}'"
+
+
+def parse_pdf_date(text: str) -> datetime | None:
+    """A PDF date (7.9.4) as a datetime; None if it cannot be read. Missing
+    parts take their defaults, and a missing time zone means UTC."""
+    if text.startswith("D:"):
+        text = text[2:]
+    digits = ""
+    for c in text:
+        if not c.isdigit() or len(digits) == 14:
+            break
+        digits += c
+    if len(digits) < 4 or len(digits) % 2:
+        return None
+    parts = [int(digits[0:4])] + [int(digits[i:i + 2]) for i in range(4, len(digits), 2)]
+    year, month, day, hour, minute, second = parts + [1, 1, 0, 0, 0][len(parts) - 1:]
+    rest = text[len(digits):]
+    zone = timezone.utc
+    if rest[:1] in ("+", "-"):
+        numbers = [c for c in rest[1:] if c.isdigit()]
+        if len(numbers) >= 2:
+            zone_hours = int("".join(numbers[0:2]))
+            zone_minutes = int("".join(numbers[2:4])) if len(numbers) >= 4 else 0
+            if zone_hours < 24 and zone_minutes < 60:
+                delta = timedelta(hours=zone_hours, minutes=zone_minutes)
+                zone = timezone(-delta if rest[0] == "-" else delta)
+    try:
+        return datetime(year, month, day, hour, minute, second, tzinfo=zone)
+    except ValueError:
+        return None
+
+
+# -- reading and verifying -----------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class SignatureInfo:
+    """A signature of a document, and what checking it found.
+
+    ``valid`` means the signed bytes are unchanged (``intact``) and the
+    signature was made with the key of ``signer_certificate``; it says nothing
+    about whether that certificate deserves trust. ``covers_document`` is
+    False when the file was changed after signing, by an incremental update:
+    the signature then covers an earlier version, ``signed_length`` bytes long.
+    """
+
+    name: str
+    signer: str
+    signing_time: datetime | None
+    reason: str | None
+    location: str | None
+    contact_info: str | None
+    sub_filter: str
+    byte_range: tuple[int, ...]
+    signed_length: int
+    covers_document: bool
+    intact: bool
+    valid: bool
+    problem: str | None
+    certificates: tuple[CertificateInfo, ...] = field(repr=False)
+    signer_certificate: CertificateInfo | None = field(repr=False)
+
+
+def _optional_text(d: PdfDictionary, key: str, reader: "PdfReader") -> str | None:
+    value = reader.resolve(d.get(key))
+    return value.to_text() if isinstance(value, PdfString) else None
+
+
+_HEX = frozenset(b"0123456789abcdefABCDEF")
+
+
+def read_signatures(reader: "PdfReader") -> list[SignatureInfo]:
+    from .forms import _field_nodes
+
+    out = []
+    for node in _field_nodes(reader):
+        if node.inherited.get("FT") != PdfName("Sig"):
+            continue
+        value = node.inherited.get("V")
+        if not isinstance(value, PdfDictionary):
+            continue  # an empty signature field
+        out.append(_check(reader, node.name, value))
+    return out
+
+
+def _check(reader: "PdfReader", name: str, d: PdfDictionary) -> SignatureInfo:
+    data = reader.data
+    sub_filter = reader.resolve(d.get("SubFilter"))
+    sub = sub_filter.value if isinstance(sub_filter, PdfName) else ""
+    time_text = _optional_text(d, "M", reader)
+    byte_range = reader.resolve(d.get("ByteRange"))
+    numbers = [reader.resolve(v) for v in byte_range] if isinstance(byte_range, PdfArray) else []
+    ranges = tuple(v.value for v in numbers if isinstance(v, PdfInteger))
+    details = dict(name=name, reason=_optional_text(d, "Reason", reader),
+                   location=_optional_text(d, "Location", reader),
+                   contact_info=_optional_text(d, "ContactInfo", reader), sub_filter=sub, byte_range=ranges)
+    signing_time = parse_pdf_date(time_text) if time_text else None
+
+    def result(problem: str | None, intact: bool = False, valid: bool = False, signer: str = "",
+               certificates: tuple[CertificateInfo, ...] = (), cert: CertificateInfo | None = None,
+               signed_length: int = 0, covers: bool = False) -> SignatureInfo:
+        return SignatureInfo(signer=signer, signing_time=signing_time, signed_length=signed_length,
+                             covers_document=covers, intact=intact, valid=valid, problem=problem,
+                             certificates=certificates, signer_certificate=cert, **details)
+
+    if len(ranges) != 4 or len(numbers) != 4 or ranges[0] != 0 or min(ranges) < 0:
+        return result("the byte range is not two parts that start at the beginning of the file")
+    start, first, second, length = ranges
+    hole_start, hole_end, end = start + first, second, second + length
+    if not hole_start < hole_end <= end <= len(data):
+        return result("the byte range is outside the file")
+    hole = data[hole_start:hole_end]
+    contents = reader.resolve(d.get("Contents"))
+    if (len(hole) < 2 or hole[:1] != b"<" or hole[-1:] != b">" or not all(c in _HEX for c in hole[1:-1])
+            or len(hole) % 2 or not isinstance(contents, PdfString)
+            or bytes.fromhex(hole[1:-1].decode("ascii")) != contents.value):
+        return result("the bytes left out of the byte range are not the signature's Contents")
+    covers = not data[end:].strip(b"\r\n\t \x00\x0c")
+    signed = data[:hole_start] + data[hole_end:end]
+    if sub not in ("adbe.pkcs7.detached", "ETSI.CAdES.detached"):
+        return result(f"signatures of the kind {sub or '(none)'} are not supported", signed_length=end,
+                      covers=covers)
+    try:
+        cms = asn1.parse(contents.value)
+        if cms.tag != asn1.SEQUENCE or cms.child(0, asn1.OID).to_oid() != _SIGNED_DATA:
+            raise Asn1Error("not CMS signed data")
+        signed_data = cms.child(1, 0xA0).child(0, asn1.SEQUENCE)
+        parts = signed_data.children()
+        certificates = []
+        for part in parts[3:]:
+            if part.tag == 0xA0:  # [0] certificates
+                for item in part.children():
+                    if item.tag == asn1.SEQUENCE:
+                        try:
+                            certificates.append(CertificateInfo.from_der(item.raw))
+                        except ValueError:
+                            pass  # another kind of certificate, or a damaged one
+        infos = parts[-1]
+        if infos.tag != asn1.SET or not infos.children():
+            raise Asn1Error("no signer")
+        info = infos.child(0, asn1.SEQUENCE)
+        fields = info.children()
+        sid = fields[1]
+        if fields[2].tag != asn1.SEQUENCE:
+            raise Asn1Error("bad digest algorithm")
+        cert = None
+        for candidate in certificates:
+            if sid.tag == asn1.SEQUENCE:
+                if (candidate._issuer_raw == sid.child(0).raw
+                        and candidate.serial_number == sid.child(1, asn1.INTEGER).to_int()):
+                    cert = candidate
+                    break
+            elif sid.tag == 0x80 and candidate._key_id == sid.content:  # [0] subjectKeyIdentifier
+                cert = candidate
+                break
+        digest = _digest_by_oid(fields[2].child(0, asn1.OID).to_oid())
+        i = 3
+        attributes = None
+        if fields[i].tag == 0xA0:
+            attributes = fields[i]
+            i += 1
+        algorithm = fields[i].child(0, asn1.OID).to_oid()
+        signature = fields[i + 1].to_octets()
+    except (Asn1Error, IndexError) as e:
+        return result(f"the signature cannot be read: {e}", signed_length=end, covers=covers)
+    common = dict(signer=cert.common_name if cert else "", certificates=tuple(certificates), cert=cert,
+                  signed_length=end, covers=covers)
+    if digest is None:
+        return result("the digest algorithm is not supported", **common)
+    if algorithm != _RSA and algorithm != _DIGESTS[digest][2]:
+        return result(f"the signature algorithm {algorithm} is not supported", **common)
+    actual = _hash(digest, signed)
+    if attributes is not None:
+        found = None
+        try:
+            for attribute in attributes.children():
+                if attribute.child(0, asn1.OID).to_oid() == _MESSAGE_DIGEST:
+                    found = attribute.child(1, asn1.SET).child(0).to_octets()
+        except (Asn1Error, IndexError):
+            pass
+        intact = found == actual
+        message = b"\x31" + attributes.raw[1:]  # the attributes are signed as a SET (RFC 5652, 5.4)
+    else:
+        intact = None  # only the signature itself can tell
+        message = signed
+    if cert is None:
+        return result("the signer's certificate is not in the signature", intact=bool(intact), **common)
+    if cert._rsa is None:
+        return result("the signer's key is not an RSA key", intact=bool(intact), **common)
+    verified = _rsa_verify(cert._rsa, digest, message, signature)
+    if intact is None:
+        intact = verified
+    if not intact:
+        return result("the document was changed after it was signed", **common)
+    if not verified:
+        return result("the signature does not match the signer's certificate", intact=True, **common)
+    return result(None, intact=True, valid=True, **common)
+
+
+# -- writing ---------------------------------------------------------------------------
+
+
+_PLACEHOLDER = 9_999_999_999  # wide enough for any offset in a file pdflib can write
+
+
+def signature_dictionary(signer: Signer, time: datetime, reason: str | None, location: str | None,
+                         contact_info: str | None) -> PdfDictionary:
+    """The signature dictionary (12.8.1, Table 252), with room for the byte range
+    and the signature, which are filled in when the file is written."""
+    d = PdfDictionary({
+        "Type": PdfName("Sig"), "Filter": PdfName("Adobe.PPKLite"), "SubFilter": PdfName("ETSI.CAdES.detached"),
+        "ByteRange": PdfArray([PdfInteger(0), *[PdfInteger(_PLACEHOLDER)] * 3]),
+        "Contents": PdfString(bytes(signer._contents_size()), hex=True),
+        "M": PdfString(pdf_date(time).encode("ascii")),
+    })
+    if signer.certificate.common_name:
+        d["Name"] = PdfString.text(signer.certificate.common_name)
+    for key, value in (("Reason", reason), ("Location", location), ("ContactInfo", contact_info)):
+        if value is not None:
+            d[key] = PdfString.text(value)
+    return d
+
+
+def finish(out: bytearray, offset: int, signer: Signer) -> None:
+    """Fills in the byte range and the signature of the signature dictionary
+    written at ``offset``: everything else in ``out`` is final."""
+    marker = out.index(b"/ByteRange [", offset) + len(b"/ByteRange ")
+    close = out.index(b"]", marker) + 1
+    hole_start = out.index(b"/Contents <", offset) + len(b"/Contents ")
+    hole_end = out.index(b">", hole_start) + 1
+    ranges = b"[0 %d %d %d" % (hole_start, hole_end, len(out) - hole_end)
+    out[marker:close] = ranges + b" " * (close - marker - len(ranges) - 1) + b"]"
+    digest_value = _hash(signer.digest, bytes(out[:hole_start]) + bytes(out[hole_end:]))
+    value = signer._cms(digest_value).hex().upper().encode("ascii")
+    if len(value) != hole_end - hole_start - 2:
+        raise ValueError("the signature does not fit the room left for it")
+    out[hole_start + 1:hole_end - 1] = value
+
+
+def _shown(font, text: str) -> bytes:
+    """``text`` in a standard font's encoding, with ``?`` for what it cannot show."""
+    out = bytearray()
+    for char in text:
+        try:
+            out += font.encode(char)
+        except ValueError:
+            out += b"?"
+    return bytes(out)
+
+
+def appearance_lines(signer: Signer, time: datetime, reason: str | None, location: str | None) -> list[str]:
+    """What a visible signature shows: who signed, when, and why and where if given."""
+    date = pdf_date(time)  # D:YYYYMMDDHHmmSS+HH'mm'
+    lines = [f"Digitally signed by {signer.certificate.common_name or signer.certificate.subject}",
+             f"Date: {date[2:6]}-{date[6:8]}-{date[8:10]} {date[10:12]}:{date[12:14]}:{date[14:16]} "
+             f"{date[16:19]}:{date[20:22]}"]
+    if reason:
+        lines.append(f"Reason: {reason}")
+    if location:
+        lines.append(f"Location: {location}")
+    return lines
+
+
+def appearance(lines: Sequence[str], width: float, height: float) -> bytes:
+    """The lines in Helvetica (resource name Helv), as large as fits, at most 12 points."""
+    from .content import ContentBuilder
+    from .fonts import standard_font
+
+    font = standard_font("Helvetica")
+    codes = [_shown(font, line) for line in lines]
+    widest = max(font.code_width(c) for c in codes) / 1000
+    size = min(12.0, (height - 4) / (len(codes) * 1.2))
+    if widest > 0:
+        size = min(size, (width - 4) / widest)
+    size = max(size, 1.0)
+    c = ContentBuilder()
+    c.begin_text().set_font("Helv", size).raw(b"0 g")
+    baseline = height - 2 - font.ascent * size / 1000
+    for line in codes:
+        c.set_text_matrix(1, 0, 0, 1, 2, baseline)
+        c.show_text(line)
+        baseline -= size * 1.2
+    c.end_text()
+    return c.data
