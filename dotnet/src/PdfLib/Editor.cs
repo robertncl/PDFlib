@@ -112,10 +112,6 @@ public sealed class Editor : IPageOwner
     /// <summary>Edits the document <paramref name="reader"/> has read.</summary>
     public Editor(PdfReader reader)
     {
-        if (reader.IsEncrypted)
-        {
-            throw new PdfUnsupportedException("editing encrypted documents is not supported yet");
-        }
         Reader = reader;
         _refs = reader.PageReferences;
     }
@@ -239,7 +235,14 @@ public sealed class Editor : IPageOwner
     /// gives it; for a check box, the name of a state; for a radio group, the value of a button
     /// (<c>"Off"</c> for none). The field gets a new appearance, drawn in the standard font its
     /// default appearance names (Helvetica if it names another font).
-    /// </summary>
+    /// <para>An encrypted document stays encrypted, with its own encryption dictionary, file
+/// identifier and key, so the same passwords open it (7.6). Opened with the owner password,
+/// anything may be changed; opened with the user password, only what its permissions allow (Table
+/// 22): drawing, rotating, changing the information and flattening fields need
+/// <see cref="Permission.Modify"/>, links and annotations need <see cref="Permission.Annotate"/>,
+/// new form fields need both, and filling fields in needs <see cref="Permission.Annotate"/> or
+/// <see cref="Permission.FillForms"/>. Otherwise <see cref="PdfPermissionException"/> is thrown.</para>
+/// </summary>
     /// <exception cref="ArgumentException">There is no such field, or it cannot take the value.</exception>
     public void SetField(string name, string value) => SetFieldValue(name, value ?? throw new ArgumentNullException(nameof(value)));
 
@@ -597,6 +600,7 @@ public sealed class Editor : IPageOwner
     /// </summary>
     public byte[] ToBytes(bool incremental = false)
     {
+        CheckPermissions();
         Changes c = GetChanges(FirstNewNumber());
         return incremental ? Incremental(c) : Whole(c);
     }
@@ -604,12 +608,65 @@ public sealed class Editor : IPageOwner
     /// <summary>Writes the edited document to <paramref name="path"/>; see <see cref="ToBytes"/>.</summary>
     public void Save(string path, bool incremental = false) => File.WriteAllBytes(path, ToBytes(incremental));
 
+    /// <summary>
+    /// Throws PdfPermissionException if the changes need a permission the document does not give
+    /// (it gives every one to its owner and when not encrypted).
+    /// </summary>
+    private void CheckPermissions()
+    {
+        Permission allowed = Reader.Permissions;
+        bool modify = _flatten || Info.ToDictionary() is not null || _pages.Values.Any(p =>
+            p.Rotated || p.Content.Data.Length > 0 || p.Under.Content.Data.Length > 0);
+        bool annotate = _pages.Values.Any(p => p.Links.Count > 0 || p.Annotations.Count > 0);
+        bool newFields = _pages.Values.Any(p => p.Fields.Count > 0);
+        string? refused = null;
+        if (modify && (allowed & Permission.Modify) == 0)
+        {
+            refused = "change its content";
+        }
+        else if (annotate && (allowed & Permission.Annotate) == 0)
+        {
+            refused = "add annotations";
+        }
+        else if (newFields && (allowed & (Permission.Modify | Permission.Annotate)) != (Permission.Modify | Permission.Annotate))
+        {
+            refused = "add form fields";
+        }
+        else if (_fills.Count > 0 && (allowed & (Permission.Annotate | Permission.FillForms)) == 0)
+        {
+            refused = "fill in its form";
+        }
+        if (refused is not null)
+        {
+            throw new PdfPermissionException(
+                $"the document's permissions do not allow you to {refused}; open it with the owner password");
+        }
+    }
+
+    /// <summary>
+    /// An object as it is written: encrypted with the document's keys, if it is encrypted, except
+    /// for the encryption dictionary itself (7.6.1).
+    /// </summary>
+    private PdfObject Seal(int number, int generation, PdfObject obj)
+    {
+        SecurityHandler? security = Reader.Security;
+        if (security is null || (number == Reader.EncryptNumber && number != 0))
+        {
+            return obj;
+        }
+        return security.EncryptObject(obj, number, generation);
+    }
+
     private PdfDictionary Trailer(int size, PdfObject? info)
     {
         var trailer = new PdfDictionary().Set("Size", size).Set("Root", Reader.Trailer.Get("Root"));
         if (info is not null)
         {
             trailer.Set("Info", info);
+        }
+        if (Reader.Trailer.Get("Encrypt") is PdfObject encrypt)
+        {
+            trailer.Set("Encrypt", encrypt);
         }
         if (Reader.Trailer.Get("ID") is PdfObject fileId)
         {
@@ -626,6 +683,10 @@ public sealed class Editor : IPageOwner
         if (c.Info is not null)
         {
             stack.Push(c.Info);
+        }
+        if (Reader.Trailer.Get("Encrypt") is PdfReference encryptRef)
+        {
+            stack.Push(encryptRef);
         }
         while (stack.Count > 0)
         {
@@ -690,7 +751,7 @@ public sealed class Editor : IPageOwner
         foreach (var (number, (generation, obj)) in objects)
         {
             offsets[number] = output.Position;
-            WriteObject(output, number, generation, obj);
+            WriteObject(output, number, generation, Seal(number, generation, obj));
         }
         long xref = output.Position;
         PdfObject.WriteAscii(output, $"xref\n0 {size}\n");
@@ -741,12 +802,12 @@ public sealed class Editor : IPageOwner
         foreach (var (number, (reference, obj)) in c.Replaced)
         {
             entries.Add((number, reference.Generation, output.Position));
-            WriteObject(output, number, reference.Generation, obj);
+            WriteObject(output, number, reference.Generation, Seal(number, reference.Generation, obj));
         }
         for (int i = 0; i < c.Added.Count; i++)
         {
             entries.Add((c.Start + i, 0, output.Position));
-            WriteObject(output, c.Start + i, 0, c.Added[i]);
+            WriteObject(output, c.Start + i, 0, Seal(c.Start + i, 0, c.Added[i]));
         }
         int oldSize = Reader.Trailer.Get("Size") is PdfInteger s ? (int)s.Value : 0;
         int size = Math.Max(c.Start + c.Added.Count, oldSize);

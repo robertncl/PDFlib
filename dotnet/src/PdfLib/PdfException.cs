@@ -50,3 +50,16 @@ public class PdfPasswordException : PdfException
     {
     }
 }
+
+/// <summary>
+/// The document was opened with its user password, and its permissions (ISO 32000-1, 7.6.3.2,
+/// Table 22) do not allow the change. The owner password allows any.
+/// </summary>
+public class PdfPermissionException : PdfException
+{
+    /// <summary>Makes an exception.</summary>
+    public PdfPermissionException(string message)
+        : base(message)
+    {
+    }
+}

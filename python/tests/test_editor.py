@@ -5,7 +5,7 @@ import time
 
 import pytest
 
-from pdflib import Document, Editor, PdfName, PdfReader, PdfStream, PdfSyntaxError, PdfUnsupportedError, PdfWriter
+from pdflib import Document, Editor, PdfName, PdfReader, PdfStream, PdfSyntaxError, PdfWriter
 
 TESTDATA = os.path.join(os.path.dirname(__file__), "..", "..", "testdata")
 
@@ -162,8 +162,6 @@ def test_checks():
         editor.page(2)
     with pytest.raises(ValueError, match="another document"):
         editor.page(0).add_page_link(0, 0, 10, 10, other.page(1))
-    with pytest.raises(PdfUnsupportedError, match="encrypted"):
-        Editor(PdfReader(read_testdata("aes-256.pdf"), password="user"))
 
 
 def test_damaged_file_is_saved_whole():

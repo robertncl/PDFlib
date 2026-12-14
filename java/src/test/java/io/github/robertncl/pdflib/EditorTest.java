@@ -183,7 +183,6 @@ class EditorTest {
         Editor other = new Editor(new PdfReader(read("classic.pdf")));
         assertThrows(IndexOutOfBoundsException.class, () -> editor.page(2));
         assertThrows(IllegalArgumentException.class, () -> editor.page(0).addPageLink(0, 0, 10, 10, other.page(1)));
-        assertThrows(PdfUnsupportedException.class, () -> new Editor(new PdfReader(read("aes-256.pdf"), "user")));
     }
 
     @Test

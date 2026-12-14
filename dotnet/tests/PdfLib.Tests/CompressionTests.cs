@@ -5,6 +5,7 @@ using static PdfLib.Tests.TestUtil;
 
 namespace PdfLib.Tests;
 
+[Collection("RandomBytes")] // tests that encrypt share SecurityHandler.RandomBytes, so they run one at a time
 public class CompressionTests
 {
     private static byte[] Lzw(byte[] data, int maxSize = Filters.MaxDecodedSize) =>

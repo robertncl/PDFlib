@@ -185,7 +185,6 @@ public class EditorTests
         var other = new Editor(new PdfReader(Read("classic.pdf")));
         Assert.Throws<ArgumentOutOfRangeException>(() => editor.Page(2));
         Assert.Throws<ArgumentException>(() => editor.Page(0).AddPageLink(0, 0, 10, 10, other.Page(1)));
-        Assert.Throws<PdfUnsupportedException>(() => new Editor(new PdfReader(Read("aes-256.pdf"), "user")));
     }
 
     [Fact]

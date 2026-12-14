@@ -27,6 +27,7 @@ same calls produce byte-identical files in every language.
 | Forms (AcroForm): create, read, fill, flatten | ✅ | ✅ | ✅ |
 | Compressed output (FlateDecode), LZWDecode reading | ✅ | ✅ | ✅ |
 | Editing: stamps, watermarks, rotation, links, info; incremental update | ✅ | ✅ | ✅ |
+| Editing encrypted files (same passwords, permissions enforced) | ✅ | ✅ | ✅ |
 | TrueType fonts: embedding with subsetting, any Unicode text | ✅ | ✅ | ✅ |
 | Object streams and cross-reference streams on output | ✅ | ✅ | ✅ |
 
@@ -301,7 +302,7 @@ be saved before they can be flattened. Reading follows the field tree with
 inherited values, at most 64 levels deep and 100,000 nodes, and stops at loops.
 Not yet: push buttons and signature fields (made or filled), multiple
 selections in list boxes, comb and rich-text fields, JavaScript actions and
-calculations, XFA forms, and editing encrypted forms.
+calculations, and XFA forms.
 
 ## Editing existing documents
 
@@ -335,8 +336,25 @@ repaired cannot be updated in place: save it whole instead. A whole save writes
 only the objects the document still uses, under their original numbers. All
 three languages write the same bytes for the same edits.
 
-Not yet: editing encrypted files (refused rather than silently decrypted),
-removing pages, and filling forms.
+An encrypted document stays encrypted when it is edited, whole or
+incrementally. The editor keeps its encryption dictionary, file identifier and
+key, so the same passwords open it, and it encrypts every object it writes
+(7.6). Cross-reference streams and a signature's `Contents` stay in the clear,
+as the spec requires. Opened with the owner password, anything may be changed.
+Opened with the user password, only what the document's permissions allow
+(Table 22). Drawing, rotating, changing the information and flattening fields
+need *modify*. Links and annotations need *annotate*, and new form fields need
+both. Filling fields in needs *annotate* or *fill forms*. Anything else raises
+`PdfPermissionError` (`PdfPermissionException` in Java and .NET).
+
+```python
+editor = Editor(PdfReader("secret.pdf", password="user"))
+editor.set_field("name", "Ann")              # allowed by "fill forms"
+editor.save("secret-filled.pdf", incremental=True)  # opens with the same passwords
+```
+
+Not yet: changing a document's passwords or encryption while editing it, and
+removing pages.
 
 ## Merging and splitting
 

@@ -5,6 +5,7 @@ using static PdfLib.Tests.TestUtil;
 
 namespace PdfLib.Tests;
 
+[Collection("RandomBytes")] // tests that encrypt share SecurityHandler.RandomBytes, so they run one at a time
 public class SecurityTests
 {
     /// <summary>Same as the Python and Java suites' encrypted sample.</summary>
@@ -171,7 +172,7 @@ public class SecurityTests
     }
 
     /// <summary>Repeatable "random" bytes: SHA-256 of a counter. The Python and Java suites use the same.</summary>
-    private static Func<int, byte[]> DeterministicRandom()
+    internal static Func<int, byte[]> DeterministicRandom()
     {
         int counter = 0;
         return n =>

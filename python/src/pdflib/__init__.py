@@ -6,7 +6,7 @@ from .assembler import Assembler, merge, split
 from .content import ContentBuilder
 from .document import Bookmark, Document, DocumentInfo, Page, PageSize
 from .editor import EditPage, Editor
-from .errors import PdfError, PdfPasswordError, PdfSyntaxError, PdfUnsupportedError
+from .errors import PdfError, PdfPasswordError, PdfPermissionError, PdfSyntaxError, PdfUnsupportedError
 from .filters import decode as decode_filters
 from .images import Image, ImageFormatError
 from .fonts import STANDARD_FONTS, StandardFont, standard_font
@@ -40,6 +40,7 @@ __version__ = "0.1.0"
 
 __all__ = [
     "PdfPasswordError",
+    "PdfPermissionError",
     "Permission",
     "Annotation",
     "Assembler",

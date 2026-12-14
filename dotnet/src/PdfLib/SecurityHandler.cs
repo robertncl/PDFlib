@@ -564,6 +564,9 @@ internal sealed class SecurityHandler
     /// <summary>Returns a copy of <paramref name="obj"/> with its strings and stream data encrypted, for writing.</summary>
     internal PdfObject EncryptObject(PdfObject obj, int number) => Transform(obj, number, 0, true);
 
+    /// <summary>A copy of <paramref name="obj"/> with its strings and stream data encrypted, as object <paramref name="number"/> <paramref name="generation"/>.</summary>
+    internal PdfObject EncryptObject(PdfObject obj, int number, int generation) => Transform(obj, number, generation, true);
+
     private PdfObject Strings(PdfObject item, int number, int generation, bool encrypt)
     {
         switch (item)

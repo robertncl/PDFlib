@@ -22,6 +22,14 @@ its font and image names cannot clash with the page's. The page's own content
 is wrapped in ``q`` and ``Q``, so whatever graphics state it leaves behind
 does not move or color the new drawing. Resources shared with other pages are
 copied, not changed.
+
+An encrypted document stays encrypted, with its own encryption dictionary,
+file identifier and key, so the same passwords open it (7.6). Opened with the
+owner password, anything may be changed; opened with the user password, only
+what its permissions allow (Table 22): drawing, rotating, changing the
+information and flattening fields need "modify", links and annotations need
+"annotate", new form fields need both, and filling fields in needs "annotate"
+or "fill forms". Otherwise :class:`PdfPermissionError` is raised.
 """
 
 from __future__ import annotations
@@ -34,7 +42,7 @@ from .forms import (
     write_fields,
 )
 from .document import DocumentInfo, Page, _destination, _use_font, _write_font
-from .errors import PdfSyntaxError, PdfUnsupportedError
+from .errors import PdfPermissionError, PdfSyntaxError, PdfUnsupportedError
 from .fonts import StandardFont
 from .truetype import TrueTypeFont
 from .images import Image
@@ -43,6 +51,7 @@ from .objects import (
 )
 from .content import _num
 from .reader import PdfReader
+from .security import Permission
 
 __all__ = ["Editor", "EditPage"]
 
@@ -131,8 +140,6 @@ class Editor:
     """Edits an existing document: see the module documentation."""
 
     def __init__(self, reader: PdfReader) -> None:
-        if reader.is_encrypted:
-            raise PdfUnsupportedError("editing encrypted documents is not supported yet")
         self.reader = reader
         #: Fields set here replace the document's; the others are kept.
         self.info = DocumentInfo()
@@ -392,6 +399,36 @@ class Editor:
             info = add(merged)
         return replaced, new, info
 
+    def _check_permissions(self) -> None:
+        """Raises PdfPermissionError if the changes need a permission the document
+        does not give (it gives every one to its owner and when not encrypted)."""
+        allowed = self.reader.permissions
+        pages = list(self._pages.values())
+        needs = []
+        if (self._flatten or self.info.to_dictionary() is not None
+                or any(p._rotated or p.content.data or p.under.content.data for p in pages)):
+            needs.append((Permission.MODIFY, "change its content", Permission.MODIFY))
+        if any(p.links or p.annotations for p in pages):
+            needs.append((Permission.ANNOTATE, "add annotations", Permission.ANNOTATE))
+        if any(p.fields for p in pages):
+            needs.append((Permission.MODIFY | Permission.ANNOTATE, "add form fields",
+                          Permission.MODIFY | Permission.ANNOTATE))
+        if self._fills:
+            needs.append((Permission.ANNOTATE | Permission.FILL_FORMS, "fill in its form", None))
+        for bits, what, all_of in needs:
+            ok = (allowed & all_of) == all_of if all_of is not None else bool(allowed & bits)
+            if not ok:
+                raise PdfPermissionError(f"the document's permissions do not allow you to {what}; "
+                                         "open it with the owner password")
+
+    def _seal(self, number: int, generation: int, obj: PdfObject) -> PdfObject:
+        """An object as it is written: encrypted with the document's keys, if it is
+        encrypted, except for the encryption dictionary itself (7.6.1)."""
+        security = self.reader._security
+        if security is None or (number == self.reader._encrypt_number and number != 0):
+            return obj
+        return security.encrypt_object(obj, number, generation)
+
     def _first_new_number(self) -> int:
         size = self.reader.trailer.get("Size")
         numbers = self.reader.object_numbers
@@ -404,6 +441,7 @@ class Editor:
         byte for byte and the changes are appended to it as an update (7.5.6),
         which keeps earlier versions and signatures intact; otherwise the
         document is written anew, with only the objects it still uses."""
+        self._check_permissions()
         start = self._first_new_number()
         replaced, new, info = self._changes(start)
         if incremental:
@@ -418,6 +456,9 @@ class Editor:
         trailer = PdfDictionary({"Size": size, "Root": self.reader.trailer["Root"]})
         if info is not None:
             trailer["Info"] = info
+        encrypt = self.reader.trailer.get("Encrypt")
+        if encrypt is not None:
+            trailer["Encrypt"] = encrypt
         file_id = self.reader.trailer.get("ID")
         if file_id is not None:
             trailer["ID"] = file_id
@@ -430,6 +471,8 @@ class Editor:
         stack: list[PdfObject] = [reader.trailer["Root"]]
         if info is not None:
             stack.append(info)
+        if isinstance(reader.trailer.get("Encrypt"), PdfReference):
+            stack.append(reader.trailer["Encrypt"])
         while stack:
             obj = stack.pop()
             if isinstance(obj, PdfReference):
@@ -458,7 +501,7 @@ class Editor:
         for number in sorted(objects):
             generation, obj = objects[number]
             offsets[number] = len(out)
-            _write_object(out, number, generation, obj)
+            _write_object(out, number, generation, self._seal(number, generation, obj))
         xref = len(out)
         out += b"xref\n0 %d\n" % size
         free = [n for n in range(1, size) if n not in offsets]
@@ -487,10 +530,10 @@ class Editor:
         for number in sorted(replaced):
             ref, obj = replaced[number]
             entries.append((number, ref.generation, len(out)))
-            _write_object(out, number, ref.generation, obj)
+            _write_object(out, number, ref.generation, self._seal(number, ref.generation, obj))
         for i, obj in enumerate(new):
             entries.append((start + i, 0, len(out)))
-            _write_object(out, start + i, 0, obj)
+            _write_object(out, start + i, 0, self._seal(start + i, 0, obj))
         old_size = reader.trailer.get("Size")
         size = max(start + len(new), old_size.value if isinstance(old_size, PdfInteger) else 0)
         xref = len(out)
