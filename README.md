@@ -19,7 +19,7 @@ same calls produce byte-identical files in every language.
 | Parser and reader | ✅ | ✅ | ✅ |
 | Pages, text and standard 14 fonts | ✅ | ✅ | ✅ |
 | Images (JPEG, PNG) | ✅ | ✅ | ✅ |
-| Merge and split | ✅ | ✅ | ✅ |
+| Merge and split (bookmarks kept) | ✅ | ✅ | ✅ |
 | Encryption (passwords: RC4, AES-128, AES-256) | ✅ | ✅ | ✅ |
 | Text extraction | ✅ | ✅ | ✅ |
 | Links and bookmarks (write and read) | ✅ | ✅ | ✅ |
@@ -262,8 +262,15 @@ Java: `Assembler.merge(List.of(...), null)`, `Assembler.split(reader, 10)`,
 Each page is copied with everything it uses, including the attributes it
 inherits from its source page tree. Fonts and images shared by pages of one
 source are copied once. Links between copied pages keep working; links to pages
-left out become null. Outlines, named destinations, forms and the structure
-tree are not copied. A form field's widget annotation is copied without its
+left out become null.
+
+Bookmarks come along. Each `add_pages` call adds the source's bookmarks that
+open one of its pages, pointing to the first copy of that page. Bookmarks above
+them come too, so the tree keeps its shape. A bookmark whose own page was left
+out opens its first child's page. Each bookmark's view becomes the top of its
+page at the height it gave, or else the whole page. Pass `bookmarks=False`
+(Java: `addPages(reader, indexes, false)`; .NET: `bookmarks: false`) to leave
+them out. Named destinations, forms and the structure tree are not copied. A form field's widget annotation is copied without its
 link to the field, so the source's field tree does not come along. The widget
 still shows its appearance, but it is no longer a working field: its type,
 value and anything else it inherited from the field are left behind.

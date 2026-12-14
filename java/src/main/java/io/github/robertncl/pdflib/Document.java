@@ -236,7 +236,8 @@ public final class Document implements PageOwner {
                 .put("Type", new PdfName("Pages")).put("Kids", kids).put("Count", kids.size()));
         PdfDictionary catalog = new PdfDictionary().put("Type", new PdfName("Catalog")).put("Pages", pagesRef);
         if (!bookmarks.isEmpty()) {
-            catalog.put("Outlines", writeOutline(writer, pageRefs));
+            catalog.put("Outlines", writeOutline(writer, bookmarks, Bookmark::getTitle, Bookmark::isOpen,
+                    Bookmark::getChildren, b -> destination(pageRefs.get(b.getPage()), b.getTop())));
             catalog.put("PageMode", new PdfName("UseOutlines"));
         }
         PdfReference root = writer.add(catalog);
@@ -248,64 +249,72 @@ public final class Document implements PageOwner {
         return writer.toBytes(root, infoRef);
     }
 
-    private record Placed(Bookmark item, PdfReference ref, PdfReference parent, List<Bookmark> siblings, int index) {
+    private record Placed<T>(T item, PdfReference ref, PdfReference parent, List<T> siblings, int index) {
     }
 
-    /** The outline (12.3.3): its root, then the items in order, each before its children. */
-    private PdfReference writeOutline(PdfWriter writer, Map<Page, PdfReference> pageRefs) {
+    /**
+     * Writes an outline (12.3.3): its root, then the items in order, each before its children.
+     * {@code destination} gives each item's destination, or null for none.
+     */
+    static <T> PdfReference writeOutline(PdfWriter writer, List<T> items, java.util.function.Function<T, String> title,
+            java.util.function.Predicate<T> open, java.util.function.Function<T, List<T>> childrenOf,
+            java.util.function.Function<T, PdfArray> destination) {
         PdfReference root = writer.reserve();
-        List<Placed> order = new ArrayList<>();
-        java.util.ArrayDeque<Placed> stack = new java.util.ArrayDeque<>();
-        for (int i = bookmarks.size() - 1; i >= 0; i--) {
-            stack.push(new Placed(bookmarks.get(i), null, root, bookmarks, i));
+        List<Placed<T>> order = new ArrayList<>();
+        java.util.ArrayDeque<Placed<T>> stack = new java.util.ArrayDeque<>();
+        for (int i = items.size() - 1; i >= 0; i--) {
+            stack.push(new Placed<>(items.get(i), null, root, items, i));
         }
-        Map<Bookmark, PdfReference> refs = new java.util.IdentityHashMap<>();
+        Map<T, PdfReference> refs = new java.util.IdentityHashMap<>();
         while (!stack.isEmpty()) {
-            Placed next = stack.pop();
+            Placed<T> next = stack.pop();
             PdfReference ref = writer.reserve();
-            order.add(new Placed(next.item(), ref, next.parent(), next.siblings(), next.index()));
+            order.add(new Placed<>(next.item(), ref, next.parent(), next.siblings(), next.index()));
             refs.put(next.item(), ref);
-            List<Bookmark> children = next.item().getChildren();
+            List<T> children = childrenOf.apply(next.item());
             for (int i = children.size() - 1; i >= 0; i--) {
-                stack.push(new Placed(children.get(i), null, ref, children, i));
+                stack.push(new Placed<>(children.get(i), null, ref, children, i));
             }
         }
         // Visible descendants of each item: for the Count entries, children before parents.
-        Map<Bookmark, Integer> visible = new java.util.IdentityHashMap<>();
+        Map<T, Integer> visible = new java.util.IdentityHashMap<>();
         for (int i = order.size() - 1; i >= 0; i--) {
-            Bookmark item = order.get(i).item();
+            T item = order.get(i).item();
             int count = 0;
-            for (Bookmark child : item.getChildren()) {
-                count += 1 + (child.isOpen() ? visible.get(child) : 0);
+            for (T child : childrenOf.apply(item)) {
+                count += 1 + (open.test(child) ? visible.get(child) : 0);
             }
             visible.put(item, count);
         }
-        for (Placed placed : order) {
-            Bookmark item = placed.item();
-            List<Bookmark> siblings = placed.siblings();
+        for (Placed<T> placed : order) {
+            T item = placed.item();
+            List<T> siblings = placed.siblings();
             PdfDictionary entry = new PdfDictionary()
-                    .put("Title", PdfString.text(item.getTitle())).put("Parent", placed.parent());
+                    .put("Title", PdfString.text(title.apply(item))).put("Parent", placed.parent());
             if (placed.index() > 0) {
                 entry.put("Prev", refs.get(siblings.get(placed.index() - 1)));
             }
             if (placed.index() + 1 < siblings.size()) {
                 entry.put("Next", refs.get(siblings.get(placed.index() + 1)));
             }
-            List<Bookmark> children = item.getChildren();
+            List<T> children = childrenOf.apply(item);
             if (!children.isEmpty()) {
                 entry.put("First", refs.get(children.get(0)));
                 entry.put("Last", refs.get(children.get(children.size() - 1)));
-                entry.put("Count", item.isOpen() ? visible.get(item) : -visible.get(item));
+                entry.put("Count", open.test(item) ? visible.get(item) : -visible.get(item));
             }
-            entry.put("Dest", destination(pageRefs.get(item.getPage()), item.getTop()));
+            PdfArray dest = destination.apply(item);
+            if (dest != null) {
+                entry.put("Dest", dest);
+            }
             writer.set(placed.ref(), entry);
         }
         int total = 0;
-        for (Bookmark b : bookmarks) {
-            total += 1 + (b.isOpen() ? visible.get(b) : 0);
+        for (T item : items) {
+            total += 1 + (open.test(item) ? visible.get(item) : 0);
         }
         writer.set(root, new PdfDictionary().put("Type", new PdfName("Outlines"))
-                .put("First", refs.get(bookmarks.get(0))).put("Last", refs.get(bookmarks.get(bookmarks.size() - 1)))
+                .put("First", refs.get(items.get(0))).put("Last", refs.get(items.get(items.size() - 1)))
                 .put("Count", total));
         return root;
     }

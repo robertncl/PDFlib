@@ -6,8 +6,9 @@ An object shared by several copied pages of one source (a font, an image) is
 copied once. Links from a copied page to another copied page are kept; links
 to pages left out become null.
 
-Document-level features (outlines, named destinations, forms, the structure
-tree) are not copied. Pages of an encrypted source are copied decrypted; call
+Bookmarks (the outline) are kept: each source's entries that open a copied
+page, and the entries above them, point to the copies. Other document-level
+features (named destinations, forms, the structure tree) are not copied. Pages of an encrypted source are copied decrypted; call
 :meth:`Assembler.encrypt` to encrypt the result.
 """
 
@@ -17,8 +18,9 @@ import os
 from typing import Iterable
 
 from ._copier import PageCopier
-from .document import DocumentInfo
+from .document import DocumentInfo, _destination, _write_outline
 from .objects import PdfDictionary, PdfName, PdfReference
+from .outline import OutlineItem
 from .reader import PdfReader
 from .security import Permission
 from .writer import PdfWriter
@@ -45,20 +47,30 @@ class Assembler:
         #: Use object streams and a cross-reference stream; see :attr:`PdfWriter.object_streams`.
         self.object_streams = object_streams
         self._pages: list[tuple[PdfReader, int]] = []
+        # Each add_pages call that keeps bookmarks: (reader, its first page's position, page indexes).
+        self._outlines: list[tuple[PdfReader, int, list[int]]] = []
         self._encryption: tuple[str, str | None, int] | None = None
 
     @property
     def page_count(self) -> int:
         return len(self._pages)
 
-    def add_pages(self, reader: PdfReader, pages: Iterable[int] | None = None) -> None:
+    def add_pages(self, reader: PdfReader, pages: Iterable[int] | None = None, bookmarks: bool = True) -> None:
         """Append pages of ``reader``, by zero-based index (all of them, in
-        order, if ``pages`` is None). A page may be added more than once."""
+        order, if ``pages`` is None). A page may be added more than once.
+
+        With ``bookmarks``, the reader's bookmarks for these pages are added
+        to the result's: those that open one of them, pointing to its first
+        copy here, and those above them (which open their first entry's page
+        if their own page is left out). A bookmark's view becomes the top of its page at the
+        height it gave, or the whole page."""
         count = len(reader.pages)
         indexes = list(range(count)) if pages is None else list(pages)
         for index in indexes:
             if not isinstance(index, int) or not 0 <= index < count:
                 raise IndexError(f"page index {index!r} is out of range for a document of {count} pages")
+        if bookmarks and indexes:
+            self._outlines.append((reader, len(self._pages), indexes))
         self._pages.extend((reader, index) for index in indexes)
 
     def encrypt(self, user_password: str = "", owner_password: str | None = None,
@@ -89,16 +101,62 @@ class Assembler:
             copier, pages = sources[id(reader)]
             copier.copy_page(pages[index][1], target, root_pages)
         writer.set(root_pages, {"Type": PdfName("Pages"), "Kids": targets, "Count": len(targets)})
-        catalog = writer.add({"Type": PdfName("Catalog"), "Pages": root_pages})
+        catalog_dict: dict = {"Type": PdfName("Catalog"), "Pages": root_pages}
+        items = self._outline()
+        if items:
+            catalog_dict["Outlines"] = _write_outline(
+                writer, items, lambda item: None if item.page is None else _destination(targets[item.page], item.top))
+            catalog_dict["PageMode"] = PdfName("UseOutlines")
+        catalog = writer.add(catalog_dict)
         info_dict = info.to_dictionary() if info is not None else None
         info_ref = writer.add(info_dict) if info_dict is not None else None
         if self._encryption is not None:
             writer.encrypt(*self._encryption)
         return writer.to_bytes(catalog, info_ref)
 
+    def _outline(self) -> list[OutlineItem]:
+        """The result's bookmarks: for each add_pages call, its reader's
+        bookmarks with their pages renumbered to positions in the result."""
+        read: dict[int, list[OutlineItem]] = {}
+        out: list[OutlineItem] = []
+        for reader, first, indexes in self._outlines:
+            if id(reader) not in read:
+                read[id(reader)] = reader.outline()
+            position: dict[int, int] = {}
+            for offset, index in enumerate(indexes):
+                position.setdefault(index, first + offset)
+            out.extend(_renumber(read[id(reader)], position))
+        return out
+
     def save(self, path: str | os.PathLike[str], info: DocumentInfo | None = None) -> None:
         with open(path, "wb") as f:
             f.write(self.to_bytes(info))
+
+
+def _renumber(items: list[OutlineItem], position: dict[int, int]) -> list[OutlineItem]:
+    """Copies of the items that open a page in ``position``, or have such an
+    item below them, with pages renumbered (an item whose page is left out
+    opens its first child's); done without recursion, so deep
+    outlines cannot overflow the stack."""
+    # Walk the tree in post-order, building each kept copy once its children are done.
+    kept: dict[int, OutlineItem | None] = {}
+    stack: list[tuple[OutlineItem, bool]] = [(item, False) for item in reversed(items)]
+    while stack:
+        item, done = stack.pop()
+        if not done:
+            stack.append((item, True))
+            stack.extend((child, False) for child in reversed(item.children))
+            continue
+        children = [kept[id(c)] for c in item.children if kept.get(id(c)) is not None]
+        page = position.get(item.page) if item.page is not None else None
+        if page is not None:
+            kept[id(item)] = OutlineItem(item.title, page, item.top, item.open, children)  # type: ignore[arg-type]
+        elif children:
+            # Its own page is left out: it opens its first entry's page instead (whole page).
+            kept[id(item)] = OutlineItem(item.title, children[0].page, None, item.open, children)  # type: ignore[arg-type]
+        else:
+            kept[id(item)] = None
+    return [kept[id(item)] for item in items if kept[id(item)] is not None]  # type: ignore[misc]
 
 
 def merge(readers: Iterable[PdfReader], info: DocumentInfo | None = None, compress: bool = False,

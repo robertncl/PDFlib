@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Callable, Sequence
+from typing import Any, Callable, Sequence
 
 from .content import ContentBuilder
 from .fonts import StandardFont, standard_font
@@ -262,6 +262,45 @@ def _destination(page_ref: PdfReference, top: float | None) -> list:
     return [page_ref, PdfName("XYZ"), None, top, None]
 
 
+def _write_outline(writer: PdfWriter, items: Sequence[Any], destination: Callable[[Any], list | None]) -> PdfReference:
+    """Write an outline (12.3.3): its root, then the items in order, each before
+    its children. Items have ``title``, ``open`` and ``children``;
+    ``destination`` gives each one's destination, or None for none."""
+    root = writer.reserve()
+    # (item, its reference, its parent's, its siblings, its place among them), each before its children
+    order: list[tuple[Any, PdfReference, PdfReference, Sequence[Any], int]] = []
+    stack = [(items[i], root, items, i) for i in reversed(range(len(items)))]
+    while stack:
+        item, parent, siblings, index = stack.pop()
+        ref = writer.reserve()
+        order.append((item, ref, parent, siblings, index))
+        children = item.children
+        stack.extend((children[i], ref, children, i) for i in reversed(range(len(children))))
+    refs = {id(entry[0]): entry[1] for entry in order}
+    # Visible descendants of each item: for the Count entries, children before parents.
+    visible: dict[int, int] = {}
+    for item, *_ in reversed(order):
+        visible[id(item)] = sum(1 + (visible[id(c)] if c.open else 0) for c in item.children)
+    for item, ref, parent, siblings, index in order:
+        entry: dict = {"Title": PdfString.text(item.title), "Parent": parent}
+        if index > 0:
+            entry["Prev"] = refs[id(siblings[index - 1])]
+        if index + 1 < len(siblings):
+            entry["Next"] = refs[id(siblings[index + 1])]
+        if item.children:
+            entry["First"] = refs[id(item.children[0])]
+            entry["Last"] = refs[id(item.children[-1])]
+            entry["Count"] = visible[id(item)] if item.open else -visible[id(item)]
+        dest = destination(item)
+        if dest is not None:
+            entry["Dest"] = dest
+        writer.set(ref, entry)
+    total = sum(1 + (visible[id(b)] if b.open else 0) for b in items)
+    writer.set(root, {"Type": PdfName("Outlines"), "First": refs[id(items[0])],
+                      "Last": refs[id(items[-1])], "Count": total})
+    return root
+
+
 def _check_size(size: float) -> None:
     if not (math.isfinite(size) and size > 0):
         raise ValueError(f"font size must be a positive finite number, got {size!r}")
@@ -425,46 +464,13 @@ class Document:
         writer.set(pages_ref, {"Type": PdfName("Pages"), "Kids": kids, "Count": len(kids)})
         catalog = {"Type": PdfName("Catalog"), "Pages": pages_ref}
         if self.bookmarks:
-            catalog["Outlines"] = self._write_outline(writer, page_refs)
+            catalog["Outlines"] = _write_outline(
+                writer, self.bookmarks, lambda b: _destination(page_refs[id(b.page)], b.top))
             catalog["PageMode"] = PdfName("UseOutlines")
         root = writer.add(catalog)
         info_dict = self.info.to_dictionary()
         info = writer.add(info_dict) if info_dict is not None else None
         return writer, root, info
-
-    def _write_outline(self, writer: PdfWriter, page_refs: dict[int, PdfReference]) -> PdfReference:
-        """The outline (12.3.3): its root, then the items in order, each before its children."""
-        root = writer.reserve()
-        # (item, its reference, its parent's, its siblings, its place among them), each before its children
-        order: list[tuple[Bookmark, PdfReference, PdfReference, list[Bookmark], int]] = []
-        stack = [(self.bookmarks[i], root, self.bookmarks, i) for i in reversed(range(len(self.bookmarks)))]
-        while stack:
-            bookmark, parent, siblings, index = stack.pop()
-            ref = writer.reserve()
-            order.append((bookmark, ref, parent, siblings, index))
-            children = bookmark.children
-            stack.extend((children[i], ref, children, i) for i in reversed(range(len(children))))
-        refs = {id(item[0]): item[1] for item in order}
-        # Visible descendants of each item: for the Count entries, children before parents.
-        visible: dict[int, int] = {}
-        for item, *_ in reversed(order):
-            visible[id(item)] = sum(1 + (visible[id(c)] if c.open else 0) for c in item.children)
-        for item, ref, parent, siblings, index in order:
-            entry: dict = {"Title": PdfString.text(item.title), "Parent": parent}
-            if index > 0:
-                entry["Prev"] = refs[id(siblings[index - 1])]
-            if index + 1 < len(siblings):
-                entry["Next"] = refs[id(siblings[index + 1])]
-            if item.children:
-                entry["First"] = refs[id(item.children[0])]
-                entry["Last"] = refs[id(item.children[-1])]
-                entry["Count"] = visible[id(item)] if item.open else -visible[id(item)]
-            entry["Dest"] = _destination(page_refs[id(item.page)], item.top)
-            writer.set(ref, entry)
-        total = sum(1 + (visible[id(b)] if b.open else 0) for b in self.bookmarks)
-        writer.set(root, {"Type": PdfName("Outlines"), "First": refs[id(self.bookmarks[0])],
-                          "Last": refs[id(self.bookmarks[-1])], "Count": total})
-        return root
 
     def encrypt(self, user_password: str = "", owner_password: str | None = None,
                 permissions: int = Permission.ALL) -> None:
