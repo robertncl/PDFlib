@@ -3,6 +3,7 @@
 from .annotations import Annotation
 from .forms import FieldWidget, FormField
 from .signatures import CertificateInfo, SignatureInfo, Signer
+from .tables import Cell, Table, TableResult
 from .assembler import Assembler, merge, split
 from .content import ContentBuilder
 from .document import Bookmark, Document, DocumentInfo, Page, PageSize
@@ -54,11 +55,14 @@ __all__ = [
     "Document",
     "EditPage",
     "Editor",
+    "Cell",
     "CertificateInfo",
     "FieldWidget",
     "FormField",
     "SignatureInfo",
     "Signer",
+    "Table",
+    "TableResult",
     "DocumentInfo",
     "Page",
     "PageSize",

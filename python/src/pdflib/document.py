@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Any, Callable, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Sequence
 
 from .annotations import _Ink, _Line, _Markup, _New, _Note, _Shape, _Text, _box, _color, write_annotations
 from .content import ContentBuilder
@@ -27,6 +27,9 @@ from .images import Image
 from .security import Permission
 from .objects import PdfDictionary, PdfName, PdfObject, PdfReference, PdfStream, PdfString
 from .writer import PdfWriter
+
+if TYPE_CHECKING:
+    from .tables import Table, TableResult
 
 __all__ = ["Bookmark", "Document", "Page", "PageSize", "DocumentInfo", "wrap_text"]
 
@@ -313,6 +316,18 @@ class Page:
         c.end_text().restore_state()
         return baseline + leading + f.descent * size / 1000
 
+    def draw_table(self, table: "Table", x: float, top: float, width: float, bottom: float = 0,
+                   start: int = 0) -> "TableResult":
+        """Draw ``table`` with its top left corner at (x, ``top``), ``width``
+        points wide: its header rows, then its other rows from ``start`` (an
+        index among the rows that are not headers) for as long as they fit above
+        ``bottom``. Returns where it stopped: the next row to draw, on another
+        page, and the y of the table's bottom edge. Nothing is drawn if not even
+        one row fits. :meth:`Document.add_table` adds pages as needed."""
+        from .tables import draw_table
+
+        return draw_table(self, table, x, top, width, bottom, start)
+
     def draw_image(self, image: Image, x: float, y: float, width: float | None = None,
                    height: float | None = None) -> None:
         """Draw ``image`` with its lower-left corner at (x, y).
@@ -545,6 +560,26 @@ class Document:
         bookmark = Bookmark(self, title, page, top, open)
         self.bookmarks.append(bookmark)
         return bookmark
+
+    def add_table(self, table: "Table", x: float, top: float, width: float, bottom: float = 36,
+                  page: Page | None = None, next_top: float | None = None) -> "TableResult":
+        """Draw ``table`` from ``top`` on ``page`` (a new page if None), and go on
+        on new pages of the same size, starting at ``next_top`` (``top`` by
+        default), until every row is drawn; header rows repeat on each page.
+        Returns the last page and the y of the table's bottom edge on it.
+
+        Raises ValueError if a row is too tall to fit on a page by itself."""
+        if page is None:
+            page = self.add_page()
+        self._check_page(page)
+        result = page.draw_table(table, x, top, width, bottom)
+        while result.next_row < table.body_rows:
+            start = result.next_row
+            page = self.add_page(page.width, page.height)
+            result = page.draw_table(table, x, next_top if next_top is not None else top, width, bottom, start)
+            if result.next_row == start:
+                raise ValueError(f"row {start} of the table, with the header rows, does not fit on a page")
+        return result
 
     def _check_page(self, page: Page) -> None:
         if not isinstance(page, Page) or page.document is not self:

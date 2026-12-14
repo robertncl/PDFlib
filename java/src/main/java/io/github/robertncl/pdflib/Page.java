@@ -14,6 +14,9 @@ public class Page {
     /** Horizontal alignment for {@link #drawTextBox}. */
     public enum Align { LEFT, CENTER, RIGHT }
 
+    /** Vertical alignment, for the cells of a {@link Table}. */
+    public enum VAlign { TOP, MIDDLE, BOTTOM }
+
     private final PageOwner document;
     private final double width;
     private final double height;
@@ -75,7 +78,7 @@ public class Page {
         return Collections.unmodifiableMap(images);
     }
 
-    private String fontResource(Font font, String text) {
+    String fontResource(Font font, String text) {
         String resource = document.fontResource(font, text);
         fonts.put(resource, font);
         return resource;
@@ -461,6 +464,22 @@ public class Page {
         }
         content.endText().restoreState();
         return baseline + lead + f.getDescent() * size / 1000;
+    }
+
+    /** Draws a table from its first row, as far down as the page's bottom edge; see {@link #drawTable(Table, double, double, double, double, int)}. */
+    public TableResult drawTable(Table table, double x, double top, double width) {
+        return drawTable(table, x, top, width, 0, 0);
+    }
+
+    /**
+     * Draws {@code table} with its top left corner at (x, {@code top}), {@code width} points wide:
+     * its header rows, then its other rows from {@code start} (an index among the rows that are not
+     * headers) for as long as they fit above {@code bottom}. Returns where it stopped: the next row
+     * to draw, on another page, and the y of the table's bottom edge. Nothing is drawn if not even
+     * one row fits. {@link Document#addTable} adds pages as needed.
+     */
+    public TableResult drawTable(Table table, double x, double top, double width, double bottom, int start) {
+        return table.draw(this, x, top, width, bottom, start);
     }
 
     /** Draws {@code image} at (x, y), one point per pixel. */

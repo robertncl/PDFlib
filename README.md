@@ -29,6 +29,7 @@ same calls produce byte-identical files in every language.
 | Editing: stamps, watermarks, rotation, links, info; incremental update | ✅ | ✅ | ✅ |
 | Editing encrypted files (same passwords, permissions enforced) | ✅ | ✅ | ✅ |
 | Digital signatures: sign (PAdES B-B, RSA) and verify | ✅ | ✅ | ✅ |
+| Tables: wrapped cells, column spans, repeated headers, page breaks | ✅ | ✅ | ✅ |
 | TrueType fonts: embedding with subsetting, any Unicode text | ✅ | ✅ | ✅ |
 | Object streams and cross-reference streams on output | ✅ | ✅ | ✅ |
 
@@ -177,6 +178,43 @@ cannot loop through composite glyphs.
 Not yet: text shaping (ligatures, kerning, Arabic, Indic and other complex
 scripts, right-to-left order), vertical writing, OpenType fonts with CFF
 outlines (`.otf`) and font collections (`.ttc`).
+
+## Tables
+
+```python
+from pdflib import Cell, Document, Table
+
+table = Table([1, 3, 1, 1.5], size=9)            # relative column widths
+table.add_header_row(["#", "Description", "Qty", "Price"])
+for n, (item, qty, price) in enumerate(items, 1):
+    table.add_row([str(n), item, Cell(str(qty), align="center"), Cell(price, align="right")])
+table.add_row([Cell("Total", colspan=3, align="right", font="Helvetica-Bold"), Cell("1234.00", align="right")])
+
+doc = Document()
+result = doc.add_table(table, x=50, top=800, width=495, bottom=50)   # adds pages as needed
+result.page.draw_text("Thank you", 50, result.bottom - 20)
+```
+
+Java: `new Table(1, 3, 1, 1.5).size(9)`, `table.addHeaderRow(...)`, `table.addRow("a", new
+Cell("b").colspan(2).align(Page.Align.RIGHT))`, `doc.addTable(table, 50, 800, 495)`. .NET:
+`new Table(1, 3, 1, 1.5) { Size = 9 }`, `new Cell("b") { Colspan = 2, Align = Align.Right }`,
+`doc.AddTable(table, 50, 800, 495)`.
+
+Columns take a share of the width given when the table is drawn. Cell text wraps like
+`draw_text_box`, in any standard or TrueType font. Cells can set their own:
+
+- font, size and color;
+- background;
+- horizontal alignment (left, center, right);
+- vertical alignment (top, middle, bottom);
+- column span.
+
+Otherwise they take the row's background and the table's style. Each row is as tall as its
+tallest cell. Header rows (bold on light gray by default) repeat at the top of each page.
+
+`page.draw_table` draws the rows that fit above `bottom` and returns the next row to draw.
+That works on the pages of an `Editor` too. `Document.add_table` keeps adding pages until the
+table is done. Not yet: row spans, splitting a row taller than a page, and fixed row heights.
 
 ## Links and bookmarks
 
