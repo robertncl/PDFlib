@@ -22,6 +22,7 @@ public class Page {
     private final Map<String, Image> images = new LinkedHashMap<>(); // resource name -> image
     private final List<Link> links = new java.util.ArrayList<>();
     private final List<Annotation.New> annotations = new java.util.ArrayList<>(); // other annotations, in order
+    private final List<Forms.NewField> fields = new java.util.ArrayList<>(); // form fields made here, in order
 
     /** A link annotation (12.5.6.5): a URI, or a page of the document and the top of the view. */
     record Link(double[] rect, String uri, Page target, Double top) {
@@ -82,6 +83,87 @@ public class Page {
 
     List<Annotation.New> getAnnotations() {
         return annotations;
+    }
+
+    List<Forms.NewField> getFields() {
+        return fields;
+    }
+
+    void addField(Forms.NewField field) {
+        owner().claimFieldName(field.name);
+        fields.add(field);
+    }
+
+    // -- form fields (12.7) -----------------------------------------------------------------------
+
+    /** A text field with the default options; see {@link #addTextField(String, double, double, double, double, String, FieldOptions)}. */
+    public void addTextField(String name, double x, double y, double width, double height, String value) {
+        addTextField(name, x, y, width, height, value, new FieldOptions());
+    }
+
+    /**
+     * A text field (12.7.4.3) named {@code name}, unique in the document and without periods,
+     * showing {@code value}. The options set the font (one of the standard 14), size (0 fits the
+     * text), color, alignment, border and background, and make it multiline, a password, limited
+     * in length, read-only or required.
+     */
+    public void addTextField(String name, double x, double y, double width, double height, String value,
+            FieldOptions options) {
+        addField(new Forms.TextField(name, Annotation.box(x, y, width, height), value, options));
+    }
+
+    /** A check box, {@code size} points square, with the default options. */
+    public void addCheckbox(String name, double x, double y, double size, boolean checked) {
+        addCheckbox(name, x, y, size, checked, new FieldOptions());
+    }
+
+    /**
+     * A check box (12.7.4.2.3), {@code size} points square. Its states are {@code Yes} and
+     * {@code Off}; the options' color is the check mark's.
+     */
+    public void addCheckbox(String name, double x, double y, double size, boolean checked, FieldOptions options) {
+        addField(new Forms.Checkbox(name, x, y, size, checked, options));
+    }
+
+    /** Radio buttons with the default options; see the full form. */
+    public void addRadioGroup(String name, List<RadioButton> buttons, String selected, double size) {
+        addRadioGroup(name, buttons, selected, size, new FieldOptions());
+    }
+
+    /**
+     * Radio buttons (12.7.4.2.4), of which one at most is on, each {@code size} points square;
+     * {@code selected} is the value of the one that is on at first, or null.
+     */
+    public void addRadioGroup(String name, List<RadioButton> buttons, String selected, double size,
+            FieldOptions options) {
+        addField(new Forms.RadioGroup(name, buttons, selected, size, options));
+    }
+
+    /** A drop-down list with the default options; see the full form. */
+    public void addComboBox(String name, double x, double y, double width, double height, List<String> options,
+            String value) {
+        addComboBox(name, x, y, width, height, options, value, new FieldOptions());
+    }
+
+    /**
+     * A drop-down list (a combo box, 12.7.4.4) of {@code options}, showing {@code value} (or
+     * null). With {@link FieldOptions#editable} the user may also type a value that is not an option.
+     */
+    public void addComboBox(String name, double x, double y, double width, double height, List<String> options,
+            String value, FieldOptions fieldOptions) {
+        addField(new Forms.Choice(name, Annotation.box(x, y, width, height), options, value, true, fieldOptions));
+    }
+
+    /** A list box with the default options; see the full form. */
+    public void addListBox(String name, double x, double y, double width, double height, List<String> options,
+            String value) {
+        addListBox(name, x, y, width, height, options, value, new FieldOptions());
+    }
+
+    /** A list of options to choose one from (a list box, 12.7.4.4); {@code value} is the chosen one, or null. */
+    public void addListBox(String name, double x, double y, double width, double height, List<String> options,
+            String value, FieldOptions fieldOptions) {
+        addField(new Forms.Choice(name, Annotation.box(x, y, width, height), options, value, false, fieldOptions));
     }
 
     void annotate(Annotation.New annotation) {

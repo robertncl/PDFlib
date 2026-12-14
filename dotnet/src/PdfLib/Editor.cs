@@ -27,6 +27,8 @@ public sealed class EditPage : Page
             _page.AddPageLink(x, y, width, height, target, top);
 
         internal override void Annotate(Annotation.New annotation) => _page.Annotate(annotation);
+
+        internal override void AddField(Forms.NewField field) => _page.AddField(field);
     }
 
     private readonly double[] _box;
@@ -72,7 +74,10 @@ public sealed class EditPage : Page
         Rotated = true;
     }
 
-    internal bool Changed => Rotated || Links.Count > 0 || Annotations.Count > 0 || Content.Data.Length > 0 || _under.Content.Data.Length > 0;
+    internal bool Flatten { get; set; } // set by the editor when the page's fields are flattened
+
+    internal bool Changed => Rotated || Links.Count > 0 || Annotations.Count > 0 || Fields.Count > 0 || Flatten
+        || Content.Data.Length > 0 || _under.Content.Data.Length > 0;
 }
 
 /// <summary>
@@ -82,7 +87,8 @@ public sealed class EditPage : Page
 /// </summary>
 /// <remarks>
 /// <para>Implemented from ISO 32000-1:2008: incremental updates (7.5.6), page attributes and
-/// inheritance (7.7.3.3, 7.7.3.4), form XObjects (8.10) and link annotations (12.5.6.5).</para>
+/// inheritance (7.7.3.3, 7.7.3.4), form XObjects (8.10), link annotations (12.5.6.5) and
+/// interactive forms (12.7): filling fields in and flattening them into the page.</para>
 /// <para>What is drawn on a page goes into a form XObject with its own resources, so its font and
 /// image names cannot clash with the page's. The page's own content is wrapped in <c>q</c> and
 /// <c>Q</c>, so whatever graphics state it leaves behind does not move or color the new drawing.
@@ -98,6 +104,10 @@ public sealed class Editor : IPageOwner
     private readonly List<Font> _fonts = new(); // in order of first use; F1, F2, ...
     private readonly Dictionary<TrueTypeFont, Dictionary<int, string>> _glyphs = new(); // what each TrueType font draws
     private readonly List<Image> _images = new(); // images in order of first use; Im1, Im2, ...
+    private Dictionary<string, Forms.Node>? _nodes; // the form's fields by full name, read when first needed
+    private readonly List<(string Name, Forms.Fill Fill)> _fills = new(); // values set, in the order first set
+    private bool _flatten;
+    private HashSet<string>? _fieldNames;
 
     /// <summary>Edits the document <paramref name="reader"/> has read.</summary>
     public Editor(PdfReader reader)
@@ -209,6 +219,67 @@ public sealed class Editor : IPageOwner
         return "Im" + (index + 1);
     }
 
+    // -- form fields ------------------------------------------------------------------------------
+
+    private Dictionary<string, Forms.Node> FieldNodes()
+    {
+        if (_nodes is null)
+        {
+            _nodes = new Dictionary<string, Forms.Node>();
+            foreach (Forms.Node node in Forms.FieldNodes(Reader))
+            {
+                _nodes.TryAdd(node.Name, node);
+            }
+        }
+        return _nodes;
+    }
+
+    /// <summary>
+    /// Fills in a text field or a choice, by its full name as <see cref="PdfReader.GetFields"/>
+    /// gives it; for a check box, the name of a state; for a radio group, the value of a button
+    /// (<c>"Off"</c> for none). The field gets a new appearance, drawn in the standard font its
+    /// default appearance names (Helvetica if it names another font).
+    /// </summary>
+    /// <exception cref="ArgumentException">There is no such field, or it cannot take the value.</exception>
+    public void SetField(string name, string value) => SetFieldValue(name, value ?? throw new ArgumentNullException(nameof(value)));
+
+    /// <summary>Checks or unchecks a check box, by its full name.</summary>
+    public void SetField(string name, bool isChecked) => SetFieldValue(name, isChecked);
+
+    private void SetFieldValue(string name, object value)
+    {
+        if (!FieldNodes().TryGetValue(name, out Forms.Node? node))
+        {
+            throw new ArgumentException($"the document has no field named '{name}'");
+        }
+        Forms.Fill fill = Forms.PlanFill(Reader, node, value);
+        int index = _fills.FindIndex(f => f.Name == name);
+        if (index >= 0)
+        {
+            _fills[index] = (name, fill);
+        }
+        else
+        {
+            _fills.Add((name, fill));
+        }
+    }
+
+    /// <summary>
+    /// Draws every form field into its page as it looks now, with the values set by
+    /// <see cref="SetField(string, string)"/>, and removes the form: the result can no longer be
+    /// filled in. Hidden widgets are dropped.
+    /// </summary>
+    public void FlattenFields() => _flatten = true;
+
+    void IPageOwner.ClaimFieldName(string name)
+    {
+        _fieldNames ??= new HashSet<string>(Forms.Prefixes(FieldNodes().Keys));
+        if (!_fieldNames.Add(name))
+        {
+            throw new ArgumentException($"the document already has a field named '{name}'");
+        }
+    }
+
     void IPageOwner.CheckPage(Page page)
     {
         if (page is not EditPage || page.Owner != this)
@@ -236,6 +307,10 @@ public sealed class Editor : IPageOwner
             Added.Add(obj);
             return new PdfReference(Start + Added.Count - 1);
         }
+
+        internal PdfReference Reserve() => Add(PdfNull.Instance);
+
+        internal void Set(PdfReference reference, PdfObject obj) => Added[reference.Number - Start] = obj;
     }
 
     /// <summary>
@@ -246,6 +321,38 @@ public sealed class Editor : IPageOwner
     private Changes GetChanges(int start)
     {
         var c = new Changes(start);
+        // An object as this edit leaves it.
+        PdfObject Current(PdfObject? obj)
+        {
+            if (obj is PdfReference r)
+            {
+                if (r.Number >= start)
+                {
+                    int i = r.Number - start;
+                    return i < c.Added.Count ? c.Added[i] : PdfNull.Instance;
+                }
+                if (c.Replaced.TryGetValue(r.Number, out var replaced))
+                {
+                    return replaced.Object;
+                }
+            }
+            return Reader.Resolve(obj);
+        }
+        if (_flatten)
+        {
+            if (_pages.Values.Any(p => p.Fields.Count > 0))
+            {
+                throw new InvalidOperationException("fields added in this edit cannot be flattened in it: save, then flatten");
+            }
+            for (int index = 0; index < Reader.Pages.Count; index++)
+            {
+                if (Reader.Resolve(Reader.Pages[index].Get("Annots")) is PdfArray pageAnnots
+                    && pageAnnots.Any(a => Reader.Resolve(a) is PdfDictionary ad && new PdfName("Widget").Equals(ad.Get("Subtype"))))
+                {
+                    Page(index).Flatten = true;
+                }
+            }
+        }
         List<EditPage> changed = _pages.Values.Where(p => p.Changed).ToList();
         var fontRefs = new Dictionary<Font, PdfReference>(ReferenceEqualityComparer.Instance);
         var imageRefs = new Dictionary<Image, PdfReference>(ReferenceEqualityComparer.Instance);
@@ -267,10 +374,42 @@ public sealed class Editor : IPageOwner
                 imageRefs[image] = c.Add(xobject);
             }
         }
+        Forms.ApplyFills(_fills.Select(f => f.Fill), c.Add, (reference, original) =>
+        {
+            if (!c.Replaced.TryGetValue(reference.Number, out var entry))
+            {
+                entry = (reference, Copy(original));
+                c.Replaced[reference.Number] = entry;
+            }
+            return (PdfDictionary)entry.Object;
+        });
 
+        var objects = new Forms.Objects(c.Add, c.Reserve, c.Set);
+        PdfObject catalogRef = Reader.Trailer.Get("Root")!;
+        PdfDictionary catalog = Reader.Resolve(catalogRef) as PdfDictionary ?? new PdfDictionary();
+        PdfObject? acroEntry = catalog.Get("AcroForm");
+        PdfDictionary? acro = Reader.Resolve(acroEntry) as PdfDictionary;
+        var taken = new List<string>();
+        if (acro is not null && Reader.Resolve(acro.Get("DR")) is PdfDictionary dr
+            && Reader.Resolve(dr.Get("Font")) is PdfDictionary drFonts)
+        {
+            taken.AddRange(drFonts.Keys);
+        }
+        var fieldFonts = new Forms.FieldFonts(c.Add, taken);
+        var formFields = new List<PdfReference>();
         foreach (EditPage page in changed)
         {
             PdfDictionary d = Copy(page.Dictionary);
+            var annots = new List<PdfObject>();
+            if (Reader.Resolve(d.Get("Annots")) is PdfArray existingAnnots)
+            {
+                annots.AddRange(existingAnnots);
+            }
+            var draws = new List<Forms.Draw>();
+            if (page.Flatten)
+            {
+                annots = Forms.FlattenPage(Current, annots, c.Add, draws);
+            }
             var layers = new List<(Page Layer, string Prefix)>();
             if (page.Under.Content.Data.Length > 0)
             {
@@ -280,7 +419,7 @@ public sealed class Editor : IPageOwner
             {
                 layers.Add((page, "Over"));
             }
-            if (layers.Count > 0)
+            if (layers.Count > 0 || draws.Count > 0)
             {
                 PdfDictionary resources = Inherited(Reader, d, "Resources") is PdfDictionary r ? Copy(r) : new PdfDictionary();
                 PdfDictionary xobjects = Reader.Resolve(resources.Get("XObject")) is PdfDictionary x ? Copy(x) : new PdfDictionary();
@@ -318,10 +457,27 @@ public sealed class Editor : IPageOwner
                     names[prefix] = prefix + n;
                     xobjects.Set(prefix + n, form);
                 }
+                var flattened = new StringBuilder();
+                int number = 1;
+                foreach (Forms.Draw draw in draws)
+                {
+                    while (xobjects.ContainsKey("Fl" + number))
+                    {
+                        number++;
+                    }
+                    xobjects.Set("Fl" + number, draw.Form);
+                    flattened.Append("q ");
+                    foreach (double v in draw.Cm)
+                    {
+                        flattened.Append(PdfReal.Format(v)).Append(' ');
+                    }
+                    flattened.Append("cm /Fl").Append(number).Append(" Do Q\n");
+                }
                 resources.Set("XObject", xobjects);
                 d.Set("Resources", resources);
                 string before = names.TryGetValue("Under", out string? under) ? $"q /{under} Do Q\nq\n" : "q\n";
-                string after = "\nQ\n" + (names.TryGetValue("Over", out string? over) ? $"q /{over} Do Q\n" : "");
+                string after = "\nQ\n" + flattened
+                    + (names.TryGetValue("Over", out string? over) ? $"q /{over} Do Q\n" : "");
                 PdfObject? contents = d.Get("Contents");
                 PdfObject resolved = Reader.Resolve(contents);
                 var items = new List<PdfObject>();
@@ -347,16 +503,8 @@ public sealed class Editor : IPageOwner
             {
                 d.Set("Rotate", page.Rotation);
             }
-            if (page.Links.Count > 0 || page.Annotations.Count > 0)
+            if (page.Links.Count > 0 || page.Annotations.Count > 0 || page.Fields.Count > 0 || page.Flatten)
             {
-                var annots = new PdfArray();
-                if (Reader.Resolve(d.Get("Annots")) is PdfArray existing)
-                {
-                    foreach (PdfObject item in existing)
-                    {
-                        annots.Add(item);
-                    }
-                }
                 foreach (Page.Link link in page.Links)
                 {
                     double[] r = link.Rect;
@@ -376,13 +524,46 @@ public sealed class Editor : IPageOwner
                     }
                     annots.Add(c.Add(annot));
                 }
-                foreach (PdfReference reference in Annotation.Write(c.Add, page.Annotations))
+                annots.AddRange(Annotation.Write(c.Add, page.Annotations));
+                if (page.Fields.Count > 0)
                 {
-                    annots.Add(reference);
+                    var widgets = new List<PdfReference>();
+                    Forms.WriteFields(objects, page.Fields, page.Reference, fieldFonts, formFields, widgets);
+                    annots.AddRange(widgets);
                 }
-                d.Set("Annots", annots);
+                if (annots.Count > 0)
+                {
+                    d.Set("Annots", new PdfArray(annots));
+                }
+                else
+                {
+                    d.Remove("Annots");
+                }
             }
             c.Replaced[page.Reference.Number] = (page.Reference, d);
+        }
+
+        // The form: gone when flattened, or with the new fields added.
+        var rootRef = (PdfReference)catalogRef;
+        if (_flatten && acroEntry is not null)
+        {
+            PdfDictionary root = Copy((PdfDictionary)Current(rootRef));
+            root.Remove("AcroForm");
+            c.Replaced[rootRef.Number] = (rootRef, root);
+        }
+        else if (formFields.Count > 0)
+        {
+            PdfDictionary form = Forms.FormDictionary(formFields, fieldFonts, acro, Current);
+            if (acroEntry is PdfReference acroRef && acro is not null)
+            {
+                c.Replaced[acroRef.Number] = (acroRef, form);
+            }
+            else
+            {
+                PdfDictionary root = Copy((PdfDictionary)Current(rootRef));
+                root.Set("AcroForm", form);
+                c.Replaced[rootRef.Number] = (rootRef, root);
+            }
         }
 
         c.Info = Reader.Trailer.Get("Info");

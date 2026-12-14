@@ -30,6 +30,11 @@ public final class EditPage extends Page {
         void annotate(Annotation.New annotation) {
             page.annotate(annotation);
         }
+
+        @Override
+        void addField(Forms.NewField field) {
+            page.addField(field);
+        }
     }
 
     private final int index;
@@ -39,6 +44,7 @@ public final class EditPage extends Page {
     private final Under under;
     private int rotation;
     private boolean rotated;
+    boolean flatten; // set by the editor when the page's fields are flattened
 
     EditPage(Editor editor, int index, PdfReference ref, PdfDictionary dictionary, double[] box, int rotation) {
         super(editor, box[2] - box[0], box[3] - box[1]);
@@ -91,7 +97,8 @@ public final class EditPage extends Page {
     }
 
     boolean changed() {
-        return rotated || !getLinks().isEmpty() || !getAnnotations().isEmpty() || getContent().getData().length > 0
+        return rotated || !getLinks().isEmpty() || !getAnnotations().isEmpty() || !getFields().isEmpty() || flatten
+                || getContent().getData().length > 0
                 || under.getContent().getData().length > 0;
     }
 }

@@ -16,6 +16,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.function.Function;
 
 /**
  * Edits an existing document: draws over or under the content of its pages, rotates pages, adds
@@ -23,7 +24,8 @@ import java.util.TreeMap;
  * update.
  *
  * <p>Implemented from ISO 32000-1:2008: incremental updates (7.5.6), page attributes and
- * inheritance (7.7.3.3, 7.7.3.4), form XObjects (8.10) and link annotations (12.5.6.5).
+ * inheritance (7.7.3.3, 7.7.3.4), form XObjects (8.10), link annotations (12.5.6.5) and
+ * interactive forms (12.7): filling fields in and flattening them into the page.
  *
  * <pre>{@code
  * Editor editor = new Editor(new PdfReader(Path.of("report.pdf")));
@@ -52,6 +54,10 @@ public final class Editor implements PageOwner {
     private final Map<TrueTypeFont, Map<Integer, String>> glyphs = new HashMap<>(); // what each TrueType font draws
     private final Map<Image, String> images = new IdentityHashMap<>(); // image -> resource name
     private final List<Image> imageOrder = new ArrayList<>();
+    private Map<String, Forms.Node> nodes; // the form's fields by full name, read when first needed
+    private final Map<String, Forms.Fill> fills = new LinkedHashMap<>(); // values set, in the order first set
+    private boolean flatten;
+    private Set<String> fieldNames;
 
     public Editor(PdfReader reader) {
         if (reader.isEncrypted()) {
@@ -156,6 +162,62 @@ public final class Editor implements PageOwner {
         return resource;
     }
 
+    // -- form fields ------------------------------------------------------------------------------
+
+    private Map<String, Forms.Node> fields() {
+        if (nodes == null) {
+            nodes = new LinkedHashMap<>();
+            for (Forms.Node node : Forms.fieldNodes(reader)) {
+                nodes.putIfAbsent(node.name, node);
+            }
+        }
+        return nodes;
+    }
+
+    /**
+     * Fills in a text field or a choice, by its full name as {@link PdfReader#getFields()} gives
+     * it; for a check box, the name of a state; for a radio group, the value of a button
+     * ({@code "Off"} for none). The field gets a new appearance, drawn in the standard font its
+     * default appearance names (Helvetica if it names another font).
+     *
+     * @throws IllegalArgumentException if there is no such field or it cannot take the value
+     */
+    public void setField(String name, String value) {
+        setFieldValue(name, java.util.Objects.requireNonNull(value, "value"));
+    }
+
+    /** Checks or unchecks a check box, by its full name. */
+    public void setField(String name, boolean checked) {
+        setFieldValue(name, checked);
+    }
+
+    private void setFieldValue(String name, Object value) {
+        Forms.Node node = fields().get(name);
+        if (node == null) {
+            throw new IllegalArgumentException("the document has no field named '" + name + "'");
+        }
+        fills.put(name, Forms.planFill(reader, node, value));
+    }
+
+    /**
+     * Draws every form field into its page as it looks now, with the values set by
+     * {@link #setField}, and removes the form: the result can no longer be filled in. Hidden
+     * widgets are dropped.
+     */
+    public void flattenFields() {
+        flatten = true;
+    }
+
+    @Override
+    public void claimFieldName(String name) {
+        if (fieldNames == null) {
+            fieldNames = new HashSet<>(Forms.prefixes(fields().keySet()));
+        }
+        if (!fieldNames.add(name)) {
+            throw new IllegalArgumentException("the document already has a field named '" + name + "'");
+        }
+    }
+
     @Override
     public void checkPage(Page page) {
         if (!(page instanceof EditPage) || page.owner() != this) {
@@ -183,15 +245,58 @@ public final class Editor implements PageOwner {
             added.add(obj);
             return new PdfReference(start + added.size() - 1, 0);
         }
+
+        PdfReference reserve() {
+            return add(PdfNull.INSTANCE);
+        }
+
+        void set(PdfReference ref, PdfObject obj) {
+            added.set(ref.getNumber() - start, obj);
+        }
     }
 
     /**
-     * The objects to write: replaced pages (by number), new objects (numbered from {@code start},
-     * in this order: fonts, images, then for each changed page its forms, content and links, then
-     * the information dictionary), and the trailer's Info entry.
+     * The objects to write: replaced objects (by number), new objects (numbered from {@code start},
+     * in this order: fonts, images, the appearances of filled fields, then for each changed page
+     * its forms, content, links, annotations and new fields, then the information dictionary), and
+     * the trailer's Info entry.
      */
     private Changes changes(int start) {
         Changes c = new Changes(start);
+        // An object as this edit leaves it.
+        Function<PdfObject, PdfObject> current = obj -> {
+            if (obj instanceof PdfReference r) {
+                if (r.getNumber() >= start) {
+                    int i = r.getNumber() - start;
+                    return i < c.added.size() ? c.added.get(i) : PdfNull.INSTANCE;
+                }
+                Replaced replaced = c.replaced.get(r.getNumber());
+                if (replaced != null) {
+                    return replaced.obj();
+                }
+            }
+            return reader.resolve(obj);
+        };
+        if (flatten) {
+            for (EditPage page : pages.values()) {
+                if (!page.getFields().isEmpty()) {
+                    throw new IllegalStateException(
+                            "fields added in this edit cannot be flattened in it: save, then flatten");
+                }
+            }
+            List<PdfDictionary> all = reader.getPages();
+            for (int index = 0; index < all.size(); index++) {
+                if (reader.resolve(all.get(index).get("Annots")) instanceof PdfArray annots) {
+                    for (PdfObject item : annots) {
+                        if (reader.resolve(item) instanceof PdfDictionary d
+                                && new PdfName("Widget").equals(d.get("Subtype"))) {
+                            page(index).flatten = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
         List<EditPage> changed = new ArrayList<>();
         for (EditPage page : pages.values()) {
             if (page.changed()) {
@@ -213,9 +318,52 @@ public final class Editor implements PageOwner {
                 imageRefs.put(image, c.add(xobject));
             }
         }
+        Forms.applyFills(new ArrayList<>(fills.values()), c::add, (ref, original) -> {
+            Replaced entry = c.replaced.get(ref.getNumber());
+            if (entry == null) {
+                entry = new Replaced(ref, new PdfDictionary(original.entries()));
+                c.replaced.put(ref.getNumber(), entry);
+            }
+            return (PdfDictionary) entry.obj();
+        });
 
+        Forms.Objects objects = new Forms.Objects() {
+            @Override
+            public PdfReference add(PdfObject obj) {
+                return c.add(obj);
+            }
+
+            @Override
+            public PdfReference reserve() {
+                return c.reserve();
+            }
+
+            @Override
+            public void set(PdfReference ref, PdfObject obj) {
+                c.set(ref, obj);
+            }
+        };
+        PdfObject catalogRef = reader.getTrailer().get("Root");
+        PdfDictionary catalog = reader.resolve(catalogRef) instanceof PdfDictionary cd ? cd : new PdfDictionary();
+        PdfObject acroEntry = catalog.get("AcroForm");
+        PdfDictionary acro = reader.resolve(acroEntry) instanceof PdfDictionary a ? a : null;
+        Set<String> taken = new HashSet<>();
+        if (acro != null && reader.resolve(acro.get("DR")) instanceof PdfDictionary dr
+                && reader.resolve(dr.get("Font")) instanceof PdfDictionary fontDict) {
+            taken.addAll(fontDict.keySet());
+        }
+        Forms.FieldFonts fieldFonts = new Forms.FieldFonts(c::add, taken);
+        List<PdfReference> formFields = new ArrayList<>();
         for (EditPage page : changed) {
             PdfDictionary d = new PdfDictionary(page.dictionary().entries());
+            List<PdfObject> annots = new ArrayList<>();
+            if (reader.resolve(d.get("Annots")) instanceof PdfArray existing) {
+                existing.forEach(annots::add);
+            }
+            List<Forms.Draw> draws = new ArrayList<>();
+            if (page.flatten) {
+                annots = Forms.flattenPage(current, annots, c::add, draws);
+            }
             List<Page> layers = new ArrayList<>();
             List<String> prefixes = new ArrayList<>();
             if (page.getUnder().getContent().getData().length > 0) {
@@ -226,7 +374,7 @@ public final class Editor implements PageOwner {
                 layers.add(page);
                 prefixes.add("Over");
             }
-            if (!layers.isEmpty()) {
+            if (!layers.isEmpty() || !draws.isEmpty()) {
                 PdfDictionary resources = inherited(reader, d, "Resources") instanceof PdfDictionary r
                         ? new PdfDictionary(r.entries()) : new PdfDictionary();
                 PdfDictionary xobjects = reader.resolve(resources.get("XObject")) instanceof PdfDictionary x
@@ -257,10 +405,24 @@ public final class Editor implements PageOwner {
                     names.put(prefix, prefix + n);
                     xobjects.put(prefix + n, form);
                 }
+                StringBuilder flattened = new StringBuilder();
+                int number = 1;
+                for (Forms.Draw draw : draws) {
+                    while (xobjects.containsKey("Fl" + number)) {
+                        number++;
+                    }
+                    xobjects.put("Fl" + number, draw.form());
+                    flattened.append("q ");
+                    for (double v : draw.cm()) {
+                        flattened.append(PdfReal.format(v)).append(' ');
+                    }
+                    flattened.append("cm /Fl").append(number).append(" Do Q\n");
+                }
                 resources.put("XObject", xobjects);
                 d.put("Resources", resources);
                 String before = names.containsKey("Under") ? "q /" + names.get("Under") + " Do Q\nq\n" : "q\n";
-                String after = "\nQ\n" + (names.containsKey("Over") ? "q /" + names.get("Over") + " Do Q\n" : "");
+                String after = "\nQ\n" + flattened
+                        + (names.containsKey("Over") ? "q /" + names.get("Over") + " Do Q\n" : "");
                 PdfObject contents = d.get("Contents");
                 PdfObject resolved = reader.resolve(contents);
                 List<PdfObject> items = new ArrayList<>();
@@ -281,13 +443,8 @@ public final class Editor implements PageOwner {
             if (page.rotated()) {
                 d.put("Rotate", page.getRotation());
             }
-            if (!page.getLinks().isEmpty() || !page.getAnnotations().isEmpty()) {
-                PdfArray annots = new PdfArray();
-                if (reader.resolve(d.get("Annots")) instanceof PdfArray existing) {
-                    for (PdfObject item : existing) {
-                        annots.add(item);
-                    }
-                }
+            if (!page.getLinks().isEmpty() || !page.getAnnotations().isEmpty() || !page.getFields().isEmpty()
+                    || page.flatten) {
                 for (Page.Link link : page.getLinks()) {
                     double[] r = link.rect();
                     PdfDictionary annot = new PdfDictionary()
@@ -303,12 +460,35 @@ public final class Editor implements PageOwner {
                     }
                     annots.add(c.add(annot));
                 }
-                for (PdfReference ref : Annotation.write(c::add, page.getAnnotations())) {
-                    annots.add(ref);
+                annots.addAll(Annotation.write(c::add, page.getAnnotations()));
+                if (!page.getFields().isEmpty()) {
+                    List<PdfReference> widgets = new ArrayList<>();
+                    Forms.writeFields(objects, page.getFields(), page.ref(), fieldFonts, formFields, widgets);
+                    annots.addAll(widgets);
                 }
-                d.put("Annots", annots);
+                if (!annots.isEmpty()) {
+                    d.put("Annots", new PdfArray(annots));
+                } else {
+                    d.remove("Annots");
+                }
             }
             c.replaced.put(page.ref().getNumber(), new Replaced(page.ref(), d));
+        }
+
+        // The form: gone when flattened, or with the new fields added.
+        if (flatten && acroEntry != null) {
+            PdfDictionary root = new PdfDictionary(((PdfDictionary) current.apply(catalogRef)).entries());
+            root.remove("AcroForm");
+            c.replaced.put(((PdfReference) catalogRef).getNumber(), new Replaced((PdfReference) catalogRef, root));
+        } else if (!formFields.isEmpty()) {
+            PdfDictionary form = Forms.formDictionary(formFields, fieldFonts, acro, current);
+            if (acroEntry instanceof PdfReference acroRef && acro != null) {
+                c.replaced.put(acroRef.getNumber(), new Replaced(acroRef, form));
+            } else {
+                PdfDictionary root = new PdfDictionary(((PdfDictionary) current.apply(catalogRef)).entries());
+                root.put("AcroForm", form);
+                c.replaced.put(((PdfReference) catalogRef).getNumber(), new Replaced((PdfReference) catalogRef, root));
+            }
         }
 
         c.info = reader.getTrailer().get("Info");

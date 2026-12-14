@@ -3,8 +3,9 @@ pages, rotating pages, adding links and changing the document information,
 then saving the result whole or as an incremental update.
 
 Implemented from ISO 32000-1:2008: incremental updates (7.5.6), page
-attributes and inheritance (7.7.3.3, 7.7.3.4), form XObjects (8.10) and link
-annotations (12.5.6.5).
+attributes and inheritance (7.7.3.3, 7.7.3.4), form XObjects (8.10), link
+annotations (12.5.6.5) and interactive forms (12.7): filling fields in and
+flattening them into the page.
 
 Example::
 
@@ -28,6 +29,10 @@ from __future__ import annotations
 import os
 
 from .annotations import write_annotations
+from .forms import (
+    _FieldFonts, _Fill, _Node, _Objects, _field_nodes, apply_fills, flatten_page, form_dictionary, plan_fill,
+    write_fields,
+)
 from .document import DocumentInfo, Page, _destination, _use_font, _write_font
 from .errors import PdfSyntaxError, PdfUnsupportedError
 from .fonts import StandardFont
@@ -36,6 +41,7 @@ from .images import Image
 from .objects import (
     NULL, PdfArray, PdfDictionary, PdfInteger, PdfName, PdfObject, PdfReal, PdfReference, PdfStream, PdfString, to_pdf,
 )
+from .content import _num
 from .reader import PdfReader
 
 __all__ = ["Editor", "EditPage"]
@@ -81,6 +87,9 @@ class _Under(Page):
     def _annotate(self, annotation) -> None:
         self._page._annotate(annotation)
 
+    def _add_field(self, field) -> None:
+        self._page._add_field(field)
+
 
 class EditPage(Page):
     """A page of a document being edited. The ``draw_`` methods draw over the
@@ -97,6 +106,7 @@ class EditPage(Page):
         self._dictionary = dictionary
         self._rotation = rotation
         self._rotated = False
+        self._flatten = False  # set by the editor when the page's fields are flattened
         #: Draws under the page's content.
         self.under = _Under(self)
 
@@ -113,8 +123,8 @@ class EditPage(Page):
         self._rotated = True
 
     def _changed(self) -> bool:
-        return bool(self._rotated or self.links or self.annotations or self.content.data
-                    or self.under.content.data)
+        return bool(self._rotated or self.links or self.annotations or self.fields or self._flatten
+                    or self.content.data or self.under.content.data)
 
 
 class Editor:
@@ -131,6 +141,10 @@ class Editor:
         self._fonts: dict[str | TrueTypeFont, str] = {}  # font -> resource name, in order of first use
         self._glyphs: dict[TrueTypeFont, dict[int, str]] = {}  # the glyphs each TrueType font draws
         self._images: dict[int, tuple[str, Image]] = {}  # id(image) -> (resource name, image)
+        self._nodes: dict[str, _Node] | None = None  # the form's fields by full name, read when first needed
+        self._fills: dict[str, _Fill] = {}  # values set, by field name, in the order first set
+        self._flatten = False
+        self._field_names: set[str] | None = None
 
     @classmethod
     def open(cls, path: str | os.PathLike[str], password: str = "") -> "Editor":
@@ -174,6 +188,44 @@ class Editor:
             entry = self._images[id(image)] = (f"Im{len(self._images) + 1}", image)
         return entry[0]
 
+    # -- form fields ------------------------------------------------------------
+
+    def _fields(self) -> dict[str, _Node]:
+        if self._nodes is None:
+            self._nodes = {}
+            for node in _field_nodes(self.reader):
+                self._nodes.setdefault(node.name, node)
+        return self._nodes
+
+    def set_field(self, name: str, value: str | bool) -> None:
+        """Fill in the field with the full name ``name`` (as :meth:`PdfReader.fields`
+        gives it): text for a text field or a choice; True, False or a state name
+        for a check box; the value of a button for a radio group (``"Off"`` for
+        none). The field gets a new appearance, drawn in the standard font its
+        default appearance names (Helvetica if it names another font).
+
+        Raises ValueError if there is no such field or it cannot take the value."""
+        node = self._fields().get(name)
+        if node is None:
+            raise ValueError(f"the document has no field named {name!r}")
+        self._fills[name] = plan_fill(self.reader, node, value)
+
+    def flatten_fields(self) -> None:
+        """Draw every form field into its page as it looks now, with the values
+        set by :meth:`set_field`, and remove the form: the result can no longer
+        be filled in. Hidden widgets are dropped."""
+        self._flatten = True
+
+    def _claim_field_name(self, name: str) -> None:
+        if self._field_names is None:
+            self._field_names = set()
+            for full in self._fields():
+                parts = full.split(".")
+                self._field_names.update(".".join(parts[:i]) for i in range(1, len(parts) + 1))
+        if name in self._field_names:
+            raise ValueError(f"the document already has a field named {name!r}")
+        self._field_names.add(name)
+
     def _check_page(self, page: Page) -> None:
         if not isinstance(page, EditPage) or page.document is not self:
             raise ValueError("the page belongs to another document")
@@ -181,17 +233,45 @@ class Editor:
     # -- the changes ------------------------------------------------------------
 
     def _changes(self, start: int) -> tuple[dict[int, tuple[PdfReference, PdfObject]], list[PdfObject], PdfObject | None]:
-        """The objects to write: replaced pages (by number), new objects (numbered
-        from ``start``, in this order: fonts, images, then for each changed page
-        its forms, content and links, then the information dictionary), and the
-        trailer's Info entry."""
+        """The objects to write: replaced objects (by number), new objects (numbered
+        from ``start``, in this order: fonts, images, the appearances of filled
+        fields, then for each changed page its forms, content, links, annotations
+        and new fields, then the information dictionary), and the trailer's Info
+        entry."""
         new: list[PdfObject] = []
 
         def add(obj: object) -> PdfReference:
             new.append(to_pdf(obj))
             return PdfReference(start + len(new) - 1)
 
+        def reserve() -> PdfReference:
+            new.append(NULL)
+            return PdfReference(start + len(new) - 1)
+
+        def set_new(ref: PdfReference, obj: object) -> None:
+            new[ref.number - start] = to_pdf(obj)
+
         reader = self.reader
+        replaced: dict[int, tuple[PdfReference, PdfObject]] = {}
+
+        def current(obj: PdfObject | None) -> PdfObject:
+            """An object as this edit leaves it."""
+            if isinstance(obj, PdfReference):
+                if obj.number >= start:
+                    return new[obj.number - start] if obj.number - start < len(new) else NULL
+                if obj.number in replaced:
+                    return replaced[obj.number][1]
+            return reader.resolve(obj)
+
+        if self._flatten:
+            if any(p.fields for p in self._pages.values()):
+                raise ValueError("fields added in this edit cannot be flattened in it: save, then flatten")
+            for index, page_dict in enumerate(reader.pages):
+                annots = reader.resolve(page_dict.get("Annots"))
+                if isinstance(annots, PdfArray) and any(
+                        isinstance(d, PdfDictionary) and d.get("Subtype") == PdfName("Widget")
+                        for d in (reader.resolve(a) for a in annots)):
+                    self.page(index)._flatten = True
         pages = [self._pages[i] for i in sorted(self._pages) if self._pages[i]._changed()]
         font_refs = {key: _write_font(add, key, self._glyphs) for key in self._fonts if pages}
         image_refs: dict[int, PdfReference] = {}
@@ -203,13 +283,29 @@ class Editor:
                 xobject = PdfStream(xobject.data, PdfDictionary(xobject.dictionary))
                 xobject.dictionary["SMask"] = add(image.smask)
             image_refs[id(image)] = add(xobject)
+        apply_fills(reader, list(self._fills.values()), add, replaced)
 
-        replaced: dict[int, tuple[PdfReference, PdfObject]] = {}
+        objects = _Objects(add, reserve, set_new)
+        catalog_ref = reader.trailer["Root"]
+        catalog = reader.resolve(catalog_ref)
+        catalog = catalog if isinstance(catalog, PdfDictionary) else PdfDictionary()
+        acro_entry = catalog.get("AcroForm")
+        acro = reader.resolve(acro_entry)
+        acro = acro if isinstance(acro, PdfDictionary) else None
+        dr = reader.resolve(acro.get("DR")) if acro is not None else None
+        taken = reader.resolve(dr.get("Font")) if isinstance(dr, PdfDictionary) else None
+        field_fonts = _FieldFonts(add, dict(taken) if isinstance(taken, PdfDictionary) else None)
+        form_fields: list[PdfReference] = []
         for page in pages:
             d = PdfDictionary(page._dictionary)
+            existing = reader.resolve(d.get("Annots"))
+            annots = list(existing) if isinstance(existing, PdfArray) else []
+            draws: list[tuple[PdfReference, list[float]]] = []
+            if page._flatten:
+                annots, draws = flatten_page(current, annots, add)
             layers = [(layer, prefix) for layer, prefix in ((page.under, "Under"), (page, "Over"))
                       if layer.content.data]
-            if layers:
+            if layers or draws:
                 resources = _inherited(reader, d, "Resources")
                 resources = PdfDictionary(resources) if isinstance(resources, PdfDictionary) else PdfDictionary()
                 xobjects = reader.resolve(resources.get("XObject"))
@@ -229,10 +325,17 @@ class Editor:
                         number += 1
                     names[prefix] = f"{prefix}{number}"
                     xobjects[names[prefix]] = form
+                flattened = bytearray()
+                number = 1
+                for form, cm in draws:
+                    while f"Fl{number}" in xobjects:
+                        number += 1
+                    xobjects[f"Fl{number}"] = form
+                    flattened += b"q " + b" ".join(_num(v) for v in cm) + b" cm /Fl%d Do Q\n" % number
                 resources["XObject"] = xobjects
                 d["Resources"] = resources
                 before = b"q /%s Do Q\nq\n" % names["Under"].encode() if "Under" in names else b"q\n"
-                after = b"\nQ\n" + (b"q /%s Do Q\n" % names["Over"].encode() if "Over" in names else b"")
+                after = b"\nQ\n" + bytes(flattened) + (b"q /%s Do Q\n" % names["Over"].encode() if "Over" in names else b"")
                 contents = d.get("Contents")
                 resolved = reader.resolve(contents)
                 if isinstance(resolved, PdfArray):
@@ -245,9 +348,7 @@ class Editor:
                 d["Contents"] = [add(PdfStream(before)), *items, add(PdfStream(after))]
             if page._rotated:
                 d["Rotate"] = page.rotation
-            if page.links or page.annotations:
-                existing = reader.resolve(d.get("Annots"))
-                annots = list(existing) if isinstance(existing, PdfArray) else []
+            if page.links or page.annotations or page.fields or page._flatten:
                 for rect, uri, target, top in page.links:
                     annot: dict = {"Type": PdfName("Annot"), "Subtype": PdfName("Link"), "Rect": list(rect),
                                    "Border": [0, 0, 0]}
@@ -257,8 +358,29 @@ class Editor:
                         annot["Dest"] = _destination(target._ref, top)
                     annots.append(add(annot))
                 annots.extend(write_annotations(add, page.annotations))
-                d["Annots"] = annots
+                if page.fields:
+                    refs, widgets = write_fields(objects, page.fields, page._ref, field_fonts)
+                    form_fields.extend(refs)
+                    annots.extend(widgets)
+                if annots:
+                    d["Annots"] = annots
+                elif "Annots" in d:
+                    del d["Annots"]
             replaced[page._ref.number] = (page._ref, d)
+
+        # The form: gone when flattened, or with the new fields added.
+        if self._flatten and acro_entry is not None:
+            changed = PdfDictionary(current(catalog_ref))  # type: ignore[arg-type]
+            del changed["AcroForm"]
+            replaced[catalog_ref.number] = (catalog_ref, changed)
+        elif form_fields:
+            form = form_dictionary(form_fields, field_fonts, acro, current)
+            if isinstance(acro_entry, PdfReference) and acro is not None:
+                replaced[acro_entry.number] = (acro_entry, form)
+            else:
+                changed = PdfDictionary(current(catalog_ref))  # type: ignore[arg-type]
+                changed["AcroForm"] = form
+                replaced[catalog_ref.number] = (catalog_ref, changed)
 
         info = reader.trailer.get("Info")
         fields = self.info.to_dictionary()

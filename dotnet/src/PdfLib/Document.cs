@@ -11,6 +11,9 @@ internal interface IPageOwner
 
     /// <summary>Throws ArgumentException unless <paramref name="page"/> belongs to this owner and can be linked to.</summary>
     void CheckPage(Page page);
+
+    /// <summary>Throws ArgumentException if the owner already has a field called <paramref name="name"/>; else takes it.</summary>
+    void ClaimFieldName(string name);
 }
 
 /// <summary>
@@ -49,6 +52,60 @@ public class Page
     internal IReadOnlyList<Annotation.New> Annotations => _annotations;
 
     internal virtual void Annotate(Annotation.New annotation) => _annotations.Add(annotation);
+
+    private readonly List<Forms.NewField> _fields = new(); // form fields made here, in order
+
+    internal IReadOnlyList<Forms.NewField> Fields => _fields;
+
+    internal virtual void AddField(Forms.NewField field)
+    {
+        _document.ClaimFieldName(field.Name);
+        _fields.Add(field);
+    }
+
+    // -- form fields (12.7) ----------------------------------------------------------------------
+
+    /// <summary>
+    /// A text field (12.7.4.3) named <paramref name="name"/>, unique in the document and without
+    /// periods, showing <paramref name="value"/>. The options set the font (one of the standard 14),
+    /// size (0 fits the text), color, alignment, border and background, and make it multiline, a
+    /// password, limited in length, read-only or required.
+    /// </summary>
+    public void AddTextField(string name, double x, double y, double width, double height, string value = "",
+        FieldOptions? options = null) =>
+        AddField(new Forms.TextField(name, Annotation.Box(x, y, width, height), value, options ?? new FieldOptions()));
+
+    /// <summary>
+    /// A check box (12.7.4.2.3), <paramref name="size"/> points square. Its states are <c>Yes</c> and
+    /// <c>Off</c>; the options' color is the check mark's.
+    /// </summary>
+    public void AddCheckbox(string name, double x, double y, double size = 12, bool isChecked = false,
+        FieldOptions? options = null) =>
+        AddField(new Forms.Checkbox(name, x, y, size, isChecked, options ?? new FieldOptions()));
+
+    /// <summary>
+    /// Radio buttons (12.7.4.2.4), of which one at most is on, each <paramref name="size"/> points
+    /// square; <paramref name="selected"/> is the value of the one that is on at first, or null.
+    /// </summary>
+    public void AddRadioGroup(string name, IReadOnlyList<(string Value, double X, double Y)> buttons,
+        string? selected = null, double size = 12, FieldOptions? options = null) =>
+        AddField(new Forms.RadioGroup(name, buttons, selected, size, options ?? new FieldOptions()));
+
+    /// <summary>
+    /// A drop-down list (a combo box, 12.7.4.4) of <paramref name="options"/>, showing
+    /// <paramref name="value"/> (or null). With <see cref="FieldOptions.Editable"/> the user may also
+    /// type a value that is not an option.
+    /// </summary>
+    public void AddComboBox(string name, double x, double y, double width, double height,
+        IReadOnlyList<string> options, string? value = null, FieldOptions? fieldOptions = null) =>
+        AddField(new Forms.Choice(name, Annotation.Box(x, y, width, height), options, value, true,
+            fieldOptions ?? new FieldOptions()));
+
+    /// <summary>A list of options to choose one from (a list box, 12.7.4.4); <paramref name="value"/> is the chosen one, or null.</summary>
+    public void AddListBox(string name, double x, double y, double width, double height,
+        IReadOnlyList<string> options, string? value = null, FieldOptions? fieldOptions = null) =>
+        AddField(new Forms.Choice(name, Annotation.Box(x, y, width, height), options, value, false,
+            fieldOptions ?? new FieldOptions()));
 
     // -- annotations (12.5) ----------------------------------------------------------------------
 
@@ -401,6 +458,15 @@ public sealed class Document : IPageOwner
     private readonly Dictionary<TrueTypeFont, Dictionary<int, string>> _glyphs = new(); // what each TrueType font draws
     private readonly List<Image> _images = new(); // images in order of first use; Im1, Im2, ...
     private readonly List<Bookmark> _bookmarks = new();
+    private readonly HashSet<string> _fieldNames = new();
+
+    void IPageOwner.ClaimFieldName(string name)
+    {
+        if (!_fieldNames.Add(name))
+        {
+            throw new ArgumentException($"the document already has a field named '{name}'");
+        }
+    }
     private (string User, string? Owner, Permission Permissions)? _encryption;
 
     /// <summary>Makes an empty document of the given PDF version.</summary>
@@ -558,6 +624,9 @@ public sealed class Document : IPageOwner
             imageRefs[image] = writer.Add(xobject);
         }
         var kids = new PdfArray();
+        var objects = new Forms.Objects(o => writer.Add(o), writer.Reserve, (r, o) => writer.Set(r, o));
+        var fieldFonts = new Forms.FieldFonts(o => writer.Add(o));
+        var formFields = new List<PdfReference>();
         foreach (Page page in _pages)
         {
             PdfReference content = writer.Add(new PdfStream(page.Content.Data));
@@ -584,6 +653,15 @@ public sealed class Document : IPageOwner
             foreach (PdfReference reference in Annotation.Write(writer.Add, page.Annotations))
             {
                 annots.Add(reference);
+            }
+            if (page.Fields.Count > 0)
+            {
+                var widgets = new List<PdfReference>();
+                Forms.WriteFields(objects, page.Fields, pageRefs[page], fieldFonts, formFields, widgets);
+                foreach (PdfReference widget in widgets)
+                {
+                    annots.Add(widget);
+                }
             }
             var resources = new PdfDictionary();
             if (page.FontMap.Count > 0)
@@ -624,6 +702,10 @@ public sealed class Document : IPageOwner
             catalog.Set("Outlines", WriteOutline<Bookmark>(writer, _bookmarks, b => b.Title, b => b.Open, b => b.Children,
                 b => Destination(pageRefs[b.Page], b.Top)));
             catalog.Set("PageMode", new PdfName("UseOutlines"));
+        }
+        if (formFields.Count > 0)
+        {
+            catalog.Set("AcroForm", Forms.FormDictionary(formFields, fieldFonts, null, o => o!));
         }
         PdfReference root = writer.Add(catalog);
         PdfDictionary? infoDict = Info.ToDictionary();

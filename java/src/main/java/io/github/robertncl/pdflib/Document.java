@@ -35,6 +35,7 @@ public final class Document implements PageOwner {
     private final Map<Image, String> images = new java.util.IdentityHashMap<>(); // image -> resource name
     private final List<Image> imageOrder = new ArrayList<>();
     private final List<Bookmark> bookmarks = new ArrayList<>();
+    private final java.util.Set<String> fieldNames = new java.util.HashSet<>();
 
     public Document() {
         this("1.7");
@@ -111,6 +112,13 @@ public final class Document implements PageOwner {
     }
 
     @Override
+    public void claimFieldName(String name) {
+        if (!fieldNames.add(name)) {
+            throw new IllegalArgumentException("the document already has a field named '" + name + "'");
+        }
+    }
+
+    @Override
     public String fontResource(Font font, String text) {
         return Font.use(fonts, glyphs, font, text);
     }
@@ -164,7 +172,8 @@ public final class Document implements PageOwner {
     /**
      * Writes the document. The objects are laid out in a fixed order so every language writes the
      * same bytes: page tree root, the pages, fonts, images (each soft mask before its image), then
-     * per page its content and links, then the outline, catalog and info.
+     * per page its content, links, annotations and fields (each field font before its first
+     * field), then the outline, catalog and info.
      */
     public byte[] toBytes() {
         if (pages.isEmpty()) {
@@ -191,6 +200,24 @@ public final class Document implements PageOwner {
             imageRefs.put(image, writer.add(xobject));
         }
         PdfArray kids = new PdfArray();
+        Forms.Objects objects = new Forms.Objects() {
+            @Override
+            public PdfReference add(PdfObject obj) {
+                return writer.add(obj);
+            }
+
+            @Override
+            public PdfReference reserve() {
+                return writer.reserve();
+            }
+
+            @Override
+            public void set(PdfReference ref, PdfObject obj) {
+                writer.set(ref, obj);
+            }
+        };
+        Forms.FieldFonts fieldFonts = new Forms.FieldFonts(writer::add, java.util.Set.of());
+        List<PdfReference> formFields = new ArrayList<>();
         for (Page page : pages) {
             PdfReference content = writer.add(new PdfStream(page.getContent().getData()));
             PdfArray annots = new PdfArray();
@@ -211,6 +238,11 @@ public final class Document implements PageOwner {
             }
             for (PdfReference ref : Annotation.write(writer::add, page.getAnnotations())) {
                 annots.add(ref);
+            }
+            if (!page.getFields().isEmpty()) {
+                List<PdfReference> widgets = new ArrayList<>();
+                Forms.writeFields(objects, page.getFields(), pageRefs.get(page), fieldFonts, formFields, widgets);
+                widgets.forEach(annots::add);
             }
             PdfDictionary resources = new PdfDictionary();
             if (!page.fontMap().isEmpty()) {
@@ -242,6 +274,9 @@ public final class Document implements PageOwner {
             catalog.put("Outlines", writeOutline(writer, bookmarks, Bookmark::getTitle, Bookmark::isOpen,
                     Bookmark::getChildren, b -> destination(pageRefs.get(b.getPage()), b.getTop())));
             catalog.put("PageMode", new PdfName("UseOutlines"));
+        }
+        if (!formFields.isEmpty()) {
+            catalog.put("AcroForm", Forms.formDictionary(formFields, fieldFonts, null, o -> o));
         }
         PdfReference root = writer.add(catalog);
         PdfDictionary infoDict = info.toDictionary();

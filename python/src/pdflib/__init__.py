@@ -1,6 +1,7 @@
 """An MIT-licensed PDF library written from the PDF specification (ISO 32000)."""
 
 from .annotations import Annotation
+from .forms import FieldWidget, FormField
 from .assembler import Assembler, merge, split
 from .content import ContentBuilder
 from .document import Bookmark, Document, DocumentInfo, Page, PageSize
@@ -51,6 +52,8 @@ __all__ = [
     "Document",
     "EditPage",
     "Editor",
+    "FieldWidget",
+    "FormField",
     "DocumentInfo",
     "Page",
     "PageSize",

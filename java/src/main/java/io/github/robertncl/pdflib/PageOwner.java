@@ -11,4 +11,7 @@ interface PageOwner {
 
     /** Throws IllegalArgumentException unless {@code page} belongs to this owner and can be linked to. */
     void checkPage(Page page);
+
+    /** Throws IllegalArgumentException if the owner already has a field called {@code name}; else takes it. */
+    void claimFieldName(String name);
 }

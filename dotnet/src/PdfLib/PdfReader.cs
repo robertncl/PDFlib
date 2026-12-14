@@ -248,6 +248,12 @@ public sealed class PdfReader
     /// </summary>
     public string ExtractText(int page) => TextExtractor.ExtractText(this, PageAt(page));
 
+    /// <summary>
+    /// The fields of the document's interactive form, in the order of its field tree; empty if it
+    /// has no form.
+    /// </summary>
+    public List<FormField> GetFields() => Forms.Read(this);
+
     /// <summary>The annotations on a page (zero-based index), in the order the page lists them.</summary>
     public List<Annotation> GetAnnotations(int page) => Annotation.Read(this, page);
 

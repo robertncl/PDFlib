@@ -18,6 +18,9 @@ from typing import Any, Callable, Sequence
 
 from .annotations import _Ink, _Line, _Markup, _New, _Note, _Shape, _Text, _box, _color, write_annotations
 from .content import ContentBuilder
+from .forms import (
+    _Checkbox, _Choice, _FieldFonts, _NewField, _Objects, _RadioGroup, _TextField, form_dictionary, write_fields,
+)
 from .fonts import StandardFont, standard_font
 from .truetype import TrueTypeFont
 from .images import Image
@@ -87,6 +90,8 @@ class Page:
         self.links: list[tuple[tuple[float, float, float, float], str | None, Page | None, float | None]] = []
         # Other annotations, in the order they were added (12.5).
         self.annotations: list[_New] = []
+        # Form fields made on this page, in the order they were added (12.7).
+        self.fields: list[_NewField] = []
 
     def _use_font(self, font: StandardFont | TrueTypeFont, text: str) -> str:
         """The resource name of ``font``, which draws ``text`` on this page."""
@@ -195,6 +200,56 @@ class Page:
             raise ValueError("the stamp is too small for its text")
         self._annotate(_Text("Stamp", (x1, y1, x2, y2), text, font, size, _color(color), None, "center",  # type: ignore[arg-type]
                              author, opacity))
+
+    # -- form fields (12.7): see the forms module --------------------------------
+
+    def _add_field(self, field: _NewField) -> None:
+        self.document._claim_field_name(field.name)
+        self.fields.append(field)
+
+    def add_text_field(self, name: str, x: float, y: float, width: float, height: float, value: str = "", *,
+                       font: str = "Helvetica", size: float = 12, color: Color = (0, 0, 0), align: str = "left",
+                       multiline: bool = False, password: bool = False, max_length: int | None = None,
+                       border: Color | None = (0, 0, 0), background: Color | None = None,
+                       read_only: bool = False, required: bool = False) -> None:
+        """A text field (12.7.4.3) named ``name``, unique in the document and
+        without periods. ``size`` 0 fits the text to the field. ``border`` and
+        ``background`` color the box (None for none); ``max_length`` limits the
+        number of characters."""
+        self._add_field(_TextField(name, _box(x, y, width, height), value, font, size, color, align, multiline,
+                                   password, max_length, border, background, read_only, required))
+
+    def add_checkbox(self, name: str, x: float, y: float, size: float = 12, checked: bool = False, *,
+                     color: Color = (0, 0, 0), border: Color | None = (0, 0, 0), background: Color | None = None,
+                     read_only: bool = False, required: bool = False) -> None:
+        """A check box (12.7.4.2.3), ``size`` points square. Its states are
+        ``Yes`` and ``Off``; ``color`` is the check mark's."""
+        self._add_field(_Checkbox(name, x, y, size, checked, color, border, background, read_only, required))
+
+    def add_radio_group(self, name: str, buttons: Sequence[tuple[str, float, float]], selected: str | None = None,
+                        size: float = 12, *, color: Color = (0, 0, 0), border: Color | None = (0, 0, 0),
+                        background: Color | None = None, read_only: bool = False, required: bool = False) -> None:
+        """Radio buttons (12.7.4.2.4), of which one at most is on: each button is
+        ``(value, x, y)``, ``size`` points square; ``selected`` is the value of
+        the one that is on at first."""
+        self._add_field(_RadioGroup(name, buttons, selected, size, color, border, background, read_only, required))
+
+    def add_combo_box(self, name: str, x: float, y: float, width: float, height: float, options: Sequence[str],
+                      value: str | None = None, *, editable: bool = False, font: str = "Helvetica",
+                      size: float = 12, color: Color = (0, 0, 0), border: Color | None = (0, 0, 0),
+                      background: Color | None = None, read_only: bool = False, required: bool = False) -> None:
+        """A drop-down list (a combo box, 12.7.4.4). With ``editable`` the user
+        may also type a value that is not an option."""
+        self._add_field(_Choice(name, _box(x, y, width, height), options, value, True, editable, font, size, color,
+                                border, background, read_only, required))
+
+    def add_list_box(self, name: str, x: float, y: float, width: float, height: float, options: Sequence[str],
+                     value: str | None = None, *, font: str = "Helvetica", size: float = 12,
+                     color: Color = (0, 0, 0), border: Color | None = (0, 0, 0), background: Color | None = None,
+                     read_only: bool = False, required: bool = False) -> None:
+        """A list of options to choose one from (a list box, 12.7.4.4)."""
+        self._add_field(_Choice(name, _box(x, y, width, height), options, value, False, False, font, size, color,
+                                border, background, read_only, required))
 
     def draw_text(self, text: str, x: float, y: float, font: str | TrueTypeFont = "Helvetica", size: float = 12,
                   color: Color | None = None) -> float:
@@ -479,6 +534,7 @@ class Document:
         # Font (a standard font's name, or a TrueTypeFont) -> resource name, in order of first use.
         self._fonts: dict[str | TrueTypeFont, str] = {}
         self._glyphs: dict[TrueTypeFont, dict[int, str]] = {}  # the glyphs each TrueType font draws
+        self._field_names: set[str] = set()
         self._images: dict[int, tuple[str, Image]] = {}  # id(image) -> (resource name, image)
         self._encryption: tuple[str, str | None, int] | None = None
         self.bookmarks: list[Bookmark] = []
@@ -508,10 +564,16 @@ class Document:
             entry = self._images[id(image)] = (f"Im{len(self._images) + 1}", image)
         return entry[0]
 
+    def _claim_field_name(self, name: str) -> None:
+        if name in self._field_names:
+            raise ValueError(f"the document already has a field named {name!r}")
+        self._field_names.add(name)
+
     def _build(self) -> tuple[PdfWriter, PdfReference, PdfReference | None]:
         """Lay out the objects. The order is fixed so every language writes the same bytes:
         page tree root, the pages, fonts, images (each soft mask before its image),
-        then per page its content and links, then the outline, catalog and info."""
+        then per page its content, links, annotations and fields (each field's font
+        before its first field), then the outline, catalog and info."""
         writer = PdfWriter(self.version, self.compress, self.object_streams)
         pages_ref = writer.reserve()
         page_refs = {id(page): writer.reserve() for page in self.pages}  # links may point ahead
@@ -524,6 +586,9 @@ class Document:
                 xobject.dictionary["SMask"] = writer.add(image.smask)
             image_refs[id(image)] = writer.add(xobject)
         kids = []
+        objects = _Objects(writer.add, writer.reserve, writer.set)
+        field_fonts = _FieldFonts(writer.add)
+        form_fields: list[PdfReference] = []
         for page in self.pages:
             content = writer.add(PdfStream(page.content.data))
             annots = []
@@ -535,6 +600,10 @@ class Document:
                     annot["Dest"] = _destination(page_refs[id(target)], top)
                 annots.append(writer.add(annot))
             annots.extend(write_annotations(writer.add, page.annotations))
+            if page.fields:
+                refs, widgets = write_fields(objects, page.fields, page_refs[id(page)], field_fonts)
+                form_fields.extend(refs)
+                annots.extend(widgets)
             resources = PdfDictionary()
             if page.fonts:
                 resources["Font"] = PdfDictionary({r: font_refs[n] for r, n in page.fonts.items()})
@@ -557,6 +626,8 @@ class Document:
             catalog["Outlines"] = _write_outline(
                 writer, self.bookmarks, lambda b: _destination(page_refs[id(b.page)], b.top))
             catalog["PageMode"] = PdfName("UseOutlines")
+        if form_fields:
+            catalog["AcroForm"] = form_dictionary(form_fields, field_fonts)
         root = writer.add(catalog)
         info_dict = self.info.to_dictionary()
         info = writer.add(info_dict) if info_dict is not None else None
