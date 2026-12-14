@@ -36,6 +36,10 @@ public final class Document implements PageOwner {
     private final List<Image> imageOrder = new ArrayList<>();
     private final List<Bookmark> bookmarks = new ArrayList<>();
     private final java.util.Set<String> fieldNames = new java.util.HashSet<>();
+    private String language;
+    private boolean tagged;
+    private final Structure.Element structure = new Structure.Element("Document", null, null, null);
+    private final java.util.ArrayDeque<Structure.Element> groups = new java.util.ArrayDeque<>();
 
     public Document() {
         this("1.7");
@@ -166,6 +170,66 @@ public final class Document implements PageOwner {
         return resource;
     }
 
+    /** The natural language of the text, such as "en-US", or null. */
+    public String getLanguage() {
+        return language;
+    }
+
+    /** Sets the natural language of the text, such as "en-US" (BCP 47; the catalog's Lang, 14.9.2). */
+    public void setLanguage(String language) {
+        this.language = language;
+    }
+
+    /** Whether the document is tagged (14.8). */
+    public boolean isTagged() {
+        return tagged;
+    }
+
+    /**
+     * Makes the document tagged (14.8): each drawing call becomes a structure element, in the order
+     * of the calls; see {@link Page#mark} and {@link #group}.
+     *
+     * @throws IllegalStateException if the document has pages already
+     */
+    public void setTagged(boolean tagged) {
+        if (!pages.isEmpty()) {
+            throw new IllegalStateException("set tagged before adding pages");
+        }
+        this.tagged = tagged;
+    }
+
+    /** As {@link #group(String, String)}, with no alternate text. */
+    public StructureGroup group(String tag) {
+        return group(tag, null);
+    }
+
+    /**
+     * In a tagged document, opens a structure element of type {@code tag} (such as "Sect", "L" or
+     * "LI") that holds the elements made until the returned group is closed.
+     *
+     * <pre>{@code
+     * try (var list = doc.group("L"); var item = doc.group("LI")) {
+     *     try (var label = page.mark("Lbl")) { page.drawText("1.", 72, 700); }
+     *     try (var body = page.mark("LBody")) { page.drawText("First", 90, 700); }
+     * }
+     * }</pre>
+     *
+     * @throws IllegalStateException if the document is not tagged
+     */
+    public StructureGroup group(String tag, String alt) {
+        if (!tagged) {
+            throw new IllegalStateException("the document is not tagged; call setTagged first");
+        }
+        Structure.checkTag(tag, false);
+        Structure.Element element = new Structure.Element(tag, currentGroup(), alt, null);
+        groups.push(element);
+        return new StructureGroup(groups, element);
+    }
+
+    Structure.Element currentGroup() {
+        return groups.isEmpty() ? structure : groups.peek();
+    }
+
     /** Whether streams are compressed when written; see {@link PdfWriter#setCompress}. */
     public boolean isCompress() {
         return compress;
@@ -211,6 +275,14 @@ public final class Document implements PageOwner {
         if (pages.isEmpty()) {
             throw new IllegalStateException("a document needs at least one page");
         }
+        if (!groups.isEmpty()) {
+            throw new IllegalStateException("a structure group is still open; close it first");
+        }
+        for (Page page : pages) {
+            if (page.marking) {
+                throw new IllegalStateException("marked content is still open on a page; close it first");
+            }
+        }
         PdfWriter writer = new PdfWriter(version, compress);
         writer.setObjectStreams(objectStreams);
         PdfReference pagesRef = writer.reserve();
@@ -250,6 +322,15 @@ public final class Document implements PageOwner {
         };
         Forms.FieldFonts fieldFonts = new Forms.FieldFonts(writer::add, java.util.Set.of());
         List<PdfReference> formFields = new ArrayList<>();
+        // In a tagged document, each page with marked content has a key in the parent tree (14.7.4.4).
+        Map<Page, Integer> parentKeys = new java.util.IdentityHashMap<>();
+        if (tagged) {
+            for (Page page : pages) {
+                if (page.nextMcid > 0) {
+                    parentKeys.put(page, parentKeys.size());
+                }
+            }
+        }
         for (Page page : pages) {
             PdfReference content = writer.add(new PdfStream(page.getContent().getData()));
             PdfArray annots = new PdfArray();
@@ -296,11 +377,18 @@ public final class Document implements PageOwner {
             if (annots.size() > 0) {
                 pageDict.put("Annots", annots);
             }
+            if (parentKeys.containsKey(page)) {
+                pageDict.put("StructParents", parentKeys.get(page));
+            }
+            if (tagged && annots.size() > 0) {
+                pageDict.put("Tabs", new PdfName("S")); // tab through the annotations in structure order
+            }
             kids.add(pageRefs.get(page));
             writer.set(pageRefs.get(page), pageDict);
         }
         writer.set(pagesRef, new PdfDictionary()
                 .put("Type", new PdfName("Pages")).put("Kids", kids).put("Count", kids.size()));
+        PdfReference tree = tagged ? Structure.write(structure, writer, pageRefs, parentKeys) : null;
         PdfDictionary catalog = new PdfDictionary().put("Type", new PdfName("Catalog")).put("Pages", pagesRef);
         if (!bookmarks.isEmpty()) {
             catalog.put("Outlines", writeOutline(writer, bookmarks, Bookmark::getTitle, Bookmark::isOpen,
@@ -309,6 +397,13 @@ public final class Document implements PageOwner {
         }
         if (!formFields.isEmpty()) {
             catalog.put("AcroForm", Forms.formDictionary(formFields, fieldFonts, null, o -> o));
+        }
+        if (language != null && !language.isEmpty()) {
+            catalog.put("Lang", PdfString.text(language));
+        }
+        if (tree != null) {
+            catalog.put("MarkInfo", new PdfDictionary().put("Marked", PdfBoolean.TRUE));
+            catalog.put("StructTreeRoot", tree);
         }
         PdfReference root = writer.add(catalog);
         PdfDictionary infoDict = info.toDictionary();

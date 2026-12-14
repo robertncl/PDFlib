@@ -85,6 +85,8 @@ public sealed class Table
     private double _padding = 4;
     private double? _leading;
     private double _borderWidth = 0.5;
+    private Document? _elementDocument; // with _element: the Table element, when drawn in a tagged document
+    private Structure.Element? _element;
 
     /// <summary>A table whose columns have these relative widths.</summary>
     public Table(params double[] widths)
@@ -272,33 +274,95 @@ public sealed class Table
         {
             return new TableResult(page, start, top); // nothing drawn: no room for the next row, or none left
         }
+        var all = headers.Concat(drawn).ToList();
+        var resources = new Dictionary<Placed, string>(ReferenceEqualityComparer.Instance); // every font is checked first
+        foreach (Laid laid in all)
+        {
+            foreach (Placed p in laid.Cells)
+            {
+                if (p.Cell.Text.Length > 0)
+                {
+                    resources[p] = page.FontResource(p.Font, p.Cell.Text);
+                }
+            }
+        }
+        // In a tagged document the table is a Table element of TR rows of TH and TD cells. A table
+        // drawn on several pages is one element; its header rows on the later pages are artifacts.
+        Structure.Element? tableElement = null;
+        bool headersContent = true;
+        if (Structure.Tagging(page))
+        {
+            if (start > 0 && _element is not null && ReferenceEquals(_elementDocument, page.Document))
+            {
+                tableElement = _element;
+                headersContent = false;
+            }
+            else
+            {
+                tableElement = _element = new Structure.Element("Table", page.Document!.CurrentGroup);
+                _elementDocument = page.Document;
+            }
+        }
         ContentBuilder c = page.Content;
         c.SaveState();
         y = top;
-        foreach (Laid laid in headers.Concat(drawn))
+        foreach (Laid laid in all)
         {
-            DrawRow(page, laid, y);
+            DrawRow(page, laid, y, resources, tableElement, !laid.Row.Header || headersContent);
             y -= laid.Height;
         }
         c.RestoreState();
         return new TableResult(page, index, y);
     }
 
-    private void DrawRow(Page page, Laid laid, double top)
+    private void DrawRow(Page page, Laid laid, double top, Dictionary<Placed, string> resources,
+        Structure.Element? tableElement, bool isContent)
     {
         ContentBuilder c = page.Content;
         double height = laid.Height;
         Row row = laid.Row;
-        foreach (Placed p in laid.Cells)
+        Structure.Element? tr = null;
+        bool artifact = false;
+        if (tableElement is not null)
         {
-            Color? background = p.Cell.Background ?? row.Background ?? (row.Header ? HeaderBackground : null);
-            if (background is Color b)
+            if (isContent)
             {
-                c.SetFillRgb(b.Red, b.Green, b.Blue).Rectangle(p.X, top - height, p.Width, height).Fill();
+                tr = new Structure.Element("TR", tableElement);
             }
+            else
+            {
+                artifact = Structure.Begin(page, "Artifact");
+            }
+        }
+        var backgrounds = laid.Cells
+            .Select(p => p.Cell.Background ?? row.Background ?? (row.Header ? HeaderBackground : null)).ToList();
+        if (backgrounds.Any(b => b is not null))
+        {
+            bool marked = Structure.Begin(page, "Artifact");
+            for (int i = 0; i < backgrounds.Count; i++)
+            {
+                if (backgrounds[i] is Color b)
+                {
+                    Placed p = laid.Cells[i];
+                    c.SetFillRgb(b.Red, b.Green, b.Blue).Rectangle(p.X, top - height, p.Width, height).Fill();
+                }
+            }
+            Structure.End(page, marked);
         }
         foreach (Placed p in laid.Cells)
         {
+            bool cell = false;
+            if (tr is not null)
+            {
+                var attributes = Structure.CellAttributes(row.Header, p.Cell.Colspan);
+                string tag = row.Header ? "TH" : "TD";
+                if (p.Cell.Text.Length == 0)
+                {
+                    _ = new Structure.Element(tag, tr, null, attributes);
+                    continue;
+                }
+                cell = Structure.Begin(page, tag, null, attributes, tr);
+            }
             if (p.Cell.Text.Length == 0)
             {
                 continue;
@@ -312,7 +376,7 @@ public sealed class Table
             Align a = p.Cell.Align ?? Align;
             Color fill = p.Cell.Color ?? Color;
             c.SetFillRgb(fill.Red, fill.Green, fill.Blue);
-            c.BeginText().SetFont(page.FontResource(p.Font, p.Cell.Text), p.Size);
+            c.BeginText().SetFont(resources[p], p.Size);
             double baseline = textTop - p.Font.Ascent * p.Size / 1000;
             foreach (byte[] codes in p.Lines)
             {
@@ -330,15 +394,19 @@ public sealed class Table
                 baseline -= p.Leading;
             }
             c.EndText();
+            Structure.End(page, cell);
         }
         if (_borderWidth > 0)
         {
+            bool marked = Structure.Begin(page, "Artifact");
             c.SetLineWidth(_borderWidth).SetStrokeRgb(BorderColor.Red, BorderColor.Green, BorderColor.Blue);
             foreach (Placed p in laid.Cells)
             {
                 c.Rectangle(p.X, top - height, p.Width, height);
             }
             c.Stroke();
+            Structure.End(page, marked);
         }
+        Structure.End(page, artifact);
     }
 }

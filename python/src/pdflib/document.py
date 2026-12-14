@@ -26,6 +26,7 @@ from .truetype import TrueTypeFont
 from .images import Image
 from .security import Permission
 from .objects import PdfDictionary, PdfName, PdfObject, PdfReference, PdfStream, PdfString
+from .structure import MarkedContent, StructureGroup, _Element, begin, check_tag, marked, write_structure
 from .writer import PdfWriter
 
 if TYPE_CHECKING:
@@ -95,6 +96,27 @@ class Page:
         self.annotations: list[_New] = []
         # Form fields made on this page, in the order they were added (12.7).
         self.fields: list[_NewField] = []
+        self._next_mcid = 0  # the next marked-content identifier, in a tagged document (14.7.4.4)
+        self._marking = False  # whether marked content is open
+
+    def mark(self, tag: str, alt: str | None = None) -> MarkedContent:
+        """In a tagged document, make what is drawn on this page until the
+        returned object is closed one structure element of type ``tag`` (a
+        standard structure type, such as ``"H1"``, ``"Figure"`` or ``"Span"``),
+        with alternate text ``alt``; or, with ``tag="Artifact"``, mark it as
+        decoration that is not part of the content. Drawing calls inside make
+        no elements of their own. Use it in a ``with`` statement::
+
+            with page.mark("H1"):
+                page.draw_text("Results", 72, 760, size=20)
+        """
+        if not getattr(self.document, "_tagged", False):
+            raise ValueError("the document is not tagged; set Document.tagged first")
+        check_tag(tag)
+        if self._marking:
+            raise ValueError("marked content is already open on this page")
+        begin(self, tag, alt)
+        return MarkedContent(self)
 
     def _use_font(self, font: StandardFont | TrueTypeFont, text: str) -> str:
         """The resource name of ``font``, which draws ``text`` on this page."""
@@ -264,12 +286,14 @@ class Page:
         _check_size(size)
         f = _font(font)
         codes = f.encode(text)
+        resource = self._use_font(f, text)
         c = self.content
-        c.save_state()
-        if color is not None:
-            c.set_fill_rgb(*_check_color(color))
-        c.begin_text().set_font(self._use_font(f, text), size).move_text(x, y).show_text(codes).end_text()
-        c.restore_state()
+        with marked(self, "P"):
+            c.save_state()
+            if color is not None:
+                c.set_fill_rgb(*_check_color(color))
+            c.begin_text().set_font(resource, size).move_text(x, y).show_text(codes).end_text()
+            c.restore_state()
         return f.code_width(codes) * size / 1000
 
     def draw_text_box(self, text: str, x: float, y: float, width: float, font: str | TrueTypeFont = "Helvetica",
@@ -296,24 +320,25 @@ class Page:
         lines = wrap_text(f, text, size, width)
         resource = self._use_font(f, text)
         c = self.content
-        c.save_state()
-        if color is not None:
-            c.set_fill_rgb(*_check_color(color))
-        c.begin_text().set_font(resource, size)
-        baseline = y - f.ascent * size / 1000
-        for codes in lines:
-            line_width = f.code_width(codes) * size / 1000
-            if align == "center":
-                offset = (width - line_width) / 2
-            elif align == "right":
-                offset = width - line_width
-            else:
-                offset = 0.0
-            c.set_text_matrix(1, 0, 0, 1, x + offset, baseline)
-            if codes:
-                c.show_text(codes)
-            baseline -= leading
-        c.end_text().restore_state()
+        with marked(self, "P"):
+            c.save_state()
+            if color is not None:
+                c.set_fill_rgb(*_check_color(color))
+            c.begin_text().set_font(resource, size)
+            baseline = y - f.ascent * size / 1000
+            for codes in lines:
+                line_width = f.code_width(codes) * size / 1000
+                if align == "center":
+                    offset = (width - line_width) / 2
+                elif align == "right":
+                    offset = width - line_width
+                else:
+                    offset = 0.0
+                c.set_text_matrix(1, 0, 0, 1, x + offset, baseline)
+                if codes:
+                    c.show_text(codes)
+                baseline -= leading
+            c.end_text().restore_state()
         return baseline + leading + f.descent * size / 1000
 
     def draw_table(self, table: "Table", x: float, top: float, width: float, bottom: float = 0,
@@ -346,15 +371,17 @@ class Page:
             raise ValueError("image width and height must be positive")
         resource = self.document._image_resource(image)
         self.images[resource] = image
-        self.content.save_state().transform(width, 0, 0, height, x, y).draw_xobject(resource).restore_state()
+        with marked(self, "Figure"):
+            self.content.save_state().transform(width, 0, 0, height, x, y).draw_xobject(resource).restore_state()
 
     def draw_line(self, x1: float, y1: float, x2: float, y2: float, width: float = 1,
                   color: Color | None = None) -> None:
         c = self.content
-        c.save_state().set_line_width(width)
-        if color is not None:
-            c.set_stroke_rgb(*_check_color(color))
-        c.move_to(x1, y1).line_to(x2, y2).stroke().restore_state()
+        with marked(self, "Artifact"):
+            c.save_state().set_line_width(width)
+            if color is not None:
+                c.set_stroke_rgb(*_check_color(color))
+            c.move_to(x1, y1).line_to(x2, y2).stroke().restore_state()
 
     def draw_rect(self, x: float, y: float, width: float, height: float, stroke: Color | None = (0, 0, 0),
                   fill: Color | None = None, line_width: float = 1) -> None:
@@ -362,20 +389,23 @@ class Page:
         ``stroke=None`` for no outline and a ``fill`` color to fill it."""
         if stroke is None and fill is None:
             return
+        stroke_rgb = _check_color(stroke) if stroke is not None else None
+        fill_rgb = _check_color(fill) if fill is not None else None
         c = self.content
-        c.save_state()
-        if stroke is not None:
-            c.set_line_width(line_width).set_stroke_rgb(*_check_color(stroke))
-        if fill is not None:
-            c.set_fill_rgb(*_check_color(fill))
-        c.rectangle(x, y, width, height)
-        if stroke is not None and fill is not None:
-            c.fill_and_stroke()
-        elif fill is not None:
-            c.fill()
-        else:
-            c.stroke()
-        c.restore_state()
+        with marked(self, "Artifact"):
+            c.save_state()
+            if stroke_rgb is not None:
+                c.set_line_width(line_width).set_stroke_rgb(*stroke_rgb)
+            if fill_rgb is not None:
+                c.set_fill_rgb(*fill_rgb)
+            c.rectangle(x, y, width, height)
+            if stroke_rgb is not None and fill_rgb is not None:
+                c.fill_and_stroke()
+            elif fill_rgb is not None:
+                c.fill()
+            else:
+                c.stroke()
+            c.restore_state()
 
 
 def _link_rect(x: float, y: float, width: float, height: float) -> tuple[float, float, float, float]:
@@ -553,6 +583,45 @@ class Document:
         self._images: dict[int, tuple[str, Image]] = {}  # id(image) -> (resource name, image)
         self._encryption: tuple[str, str | None, int] | None = None
         self.bookmarks: list[Bookmark] = []
+        #: The natural language of the text, such as ``"en-US"`` (BCP 47; the catalog's Lang, 14.9.2).
+        self.language: str | None = None
+        self._tagged = False
+        self._structure = _Element("Document", None)
+        self._groups: list[_Element] = []
+
+    @property
+    def tagged(self) -> bool:
+        """Whether the document is tagged (14.8): see :mod:`pdflib.structure`.
+        Set it before adding pages."""
+        return self._tagged
+
+    @tagged.setter
+    def tagged(self, value: bool) -> None:
+        if self.pages:
+            raise ValueError("set tagged before adding pages")
+        self._tagged = bool(value)
+
+    def group(self, tag: str, alt: str | None = None) -> StructureGroup:
+        """In a tagged document, open a structure element of type ``tag`` (such
+        as ``"Sect"``, ``"L"`` or ``"LI"``) that holds the elements made until
+        the returned group is closed. Use it in a ``with`` statement::
+
+            with doc.group("L"):
+                with doc.group("LI"):
+                    with page.mark("Lbl"):
+                        page.draw_text("1.", 72, 700)
+                    with page.mark("LBody"):
+                        page.draw_text("First", 90, 700)
+        """
+        if not self._tagged:
+            raise ValueError("the document is not tagged; set Document.tagged first")
+        check_tag(tag, artifact=False)
+        element = _Element(tag, self._current_group(), alt)
+        self._groups.append(element)
+        return StructureGroup(self, element)
+
+    def _current_group(self) -> _Element:
+        return self._groups[-1] if self._groups else self._structure
 
     def add_bookmark(self, title: str, page: Page, top: float | None = None, open: bool = True) -> Bookmark:
         """Add a top-level bookmark that opens ``page`` of this document (with
@@ -621,6 +690,12 @@ class Document:
                 xobject.dictionary["SMask"] = writer.add(image.smask)
             image_refs[id(image)] = writer.add(xobject)
         kids = []
+        # In a tagged document, each page with marked content has a key in the parent tree (14.7.4.4).
+        parent_keys: dict[int, int] = {}
+        if self._tagged:
+            for page in self.pages:
+                if page._next_mcid:
+                    parent_keys[id(page)] = len(parent_keys)
         objects = _Objects(writer.add, writer.reserve, writer.set)
         field_fonts = _FieldFonts(writer.add)
         form_fields: list[PdfReference] = []
@@ -653,9 +728,16 @@ class Document:
             }
             if annots:
                 page_dict["Annots"] = annots
+            if id(page) in parent_keys:
+                page_dict["StructParents"] = parent_keys[id(page)]
+            if self._tagged and annots:
+                page_dict["Tabs"] = PdfName("S")  # tab through the annotations in structure order
             kids.append(page_refs[id(page)])
             writer.set(page_refs[id(page)], page_dict)
         writer.set(pages_ref, {"Type": PdfName("Pages"), "Kids": kids, "Count": len(kids)})
+        tree = None
+        if self._tagged:
+            tree = write_structure(self._structure, writer.reserve, writer.set, writer.add, page_refs, parent_keys)
         catalog = {"Type": PdfName("Catalog"), "Pages": pages_ref}
         if self.bookmarks:
             catalog["Outlines"] = _write_outline(
@@ -663,6 +745,11 @@ class Document:
             catalog["PageMode"] = PdfName("UseOutlines")
         if form_fields:
             catalog["AcroForm"] = form_dictionary(form_fields, field_fonts)
+        if self.language:
+            catalog["Lang"] = PdfString.text(self.language)
+        if tree is not None:
+            catalog["MarkInfo"] = {"Marked": True}
+            catalog["StructTreeRoot"] = tree
         root = writer.add(catalog)
         info_dict = self.info.to_dictionary()
         info = writer.add(info_dict) if info_dict is not None else None
@@ -677,6 +764,10 @@ class Document:
     def to_bytes(self) -> bytes:
         if not self.pages:
             raise ValueError("a document needs at least one page")
+        if self._groups:
+            raise ValueError("a structure group is still open; close it first")
+        if any(page._marking for page in self.pages):
+            raise ValueError("marked content is still open on a page; close it first")
         writer, root, info = self._build()
         if self._encryption is not None:
             writer.encrypt(*self._encryption)

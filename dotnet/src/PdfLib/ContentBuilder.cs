@@ -119,6 +119,32 @@ public sealed class ContentBuilder
         return Op("Tj");
     }
 
+    /// <summary>Begins a marked-content sequence (14.6): <c>/tag BMC</c>.</summary>
+    public ContentBuilder BeginMarkedContent(string tag)
+    {
+        new PdfName(tag).WriteTo(_output);
+        _output.WriteByte((byte)' ');
+        return Op("BMC");
+    }
+
+    /// <summary>
+    /// Begins a marked-content sequence with a marked-content identifier, for the structure tree:
+    /// <c>/tag &lt;&lt;/MCID n&gt;&gt; BDC</c>.
+    /// </summary>
+    public ContentBuilder BeginMarkedContent(string tag, int mcid)
+    {
+        if (mcid < 0)
+        {
+            throw new ArgumentException("an MCID is a non-negative whole number", nameof(mcid));
+        }
+        new PdfName(tag).WriteTo(_output);
+        PdfObject.WriteAscii(_output, $" <</MCID {mcid}>> ");
+        return Op("BDC");
+    }
+
+    /// <summary>Ends a marked-content sequence: <c>EMC</c>.</summary>
+    public ContentBuilder EndMarkedContent() => Op("EMC");
+
     /// <summary>Do</summary>
     public ContentBuilder DrawXObject(string resourceName)
     {
