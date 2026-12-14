@@ -339,11 +339,13 @@ def _write_font(add: Callable[[PdfObject], PdfReference], key: str | TrueTypeFon
 class Document:
     """A new PDF document built from pages. ``save`` or ``to_bytes`` writes it."""
 
-    def __init__(self, version: str = "1.7", compress: bool = False) -> None:
-        PdfWriter(version)  # validates the version
+    def __init__(self, version: str = "1.7", compress: bool = False, object_streams: bool = False) -> None:
+        PdfWriter(version, object_streams=object_streams)  # validates the version
         self.version = version
         #: Compress the page content with FlateDecode; see :attr:`PdfWriter.compress`.
         self.compress = compress
+        #: Use object streams and a cross-reference stream; see :attr:`PdfWriter.object_streams`.
+        self.object_streams = object_streams
         self.info = DocumentInfo()
         self.pages: list[Page] = []
         # Font (a standard font's name, or a TrueTypeFont) -> resource name, in order of first use.
@@ -382,7 +384,7 @@ class Document:
         """Lay out the objects. The order is fixed so every language writes the same bytes:
         page tree root, the pages, fonts, images (each soft mask before its image),
         then per page its content and links, then the outline, catalog and info."""
-        writer = PdfWriter(self.version, self.compress)
+        writer = PdfWriter(self.version, self.compress, self.object_streams)
         pages_ref = writer.reserve()
         page_refs = {id(page): writer.reserve() for page in self.pages}  # links may point ahead
         font_refs = {key: _write_font(writer.add, key, self._glyphs) for key in self._fonts}

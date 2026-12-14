@@ -26,6 +26,7 @@ same calls produce byte-identical files in every language.
 | Compressed output (FlateDecode), LZWDecode reading | ✅ | ✅ | ✅ |
 | Editing: stamps, watermarks, rotation, links, info; incremental update | ✅ | ✅ | ✅ |
 | TrueType fonts: embedding with subsetting, any Unicode text | ✅ | ✅ | ✅ |
+| Object streams and cross-reference streams on output | ✅ | ✅ | ✅ |
 
 ## Reading
 
@@ -336,6 +337,22 @@ can find it. Your own objects are not changed. Compression is off by default.
 Uncompressed files are byte-for-byte the same in Python, Java and .NET, but
 each platform's zlib may compress differently. The decoded content is always
 the same.
+
+For the smallest files, add object streams (ISO 32000-1, 7.5.7):
+
+```python
+doc = Document(compress=True, object_streams=True)
+merge(readers, compress=True, object_streams=True)   # also split, Assembler, PdfWriter
+```
+
+Java: `setObjectStreams(true)`. .NET: `ObjectStreams = true`.
+
+Every object that is not a stream goes into an object stream, with up to 100
+objects each, and the cross-reference table becomes a cross-reference stream
+(7.5.8). Together with compression, this usually makes files a third smaller
+or more. It needs PDF 1.5 or later. In an encrypted file, each object stream is
+encrypted as a whole. The catalog stays outside object streams, because some
+readers load it before they set up decryption.
 
 ## Low-level writing
 
