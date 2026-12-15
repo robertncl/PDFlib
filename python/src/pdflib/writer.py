@@ -5,6 +5,7 @@ or, more compactly, object streams (7.5.7) and a cross-reference stream (7.5.8).
 
 from __future__ import annotations
 
+import hashlib
 from typing import Any, BinaryIO
 
 from .filters import flate_encode
@@ -50,6 +51,10 @@ class PdfWriter:
         #: place of the table. Files get much smaller, above all with
         #: :attr:`compress`; readers older than PDF 1.5 cannot open them.
         self.object_streams = object_streams
+        #: Write a file identifier (the trailer's ID, 14.4) even when not
+        #: encrypting: the MD5 digest of the file up to the trailer, so the same
+        #: content always gets the same identifier. PDF/A requires one.
+        self.identify = False
         self._objects: list[PdfObject | None] = []
         self._security: SecurityHandler | None = None
 
@@ -159,6 +164,9 @@ class PdfWriter:
             trailer["Encrypt"] = PdfReference(len(objects))
             file_id = PdfString(security.file_id, hex=True)
             trailer["ID"] = [file_id, file_id]
+        elif self.identify:
+            file_id = PdfString(hashlib.md5(out).digest(), hex=True)
+            trailer["ID"] = [file_id, file_id]
         out += b"trailer\n"
         trailer.write_to(out)
         out += b"\nstartxref\n%d\n%%%%EOF\n" % xref_offset
@@ -245,6 +253,9 @@ class PdfWriter:
         if security is not None:
             dictionary["Encrypt"] = PdfReference(encrypt_number)  # type: ignore[arg-type]
             file_id = PdfString(security.file_id, hex=True)
+            dictionary["ID"] = [file_id, file_id]
+        elif self.identify:
+            file_id = PdfString(hashlib.md5(out).digest(), hex=True)
             dictionary["ID"] = [file_id, file_id]
         dictionary["W"] = [1, width, 2]
         xref = PdfStream(bytes(rows), dictionary)

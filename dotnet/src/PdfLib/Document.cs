@@ -526,8 +526,21 @@ public sealed class Document : IPageOwner
     }
     private (string User, string? Owner, Permission Permissions)? _encryption;
     private bool _tagged;
+    private string? _pdfa;
     private readonly Structure.Element _structure = new("Document", null);
     private readonly Stack<Structure.Element> _groups = new();
+
+    /// <summary>
+    /// The PDF/A level the document is written to: "2B", "2U", "3B" or "3U" (ISO 19005-2 and -3),
+    /// or null for none. Writing then adds the XMP metadata, an sRGB output intent and a file
+    /// identifier, and throws InvalidOperationException for what PDF/A does not allow, such as
+    /// standard (not embedded) fonts or encryption.
+    /// </summary>
+    public string? PdfA
+    {
+        get => _pdfa;
+        set => _pdfa = value is null ? null : Pdfa.CheckLevel(value);
+    }
 
     /// <summary>The natural language of the text, such as "en-US" (BCP 47; the catalog's Lang, 14.9.2), or null.</summary>
     public string? Language { get; set; }
@@ -729,6 +742,10 @@ public sealed class Document : IPageOwner
         {
             throw new InvalidOperationException("marked content is still open on a page; close it first");
         }
+        if (_pdfa is not null)
+        {
+            Pdfa.Check(_pdfa, Version, _encryption is not null, _fonts, _pages, _images);
+        }
         var writer = new PdfWriter(Version, Compress, ObjectStreams);
         PdfReference pagesRef = writer.Reserve();
         var pageRefs = new Dictionary<Page, PdfReference>(ReferenceEqualityComparer.Instance); // links may point ahead
@@ -785,6 +802,10 @@ public sealed class Document : IPageOwner
                     .Set("Subtype", new PdfName("Link"))
                     .Set("Rect", PdfArray.Of(r[0], r[1], r[2], r[3]))
                     .Set("Border", PdfArray.Of(0, 0, 0));
+                if (_pdfa is not null)
+                {
+                    annot.Set("F", 4); // printed (ISO 19005-2 6.3.2)
+                }
                 if (link.Uri is not null)
                 {
                     annot.Set("A", new PdfDictionary().Set("S", new PdfName("URI"))
@@ -851,6 +872,14 @@ public sealed class Document : IPageOwner
         }
         writer.Set(pagesRef, new PdfDictionary().Set("Type", new PdfName("Pages")).Set("Kids", kids).Set("Count", kids.Count));
         PdfReference? tree = _tagged ? Structure.Write(_structure, writer, pageRefs, parentKeys) : null;
+        PdfReference? metadata = null;
+        PdfReference? profile = null;
+        if (_pdfa is not null)
+        {
+            profile = writer.Add(Pdfa.ProfileStream());
+            metadata = writer.Add(Pdfa.MetadataStream(Info, _pdfa));
+            writer.Identify = true;
+        }
         var catalog = new PdfDictionary().Set("Type", new PdfName("Catalog")).Set("Pages", pagesRef);
         if (_bookmarks.Count > 0)
         {
@@ -870,6 +899,11 @@ public sealed class Document : IPageOwner
         {
             catalog.Set("MarkInfo", new PdfDictionary().Set("Marked", PdfBoolean.True));
             catalog.Set("StructTreeRoot", tree);
+        }
+        if (metadata is not null)
+        {
+            catalog.Set("Metadata", metadata);
+            catalog.Set("OutputIntents", PdfArray.Of(Pdfa.OutputIntent(profile!)));
         }
         PdfReference root = writer.Add(catalog);
         PdfDictionary? infoDict = Info.ToDictionary();

@@ -1,0 +1,238 @@
+package io.github.robertncl.pdflib;
+
+import java.io.ByteArrayOutputStream;
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+
+/**
+ * PDF/A (ISO 19005-2 and -3), levels B and U: documents made to be kept. A PDF/A file is
+ * self-contained: every font is embedded, colours are tied to an ICC profile through an output
+ * intent, and the document describes itself in XMP metadata. Encryption is not allowed, and every
+ * annotation has an appearance. Level U adds that every character maps to Unicode; the TrueType
+ * fonts this library embeds always carry a ToUnicode map, so a document that meets level B here
+ * meets U too.
+ */
+final class Pdfa {
+
+    /** The levels this library writes: part 2 or 3, level B or U. */
+    static final List<String> LEVELS = List.of("2B", "2U", "3B", "3U");
+
+    /** The output condition the profile describes, as the ICC registry names it. */
+    static final String OUTPUT_CONDITION = "sRGB IEC61966-2.1";
+
+    private Pdfa() {
+    }
+
+    static String checkLevel(String level) {
+        String normalized = level == null ? "" : level.toUpperCase(Locale.ROOT);
+        if (!LEVELS.contains(normalized)) {
+            throw new IllegalArgumentException("PDF/A level must be one of 2B, 2U, 3B, 3U, got '" + level + "'");
+        }
+        return normalized;
+    }
+
+    private static byte[] s15(double value) {
+        return ByteBuffer.allocate(4).putInt((int) Math.floor(value * 65536 + 0.5)).array();
+    }
+
+    private static byte[] xyz(double x, double y, double z) {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        out.writeBytes("XYZ \0\0\0\0".getBytes(StandardCharsets.US_ASCII));
+        out.writeBytes(s15(x));
+        out.writeBytes(s15(y));
+        out.writeBytes(s15(z));
+        return out.toByteArray();
+    }
+
+    private static byte[] text(String value) {
+        return ("text\0\0\0\0" + value + "\0").getBytes(StandardCharsets.US_ASCII);
+    }
+
+    private static byte[] desc(String value) {
+        byte[] ascii = (value + "\0").getBytes(StandardCharsets.US_ASCII);
+        // The ASCII description, then empty Unicode and ScriptCode descriptions (ICC.1:2001 6.5.17).
+        ByteBuffer b = ByteBuffer.allocate(12 + ascii.length + 8 + 3 + 67);
+        b.put("desc\0\0\0\0".getBytes(StandardCharsets.US_ASCII)).putInt(ascii.length).put(ascii);
+        return b.array();
+    }
+
+    /**
+     * An ICC version 2 display profile for sRGB (IEC 61966-2-1), built from the standard's
+     * primaries and transfer function, adapted to D50 as ICC.1 asks.
+     */
+    static byte[] srgbProfile() {
+        int n = 1024;
+        ByteBuffer curve = ByteBuffer.allocate(12 + 2 * n);
+        curve.put("curv\0\0\0\0".getBytes(StandardCharsets.US_ASCII)).putInt(n);
+        for (int i = 0; i < n; i++) {
+            double v = (double) i / (n - 1);
+            double linear = v <= 0.04045 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4);
+            curve.putShort((short) Math.floor(linear * 65535 + 0.5));
+        }
+        byte[] curveBytes = curve.array();
+        Map<String, byte[]> tags = new LinkedHashMap<>();
+        tags.put("desc", desc(OUTPUT_CONDITION));
+        tags.put("cprt", text("No copyright, use freely"));
+        tags.put("wtpt", xyz(0.9642, 1.0, 0.8249));
+        tags.put("rXYZ", xyz(0.4360747, 0.2225045, 0.0139322));
+        tags.put("gXYZ", xyz(0.3850649, 0.7168786, 0.0971045));
+        tags.put("bXYZ", xyz(0.1430804, 0.0606169, 0.7141733));
+        tags.put("rTRC", curveBytes);
+        tags.put("gTRC", curveBytes);
+        tags.put("bTRC", curveBytes);
+        ByteArrayOutputStream table = new ByteArrayOutputStream();
+        table.writeBytes(ByteBuffer.allocate(4).putInt(tags.size()).array());
+        ByteArrayOutputStream data = new ByteArrayOutputStream();
+        int start = 128 + 4 + 12 * tags.size();
+        List<byte[]> bodies = new ArrayList<>();
+        List<Integer> offsets = new ArrayList<>();
+        for (Map.Entry<String, byte[]> tag : tags.entrySet()) {
+            byte[] body = tag.getValue();
+            int offset = -1;
+            for (int i = 0; i < bodies.size(); i++) {
+                if (java.util.Arrays.equals(bodies.get(i), body)) {
+                    offset = offsets.get(i); // the curves share one copy
+                }
+            }
+            if (offset < 0) {
+                offset = start + data.size();
+                bodies.add(body);
+                offsets.add(offset);
+                data.writeBytes(body);
+                data.writeBytes(new byte[(4 - body.length % 4) % 4]);
+            }
+            table.writeBytes(tag.getKey().getBytes(StandardCharsets.US_ASCII));
+            table.writeBytes(ByteBuffer.allocate(8).putInt(offset).putInt(body.length).array());
+        }
+        int size = 128 + table.size() + data.size();
+        ByteBuffer header = ByteBuffer.allocate(128);
+        header.putInt(size).putInt(0).putInt(0x02100000).put("mntrRGB XYZ ".getBytes(StandardCharsets.US_ASCII));
+        header.putShort((short) 2026).putShort((short) 1).putShort((short) 1).putShort((short) 0).putShort((short) 0)
+                .putShort((short) 0);
+        header.put("acsp".getBytes(StandardCharsets.US_ASCII)).put(new byte[24]).putInt(0);
+        header.put(s15(0.9642)).put(s15(1.0)).put(s15(0.8249));
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        out.writeBytes(header.array());
+        out.writeBytes(table.toByteArray());
+        out.writeBytes(data.toByteArray());
+        return out.toByteArray();
+    }
+
+    private static String xml(String value) {
+        for (int i = 0; i < value.length(); i++) {
+            char ch = value.charAt(i);
+            if (ch < 0x20 && ch != '\t' && ch != '\n' && ch != '\r') {
+                throw new IllegalArgumentException("document information for PDF/A cannot hold control characters");
+            }
+        }
+        return value.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;");
+    }
+
+    private static boolean present(String value) {
+        return value != null && !value.isEmpty();
+    }
+
+    /**
+     * The XMP metadata packet: the PDF/A identification, and the document information, which must
+     * match the Info dictionary (ISO 19005-2 6.6.3).
+     */
+    static byte[] xmp(DocumentInfo info, String level) {
+        List<String> lines = new ArrayList<>(List.of(
+                "<?xpacket begin=\"﻿\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>",
+                "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\">",
+                "<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">",
+                "<rdf:Description rdf:about=\"\" xmlns:pdfaid=\"http://www.aiim.org/pdfa/ns/id/\""
+                        + " xmlns:dc=\"http://purl.org/dc/elements/1.1/\" xmlns:pdf=\"http://ns.adobe.com/pdf/1.3/\""
+                        + " xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\">",
+                "<pdfaid:part>" + level.charAt(0) + "</pdfaid:part>",
+                "<pdfaid:conformance>" + level.charAt(1) + "</pdfaid:conformance>"));
+        if (present(info.getTitle())) {
+            lines.add("<dc:title><rdf:Alt><rdf:li xml:lang=\"x-default\">" + xml(info.getTitle())
+                    + "</rdf:li></rdf:Alt></dc:title>");
+        }
+        if (present(info.getAuthor())) {
+            lines.add("<dc:creator><rdf:Seq><rdf:li>" + xml(info.getAuthor()) + "</rdf:li></rdf:Seq></dc:creator>");
+        }
+        if (present(info.getSubject())) {
+            lines.add("<dc:description><rdf:Alt><rdf:li xml:lang=\"x-default\">" + xml(info.getSubject())
+                    + "</rdf:li></rdf:Alt></dc:description>");
+        }
+        if (present(info.getKeywords())) {
+            lines.add("<pdf:Keywords>" + xml(info.getKeywords()) + "</pdf:Keywords>");
+        }
+        if (present(info.getProducer())) {
+            lines.add("<pdf:Producer>" + xml(info.getProducer()) + "</pdf:Producer>");
+        }
+        if (present(info.getCreator())) {
+            lines.add("<xmp:CreatorTool>" + xml(info.getCreator()) + "</xmp:CreatorTool>");
+        }
+        lines.addAll(List.of("</rdf:Description>", "</rdf:RDF>", "</x:xmpmeta>", "<?xpacket end=\"w\"?>"));
+        return (String.join("\n", lines) + "\n").getBytes(StandardCharsets.UTF_8);
+    }
+
+    static PdfStream metadataStream(DocumentInfo info, String level) {
+        return new PdfStream(xmp(info, level),
+                new PdfDictionary().put("Type", new PdfName("Metadata")).put("Subtype", new PdfName("XML")));
+    }
+
+    static PdfDictionary outputIntent(PdfReference profile) {
+        PdfString condition = new PdfString(OUTPUT_CONDITION.getBytes(StandardCharsets.US_ASCII));
+        return new PdfDictionary()
+                .put("Type", new PdfName("OutputIntent"))
+                .put("S", new PdfName("GTS_PDFA1"))
+                .put("OutputConditionIdentifier", condition)
+                .put("RegistryName", new PdfString("http://www.color.org".getBytes(StandardCharsets.US_ASCII)))
+                .put("Info", condition)
+                .put("DestOutputProfile", profile);
+    }
+
+    static PdfStream profileStream() {
+        return new PdfStream(srgbProfile(), new PdfDictionary().put("N", 3));
+    }
+
+    /** Throws IllegalStateException if the document holds what this library cannot write as PDF/A. */
+    static void check(String level, String version, boolean encrypted, Iterable<Font> fonts, List<Page> pages,
+            Iterable<Image> images) {
+        if (version.equals("2.0")) {
+            throw new IllegalStateException("PDF/A-" + level + " is based on PDF 1.7; the document is version " + version);
+        }
+        if (encrypted) {
+            throw new IllegalStateException("PDF/A does not allow encryption");
+        }
+        List<String> standard = new ArrayList<>();
+        for (Font font : fonts) {
+            if (font instanceof StandardFont s) {
+                standard.add(s.getName());
+            }
+        }
+        if (!standard.isEmpty()) {
+            java.util.Collections.sort(standard);
+            throw new IllegalStateException("PDF/A needs every font embedded; use a TrueTypeFont instead of "
+                    + String.join(", ", standard));
+        }
+        for (Page page : pages) {
+            if (!(page.getWidth() >= 3 && page.getWidth() <= 14400 && page.getHeight() >= 3 && page.getHeight() <= 14400)) {
+                throw new IllegalStateException("PDF/A pages are from 3 to 14400 points wide and high");
+            }
+            for (Annotation.New a : page.getAnnotations()) {
+                if (a instanceof Annotation.Text) {
+                    throw new IllegalStateException(
+                            "free text and stamp annotations use a standard font, which PDF/A does not allow");
+                }
+            }
+            if (!page.getFields().isEmpty()) {
+                throw new IllegalStateException("form fields use standard fonts, which PDF/A does not allow");
+            }
+        }
+        for (Image image : images) {
+            if (new PdfName("DeviceCMYK").equals(image.getXObject().getDictionary().get("ColorSpace"))) {
+                throw new IllegalStateException("PDF/A with an sRGB output intent cannot hold CMYK images");
+            }
+        }
+    }
+}

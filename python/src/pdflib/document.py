@@ -586,6 +586,7 @@ class Document:
         #: The natural language of the text, such as ``"en-US"`` (BCP 47; the catalog's Lang, 14.9.2).
         self.language: str | None = None
         self._tagged = False
+        self._pdfa: str | None = None
         self._structure = _Element("Document", None)
         self._groups: list[_Element] = []
 
@@ -600,6 +601,21 @@ class Document:
         if self.pages:
             raise ValueError("set tagged before adding pages")
         self._tagged = bool(value)
+
+    @property
+    def pdfa(self) -> str | None:
+        """The PDF/A level the document is written to, or None: ``"2B"``,
+        ``"2U"``, ``"3B"`` or ``"3U"`` (see :mod:`pdflib.pdfa`). Writing then
+        adds the XMP metadata, an sRGB output intent and a file identifier, and
+        raises ValueError for what PDF/A does not allow, such as standard
+        (not embedded) fonts or encryption."""
+        return self._pdfa
+
+    @pdfa.setter
+    def pdfa(self, level: str | None) -> None:
+        from .pdfa import check_level
+
+        self._pdfa = None if level is None else check_level(level)
 
     def group(self, tag: str, alt: str | None = None) -> StructureGroup:
         """In a tagged document, open a structure element of type ``tag`` (such
@@ -704,6 +720,8 @@ class Document:
             annots = []
             for rect, uri, target, top in page.links:
                 annot = {"Type": PdfName("Annot"), "Subtype": PdfName("Link"), "Rect": list(rect), "Border": [0, 0, 0]}
+                if self._pdfa:
+                    annot["F"] = 4  # printed (ISO 19005-2 6.3.2)
                 if uri is not None:
                     annot["A"] = {"S": PdfName("URI"), "URI": PdfString(uri.encode("ascii"))}
                 else:
@@ -738,6 +756,14 @@ class Document:
         tree = None
         if self._tagged:
             tree = write_structure(self._structure, writer.reserve, writer.set, writer.add, page_refs, parent_keys)
+        pdfa_entries = {}
+        if self._pdfa:
+            from . import pdfa
+
+            profile = writer.add(pdfa.profile_stream())
+            pdfa_entries = {"Metadata": writer.add(pdfa.metadata_stream(self.info, self._pdfa)),
+                            "OutputIntents": [pdfa.output_intent(profile)]}
+            writer.identify = True
         catalog = {"Type": PdfName("Catalog"), "Pages": pages_ref}
         if self.bookmarks:
             catalog["Outlines"] = _write_outline(
@@ -750,6 +776,7 @@ class Document:
         if tree is not None:
             catalog["MarkInfo"] = {"Marked": True}
             catalog["StructTreeRoot"] = tree
+        catalog.update(pdfa_entries)
         root = writer.add(catalog)
         info_dict = self.info.to_dictionary()
         info = writer.add(info_dict) if info_dict is not None else None
@@ -768,6 +795,10 @@ class Document:
             raise ValueError("a structure group is still open; close it first")
         if any(page._marking for page in self.pages):
             raise ValueError("marked content is still open on a page; close it first")
+        if self._pdfa:
+            from .pdfa import check
+
+            check(self)
         writer, root, info = self._build()
         if self._encryption is not None:
             writer.encrypt(*self._encryption)

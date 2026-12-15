@@ -31,6 +31,7 @@ same calls produce byte-identical files in every language.
 | Digital signatures: sign (PAdES B-B, RSA) and verify | ✅ | ✅ | ✅ |
 | Tables: wrapped cells, column spans, repeated headers, page breaks | ✅ | ✅ | ✅ |
 | Tagged PDF: structure tree, reading order, alternate text, artifacts, language | ✅ | ✅ | ✅ |
+| PDF/A-2 and PDF/A-3, levels B and U | ✅ | ✅ | ✅ |
 | TrueType fonts: embedding with subsetting, any Unicode text | ✅ | ✅ | ✅ |
 | Object streams and cross-reference streams on output | ✅ | ✅ | ✅ |
 
@@ -271,6 +272,48 @@ The writer:
 
 Tags must be standard structure types; there is no role map yet. Not yet: annotations, links and
 form fields in the structure tree, and reading the structure tree back.
+
+## PDF/A
+
+PDF/A (ISO 19005) is the format for documents made to be kept. Set the level before writing:
+`"2B"`, `"2U"`, `"3B"` or `"3U"`.
+
+```python
+font = TrueTypeFont.open("NotoSans-Regular.ttf")   # PDF/A embeds every font
+doc = Document()
+doc.pdfa = "2U"            # Java: doc.setPdfA("2U"); .NET: new Document { PdfA = "2U" }
+doc.info.title = "Annual report"
+page = doc.add_page()
+page.draw_text("Annual report", 72, 760, font=font, size=20)
+doc.save("report.pdf")
+```
+
+Writing then adds:
+
+- **XMP metadata** with the PDF/A identification and the document information. The metadata
+  matches the Info dictionary and is left uncompressed.
+- **An sRGB output intent.** Its ICC profile is built in code from the IEC 61966-2-1
+  constants, so no profile file is shipped.
+- **A file identifier:** the MD5 of the file up to the trailer, so the same content always gets
+  the same ID.
+- **The print flag on links.**
+
+Writing raises an error for what PDF/A does not allow, or what this library cannot yet make
+conformant:
+
+- standard (non-embedded) fonts, including the default Helvetica, so pass a `TrueTypeFont`;
+- encryption;
+- form fields and free-text or stamp annotations, which draw with standard fonts;
+- CMYK images;
+- PDF 2.0;
+- pages larger than 14,400 points.
+
+Level U also needs every character to map to Unicode. Embedded TrueType fonts always carry a
+ToUnicode map, so here a document that meets level B also meets level U. Combine PDF/A with
+`tagged` for accessible archives.
+
+Not yet: level A, attachments for PDF/A-3, and converting existing files to PDF/A. The output has
+not been checked with a PDF/A validator such as veraPDF.
 
 ## Links and bookmarks
 

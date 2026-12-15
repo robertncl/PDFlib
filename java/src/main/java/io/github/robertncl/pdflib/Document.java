@@ -38,6 +38,7 @@ public final class Document implements PageOwner {
     private final java.util.Set<String> fieldNames = new java.util.HashSet<>();
     private String language;
     private boolean tagged;
+    private String pdfa;
     private final Structure.Element structure = new Structure.Element("Document", null, null, null);
     private final java.util.ArrayDeque<Structure.Element> groups = new java.util.ArrayDeque<>();
 
@@ -198,6 +199,21 @@ public final class Document implements PageOwner {
         this.tagged = tagged;
     }
 
+    /** The PDF/A level the document is written to ("2B", "2U", "3B" or "3U"), or null. */
+    public String getPdfA() {
+        return pdfa;
+    }
+
+    /**
+     * Writes the document to a PDF/A level: "2B", "2U", "3B" or "3U" (ISO 19005-2 and -3), or null
+     * for none. Writing then adds the XMP metadata, an sRGB output intent and a file identifier,
+     * and throws IllegalStateException for what PDF/A does not allow, such as standard (not
+     * embedded) fonts or encryption.
+     */
+    public void setPdfA(String level) {
+        this.pdfa = level == null ? null : Pdfa.checkLevel(level);
+    }
+
     /** As {@link #group(String, String)}, with no alternate text. */
     public StructureGroup group(String tag) {
         return group(tag, null);
@@ -283,6 +299,9 @@ public final class Document implements PageOwner {
                 throw new IllegalStateException("marked content is still open on a page; close it first");
             }
         }
+        if (pdfa != null) {
+            Pdfa.check(pdfa, version, encryption != null, fonts.keySet(), pages, imageOrder);
+        }
         PdfWriter writer = new PdfWriter(version, compress);
         writer.setObjectStreams(objectStreams);
         PdfReference pagesRef = writer.reserve();
@@ -341,6 +360,9 @@ public final class Document implements PageOwner {
                         .put("Subtype", new PdfName("Link"))
                         .put("Rect", PdfArray.of(r[0], r[1], r[2], r[3]))
                         .put("Border", PdfArray.of(0, 0, 0));
+                if (pdfa != null) {
+                    annot.put("F", 4); // printed (ISO 19005-2 6.3.2)
+                }
                 if (link.uri() != null) {
                     annot.put("A", new PdfDictionary().put("S", new PdfName("URI"))
                             .put("URI", new PdfString(link.uri().getBytes(java.nio.charset.StandardCharsets.US_ASCII))));
@@ -389,6 +411,13 @@ public final class Document implements PageOwner {
         writer.set(pagesRef, new PdfDictionary()
                 .put("Type", new PdfName("Pages")).put("Kids", kids).put("Count", kids.size()));
         PdfReference tree = tagged ? Structure.write(structure, writer, pageRefs, parentKeys) : null;
+        PdfReference metadata = null;
+        PdfReference profile = null;
+        if (pdfa != null) {
+            profile = writer.add(Pdfa.profileStream());
+            metadata = writer.add(Pdfa.metadataStream(info, pdfa));
+            writer.setIdentify(true);
+        }
         PdfDictionary catalog = new PdfDictionary().put("Type", new PdfName("Catalog")).put("Pages", pagesRef);
         if (!bookmarks.isEmpty()) {
             catalog.put("Outlines", writeOutline(writer, bookmarks, Bookmark::getTitle, Bookmark::isOpen,
@@ -404,6 +433,10 @@ public final class Document implements PageOwner {
         if (tree != null) {
             catalog.put("MarkInfo", new PdfDictionary().put("Marked", PdfBoolean.TRUE));
             catalog.put("StructTreeRoot", tree);
+        }
+        if (metadata != null) {
+            catalog.put("Metadata", metadata);
+            catalog.put("OutputIntents", PdfArray.of(Pdfa.outputIntent(profile)));
         }
         PdfReference root = writer.add(catalog);
         PdfDictionary infoDict = info.toDictionary();

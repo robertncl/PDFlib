@@ -56,6 +56,16 @@ public sealed class PdfWriter
     /// </summary>
     public bool Compress { get; set; }
 
+    /// <summary>
+    /// Writes a file identifier (the trailer's ID, 14.4) even when not encrypting: the MD5 digest
+    /// of the file up to the trailer, so the same content always gets the same identifier. PDF/A
+    /// requires one.
+    /// </summary>
+    public bool Identify { get; set; }
+
+    private static PdfString DigestId(MemoryStream output) =>
+        new(System.Security.Cryptography.MD5.HashData(output.ToArray()), hex: true);
+
     private bool _objectStreams;
     private const int ObjectsPerStream = 100;
 
@@ -270,6 +280,11 @@ public sealed class PdfWriter
             var fileId = new PdfString(_security.FileId, hex: true);
             trailer.Set("ID", PdfArray.Of(fileId, fileId));
         }
+        else if (Identify)
+        {
+            PdfString fileId = DigestId(output);
+            trailer.Set("ID", PdfArray.Of(fileId, fileId));
+        }
         PdfObject.WriteAscii(output, "trailer\n");
         trailer.WriteTo(output);
         PdfObject.WriteAscii(output, string.Create(CultureInfo.InvariantCulture, $"\nstartxref\n{xrefOffset}\n%%EOF\n"));
@@ -379,6 +394,11 @@ public sealed class PdfWriter
         {
             dictionary.Set("Encrypt", new PdfReference(encryptNumber));
             var fileId = new PdfString(_security.FileId, hex: true);
+            dictionary.Set("ID", PdfArray.Of(fileId, fileId));
+        }
+        else if (Identify)
+        {
+            PdfString fileId = DigestId(output);
             dictionary.Set("ID", PdfArray.Of(fileId, fileId));
         }
         dictionary.Set("W", PdfArray.Of(1, width, 2));

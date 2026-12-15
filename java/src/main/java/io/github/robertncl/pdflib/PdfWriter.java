@@ -46,6 +46,7 @@ public final class PdfWriter {
     private SecurityHandler security;
     private boolean compress;
     private boolean objectStreams;
+    private boolean identify;
     private static final int OBJECTS_PER_STREAM = 100;
 
     public PdfWriter() {
@@ -91,6 +92,23 @@ public final class PdfWriter {
      *
      * @throws IllegalArgumentException if the version is older than 1.5
      */
+    /**
+     * Writes a file identifier (the trailer's ID, 14.4) even when not encrypting: the MD5 digest of
+     * the file up to the trailer, so the same content always gets the same identifier. PDF/A
+     * requires one.
+     */
+    public void setIdentify(boolean identify) {
+        this.identify = identify;
+    }
+
+    private static PdfString digestId(ByteArrayOutputStream out) {
+        try {
+            return new PdfString(java.security.MessageDigest.getInstance("MD5").digest(out.toByteArray()), true);
+        } catch (java.security.NoSuchAlgorithmException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
     public void setObjectStreams(boolean objectStreams) {
         if (objectStreams) {
             checkObjectStreams(version);
@@ -264,6 +282,9 @@ public final class PdfWriter {
             trailer.put("Encrypt", new PdfReference(objects.size()));
             PdfString fileId = new PdfString(security.fileId, true);
             trailer.put("ID", PdfArray.of(fileId, fileId));
+        } else if (identify) {
+            PdfString fileId = digestId(out);
+            trailer.put("ID", PdfArray.of(fileId, fileId));
         }
         PdfObject.writeAscii(out, "trailer\n");
         trailer.writeTo(out);
@@ -381,6 +402,9 @@ public final class PdfWriter {
         if (security != null) {
             dictionary.put("Encrypt", new PdfReference(encryptNumber));
             PdfString fileId = new PdfString(security.fileId, true);
+            dictionary.put("ID", PdfArray.of(fileId, fileId));
+        } else if (identify) {
+            PdfString fileId = digestId(out);
             dictionary.put("ID", PdfArray.of(fileId, fileId));
         }
         dictionary.put("W", PdfArray.of(1, width, 2));
