@@ -36,6 +36,23 @@ public sealed class Assembler
     /// <summary>Compresses streams that have no filter with FlateDecode; see <see cref="PdfWriter.Compress"/>.</summary>
     public bool Compress { get; set; }
 
+    private bool _objectStreams;
+
+    /// <summary>Uses object streams and a cross-reference stream; see <see cref="PdfWriter.ObjectStreams"/>.</summary>
+    /// <exception cref="ArgumentException">Set for a version older than 1.5.</exception>
+    public bool ObjectStreams
+    {
+        get => _objectStreams;
+        set
+        {
+            if (value)
+            {
+                PdfWriter.CheckObjectStreams(_version);
+            }
+            _objectStreams = value;
+        }
+    }
+
     /// <summary>Appends every page of <paramref name="reader"/>, in order.</summary>
     public void AddPages(PdfReader reader)
     {
@@ -85,7 +102,7 @@ public sealed class Assembler
         {
             throw new InvalidOperationException("a document needs at least one page");
         }
-        var writer = new PdfWriter(_version, Compress);
+        var writer = new PdfWriter(_version, Compress, ObjectStreams);
         PdfReference rootPages = writer.Reserve();
         var targets = new List<PdfReference>();
         for (int i = 0; i < _pages.Count; i++)
@@ -129,9 +146,10 @@ public sealed class Assembler
     public void Save(string path, DocumentInfo? info = null) => File.WriteAllBytes(path, ToBytes(info));
 
     /// <summary>Returns one document holding every page of <paramref name="readers"/>, in order.</summary>
-    public static byte[] Merge(IEnumerable<PdfReader> readers, DocumentInfo? info = null, bool compress = false)
+    public static byte[] Merge(IEnumerable<PdfReader> readers, DocumentInfo? info = null, bool compress = false,
+        bool objectStreams = false)
     {
-        var output = new Assembler { Compress = compress };
+        var output = new Assembler { Compress = compress, ObjectStreams = objectStreams };
         foreach (PdfReader reader in readers)
         {
             output.AddPages(reader);
@@ -140,7 +158,7 @@ public sealed class Assembler
     }
 
     /// <summary>Returns <paramref name="reader"/>'s pages as documents of <paramref name="size"/> pages each (the last may have fewer).</summary>
-    public static List<byte[]> Split(PdfReader reader, int size = 1, bool compress = false)
+    public static List<byte[]> Split(PdfReader reader, int size = 1, bool compress = false, bool objectStreams = false)
     {
         if (size < 1)
         {
@@ -150,7 +168,7 @@ public sealed class Assembler
         var parts = new List<byte[]>();
         for (int start = 0; start < count; start += size)
         {
-            var output = new Assembler { Compress = compress };
+            var output = new Assembler { Compress = compress, ObjectStreams = objectStreams };
             output.AddPages(reader, Enumerable.Range(start, Math.Min(size, count - start)).ToArray());
             parts.Add(output.ToBytes());
         }

@@ -32,6 +32,7 @@ public final class Assembler {
 
     private final String version;
     private boolean compress;
+    private boolean objectStreams;
     private final List<Selected> pages = new ArrayList<>();
     private Object[] encryption; // user password, owner password, permissions
 
@@ -52,6 +53,23 @@ public final class Assembler {
     /** Compresses streams that have no filter with FlateDecode; see {@link PdfWriter#setCompress}. */
     public void setCompress(boolean compress) {
         this.compress = compress;
+    }
+
+    /** Whether objects go into object streams; see {@link PdfWriter#setObjectStreams}. */
+    public boolean isObjectStreams() {
+        return objectStreams;
+    }
+
+    /**
+     * Uses object streams and a cross-reference stream; see {@link PdfWriter#setObjectStreams}.
+     *
+     * @throws IllegalArgumentException if the version is older than 1.5
+     */
+    public void setObjectStreams(boolean objectStreams) {
+        if (objectStreams) {
+            PdfWriter.checkObjectStreams(version);
+        }
+        this.objectStreams = objectStreams;
     }
 
     public int getPageCount() {
@@ -105,6 +123,7 @@ public final class Assembler {
             throw new IllegalStateException("a document needs at least one page");
         }
         PdfWriter writer = new PdfWriter(version, compress);
+        writer.setObjectStreams(objectStreams);
         PdfReference rootPages = writer.reserve();
         List<PdfReference> targets = new ArrayList<>();
         for (int i = 0; i < pages.size(); i++) {
@@ -153,8 +172,14 @@ public final class Assembler {
 
     /** Returns one document holding every page of {@code readers}, in order, compressed if asked. */
     public static byte[] merge(List<PdfReader> readers, DocumentInfo info, boolean compress) {
+        return merge(readers, info, compress, false);
+    }
+
+    /** As {@link #merge(List, DocumentInfo, boolean)}, with object streams if asked. */
+    public static byte[] merge(List<PdfReader> readers, DocumentInfo info, boolean compress, boolean objectStreams) {
         Assembler out = new Assembler();
         out.setCompress(compress);
+        out.setObjectStreams(objectStreams);
         for (PdfReader reader : readers) {
             out.addPages(reader);
         }
@@ -168,6 +193,11 @@ public final class Assembler {
 
     /** Returns {@code reader}'s pages as documents of {@code size} pages each, compressed if asked. */
     public static List<byte[]> split(PdfReader reader, int size, boolean compress) {
+        return split(reader, size, compress, false);
+    }
+
+    /** As {@link #split(PdfReader, int, boolean)}, with object streams if asked. */
+    public static List<byte[]> split(PdfReader reader, int size, boolean compress, boolean objectStreams) {
         if (size < 1) {
             throw new IllegalArgumentException("size must be at least 1");
         }
@@ -176,6 +206,7 @@ public final class Assembler {
         for (int start = 0; start < count; start += size) {
             Assembler out = new Assembler();
             out.setCompress(compress);
+            out.setObjectStreams(objectStreams);
             int end = Math.min(start + size, count);
             int[] indexes = new int[end - start];
             for (int i = 0; i < indexes.length; i++) {

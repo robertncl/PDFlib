@@ -314,6 +314,23 @@ public sealed class Document : IPageOwner
     /// <summary>Compresses the page content with FlateDecode; see <see cref="PdfWriter.Compress"/>.</summary>
     public bool Compress { get; set; }
 
+    private bool _objectStreams;
+
+    /// <summary>Uses object streams and a cross-reference stream; see <see cref="PdfWriter.ObjectStreams"/>.</summary>
+    /// <exception cref="ArgumentException">Set for a version older than 1.5.</exception>
+    public bool ObjectStreams
+    {
+        get => _objectStreams;
+        set
+        {
+            if (value)
+            {
+                PdfWriter.CheckObjectStreams(Version);
+            }
+            _objectStreams = value;
+        }
+    }
+
     /// <summary>The PDF version written in the header.</summary>
     public string Version { get; }
 
@@ -413,7 +430,7 @@ public sealed class Document : IPageOwner
         {
             throw new InvalidOperationException("a document needs at least one page");
         }
-        var writer = new PdfWriter(Version, Compress);
+        var writer = new PdfWriter(Version, Compress, ObjectStreams);
         PdfReference pagesRef = writer.Reserve();
         var pageRefs = new Dictionary<Page, PdfReference>(ReferenceEqualityComparer.Instance); // links may point ahead
         foreach (Page page in _pages)

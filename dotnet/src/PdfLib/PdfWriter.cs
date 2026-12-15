@@ -1,3 +1,4 @@
+using System.Text;
 using System.Globalization;
 
 namespace PdfLib;
@@ -36,7 +37,7 @@ public sealed class PdfWriter
     private SecurityHandler? _security;
 
     /// <summary>Makes a writer for the given PDF version.</summary>
-    public PdfWriter(string version = "1.7", bool compress = false)
+    public PdfWriter(string version = "1.7", bool compress = false, bool objectStreams = false)
     {
         if (!SupportedVersions.Contains(version))
         {
@@ -44,6 +45,7 @@ public sealed class PdfWriter
         }
         Version = version;
         Compress = compress;
+        ObjectStreams = objectStreams;
     }
 
     /// <summary>
@@ -53,6 +55,36 @@ public sealed class PdfWriter
     /// compress differently.
     /// </summary>
     public bool Compress { get; set; }
+
+    private bool _objectStreams;
+    private const int ObjectsPerStream = 100;
+
+    /// <summary>
+    /// Puts objects other than streams into object streams (7.5.7), of up to 100 objects each, and
+    /// writes a cross-reference stream (7.5.8) in place of the table. Files get much smaller, above
+    /// all with <see cref="Compress"/>; readers older than PDF 1.5 cannot open them.
+    /// </summary>
+    /// <exception cref="ArgumentException">Set for a version older than 1.5.</exception>
+    public bool ObjectStreams
+    {
+        get => _objectStreams;
+        set
+        {
+            if (value)
+            {
+                CheckObjectStreams(Version);
+            }
+            _objectStreams = value;
+        }
+    }
+
+    internal static void CheckObjectStreams(string version)
+    {
+        if (string.CompareOrdinal(version, "1.5") < 0)
+        {
+            throw new ArgumentException("object streams need PDF 1.5 or later");
+        }
+    }
 
     /// <summary>A FlateDecode copy of a stream that has no filter yet, if that is smaller.</summary>
     private static PdfObject Compressed(PdfObject obj)
@@ -186,6 +218,14 @@ public sealed class PdfWriter
                 catalog.Set("Extensions", extensions);
                 objects[root.Number - 1] = catalog;
             }
+        }
+        if (ObjectStreams)
+        {
+            WriteCompact(output, objects, root, info);
+            return output.ToArray();
+        }
+        if (_security is not null)
+        {
             for (int i = 0; i < objects.Count; i++)
             {
                 objects[i] = _security.EncryptObject(objects[i], i + 1);
@@ -243,4 +283,130 @@ public sealed class PdfWriter
     /// <summary>Writes the complete file to <paramref name="path"/>.</summary>
     public void Save(string path, PdfReference root, PdfReference? info = null) =>
         File.WriteAllBytes(path, ToBytes(root, info));
+
+    /// <summary>
+    /// The body as object streams, then a cross-reference stream. Numbering: the objects (1 to N),
+    /// the encryption dictionary, the object streams, the cross-reference stream. Streams and the
+    /// encryption dictionary stay outside object streams (7.5.7); objects inside one are encrypted
+    /// with it, not one by one (7.6.2), and the cross-reference stream is never encrypted (7.6.1).
+    /// </summary>
+    private void WriteCompact(MemoryStream output, List<PdfObject> objects, PdfReference root, PdfReference? info)
+    {
+        int count = objects.Count;
+        var loose = new List<int>();
+        var packed = new List<int>();
+        for (int n = 1; n <= count; n++)
+        {
+            // Encrypted, the catalog stays outside too: some readers (PdfPig) load it before
+            // they set up decryption.
+            bool outside = objects[n - 1] is PdfStream || (_security is not null && n == root.Number);
+            (outside ? loose : packed).Add(n);
+        }
+        int nextNumber = count + 1;
+        int encryptNumber = -1;
+        if (_security is not null)
+        {
+            encryptNumber = nextNumber++;
+        }
+        var entries = new Dictionary<int, (int Kind, long Field2, int Field3)>();
+        var streams = new List<(int Number, PdfStream Stream)>();
+        for (int start = 0; start < packed.Count; start += ObjectsPerStream)
+        {
+            var group = packed.GetRange(start, Math.Min(ObjectsPerStream, packed.Count - start));
+            int number = nextNumber++;
+            var header = new StringBuilder();
+            using var body = new MemoryStream();
+            for (int index = 0; index < group.Count; index++)
+            {
+                int member = group[index];
+                entries[member] = (2, number, index);
+                if (index > 0)
+                {
+                    header.Append(' ');
+                    body.WriteByte((byte)'\n');
+                }
+                header.Append(string.Create(CultureInfo.InvariantCulture, $"{member} {body.Length}"));
+                objects[member - 1].WriteTo(body);
+            }
+            header.Append('\n');
+            byte[] head = Encoding.ASCII.GetBytes(header.ToString());
+            var stream = new PdfStream([.. head, .. body.ToArray()], new PdfDictionary()
+                .Set("Type", new PdfName("ObjStm")).Set("N", group.Count).Set("First", head.Length));
+            streams.Add((number, Compress ? (PdfStream)Compressed(stream) : stream));
+        }
+        int xrefNumber = nextNumber;
+        int size = xrefNumber + 1;
+        foreach (int number in loose)
+        {
+            entries[number] = (1, output.Position, 0);
+            WriteIndirect(output, number, objects[number - 1], encrypt: true);
+        }
+        if (_security is not null)
+        {
+            entries[encryptNumber] = (1, output.Position, 0);
+            WriteIndirect(output, encryptNumber, _security.Dictionary!, encrypt: false);
+        }
+        foreach (var (number, stream) in streams)
+        {
+            entries[number] = (1, output.Position, 0);
+            WriteIndirect(output, number, stream, encrypt: true);
+        }
+        long xrefOffset = output.Position;
+        entries[xrefNumber] = (1, xrefOffset, 0);
+        long largest = entries.Values.Max(e => e.Field2);
+        int width = Math.Max(1, (64 - System.Numerics.BitOperations.LeadingZeroCount((ulong)largest) + 7) / 8);
+        var rows = new List<byte> { 0 };
+        rows.AddRange(new byte[width]);
+        rows.Add(0xFF);
+        rows.Add(0xFF); // object 0: free, generation 65535
+        for (int n = 1; n < size; n++)
+        {
+            var (kind, field2, field3) = entries[n];
+            rows.Add((byte)kind);
+            for (int i = width - 1; i >= 0; i--)
+            {
+                rows.Add((byte)(field2 >> (8 * i)));
+            }
+            rows.Add((byte)(field3 >> 8));
+            rows.Add((byte)field3);
+        }
+        var dictionary = new PdfDictionary().Set("Type", new PdfName("XRef")).Set("Size", size).Set("Root", root);
+        if (info is not null)
+        {
+            dictionary.Set("Info", info);
+        }
+        if (_security is not null)
+        {
+            dictionary.Set("Encrypt", new PdfReference(encryptNumber));
+            var fileId = new PdfString(_security.FileId, hex: true);
+            dictionary.Set("ID", PdfArray.Of(fileId, fileId));
+        }
+        dictionary.Set("W", PdfArray.Of(1, width, 2));
+        PdfObject xref = new PdfStream(rows.ToArray(), dictionary);
+        if (Compress)
+        {
+            xref = Compressed(xref);
+        }
+        PdfObject.WriteAscii(output, string.Create(CultureInfo.InvariantCulture, $"{xrefNumber} 0 obj\n"));
+        ((PdfStream)xref).WriteIndirect(output);
+        PdfObject.WriteAscii(output, string.Create(CultureInfo.InvariantCulture, $"\nendobj\nstartxref\n{xrefOffset}\n%%EOF\n"));
+    }
+
+    private void WriteIndirect(MemoryStream output, int number, PdfObject obj, bool encrypt)
+    {
+        if (_security is not null && encrypt)
+        {
+            obj = _security.EncryptObject(obj, number);
+        }
+        PdfObject.WriteAscii(output, string.Create(CultureInfo.InvariantCulture, $"{number} 0 obj\n"));
+        if (obj is PdfStream stream)
+        {
+            stream.WriteIndirect(output);
+        }
+        else
+        {
+            obj.WriteTo(output);
+        }
+        PdfObject.WriteAscii(output, "\nendobj\n");
+    }
 }

@@ -45,6 +45,8 @@ public final class PdfWriter {
     private final List<PdfObject> objects = new ArrayList<>();
     private SecurityHandler security;
     private boolean compress;
+    private boolean objectStreams;
+    private static final int OBJECTS_PER_STREAM = 100;
 
     public PdfWriter() {
         this("1.7");
@@ -75,6 +77,32 @@ public final class PdfWriter {
      */
     public void setCompress(boolean compress) {
         this.compress = compress;
+    }
+
+    /** Whether objects go into object streams, with a cross-reference stream; see {@link #setObjectStreams}. */
+    public boolean isObjectStreams() {
+        return objectStreams;
+    }
+
+    /**
+     * Puts objects other than streams into object streams (7.5.7), of up to 100 objects each, and
+     * writes a cross-reference stream (7.5.8) in place of the table. Files get much smaller, above
+     * all with {@link #setCompress}; readers older than PDF 1.5 cannot open them.
+     *
+     * @throws IllegalArgumentException if the version is older than 1.5
+     */
+    public void setObjectStreams(boolean objectStreams) {
+        if (objectStreams) {
+            checkObjectStreams(version);
+        }
+        this.objectStreams = objectStreams;
+    }
+
+    static void checkObjectStreams(String version) {
+        String[] parts = version.split("\\.");
+        if (Integer.parseInt(parts[0]) < 2 && Integer.parseInt(parts[1]) < 5) {
+            throw new IllegalArgumentException("object streams need PDF 1.5 or later");
+        }
     }
 
     /** A FlateDecode copy of a stream that has no filter yet, if that is smaller. */
@@ -194,6 +222,12 @@ public final class PdfWriter {
                 catalog.put("Extensions", extensions);
                 objects.set(root.getNumber() - 1, catalog);
             }
+        }
+        if (objectStreams) {
+            writeCompact(out, objects, root, info);
+            return out.toByteArray();
+        }
+        if (security != null) {
             for (int i = 0; i < objects.size(); i++) {
                 objects.set(i, security.encryptObject(objects.get(i), i + 1));
             }
@@ -250,5 +284,125 @@ public final class PdfWriter {
     @Override
     public String toString() {
         return "PdfWriter(version " + version + ", " + objects.size() + " objects)";
+    }
+
+    /**
+     * The body as object streams, then a cross-reference stream. Numbering: the objects (1 to N),
+     * the encryption dictionary, the object streams, the cross-reference stream. Streams and the
+     * encryption dictionary stay outside object streams (7.5.7); objects inside one are encrypted
+     * with it, not one by one (7.6.2), and the cross-reference stream is never encrypted (7.6.1).
+     */
+    private void writeCompact(ByteArrayOutputStream out, List<PdfObject> objects, PdfReference root,
+            PdfReference info) {
+        int count = objects.size();
+        List<Integer> loose = new ArrayList<>();
+        List<Integer> packed = new ArrayList<>();
+        for (int n = 1; n <= count; n++) {
+            // Encrypted, the catalog stays outside too: some readers (PdfPig) load it before
+            // they set up decryption.
+            boolean outside = objects.get(n - 1) instanceof PdfStream || (security != null && n == root.getNumber());
+            (outside ? loose : packed).add(n);
+        }
+        int nextNumber = count + 1;
+        int encryptNumber = -1;
+        if (security != null) {
+            encryptNumber = nextNumber++;
+        }
+        long[][] entries = new long[count + 2 + packed.size() / OBJECTS_PER_STREAM + 2][];
+        List<Integer> streamNumbers = new ArrayList<>();
+        List<PdfStream> streams = new ArrayList<>();
+        for (int start = 0; start < packed.size(); start += OBJECTS_PER_STREAM) {
+            List<Integer> group = packed.subList(start, Math.min(start + OBJECTS_PER_STREAM, packed.size()));
+            int number = nextNumber++;
+            StringBuilder header = new StringBuilder();
+            ByteArrayOutputStream body = new ByteArrayOutputStream();
+            for (int index = 0; index < group.size(); index++) {
+                int member = group.get(index);
+                entries[member] = new long[] {2, number, index};
+                if (index > 0) {
+                    header.append(' ');
+                    body.write('\n');
+                }
+                header.append(member).append(' ').append(body.size());
+                objects.get(member - 1).writeTo(body);
+            }
+            header.append('\n');
+            byte[] head = header.toString().getBytes(java.nio.charset.StandardCharsets.US_ASCII);
+            byte[] data = new byte[head.length + body.size()];
+            System.arraycopy(head, 0, data, 0, head.length);
+            System.arraycopy(body.toByteArray(), 0, data, head.length, body.size());
+            PdfStream stream = new PdfStream(data, new PdfDictionary()
+                    .put("Type", new PdfName("ObjStm")).put("N", group.size()).put("First", head.length));
+            streamNumbers.add(number);
+            streams.add(compress ? (PdfStream) compressed(stream) : stream);
+        }
+        int xrefNumber = nextNumber;
+        int size = xrefNumber + 1;
+        for (int number : loose) {
+            entries[number] = new long[] {1, out.size(), 0};
+            writeIndirect(out, number, objects.get(number - 1), true);
+        }
+        if (security != null) {
+            entries[encryptNumber] = new long[] {1, out.size(), 0};
+            writeIndirect(out, encryptNumber, security.dictionary, false);
+        }
+        for (int i = 0; i < streams.size(); i++) {
+            entries[streamNumbers.get(i)] = new long[] {1, out.size(), 0};
+            writeIndirect(out, streamNumbers.get(i), streams.get(i), true);
+        }
+        long xrefOffset = out.size();
+        entries[xrefNumber] = new long[] {1, xrefOffset, 0};
+        long largest = 0;
+        for (int n = 1; n < size; n++) {
+            largest = Math.max(largest, entries[n][1]);
+        }
+        int width = Math.max(1, (64 - Long.numberOfLeadingZeros(largest) + 7) / 8);
+        ByteArrayOutputStream rows = new ByteArrayOutputStream();
+        rows.write(0);
+        for (int i = 0; i < width; i++) {
+            rows.write(0);
+        }
+        rows.write(0xFF);
+        rows.write(0xFF); // object 0: free, generation 65535
+        for (int n = 1; n < size; n++) {
+            long[] entry = entries[n];
+            rows.write((int) entry[0]);
+            for (int i = width - 1; i >= 0; i--) {
+                rows.write((int) (entry[1] >> (8 * i)));
+            }
+            rows.write((int) (entry[2] >> 8));
+            rows.write((int) entry[2]);
+        }
+        PdfDictionary dictionary = new PdfDictionary().put("Type", new PdfName("XRef")).put("Size", size)
+                .put("Root", root);
+        if (info != null) {
+            dictionary.put("Info", info);
+        }
+        if (security != null) {
+            dictionary.put("Encrypt", new PdfReference(encryptNumber));
+            PdfString fileId = new PdfString(security.fileId, true);
+            dictionary.put("ID", PdfArray.of(fileId, fileId));
+        }
+        dictionary.put("W", PdfArray.of(1, width, 2));
+        PdfObject xref = new PdfStream(rows.toByteArray(), dictionary);
+        if (compress) {
+            xref = compressed(xref);
+        }
+        PdfObject.writeAscii(out, xrefNumber + " 0 obj\n");
+        ((PdfStream) xref).writeIndirect(out);
+        PdfObject.writeAscii(out, "\nendobj\nstartxref\n" + xrefOffset + "\n%%EOF\n");
+    }
+
+    private void writeIndirect(ByteArrayOutputStream out, int number, PdfObject obj, boolean encrypt) {
+        if (security != null && encrypt) {
+            obj = security.encryptObject(obj, number);
+        }
+        PdfObject.writeAscii(out, number + " 0 obj\n");
+        if (obj instanceof PdfStream stream) {
+            stream.writeIndirect(out);
+        } else {
+            obj.writeTo(out);
+        }
+        PdfObject.writeAscii(out, "\nendobj\n");
     }
 }

@@ -27,6 +27,7 @@ public final class Document implements PageOwner {
 
     private final String version;
     private boolean compress;
+    private boolean objectStreams;
     private final DocumentInfo info = new DocumentInfo();
     private final List<Page> pages = new ArrayList<>();
     private final Map<Font, String> fonts = new LinkedHashMap<>(); // font -> resource name, in order of first use
@@ -125,10 +126,6 @@ public final class Document implements PageOwner {
         return resource;
     }
 
-    /**
-     * Encrypts the file when it is written, with AES-256; see
-     * {@link PdfWriter#encrypt(String, String, int)}. New keys are made each time it is written.
-     */
     /** Whether streams are compressed when written; see {@link PdfWriter#setCompress}. */
     public boolean isCompress() {
         return compress;
@@ -139,6 +136,27 @@ public final class Document implements PageOwner {
         this.compress = compress;
     }
 
+    /** Whether objects go into object streams; see {@link PdfWriter#setObjectStreams}. */
+    public boolean isObjectStreams() {
+        return objectStreams;
+    }
+
+    /**
+     * Uses object streams and a cross-reference stream; see {@link PdfWriter#setObjectStreams}.
+     *
+     * @throws IllegalArgumentException if the version is older than 1.5
+     */
+    public void setObjectStreams(boolean objectStreams) {
+        if (objectStreams) {
+            PdfWriter.checkObjectStreams(version);
+        }
+        this.objectStreams = objectStreams;
+    }
+
+    /**
+     * Encrypts the file when it is written, with AES-256; see
+     * {@link PdfWriter#encrypt(String, String, int)}. New keys are made each time it is written.
+     */
     public void encrypt(String userPassword, String ownerPassword, int permissions) {
         encryption = new Object[] {userPassword == null ? "" : userPassword, ownerPassword, permissions};
     }
@@ -153,6 +171,7 @@ public final class Document implements PageOwner {
             throw new IllegalStateException("a document needs at least one page");
         }
         PdfWriter writer = new PdfWriter(version, compress);
+        writer.setObjectStreams(objectStreams);
         PdfReference pagesRef = writer.reserve();
         Map<Page, PdfReference> pageRefs = new java.util.IdentityHashMap<>(); // links may point ahead
         for (Page page : pages) {

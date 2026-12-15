@@ -37,11 +37,13 @@ class Assembler:
         out.save("combined.pdf")
     """
 
-    def __init__(self, version: str = "1.7", compress: bool = False) -> None:
-        PdfWriter(version)  # validates the version
+    def __init__(self, version: str = "1.7", compress: bool = False, object_streams: bool = False) -> None:
+        PdfWriter(version, object_streams=object_streams)  # validates the version
         self.version = version
         #: Compress streams that have no filter; see :attr:`PdfWriter.compress`.
         self.compress = compress
+        #: Use object streams and a cross-reference stream; see :attr:`PdfWriter.object_streams`.
+        self.object_streams = object_streams
         self._pages: list[tuple[PdfReader, int]] = []
         self._encryption: tuple[str, str | None, int] | None = None
 
@@ -74,7 +76,7 @@ class Assembler:
         """
         if not self._pages:
             raise ValueError("a document needs at least one page")
-        writer = PdfWriter(self.version, self.compress)
+        writer = PdfWriter(self.version, self.compress, self.object_streams)
         root_pages = writer.reserve()
         targets = [writer.reserve() for _ in self._pages]
         sources: dict[int, tuple[PageCopier, list[tuple[PdfReference | None, PdfDictionary]]]] = {}
@@ -99,22 +101,23 @@ class Assembler:
             f.write(self.to_bytes(info))
 
 
-def merge(readers: Iterable[PdfReader], info: DocumentInfo | None = None, compress: bool = False) -> bytes:
+def merge(readers: Iterable[PdfReader], info: DocumentInfo | None = None, compress: bool = False,
+          object_streams: bool = False) -> bytes:
     """Return one document holding every page of ``readers``, in order."""
-    out = Assembler(compress=compress)
+    out = Assembler(compress=compress, object_streams=object_streams)
     for reader in readers:
         out.add_pages(reader)
     return out.to_bytes(info)
 
 
-def split(reader: PdfReader, size: int = 1, compress: bool = False) -> list[bytes]:
+def split(reader: PdfReader, size: int = 1, compress: bool = False, object_streams: bool = False) -> list[bytes]:
     """Return ``reader``'s pages as documents of ``size`` pages each (the last may have fewer)."""
     if size < 1:
         raise ValueError("size must be at least 1")
     count = len(reader.pages)
     parts = []
     for start in range(0, count, size):
-        out = Assembler(compress=compress)
+        out = Assembler(compress=compress, object_streams=object_streams)
         out.add_pages(reader, range(start, min(start + size, count)))
         parts.append(out.to_bytes())
     return parts
