@@ -50,6 +50,18 @@ public abstract class Font
     public virtual double Width(string text, double size) => CodeWidth(Encode(text)) * size / 1000;
 
     /// <summary>
+    /// The kerning between the last code of <paramref name="left"/> and the first of
+    /// <paramref name="right"/>, in thousandths of the font size: none for the standard fonts.
+    /// </summary>
+    internal virtual int Kern(ReadOnlySpan<byte> left, ReadOnlySpan<byte> right) => 0;
+
+    /// <summary>
+    /// <paramref name="codes"/> as TJ operands (9.4.3): runs of codes (<c>byte[]</c>) with, between
+    /// them, the adjustment to make (<c>int</c>). The standard fonts are not kerned.
+    /// </summary>
+    internal virtual List<object> Kerned(byte[] codes) => new() { codes };
+
+    /// <summary>
     /// Breaks <paramref name="text"/> into encoded lines no wider than <paramref name="width"/>
     /// points: at spaces and newlines, and between characters for a word too wide alone.
     /// </summary>
@@ -68,12 +80,17 @@ public abstract class Font
             {
                 byte[] codes = Encode(word);
                 int wordWidth = CodeWidth(codes);
-                if (line.Count > 0 && lineWidth + spaceWidth + wordWidth <= limit)
+                if (line.Count > 0)
                 {
-                    line.AddRange(space);
-                    line.AddRange(codes);
-                    lineWidth += spaceWidth + wordWidth;
-                    continue;
+                    ReadOnlySpan<byte> tail = System.Runtime.InteropServices.CollectionsMarshal.AsSpan(line)[^Math.Min(step, line.Count)..];
+                    int joined = lineWidth + Kern(tail, space) + spaceWidth + Kern(space, codes) + wordWidth; // kerning included, as it is drawn
+                    if (joined <= limit)
+                    {
+                        line.AddRange(space);
+                        line.AddRange(codes);
+                        lineWidth = joined;
+                        continue;
+                    }
                 }
                 if (line.Count > 0)
                 {
@@ -89,7 +106,8 @@ public abstract class Font
                     int cutWidth = CodeWidth(codes.AsSpan(start, step));
                     while (cut < codes.Length)
                     {
-                        int nextWidth = cutWidth + CodeWidth(codes.AsSpan(cut, step));
+                        int nextWidth = cutWidth + Kern(codes.AsSpan(cut - step, step), codes.AsSpan(cut))
+                            + CodeWidth(codes.AsSpan(cut, step));
                         if (nextWidth > limit)
                         {
                             break;
@@ -98,8 +116,8 @@ public abstract class Font
                         cut += step;
                     }
                     lines.Add(codes[start..cut]);
+                    wordWidth -= cutWidth + Kern(codes.AsSpan(cut - step, step), codes.AsSpan(cut));
                     start = cut;
-                    wordWidth -= cutWidth;
                 }
                 line = new List<byte>(codes[start..]);
                 lineWidth = wordWidth;

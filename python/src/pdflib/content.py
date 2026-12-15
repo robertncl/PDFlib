@@ -119,6 +119,15 @@ class ContentBuilder:
         self._out += PdfString(codes).to_bytes() + b" "
         return self._op(b"Tj")
 
+    def show_kerned(self, parts: "list[bytes | int]") -> "ContentBuilder":
+        """Show runs of codes with position adjustments between them, in
+        thousandths of the font size (TJ, 9.4.3); one run alone is shown with Tj."""
+        if len(parts) == 1:
+            return self.show_text(parts[0])  # type: ignore[arg-type]
+        self._out += b"[" + b" ".join(PdfString(p).to_bytes() if isinstance(p, bytes) else _num(p)
+                                      for p in parts) + b"] "
+        return self._op(b"TJ")
+
     # Marked content (14.6)
     def begin_marked_content(self, tag: str, mcid: int | None = None) -> "ContentBuilder":
         """Begin a marked-content sequence: ``/tag BMC``, or with ``mcid`` (a

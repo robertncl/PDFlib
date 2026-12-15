@@ -309,7 +309,7 @@ def _draw_row(page: "Page", table: Table, row: _Row, placed: list[_Placed], top:
             else:
                 left = p.x + p.width - table.padding - line_width
             if codes:
-                c.set_text_matrix(1, 0, 0, 1, left, baseline).show_text(codes)
+                c.set_text_matrix(1, 0, 0, 1, left, baseline).show_kerned(p.font.kerned(codes))
             baseline -= p.leading
         c.end_text()
         if cell is not None:

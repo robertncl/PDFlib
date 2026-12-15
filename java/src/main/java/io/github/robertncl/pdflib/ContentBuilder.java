@@ -136,6 +136,30 @@ public final class ContentBuilder {
         return op("Tj");
     }
 
+    /**
+     * Shows runs of codes ({@code byte[]}) with position adjustments ({@code Integer}, in
+     * thousandths of the font size) between them (TJ, 9.4.3); one run alone is shown with Tj.
+     */
+    public ContentBuilder showKerned(java.util.List<Object> parts) {
+        if (parts.size() == 1) {
+            return showText((byte[]) parts.get(0));
+        }
+        out.write('[');
+        for (int i = 0; i < parts.size(); i++) {
+            if (i > 0) {
+                out.write(' ');
+            }
+            if (parts.get(i) instanceof byte[] codes) {
+                new PdfString(codes).writeTo(out);
+            } else {
+                PdfObject.writeAscii(out, PdfReal.format((Integer) parts.get(i)));
+            }
+        }
+        out.write(']');
+        out.write(' ');
+        return op("TJ");
+    }
+
     /** Begins a marked-content sequence (14.6): {@code /tag BMC}. */
     public ContentBuilder beginMarkedContent(String tag) {
         new PdfName(tag).writeTo(out);

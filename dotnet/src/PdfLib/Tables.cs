@@ -389,7 +389,7 @@ public sealed class Table
                 };
                 if (codes.Length > 0)
                 {
-                    c.SetTextMatrix(1, 0, 0, 1, left, baseline).ShowText(codes);
+                    c.SetTextMatrix(1, 0, 0, 1, left, baseline).ShowKerned(p.Font.Kerned(codes));
                 }
                 baseline -= p.Leading;
             }

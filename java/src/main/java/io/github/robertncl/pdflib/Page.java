@@ -436,7 +436,7 @@ public class Page {
         if (color != null) {
             content.setFillRgb(color.red(), color.green(), color.blue());
         }
-        content.beginText().setFont(resource, size).moveText(x, y).showText(codes).endText();
+        content.beginText().setFont(resource, size).moveText(x, y).showKerned(f.kerned(codes)).endText();
         content.restoreState();
         Structure.end(this, marked);
         return f.codeWidth(codes) * size / 1000;
@@ -497,7 +497,7 @@ public class Page {
             }
             content.setTextMatrix(1, 0, 0, 1, x + offset, baseline);
             if (codes.length > 0) {
-                content.showText(codes);
+                content.showKerned(f.kerned(codes));
             }
             baseline -= lead;
         }

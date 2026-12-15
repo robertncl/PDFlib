@@ -615,6 +615,153 @@ def collection(fonts):
     return bytes(out + body)
 
 
+# -- OpenType layout tables (GSUB, GPOS) and a legacy kern table, for shaping tests.
+
+def u16s(*values):
+    return b"".join(struct.pack(">H", v & 0xFFFF) for v in values)
+
+
+def with_offsets(head, children):
+    """``head`` followed by a 16-bit offset to each child (from the start of
+    ``head``), then the children."""
+    offset = len(head) + 2 * len(children)
+    out, body = bytearray(head), bytearray()
+    for child in children:
+        out += u16s(offset + len(body))
+        body += child
+    return bytes(out + body)
+
+
+def coverage1(glyphs):
+    return u16s(1, len(glyphs), *glyphs)
+
+
+def coverage2(ranges):  # (start, end, start coverage index)
+    return u16s(2, len(ranges)) + b"".join(u16s(*r) for r in ranges)
+
+
+def classdef1(start, classes):
+    return u16s(1, start, len(classes), *classes)
+
+
+def classdef2(ranges):  # (start, end, class)
+    return u16s(2, len(ranges)) + b"".join(u16s(*r) for r in ranges)
+
+
+def lookup(kind, subtables, flag=0):
+    return with_offsets(u16s(kind, flag, len(subtables)), subtables)
+
+
+def extension(kind, subtable):
+    return u16s(1, kind) + struct.pack(">I", 8) + subtable
+
+
+def layout_table(scripts, features, lookups):
+    """scripts: (tag, [feature index]) with a default LangSys each; features:
+    (tag, [lookup index])."""
+    script_records, script_tables = bytearray(), bytearray()
+    for tag, indexes in scripts:
+        lang_sys = u16s(0, 0xFFFF, len(indexes), *indexes)
+        script = u16s(4, 0) + lang_sys  # the default LangSys right after the Script table
+        script_records += tag + u16s(2 + 6 * len(scripts) + len(script_tables))
+        script_tables += script
+    script_list = u16s(len(scripts)) + bytes(script_records) + bytes(script_tables)
+    feature_records, feature_tables = bytearray(), bytearray()
+    for tag, indexes in features:
+        feature_records += tag + u16s(2 + 6 * len(features) + len(feature_tables))
+        feature_tables += u16s(0, len(indexes), *indexes)
+    feature_list = u16s(len(features)) + bytes(feature_records) + bytes(feature_tables)
+    lookup_list = with_offsets(u16s(len(lookups)), lookups)
+    return u16s(1, 0, 10, 10 + len(script_list), 10 + len(script_list) + len(feature_list)) + script_list \
+        + feature_list + lookup_list
+
+
+SHAPING_GLYPHS = [  # name, character, advance (1000 units per em)
+    (".notdef", None, 500), ("space", " ", 250), ("period", ".", 250), ("A", "A", 600), ("T", "T", 560),
+    ("V", "V", 600), ("W", "W", 800), ("a", "a", 500), ("e", "e", 480), ("f", "f", 300), ("i", "i", 260),
+    ("l", "l", 260), ("o", "o", 520), ("y", "y", 500), ("f_i", None, 540), ("f_l", None, 540),
+    ("f_f_i", None, 820), ("e.alt", None, 470),
+]
+
+
+def shaping_font(layout):
+    """A TrueType font for shaping: with ``layout``, a GSUB (the ligatures fi, fl
+    and ffi; e as e.alt) and a GPOS that kerns; without, a legacy kern table."""
+    g = {name: i for i, (name, _, _) in enumerate(SHAPING_GLYPHS)}
+    widths = [w for _, _, w in SHAPING_GLYPHS]
+    mapping = {ord(c): i for i, (_, c, _) in enumerate(SHAPING_GLYPHS) if c}
+    glyf, loca = b"", []
+    for i, w in enumerate(widths):
+        loca.append(len(glyf))
+        if i != g["space"]:
+            box = ttf_box(w, 700)
+            glyf += box + b"\0" * (-len(box) % 4)
+    loca.append(len(glyf))
+    count = len(widths)
+    tables = {
+        b"head": struct.pack(">IIIIHHqqhhhhHHhhh", 0x00010000, 0x00010000, 0, 0x5F0F3CF5, 0x0003, 1000,
+                             0, 0, 0, -200, 900, 800, 0, 8, 2, 1, 0),
+        b"hhea": struct.pack(">IhhhHhhhhhhhhhhhH", 0x00010000, 800, -200, 0, max(widths), 0, -200, 900,
+                             800, 1, 0, 0, 0, 0, 0, 0, count),
+        b"maxp": struct.pack(">IHHHHHHHHHHHHHH", 0x00010000, count, 4, 1, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0),
+        b"OS/2": struct.pack(">HhHHH", 4, 500, 400, 5, 0) + bytes(58)
+                 + struct.pack(">hhhHH", 800, -200, 0, 900, 200) + bytes(8)
+                 + struct.pack(">hhHHH", 500, 700, 0, 32, 0),
+        b"hmtx": b"".join(struct.pack(">Hh", w, 50) for w in widths),
+        b"loca": b"".join(struct.pack(">I", offset) for offset in loca),
+        b"glyf": glyf,
+        b"cmap": ttf_cmap(mapping),
+        b"post": struct.pack(">IihhIIIII", 0x00030000, 0, -100, 50, 0, 0, 0, 0, 0),
+    }
+    if layout:
+        # Ligatures, longest first: f f i, then f i and f l.
+        ligature = lambda glyph, *components: u16s(glyph, len(components) + 1, *components)  # noqa: E731
+        ligature_set = with_offsets(u16s(3), [ligature(g["f_f_i"], g["f"], g["i"]),
+                                              ligature(g["f_i"], g["i"]), ligature(g["f_l"], g["l"])])
+        ligatures = u16s(1, 8, 1, 8 + len(coverage1([g["f"]]))) + coverage1([g["f"]]) + ligature_set
+        single = u16s(2, 8, 1, g["e.alt"]) + coverage2([(g["e"], g["e"], 0)])  # format 2: e -> e.alt
+        unused = u16s(1, 6, (g["o"] - g["a"]) & 0xFFFF) + coverage1([g["a"]])  # format 1: a -> o, in salt
+        tables[b"GSUB"] = layout_table(
+            [(b"DFLT", [0]), (b"latn", [0, 1])],
+            [(b"liga", [0, 1]), (b"salt", [2])],
+            [lookup(4, [ligatures]), lookup(7, [extension(1, single)]), lookup(1, [unused])])
+
+        # Kerning: format 1 pairs for A and T, then format 2 classes (through an extension).
+        pairs = {g["A"]: [(g["V"], -160), (g["W"], -120), (g["y"], -100)], g["T"]: [(g["a"], -140)]}
+        pair_sets = [u16s(len(records), *[v for r in records for v in r]) for _, records in sorted(pairs.items())]
+        cover = coverage1(sorted(pairs))
+        head_size = 10 + 2 * len(pair_sets)
+        offsets, body = [], bytearray()
+        for pair_set in pair_sets:
+            offsets.append(head_size + len(cover) + len(body))
+            body += pair_set
+        format1 = u16s(1, head_size, 0x0004, 0, len(pair_sets), *offsets) + cover + bytes(body)
+        cover2 = coverage2([(g["T"], g["W"], 0)])  # T, V, W
+        class1 = classdef1(g["T"], [1, 2, 2])
+        class2 = classdef2([(g["A"], g["A"], 2), (g["e"], g["e"], 1), (g["o"], g["o"], 1),
+                            (g["e.alt"], g["e.alt"], 1)])
+        matrix = [[0, 0, 0], [0, -180, -60], [0, -100, -150]]  # rows: class 1; columns: class 2
+        records = b"".join(u16s(0, v) for row in matrix for v in row)  # XPlacement 0, then XAdvance
+        head_size = 16
+        format2 = u16s(2, head_size + len(records), 0x0005, 0, head_size + len(records) + len(cover2),
+                       head_size + len(records) + len(cover2) + len(class1), 3, 3) + records + cover2 + class1 + class2
+        tables[b"GPOS"] = layout_table(
+            [(b"DFLT", [0, 1])],
+            [(b"kern", [0, 1]), (b"cpsp", [2])],
+            [lookup(2, [format1]), lookup(9, [extension(2, format2)]),
+             lookup(1, [u16s(1, 8, 0x0004, 500) + coverage1([g["A"]])])])  # cpsp: not applied
+        name = "PdfLibShaping-Regular"
+    else:
+        pairs = sorted([(g["A"], g["V"], -100), (g["V"], g["A"], -100), (g["T"], g["o"], -90)])
+        kern = u16s(0, 14 + 6 * len(pairs), 0x0001, len(pairs), 0, 0, 0) + b"".join(u16s(*p) for p in pairs)
+        cross = u16s(0, 6 + 8 + 6, 0x0005, 1, 0, 0, 0) + u16s(g["A"], g["V"], 400)  # cross-stream: not applied
+        tables[b"kern"] = u16s(0, 2) + kern + cross
+        name = "PdfLibKern-Regular"
+    ps_name = name.encode("utf-16-be")
+    tables[b"name"] = u16s(0, 1, 18) + u16s(3, 1, 0x409, 6, len(ps_name), 0) + ps_name
+    return sfnt(tables, 0x00010000)
+
+
 def main():
     files = {
         "classic.pdf": classic()[0].out,
@@ -632,6 +779,8 @@ def main():
         "font-cyclic.ttf": ttf_font(cyclic=True),
         "font.otf": cff_font(),
         "fonts.ttc": collection([ttf_font(), cff_font()]),
+        "font-shaping.ttf": shaping_font(layout=True),
+        "font-kern.ttf": shaping_font(layout=False),
         "lzw-zeros.bin": lzw_encode(bytes(2_000_000)),  # 2 MB from a few KB: for size limits
         **png_files(),
     }

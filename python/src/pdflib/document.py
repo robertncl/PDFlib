@@ -292,7 +292,7 @@ class Page:
             c.save_state()
             if color is not None:
                 c.set_fill_rgb(*_check_color(color))
-            c.begin_text().set_font(resource, size).move_text(x, y).show_text(codes).end_text()
+            c.begin_text().set_font(resource, size).move_text(x, y).show_kerned(f.kerned(codes)).end_text()
             c.restore_state()
         return f.code_width(codes) * size / 1000
 
@@ -336,7 +336,7 @@ class Page:
                     offset = 0.0
                 c.set_text_matrix(1, 0, 0, 1, x + offset, baseline)
                 if codes:
-                    c.show_text(codes)
+                    c.show_kerned(f.kerned(codes))
                 baseline -= leading
             c.end_text().restore_state()
         return baseline + leading + f.descent * size / 1000
@@ -516,10 +516,12 @@ def wrap_text(font: StandardFont | TrueTypeFont, text: str, size: float, width: 
         for word in paragraph.split(" "):
             codes = font.encode(word)
             word_width = font.code_width(codes)
-            if line and line_width + space_width + word_width <= limit:
+            joined = line_width + font.kern_between(bytes(line[-step:]), space) + space_width \
+                + font.kern_between(space, codes) + word_width  # kerning included, as it is drawn
+            if line and joined <= limit:
                 line += space
                 line += codes
-                line_width += space_width + word_width
+                line_width = joined
                 continue
             if line:
                 lines.append(bytes(line))
@@ -531,14 +533,15 @@ def wrap_text(font: StandardFont | TrueTypeFont, text: str, size: float, width: 
                 cut = start + step
                 cut_width = font.code_width(codes[start:cut])
                 while cut < len(codes):
-                    next_width = cut_width + font.code_width(codes[cut : cut + step])
+                    next_width = cut_width + font.kern_between(codes[cut - step:cut], codes[cut:cut + step]) \
+                        + font.code_width(codes[cut:cut + step])
                     if next_width > limit:
                         break
                     cut_width = next_width
                     cut += step
                 lines.append(codes[start:cut])
+                word_width -= cut_width + font.kern_between(codes[cut - step:cut], codes[cut:cut + step])
                 start = cut
-                word_width -= cut_width
             line, line_width = bytearray(codes[start:]), word_width
         lines.append(bytes(line))
     return lines

@@ -32,6 +32,7 @@ import os
 import struct
 from typing import Callable
 
+from . import _layout
 from .objects import (PdfArray, PdfDictionary, PdfInteger, PdfName, PdfObject, PdfReal, PdfReference, PdfStream,
                       PdfString, to_pdf)
 
@@ -222,6 +223,13 @@ class TrueTypeFont:
         self.cap_height = self._scale(cap_height if cap_height is not None else ascender)
         self._cmap = self._find_cmap()
         self._glyph_cache: dict[int, int] = {}
+        #: Whether to use the font's ligatures (GSUB ``liga``). Set it before drawing with the font.
+        self.ligatures = True
+        #: Whether to kern (GPOS ``kern``, else the ``kern`` table). Set it before drawing with the font.
+        self.kerning = True
+        self._substitutions: _layout.Substitutions | None = None
+        self._kerns: _layout.Kerning | None = None
+        self._pair_cache: dict[tuple[int, int], int] = {}
 
     @classmethod
     def open(cls, path: str | os.PathLike[str], index: int = 0) -> "TrueTypeFont":
@@ -330,27 +338,63 @@ class TrueTypeFont:
 
     # -- the font interface the drawing methods use ---------------------------
 
-    def _glyphs(self, text: str) -> list[int]:
+    def _layout(self) -> tuple[_layout.Substitutions, _layout.Kerning]:
+        """The font's ligatures and kerning, read at first use. A damaged layout
+        table is left out: the font then draws without it."""
+        if self._substitutions is None or self._kerns is None:
+            try:
+                self._substitutions = _layout.Substitutions(self._optional(b"GSUB"), self.num_glyphs)
+            except FontFormatError:
+                self._substitutions = _layout.Substitutions(None, self.num_glyphs)
+            try:
+                self._kerns = _layout.Kerning(self._optional(b"GPOS"), self._optional(b"kern"))
+            except FontFormatError:
+                self._kerns = _layout.Kerning(None, None)
+        return self._substitutions, self._kerns
+
+    def _optional(self, tag: bytes) -> _Reader | None:
+        return self._table(tag) if tag in self._tables else None
+
+    def _shape(self, text: str, strict: bool = True) -> list[tuple[int, str]]:
+        """The glyphs that draw ``text``, each with the text it stands for. With
+        ``strict``, a character the font has no glyph for raises ValueError.
+        Ligatures form within runs of text between spaces."""
         glyphs = []
         for char in text:
             glyph = self.glyph(ord(char))
-            if glyph == 0:
+            if glyph == 0 and strict:
                 raise ValueError(f"{self.name} has no glyph for {char!r} (U+{ord(char):04X})")
-            glyphs.append(glyph)
-        return glyphs
+            glyphs.append((glyph, char))
+        if not self.ligatures:
+            return glyphs
+        substitutions, _ = self._layout()
+        if not substitutions.lookups:
+            return glyphs
+        out: list[tuple[int, str]] = []
+        start = 0
+        for i, (_, char) in enumerate([*glyphs, (0, " ")]):
+            if char == " ":
+                out += substitutions.apply(glyphs[start:i])
+                out += glyphs[i:i + 1]
+                start = i + 1
+        return out
+
+    def _glyphs(self, text: str) -> list[int]:
+        return [g for g, _ in self._shape(text)]
 
     def encode(self, text: str) -> bytes:
-        """The character codes for ``text``: glyph indexes, two bytes each.
+        """The character codes for ``text``: glyph indexes, two bytes each, after
+        ligatures are formed.
 
         Raises ValueError for a character the font has no glyph for.
         """
         return b"".join(struct.pack(">H", g) for g in self._glyphs(text))
 
     def _record(self, used: dict[int, str], text: str) -> None:
-        """Note the glyphs ``text`` draws, each with the first character it stood for."""
-        for char in text:
-            if char != "\n":
-                used.setdefault(self.glyph(ord(char)), char)
+        """Note the glyphs ``text`` draws, each with the first text it stood for."""
+        for line in text.split("\n"):
+            for glyph, part in self._shape(line, strict=False):
+                used.setdefault(glyph, part)
 
     def can_encode(self, text: str) -> bool:
         return all(self.glyph(ord(c)) != 0 for c in text)
@@ -358,13 +402,49 @@ class TrueTypeFont:
     def _width(self, glyph: int) -> int:
         return self._scale(self._advances[glyph])
 
+    def _pair(self, left: int, right: int) -> int:
+        """The kerning between two glyphs, in thousandths of the font size."""
+        if not self.kerning:
+            return 0
+        key = (left, right)
+        value = self._pair_cache.get(key)
+        if value is None:
+            _, kerns = self._layout()
+            value = self._pair_cache[key] = 0 if kerns.empty else self._scale(kerns.pair(left, right))
+        return value
+
+    def kern_between(self, left: bytes, right: bytes) -> int:
+        """The kerning between the last code of ``left`` and the first of
+        ``right``, in thousandths of the font size."""
+        if len(left) < 2 or len(right) < 2:
+            return 0
+        return self._pair(struct.unpack_from(">H", left, len(left) - 2)[0], struct.unpack_from(">H", right)[0])
+
+    def kerned(self, codes: bytes) -> list[bytes | int]:
+        """``codes`` split where kerning moves the next glyph: runs of codes with,
+        between them, the adjustment to make (a TJ operand, 9.4.3)."""
+        glyphs = [g for (g,) in struct.iter_unpack(">H", codes[: len(codes) // 2 * 2])]
+        parts: list[bytes | int] = []
+        start = 0
+        for i in range(1, len(glyphs)):
+            kern = self._pair(glyphs[i - 1], glyphs[i])
+            if kern:
+                parts += [codes[2 * start:2 * i], -kern]
+                start = i
+        parts.append(codes[2 * start:])
+        return parts
+
     def code_width(self, codes: bytes) -> int:
-        """Total advance width of character codes, in thousandths of the font size."""
-        return sum(self._width(g) for (g,) in struct.iter_unpack(">H", codes[: len(codes) // 2 * 2]))
+        """Total advance width of character codes, kerning included, in thousandths of the font size."""
+        glyphs = [g for (g,) in struct.iter_unpack(">H", codes[: len(codes) // 2 * 2])]
+        width = sum(self._width(g) for g in glyphs)
+        if self.kerning:
+            width += sum(self._pair(a, b) for a, b in zip(glyphs, glyphs[1:]))
+        return width
 
     def width(self, text: str, size: float) -> float:
         """Advance width of ``text`` at ``size`` points, in points."""
-        return sum(self._width(g) for g in self._glyphs(text)) * size / 1000
+        return self.code_width(self.encode(text)) * size / 1000
 
     def __repr__(self) -> str:
         return f"TrueTypeFont({self.name!r})"

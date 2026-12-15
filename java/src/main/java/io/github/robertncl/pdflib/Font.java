@@ -72,6 +72,22 @@ public abstract sealed class Font permits StandardFont, TrueTypeFont {
     /** Bytes per character code. */
     abstract int codeSize();
 
+    /**
+     * The kerning between the code ending at {@code leftEnd} and the code starting at
+     * {@code rightStart}, in thousandths of the font size: none for the standard fonts.
+     */
+    int kern(byte[] left, int leftEnd, byte[] right, int rightStart) {
+        return 0;
+    }
+
+    /**
+     * {@code codes} as TJ operands (9.4.3): runs of codes ({@code byte[]}) with, between them, the
+     * adjustment to make ({@code Integer}). The standard fonts are not kerned.
+     */
+    List<Object> kerned(byte[] codes) {
+        return List.of(codes);
+    }
+
     /** Advance width of {@code text} at {@code size} points, in points. */
     public double width(String text, double size) {
         return codeWidth(encode(text)) * size / 1000;
@@ -90,14 +106,20 @@ public abstract sealed class Font permits StandardFont, TrueTypeFont {
         for (String paragraph : text.split("\n", -1)) {
             Parser.ByteBuilder line = new Parser.ByteBuilder();
             int lineWidth = 0;
+            byte[] tail = new byte[0]; // the line's last code
             for (String word : paragraph.split(" ", -1)) {
                 byte[] codes = encode(word);
                 int wordWidth = codeWidth(codes);
-                if (line.size() > 0 && lineWidth + spaceWidth + wordWidth <= limit) {
-                    line.add(space, 0, space.length);
-                    line.add(codes, 0, codes.length);
-                    lineWidth += spaceWidth + wordWidth;
-                    continue;
+                if (line.size() > 0) {
+                    int joined = lineWidth + kern(tail, tail.length, space, 0) + spaceWidth
+                            + kern(space, space.length, codes, 0) + wordWidth; // kerning included, as it is drawn
+                    if (joined <= limit) {
+                        line.add(space, 0, space.length);
+                        line.add(codes, 0, codes.length);
+                        lineWidth = joined;
+                        tail = codes.length >= step ? Arrays.copyOfRange(codes, codes.length - step, codes.length) : space;
+                        continue;
+                    }
                 }
                 if (line.size() > 0) {
                     lines.add(line.toArray());
@@ -110,7 +132,7 @@ public abstract sealed class Font permits StandardFont, TrueTypeFont {
                     int cut = start + step;
                     int cutWidth = codeWidth(codes, start, cut);
                     while (cut < codes.length) {
-                        int nextWidth = cutWidth + codeWidth(codes, cut, cut + step);
+                        int nextWidth = cutWidth + kern(codes, cut, codes, cut) + codeWidth(codes, cut, cut + step);
                         if (nextWidth > limit) {
                             break;
                         }
@@ -118,12 +140,14 @@ public abstract sealed class Font permits StandardFont, TrueTypeFont {
                         cut += step;
                     }
                     lines.add(Arrays.copyOfRange(codes, start, cut));
+                    wordWidth -= cutWidth + kern(codes, cut, codes, cut);
                     start = cut;
-                    wordWidth -= cutWidth;
                 }
                 line = new Parser.ByteBuilder();
                 line.add(codes, start, codes.length - start);
                 lineWidth = wordWidth;
+                tail = codes.length - start >= step ? Arrays.copyOfRange(codes, codes.length - step, codes.length)
+                        : new byte[0];
             }
             lines.add(line.toArray());
         }

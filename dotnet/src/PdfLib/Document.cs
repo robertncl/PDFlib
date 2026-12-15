@@ -372,7 +372,7 @@ public class Page
         {
             Content.SetFillRgb(c.Red, c.Green, c.Blue);
         }
-        Content.BeginText().SetFont(resource, size).MoveText(x, y).ShowText(codes).EndText();
+        Content.BeginText().SetFont(resource, size).MoveText(x, y).ShowKerned(f.Kerned(codes)).EndText();
         Content.RestoreState();
         Structure.End(this, marked);
         return f.CodeWidth(codes) * size / 1000;
@@ -422,7 +422,7 @@ public class Page
             Content.SetTextMatrix(1, 0, 0, 1, x + offset, baseline);
             if (codes.Length > 0)
             {
-                Content.ShowText(codes);
+                Content.ShowKerned(f.Kerned(codes));
             }
             baseline -= lead;
         }

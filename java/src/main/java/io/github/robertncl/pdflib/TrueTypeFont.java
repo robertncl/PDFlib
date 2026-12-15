@@ -69,12 +69,17 @@ public final class TrueTypeFont extends Font {
     private final int descent;
     private final int capHeight;
     private final int cmapFormat;
+    private boolean ligatures = true;
+    private boolean kerning = true;
+    private Layout.Substitutions substitutions;
+    private Layout.Kerning kerns;
+    private final Map<Long, Integer> pairCache = new HashMap<>();
     private final long cmapOffset;
     private final long cmapLength;
     private final Map<Integer, Integer> glyphCache = new java.util.concurrent.ConcurrentHashMap<>();
 
     /** A bounds-checked big-endian reader over one table. */
-    private final class Table {
+    private final class Table implements Layout.Reader {
         final long start;
         final long end;
         final String tag;
@@ -97,16 +102,32 @@ public final class TrueTypeFont extends Font {
             return (int) (start + offset);
         }
 
-        int u16(long offset) {
+        @Override
+        public String tag(long offset) {
+            int p = check(offset, 4);
+            return new String(data, p, 4, StandardCharsets.ISO_8859_1);
+        }
+
+        @Override
+        public void require(long offset, long size) {
+            if (offset < 0 || size < 0 || start + offset + size > end) {
+                throw new FontFormatException("the " + tag + " table is too short");
+            }
+        }
+
+        @Override
+        public int u16(long offset) {
             int p = check(offset, 2);
             return (data[p] & 0xFF) << 8 | data[p + 1] & 0xFF;
         }
 
-        int i16(long offset) {
+        @Override
+        public int i16(long offset) {
             return (short) u16(offset);
         }
 
-        long u32(long offset) {
+        @Override
+        public long u32(long offset) {
             int p = check(offset, 4);
             return (long) (data[p] & 0xFF) << 24 | (data[p + 1] & 0xFF) << 16 | (data[p + 2] & 0xFF) << 8
                     | data[p + 3] & 0xFF;
@@ -437,15 +458,82 @@ public final class TrueTypeFont extends Font {
         return glyph < numGlyphs ? glyph : 0;
     }
 
-    private int[] glyphs(String text) {
-        return text.codePoints().map(cp -> {
+    /** Whether to use the font's ligatures (GSUB {@code liga}); set it before drawing with the font. */
+    public void setLigatures(boolean ligatures) {
+        this.ligatures = ligatures;
+    }
+
+    public boolean isLigatures() {
+        return ligatures;
+    }
+
+    /** Whether to kern (GPOS {@code kern}, else the {@code kern} table); set it before drawing with the font. */
+    public void setKerning(boolean kerning) {
+        this.kerning = kerning;
+    }
+
+    public boolean isKerning() {
+        return kerning;
+    }
+
+    /** The font's ligatures and kerning, read at first use. A damaged layout table is left out. */
+    private void layout() {
+        if (substitutions != null && kerns != null) {
+            return;
+        }
+        try {
+            substitutions = new Layout.Substitutions(optional("GSUB"), numGlyphs);
+        } catch (FontFormatException e) {
+            substitutions = new Layout.Substitutions(null, numGlyphs);
+        }
+        try {
+            kerns = new Layout.Kerning(optional("GPOS"), optional("kern"));
+        } catch (FontFormatException e) {
+            kerns = new Layout.Kerning(null, null);
+        }
+    }
+
+    private Table optional(String tag) {
+        return tables.containsKey(tag) ? new Table(tag) : null;
+    }
+
+    /**
+     * The glyphs that draw {@code text}, each with the text it stands for. With {@code strict}, a
+     * character the font has no glyph for throws. Ligatures form within runs of text between spaces.
+     */
+    private List<Layout.Shaped> shape(String text, boolean strict) {
+        List<Layout.Shaped> glyphs = new ArrayList<>();
+        text.codePoints().forEach(cp -> {
             int glyph = glyph(cp);
-            if (glyph == 0) {
+            if (glyph == 0 && strict) {
                 throw new IllegalArgumentException(String.format(
                         "%s has no glyph for '%s' (U+%04X)", name, new String(Character.toChars(cp)), cp));
             }
-            return glyph;
-        }).toArray();
+            glyphs.add(new Layout.Shaped(glyph, new String(Character.toChars(cp))));
+        });
+        if (!ligatures) {
+            return glyphs;
+        }
+        layout();
+        if (substitutions.lookups.isEmpty()) {
+            return glyphs;
+        }
+        List<Layout.Shaped> out = new ArrayList<>();
+        int start = 0;
+        for (int i = 0; i <= glyphs.size(); i++) {
+            if (i == glyphs.size() || glyphs.get(i).text().equals(" ")) {
+                out.addAll(substitutions.apply(glyphs.subList(start, i)));
+                if (i < glyphs.size()) {
+                    out.add(glyphs.get(i));
+                }
+                start = i + 1;
+            }
+        }
+        return out;
+    }
+
+    private int[] glyphs(String text) {
+        return shape(text, true).stream().mapToInt(Layout.Shaped::glyph).toArray();
     }
 
     /**
@@ -477,9 +565,55 @@ public final class TrueTypeFont extends Font {
     int codeWidth(byte[] codes, int from, int to) {
         int total = 0;
         for (int i = from; i + 1 < to; i += 2) {
-            total += width((codes[i] & 0xFF) << 8 | codes[i + 1] & 0xFF);
+            total += width(code(codes, i));
+            if (kerning && i > from) {
+                total += pair(code(codes, i - 2), code(codes, i));
+            }
         }
         return total;
+    }
+
+    private static int code(byte[] codes, int i) {
+        return (codes[i] & 0xFF) << 8 | codes[i + 1] & 0xFF;
+    }
+
+    /** The kerning between two glyphs, in thousandths of the font size. */
+    private int pair(int left, int right) {
+        if (!kerning) {
+            return 0;
+        }
+        long key = (long) left << 16 | right;
+        Integer value = pairCache.get(key);
+        if (value == null) {
+            layout();
+            value = kerns.isEmpty() ? 0 : scale(kerns.pair(left, right));
+            pairCache.put(key, value);
+        }
+        return value;
+    }
+
+    @Override
+    int kern(byte[] left, int leftEnd, byte[] right, int rightStart) {
+        if (leftEnd < 2 || rightStart + 2 > right.length) {
+            return 0;
+        }
+        return pair(code(left, leftEnd - 2), code(right, rightStart));
+    }
+
+    @Override
+    List<Object> kerned(byte[] codes) {
+        List<Object> parts = new ArrayList<>();
+        int start = 0;
+        for (int i = 2; i + 1 < codes.length; i += 2) {
+            int kern = pair(code(codes, i - 2), code(codes, i));
+            if (kern != 0) {
+                parts.add(java.util.Arrays.copyOfRange(codes, start, i));
+                parts.add(-kern);
+                start = i;
+            }
+        }
+        parts.add(java.util.Arrays.copyOfRange(codes, start, codes.length / 2 * 2));
+        return parts;
     }
 
     @Override
@@ -489,11 +623,7 @@ public final class TrueTypeFont extends Font {
 
     @Override
     public double width(String text, double size) {
-        int total = 0;
-        for (int glyph : glyphs(text)) {
-            total += width(glyph);
-        }
-        return total * size / 1000;
+        return codeWidth(encode(text)) * size / 1000;
     }
 
     @Override
@@ -505,11 +635,11 @@ public final class TrueTypeFont extends Font {
 
     /** Notes the glyphs {@code text} draws, each with the first character it stood for. */
     void record(Map<Integer, String> used, String text) {
-        text.codePoints().forEach(cp -> {
-            if (cp != '\n') {
-                used.putIfAbsent(glyph(cp), new String(Character.toChars(cp)));
+        for (String line : text.split("\n", -1)) {
+            for (Layout.Shaped shaped : shape(line, false)) {
+                used.putIfAbsent(shaped.glyph(), shaped.text());
             }
-        });
+        }
     }
 
     /** Glyph 0, the glyphs drawn, and every glyph they are built from, sorted. */

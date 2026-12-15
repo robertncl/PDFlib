@@ -35,6 +35,7 @@ same calls produce byte-identical files in every language.
 | PDF/A-2 and PDF/A-3, levels B and U | ✅ | ✅ | ✅ |
 | TrueType fonts: embedding with subsetting, any Unicode text | ✅ | ✅ | ✅ |
 | OpenType CFF fonts (`.otf`, embedded whole) and font collections (`.ttc`, `.otc`) | ✅ | ✅ | ✅ |
+| Ligatures (GSUB `liga`) and kerning (GPOS `kern`, `kern` table) for TrueType/OpenType fonts | ✅ | ✅ | ✅ |
 | Object streams and cross-reference streams on output | ✅ | ✅ | ✅ |
 
 ## Reading
@@ -196,14 +197,24 @@ written as an OpenType font program (`FontFile3`, subtype `OpenType`) under a CI
 whose CIDs are the font's glyph numbers. A font taken from a collection (`.ttc` or `.otc`, by index)
 is written out as a font file of its own.
 
+Text is shaped simply. The font's ligatures (GSUB `liga`: single and ligature substitutions) are
+formed within words. Pairs are kerned with the GPOS `kern` feature (pair adjustment, by glyph and
+by class), or else with the legacy `kern` table. Kerned text is written with `TJ`, and the
+measured widths include the kerning, so wrapping and alignment match what is drawn. A ligature
+copies and extracts as the letters it replaces. Turn either off before drawing with
+`font.ligatures = False` and `font.kerning = False`; in Java, `setLigatures(false)` and
+`setKerning(false)`; in .NET, the `Ligatures` and `Kerning` properties. A damaged layout table is
+ignored, and the font then draws without shaping.
+
 The font's embedding permissions are honored (OS/2 `fsType`): a restricted
 font is refused, and a font that may not be subset is embedded whole. Fonts are
 read defensively: a damaged or hostile font raises `FontFormatError`
 (`FontFormatException` in Java and .NET), never reads out of bounds, and
 cannot loop through composite glyphs.
 
-Not yet: text shaping (ligatures, kerning, Arabic, Indic and other complex
-scripts, right-to-left order), vertical writing, and subsetting CFF outlines, which makes large
+Not yet: complex shaping (contextual lookups, mark positioning, lookup flags,
+Arabic, Indic and other complex scripts, right-to-left order), kerning for the
+standard fonts, vertical writing, and subsetting CFF outlines, which makes large
 `.otf` fonts large in the PDF. CFF2 (variable `.otf`) fonts are refused.
 
 ## Tables
