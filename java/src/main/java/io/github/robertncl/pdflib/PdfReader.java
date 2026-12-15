@@ -294,6 +294,14 @@ public final class PdfReader {
     }
 
     /**
+     * The images of a page (zero-based index), from its resources and those of the forms it
+     * uses: see {@link PageImage}.
+     */
+    public List<PageImage> getImages(int page) {
+        return PageImage.read(this, TextExtractor.inherited(this, getPages().get(page), "Resources"));
+    }
+
+    /**
      * The text on a page (zero-based index), in reading order, a line of text per line. See
      * {@link TextExtractor} for how the text is found and ordered.
      */

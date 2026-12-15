@@ -255,6 +255,13 @@ public sealed class PdfReader
     public string ExtractText(int page) => TextExtractor.ExtractText(this, PageAt(page));
 
     /// <summary>
+    /// The images of a page (zero-based index), from its resources and those of the forms it uses:
+    /// see <see cref="PageImage"/>.
+    /// </summary>
+    public IReadOnlyList<PageImage> GetImages(int page) =>
+        PageImage.Read(this, TextExtractor.Inherited(this, PageAt(page), "Resources"));
+
+    /// <summary>
     /// The fields of the document's interactive form, in the order of its field tree; empty if it
     /// has no form.
     /// </summary>

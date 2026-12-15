@@ -5,16 +5,17 @@ namespace PdfLib;
 /// <summary>
 /// Stream filters (decoding), from ISO 32000-1:2008 section 7.4.
 /// Supported: FlateDecode and LZWDecode (both with PNG and TIFF predictors), ASCIIHexDecode,
-/// ASCII85Decode and RunLengthDecode; Crypt passes data through, because the reader decrypts
-/// streams before decoding them. Image codecs (DCTDecode, JPXDecode, CCITTFaxDecode,
-/// JBIG2Decode) throw <see cref="PdfUnsupportedException"/>. <see cref="FlateEncode"/>
+/// ASCII85Decode, RunLengthDecode and CCITTFaxDecode; Crypt passes data through, because the
+/// reader decrypts streams before decoding them. The other image codecs (DCTDecode, JPXDecode,
+/// JBIG2Decode) throw <see cref="PdfUnsupportedException"/>: see <see cref="PageImage"/> for
+/// getting those images out as they are. <see cref="FlateEncode"/>
 /// compresses data for writing.
 /// </summary>
 public static class Filters
 {
     /// <summary>The filters this version can decode.</summary>
     public static readonly IReadOnlyList<string> SupportedFilters =
-        new[] { "FlateDecode", "LZWDecode", "ASCIIHexDecode", "ASCII85Decode", "RunLengthDecode" };
+        new[] { "FlateDecode", "LZWDecode", "ASCIIHexDecode", "ASCII85Decode", "RunLengthDecode", "CCITTFaxDecode" };
 
     /// <summary>
     /// The most bytes one filter may produce (256 MiB). A few kilobytes of Flate data can expand
@@ -77,6 +78,9 @@ public static class Filters
             "RunLengthDecode" => RunLength(data, maxSize),
             "LZWDecode" => ApplyPredictor(Lzw(data, IntParm(parms, "EarlyChange", 1), maxSize), parms),
             "Crypt" => data, // decryption has already happened in the reader (7.4.10)
+            "CCITTFaxDecode" => Ccitt.Decode(data, IntParm(parms, "K", 0), BoolParm(parms, "EndOfLine", false),
+                BoolParm(parms, "EncodedByteAlign", false), IntParm(parms, "Columns", 1728), IntParm(parms, "Rows", 0),
+                BoolParm(parms, "EndOfBlock", true), BoolParm(parms, "BlackIs1", false), maxSize), // 7.4.6, Table 11
             _ => throw new PdfUnsupportedException($"the {name} filter is not supported yet"),
         };
     }
@@ -225,6 +229,11 @@ public static class Filters
         }
         return output.ToArray();
     }
+
+    private static bool BoolParm(PdfDictionary? parms, string key, bool defaultValue) =>
+        parms?.Get(key) is PdfBoolean b ? b.Value : defaultValue;
+
+    internal static string CanonicalName(string name) => Aliases.GetValueOrDefault(name, name);
 
     private static int IntParm(PdfDictionary? parms, string key, int defaultValue) =>
         parms?.Get(key) is PdfInteger integer

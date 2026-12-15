@@ -1147,7 +1147,7 @@ public static class TextExtractor
     /// <summary>The text on a page, in reading order, one line per line of text.</summary>
     public static string ExtractText(PdfReader reader, PdfDictionary page) => Layout(ExtractChunks(reader, page));
 
-    private static PdfObject? Inherited(PdfReader reader, PdfDictionary page, string key)
+    internal static PdfObject? Inherited(PdfReader reader, PdfDictionary page, string key)
     {
         PdfObject? node = page;
         var seen = new HashSet<int>();
