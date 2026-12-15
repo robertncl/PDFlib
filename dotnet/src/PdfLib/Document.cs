@@ -297,7 +297,7 @@ public class Page
         Content.SaveState().Transform(w, 0, 0, h, x, y).DrawXObject(resource).RestoreState();
     }
 
-    private string FontResource(Font font, string text)
+    internal string FontResource(Font font, string text)
     {
         string resource = _document.FontResource(font, text);
         if (!_fonts.Exists(f => f.Key == resource))
@@ -388,6 +388,17 @@ public class Page
         Content.EndText().RestoreState();
         return baseline + lead + f.Descent * size / 1000;
     }
+
+    /// <summary>
+    /// Draws <paramref name="table"/> with its top left corner at (x, <paramref name="top"/>),
+    /// <paramref name="width"/> points wide: its header rows, then its other rows from
+    /// <paramref name="start"/> (an index among the rows that are not headers) for as long as they
+    /// fit above <paramref name="bottom"/>. Returns where it stopped: the next row to draw, on
+    /// another page, and the y of the table's bottom edge. Nothing is drawn if not even one row
+    /// fits. <see cref="Document.AddTable"/> adds pages as needed.
+    /// </summary>
+    public TableResult DrawTable(Table table, double x, double top, double width, double bottom = 0, int start = 0) =>
+        (table ?? throw new ArgumentNullException(nameof(table))).Draw(this, x, top, width, bottom, start);
 
     /// <summary>Draws a straight line.</summary>
     public void DrawLine(double x1, double y1, double x2, double y2, double lineWidth = 1, Color? color = null)
@@ -550,6 +561,32 @@ public sealed class Document : IPageOwner
     {
         PageSize s = size ?? PageSize.A4;
         return AddPage(s.Width, s.Height);
+    }
+
+    /// <summary>
+    /// Draws <paramref name="table"/> from <paramref name="top"/> on <paramref name="page"/> (a new
+    /// page if null), and goes on on new pages of the same size, starting at
+    /// <paramref name="nextTop"/> (<paramref name="top"/> if null), until every row is drawn; header
+    /// rows repeat on each page. Returns the last page and the y of the table's bottom edge on it.
+    /// </summary>
+    /// <exception cref="ArgumentException">A row is too tall to fit on a page by itself.</exception>
+    public TableResult AddTable(Table table, double x, double top, double width, double bottom = 36, Page? page = null,
+        double? nextTop = null)
+    {
+        page ??= AddPage();
+        CheckPage(page);
+        TableResult result = page.DrawTable(table, x, top, width, bottom);
+        while (result.NextRow < table.BodyRows)
+        {
+            int start = result.NextRow;
+            page = AddPage(page.Width, page.Height);
+            result = page.DrawTable(table, x, nextTop ?? top, width, bottom, start);
+            if (result.NextRow == start)
+            {
+                throw new ArgumentException($"row {start} of the table, with the header rows, does not fit on a page");
+            }
+        }
+        return result;
     }
 
     /// <summary>Adds a page <paramref name="width"/> by <paramref name="height"/> points.</summary>

@@ -111,6 +111,38 @@ public final class Document implements PageOwner {
         return page;
     }
 
+    /** Draws a table on new pages, from {@code top}, 36 points above the bottom; see {@link #addTable(Table, double, double, double, double, Page, Double)}. */
+    public TableResult addTable(Table table, double x, double top, double width) {
+        return addTable(table, x, top, width, 36, null, null);
+    }
+
+    /**
+     * Draws {@code table} from {@code top} on {@code page} (a new page if null), and goes on on new
+     * pages of the same size, starting at {@code nextTop} ({@code top} if null), until every row is
+     * drawn; header rows repeat on each page. Returns the last page and the y of the table's bottom
+     * edge on it.
+     *
+     * @throws IllegalArgumentException if a row is too tall to fit on a page by itself
+     */
+    public TableResult addTable(Table table, double x, double top, double width, double bottom, Page page,
+            Double nextTop) {
+        if (page == null) {
+            page = addPage();
+        }
+        checkPage(page);
+        TableResult result = page.drawTable(table, x, top, width, bottom, 0);
+        while (result.nextRow() < table.getBodyRows()) {
+            int start = result.nextRow();
+            page = addPage(page.getWidth(), page.getHeight());
+            result = page.drawTable(table, x, nextTop != null ? nextTop : top, width, bottom, start);
+            if (result.nextRow() == start) {
+                throw new IllegalArgumentException("row " + start
+                        + " of the table, with the header rows, does not fit on a page");
+            }
+        }
+        return result;
+    }
+
     @Override
     public void claimFieldName(String name) {
         if (!fieldNames.add(name)) {
