@@ -94,7 +94,7 @@ public class OutlineTests
         }
         Walk(bookmarks!.Roots, "");
         Assert.Equal(new[] { "Chapter 1@1", " Section 1.1@1", " Section 1.2@2", "  Detail@3", "Chapter 2@3", "Ünïcode ✓@2" }, seen);
-        Annotation link = pdf.GetPage(1).ExperimentalAccess.GetAnnotations().First();
+        UglyToad.PdfPig.Annotations.Annotation link = pdf.GetPage(1).ExperimentalAccess.GetAnnotations().First();
         Assert.Equal(AnnotationType.Link, link.Type);
     }
 

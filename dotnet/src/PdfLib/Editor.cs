@@ -25,6 +25,8 @@ public sealed class EditPage : Page
 
         public override void AddPageLink(double x, double y, double width, double height, Page target, double? top = null) =>
             _page.AddPageLink(x, y, width, height, target, top);
+
+        internal override void Annotate(Annotation.New annotation) => _page.Annotate(annotation);
     }
 
     private readonly double[] _box;
@@ -70,7 +72,7 @@ public sealed class EditPage : Page
         Rotated = true;
     }
 
-    internal bool Changed => Rotated || Links.Count > 0 || Content.Data.Length > 0 || _under.Content.Data.Length > 0;
+    internal bool Changed => Rotated || Links.Count > 0 || Annotations.Count > 0 || Content.Data.Length > 0 || _under.Content.Data.Length > 0;
 }
 
 /// <summary>
@@ -345,7 +347,7 @@ public sealed class Editor : IPageOwner
             {
                 d.Set("Rotate", page.Rotation);
             }
-            if (page.Links.Count > 0)
+            if (page.Links.Count > 0 || page.Annotations.Count > 0)
             {
                 var annots = new PdfArray();
                 if (Reader.Resolve(d.Get("Annots")) is PdfArray existing)
@@ -373,6 +375,10 @@ public sealed class Editor : IPageOwner
                         annot.Set("Dest", Document.Destination(((EditPage)link.Target!).Reference, link.Top));
                     }
                     annots.Add(c.Add(annot));
+                }
+                foreach (PdfReference reference in Annotation.Write(c.Add, page.Annotations))
+                {
+                    annots.Add(reference);
                 }
                 d.Set("Annots", annots);
             }

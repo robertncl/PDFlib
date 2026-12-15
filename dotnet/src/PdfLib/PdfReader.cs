@@ -248,6 +248,9 @@ public sealed class PdfReader
     /// </summary>
     public string ExtractText(int page) => TextExtractor.ExtractText(this, PageAt(page));
 
+    /// <summary>The annotations on a page (zero-based index), in the order the page lists them.</summary>
+    public List<Annotation> GetAnnotations(int page) => Annotation.Read(this, page);
+
     /// <summary>The document's bookmarks (12.3.3), top-level items first, each with its children.</summary>
     public List<OutlineItem> GetOutline() => new OutlineReader(this).Read();
 

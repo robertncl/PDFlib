@@ -21,6 +21,7 @@ public class Page {
     private final Map<String, Font> fonts = new LinkedHashMap<>(); // resource name -> font
     private final Map<String, Image> images = new LinkedHashMap<>(); // resource name -> image
     private final List<Link> links = new java.util.ArrayList<>();
+    private final List<Annotation.New> annotations = new java.util.ArrayList<>(); // other annotations, in order
 
     /** A link annotation (12.5.6.5): a URI, or a page of the document and the top of the view. */
     record Link(double[] rect, String uri, Page target, Double top) {
@@ -77,6 +78,164 @@ public class Page {
         String resource = document.fontResource(font, text);
         fonts.put(resource, font);
         return resource;
+    }
+
+    List<Annotation.New> getAnnotations() {
+        return annotations;
+    }
+
+    void annotate(Annotation.New annotation) {
+        annotations.add(annotation);
+    }
+
+    // -- annotations (12.5) -----------------------------------------------------------------------
+
+    /** A note: see {@link #addNote(double, double, String, String, Color, boolean, String, Double)}. */
+    public void addNote(double x, double y, String text) {
+        addNote(x, y, text, null, null, false, "Note", null);
+    }
+
+    /**
+     * A note (a text annotation, 12.5.6.4): an icon at (x, y), 20 by 18 points, that opens
+     * {@code text} in a pop-up. {@code icon} is one of {@link Annotation#NOTE_ICONS}; {@code open}
+     * shows the pop-up at first. {@code author}, {@code color} and {@code opacity} may be null.
+     */
+    public void addNote(double x, double y, String text, String author, Color color, boolean open, String icon,
+            Double opacity) {
+        annotate(new Annotation.Note(x, y, text, author, color, open, icon, opacity));
+    }
+
+    /** Highlights the rectangle in yellow, as with a marker pen (12.5.6.10). */
+    public void addHighlight(double x, double y, double width, double height) {
+        addHighlight(x, y, width, height, new Color(1, 1, 0), null, null, null);
+    }
+
+    /** Highlights the rectangle (12.5.6.10). {@code contents}, {@code author} and {@code opacity} may be null. */
+    public void addHighlight(double x, double y, double width, double height, Color color, String contents,
+            String author, Double opacity) {
+        annotate(new Annotation.Markup("Highlight", Annotation.box(x, y, width, height), color, contents, author,
+                opacity));
+    }
+
+    /** Underlines the text in the rectangle in red (12.5.6.10). */
+    public void addUnderline(double x, double y, double width, double height) {
+        addUnderline(x, y, width, height, new Color(1, 0, 0), null, null, null);
+    }
+
+    /** Underlines the text in the rectangle (12.5.6.10). */
+    public void addUnderline(double x, double y, double width, double height, Color color, String contents,
+            String author, Double opacity) {
+        annotate(new Annotation.Markup("Underline", Annotation.box(x, y, width, height), color, contents, author,
+                opacity));
+    }
+
+    /** Strikes out the text in the rectangle in red (12.5.6.10). */
+    public void addStrikeOut(double x, double y, double width, double height) {
+        addStrikeOut(x, y, width, height, new Color(1, 0, 0), null, null, null);
+    }
+
+    /** Strikes out the text in the rectangle (12.5.6.10). */
+    public void addStrikeOut(double x, double y, double width, double height, Color color, String contents,
+            String author, Double opacity) {
+        annotate(new Annotation.Markup("StrikeOut", Annotation.box(x, y, width, height), color, contents, author,
+                opacity));
+    }
+
+    /** Underlines the text in the rectangle with a red wavy line (12.5.6.10). */
+    public void addSquiggly(double x, double y, double width, double height) {
+        addSquiggly(x, y, width, height, new Color(1, 0, 0), null, null, null);
+    }
+
+    /** Underlines the text in the rectangle with a wavy line (12.5.6.10). */
+    public void addSquiggly(double x, double y, double width, double height, Color color, String contents,
+            String author, Double opacity) {
+        annotate(new Annotation.Markup("Squiggly", Annotation.box(x, y, width, height), color, contents, author,
+                opacity));
+    }
+
+    /** A rectangle annotation outlined in red, 1 point wide. */
+    public void addSquare(double x, double y, double width, double height) {
+        addSquare(x, y, width, height, new Color(1, 0, 0), null, 1, null, null, null);
+    }
+
+    /**
+     * A rectangle annotation (Square, 12.5.6.8): outlined in {@code color} (null for no outline)
+     * and filled with {@code fill} (null for no fill).
+     */
+    public void addSquare(double x, double y, double width, double height, Color color, Color fill, double lineWidth,
+            String contents, String author, Double opacity) {
+        annotate(new Annotation.Shape("Square", Annotation.box(x, y, width, height), color, fill, lineWidth, contents,
+                author, opacity));
+    }
+
+    /** An ellipse annotation outlined in red, 1 point wide. */
+    public void addCircle(double x, double y, double width, double height) {
+        addCircle(x, y, width, height, new Color(1, 0, 0), null, 1, null, null, null);
+    }
+
+    /** An ellipse annotation (Circle, 12.5.6.8) inside the rectangle; see {@link #addSquare}. */
+    public void addCircle(double x, double y, double width, double height, Color color, Color fill, double lineWidth,
+            String contents, String author, Double opacity) {
+        annotate(new Annotation.Shape("Circle", Annotation.box(x, y, width, height), color, fill, lineWidth, contents,
+                author, opacity));
+    }
+
+    /** A red line annotation, 1 point wide. */
+    public void addLine(double x1, double y1, double x2, double y2) {
+        addLine(x1, y1, x2, y2, new Color(1, 0, 0), 1, null, null, null);
+    }
+
+    /** A line annotation (12.5.6.7) from (x1, y1) to (x2, y2). */
+    public void addLine(double x1, double y1, double x2, double y2, Color color, double lineWidth, String contents,
+            String author, Double opacity) {
+        annotate(new Annotation.Line(x1, y1, x2, y2, color, lineWidth, contents, author, opacity));
+    }
+
+    /** Red freehand drawing, 2 points wide; see {@link #addInk(double[][], Color, double, String, String, Double)}. */
+    public void addInk(double[][] strokes) {
+        addInk(strokes, new Color(1, 0, 0), 2, null, null, null);
+    }
+
+    /**
+     * Freehand drawing (an ink annotation, 12.5.6.13): each stroke is x, y pairs of points
+     * joined by straight lines.
+     */
+    public void addInk(double[][] strokes, Color color, double lineWidth, String contents, String author,
+            Double opacity) {
+        annotate(new Annotation.Ink(strokes, color, lineWidth, contents, author, opacity));
+    }
+
+    /** Text in a box, in 12-point black Helvetica; see the full form. */
+    public void addFreeText(double x, double y, double width, double height, String text) {
+        addFreeText(x, y, width, height, text, "Helvetica", 12, Color.BLACK, null, Align.LEFT, null, null);
+    }
+
+    /**
+     * Text shown in a box on the page (FreeText, 12.5.6.6), wrapped to its width, in one of the
+     * standard fonts. {@code border} is the box's outline color, or null.
+     */
+    public void addFreeText(double x, double y, double width, double height, String text, String font, double size,
+            Color color, Color border, Align align, String author, Double opacity) {
+        annotate(new Annotation.Text("FreeText", Annotation.box(x, y, width, height), text, font, size, color, border,
+                align, author, opacity));
+    }
+
+    /** A dark red rubber stamp in Helvetica-Bold; see the full form. */
+    public void addStamp(double x, double y, double width, double height, String text) {
+        addStamp(x, y, width, height, text, new Color(0.8, 0, 0), "Helvetica-Bold", null, null);
+    }
+
+    /** A rubber stamp (12.5.6.12): {@code text} in a frame, centered, as large as fits on one line. */
+    public void addStamp(double x, double y, double width, double height, String text, Color color, String font,
+            String author, Double opacity) {
+        double[] rect = Annotation.box(x, y, width, height);
+        StandardFont f = StandardFont.of(font);
+        int textWidth = f.codeWidth(f.encode(text));
+        double size = Math.min(height * 0.6, (width - 8) * 1000 / Math.max(1, textWidth));
+        if (!(size > 0)) {
+            throw new IllegalArgumentException("the stamp is too small for its text");
+        }
+        annotate(new Annotation.Text("Stamp", rect, text, font, size, color, null, Align.CENTER, author, opacity));
     }
 
     List<Link> getLinks() {

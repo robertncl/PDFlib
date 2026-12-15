@@ -23,6 +23,7 @@ public class Page
     private readonly List<KeyValuePair<string, Font>> _fonts = new(); // resource name -> font
     private readonly List<KeyValuePair<string, Image>> _images = new(); // resource name -> image
     private readonly List<Link> _links = new();
+    private readonly List<Annotation.New> _annotations = new(); // other annotations, in order
 
     /// <summary>A link annotation (12.5.6.5): a URI, or a page of the document and the top of the view.</summary>
     internal sealed record Link(double[] Rect, string? Uri, Page? Target, double? Top);
@@ -44,6 +45,104 @@ public class Page
     internal IPageOwner Owner => _document;
 
     internal IReadOnlyList<Link> Links => _links;
+
+    internal IReadOnlyList<Annotation.New> Annotations => _annotations;
+
+    internal virtual void Annotate(Annotation.New annotation) => _annotations.Add(annotation);
+
+    // -- annotations (12.5) ----------------------------------------------------------------------
+
+    /// <summary>
+    /// A note (a text annotation, 12.5.6.4): an icon at (x, y), 20 by 18 points, that opens
+    /// <paramref name="text"/> in a pop-up. <paramref name="icon"/> is one of <see cref="Annotation.NoteIcons"/>;
+    /// <paramref name="open"/> shows the pop-up at first. The color defaults to yellow.
+    /// </summary>
+    public void AddNote(double x, double y, string text, string? author = null, Color? color = null, bool open = false,
+        string icon = "Note", double? opacity = null) =>
+        Annotate(new Annotation.Note(x, y, text, author, color, open, icon, opacity));
+
+    /// <summary>Highlights the rectangle, as with a marker pen (12.5.6.10); yellow by default.</summary>
+    public void AddHighlight(double x, double y, double width, double height, Color? color = null,
+        string? contents = null, string? author = null, double? opacity = null) =>
+        Annotate(new Annotation.Markup("Highlight", Annotation.Box(x, y, width, height), color ?? new Color(1, 1, 0),
+            contents, author, opacity));
+
+    /// <summary>Underlines the text in the rectangle (12.5.6.10); red by default.</summary>
+    public void AddUnderline(double x, double y, double width, double height, Color? color = null,
+        string? contents = null, string? author = null, double? opacity = null) =>
+        Annotate(new Annotation.Markup("Underline", Annotation.Box(x, y, width, height), color ?? new Color(1, 0, 0),
+            contents, author, opacity));
+
+    /// <summary>Strikes out the text in the rectangle (12.5.6.10); red by default.</summary>
+    public void AddStrikeOut(double x, double y, double width, double height, Color? color = null,
+        string? contents = null, string? author = null, double? opacity = null) =>
+        Annotate(new Annotation.Markup("StrikeOut", Annotation.Box(x, y, width, height), color ?? new Color(1, 0, 0),
+            contents, author, opacity));
+
+    /// <summary>Underlines the text in the rectangle with a wavy line (12.5.6.10); red by default.</summary>
+    public void AddSquiggly(double x, double y, double width, double height, Color? color = null,
+        string? contents = null, string? author = null, double? opacity = null) =>
+        Annotate(new Annotation.Markup("Squiggly", Annotation.Box(x, y, width, height), color ?? new Color(1, 0, 0),
+            contents, author, opacity));
+
+    /// <summary>
+    /// A rectangle annotation (Square, 12.5.6.8): outlined in <paramref name="color"/> (red by default;
+    /// pass <paramref name="noOutline"/> for none) and filled with <paramref name="fill"/> (null for no fill).
+    /// </summary>
+    public void AddSquare(double x, double y, double width, double height, Color? color = null, Color? fill = null,
+        double lineWidth = 1, string? contents = null, string? author = null, double? opacity = null,
+        bool noOutline = false) =>
+        Annotate(new Annotation.Shape("Square", Annotation.Box(x, y, width, height),
+            noOutline ? null : color ?? new Color(1, 0, 0), fill, lineWidth, contents, author, opacity));
+
+    /// <summary>An ellipse annotation (Circle, 12.5.6.8) inside the rectangle; see <see cref="AddSquare"/>.</summary>
+    public void AddCircle(double x, double y, double width, double height, Color? color = null, Color? fill = null,
+        double lineWidth = 1, string? contents = null, string? author = null, double? opacity = null,
+        bool noOutline = false) =>
+        Annotate(new Annotation.Shape("Circle", Annotation.Box(x, y, width, height),
+            noOutline ? null : color ?? new Color(1, 0, 0), fill, lineWidth, contents, author, opacity));
+
+    /// <summary>A line annotation (12.5.6.7) from (x1, y1) to (x2, y2); red by default.</summary>
+    public void AddLine(double x1, double y1, double x2, double y2, Color? color = null, double lineWidth = 1,
+        string? contents = null, string? author = null, double? opacity = null) =>
+        Annotate(new Annotation.Line(x1, y1, x2, y2, color ?? new Color(1, 0, 0), lineWidth, contents, author, opacity));
+
+    /// <summary>
+    /// Freehand drawing (an ink annotation, 12.5.6.13): each stroke is a list of points joined by
+    /// straight lines; red by default.
+    /// </summary>
+    public void AddInk(IReadOnlyList<IReadOnlyList<(double X, double Y)>> strokes, Color? color = null,
+        double lineWidth = 2, string? contents = null, string? author = null, double? opacity = null) =>
+        Annotate(new Annotation.Ink(strokes, color ?? new Color(1, 0, 0), lineWidth, contents, author, opacity));
+
+    /// <summary>
+    /// Text shown in a box on the page (FreeText, 12.5.6.6), wrapped to its width, in one of the
+    /// standard fonts; black by default. <paramref name="border"/> is the box's outline color, or null.
+    /// </summary>
+    public void AddFreeText(double x, double y, double width, double height, string text, string font = "Helvetica",
+        double size = 12, Color? color = null, Color? border = null, Align align = Align.Left, string? author = null,
+        double? opacity = null) =>
+        Annotate(new Annotation.TextBox("FreeText", Annotation.Box(x, y, width, height), text, font, size,
+            color ?? Color.Black, border, align, author, opacity));
+
+    /// <summary>
+    /// A rubber stamp (12.5.6.12): <paramref name="text"/> in a frame, centered, as large as fits on
+    /// one line; dark red by default.
+    /// </summary>
+    public void AddStamp(double x, double y, double width, double height, string text, Color? color = null,
+        string font = "Helvetica-Bold", string? author = null, double? opacity = null)
+    {
+        double[] rect = Annotation.Box(x, y, width, height);
+        StandardFont f = StandardFont.Of(font);
+        int textWidth = f.CodeWidth(f.Encode(text));
+        double size = Math.Min(height * 0.6, (width - 8) * 1000 / Math.Max(1, textWidth));
+        if (!(size > 0))
+        {
+            throw new ArgumentException("the stamp is too small for its text");
+        }
+        Annotate(new Annotation.TextBox("Stamp", rect, text, font, size, color ?? new Color(0.8, 0, 0), null,
+            Align.Center, author, opacity));
+    }
 
     /// <summary>
     /// Makes the rectangle with its lower left corner at (x, y) a link that opens
@@ -481,6 +580,10 @@ public sealed class Document : IPageOwner
                     annot.Set("Dest", Destination(pageRefs[link.Target!], link.Top));
                 }
                 annots.Add(writer.Add(annot));
+            }
+            foreach (PdfReference reference in Annotation.Write(writer.Add, page.Annotations))
+            {
+                annots.Add(reference);
             }
             var resources = new PdfDictionary();
             if (page.FontMap.Count > 0)

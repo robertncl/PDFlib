@@ -16,6 +16,7 @@ import math
 from dataclasses import dataclass
 from typing import Any, Callable, Sequence
 
+from .annotations import _Ink, _Line, _Markup, _New, _Note, _Shape, _Text, _box, _color, write_annotations
 from .content import ContentBuilder
 from .fonts import StandardFont, standard_font
 from .truetype import TrueTypeFont
@@ -84,6 +85,8 @@ class Page:
         self.images: dict[str, Image] = {}  # resource name -> image, in order of first use
         # Link annotations (12.5.6.5): (rectangle, URI or None, target page or None, top or None).
         self.links: list[tuple[tuple[float, float, float, float], str | None, Page | None, float | None]] = []
+        # Other annotations, in the order they were added (12.5).
+        self.annotations: list[_New] = []
 
     def _use_font(self, font: StandardFont | TrueTypeFont, text: str) -> str:
         """The resource name of ``font``, which draws ``text`` on this page."""
@@ -106,6 +109,92 @@ class Page:
         the page at its top edge; otherwise the whole page shows."""
         self.document._check_page(target)
         self.links.append((_link_rect(x, y, width, height), None, target, _check_top(top)))
+
+    # -- annotations (12.5): see the annotations module ---------------------
+
+    def _annotate(self, annotation: _New) -> None:
+        self.annotations.append(annotation)
+
+    def add_note(self, x: float, y: float, text: str, author: str | None = None,
+                 color: Color | None = None, open: bool = False, icon: str = "Note",
+                 opacity: float | None = None) -> None:
+        """A note (a text annotation, 12.5.6.4): an icon at (x, y), 20 by 18
+        points, that opens ``text`` in a pop-up. ``icon`` is one of
+        :data:`~pdflib.annotations.NOTE_ICONS`; ``open`` shows the pop-up at first."""
+        self._annotate(_Note(x, y, text, author, _color(color), open, icon, opacity))
+
+    def _markup(self, subtype: str, x: float, y: float, width: float, height: float, color: Color,
+                contents: str | None, author: str | None, opacity: float | None) -> None:
+        self._annotate(_Markup(subtype, _box(x, y, width, height), contents, author, _color(color), opacity))
+
+    def add_highlight(self, x: float, y: float, width: float, height: float, color: Color = (1, 1, 0),
+                      contents: str | None = None, author: str | None = None, opacity: float | None = None) -> None:
+        """Highlight the rectangle, as with a marker pen (12.5.6.10)."""
+        self._markup("Highlight", x, y, width, height, color, contents, author, opacity)
+
+    def add_underline(self, x: float, y: float, width: float, height: float, color: Color = (1, 0, 0),
+                      contents: str | None = None, author: str | None = None, opacity: float | None = None) -> None:
+        """Underline the text in the rectangle (12.5.6.10)."""
+        self._markup("Underline", x, y, width, height, color, contents, author, opacity)
+
+    def add_strikeout(self, x: float, y: float, width: float, height: float, color: Color = (1, 0, 0),
+                      contents: str | None = None, author: str | None = None, opacity: float | None = None) -> None:
+        """Strike out the text in the rectangle (12.5.6.10)."""
+        self._markup("StrikeOut", x, y, width, height, color, contents, author, opacity)
+
+    def add_squiggly(self, x: float, y: float, width: float, height: float, color: Color = (1, 0, 0),
+                     contents: str | None = None, author: str | None = None, opacity: float | None = None) -> None:
+        """Underline the text in the rectangle with a wavy line (12.5.6.10)."""
+        self._markup("Squiggly", x, y, width, height, color, contents, author, opacity)
+
+    def add_square(self, x: float, y: float, width: float, height: float, color: Color | None = (1, 0, 0),
+                   fill: Color | None = None, line_width: float = 1, contents: str | None = None,
+                   author: str | None = None, opacity: float | None = None) -> None:
+        """A rectangle annotation (Square, 12.5.6.8): outlined in ``color``
+        (None for no outline) and filled with ``fill`` (None for no fill)."""
+        self._annotate(_Shape("Square", _box(x, y, width, height), _color(color), _color(fill, "fill"),
+                              line_width, contents, author, opacity))
+
+    def add_circle(self, x: float, y: float, width: float, height: float, color: Color | None = (1, 0, 0),
+                   fill: Color | None = None, line_width: float = 1, contents: str | None = None,
+                   author: str | None = None, opacity: float | None = None) -> None:
+        """An ellipse annotation (Circle, 12.5.6.8) inside the rectangle; see :meth:`add_square`."""
+        self._annotate(_Shape("Circle", _box(x, y, width, height), _color(color), _color(fill, "fill"),
+                              line_width, contents, author, opacity))
+
+    def add_line(self, x1: float, y1: float, x2: float, y2: float, color: Color = (1, 0, 0),
+                 line_width: float = 1, contents: str | None = None, author: str | None = None,
+                 opacity: float | None = None) -> None:
+        """A line annotation (12.5.6.7) from (x1, y1) to (x2, y2)."""
+        self._annotate(_Line(x1, y1, x2, y2, _color(color), line_width, contents, author, opacity))  # type: ignore[arg-type]
+
+    def add_ink(self, strokes: Sequence[Sequence[tuple[float, float]]], color: Color = (1, 0, 0),
+                line_width: float = 2, contents: str | None = None, author: str | None = None,
+                opacity: float | None = None) -> None:
+        """Freehand drawing (an ink annotation, 12.5.6.13): each stroke is a
+        list of (x, y) points joined by straight lines."""
+        self._annotate(_Ink(strokes, _color(color), line_width, contents, author, opacity))  # type: ignore[arg-type]
+
+    def add_free_text(self, x: float, y: float, width: float, height: float, text: str, font: str = "Helvetica",
+                      size: float = 12, color: Color = (0, 0, 0), border: Color | None = None,
+                      align: str = "left", author: str | None = None, opacity: float | None = None) -> None:
+        """Text shown in a box on the page (FreeText, 12.5.6.6), wrapped to its
+        width, in one of the standard fonts. ``border`` is the box's outline color."""
+        self._annotate(_Text("FreeText", _box(x, y, width, height), text, font, size, _color(color),  # type: ignore[arg-type]
+                             _color(border, "border"), align, author, opacity))
+
+    def add_stamp(self, x: float, y: float, width: float, height: float, text: str, color: Color = (0.8, 0, 0),
+                  font: str = "Helvetica-Bold", author: str | None = None, opacity: float | None = None) -> None:
+        """A rubber stamp (12.5.6.12): ``text`` in a frame, centered, as large
+        as fits on one line."""
+        x1, y1, x2, y2 = _box(x, y, width, height)
+        f = standard_font(font)
+        text_width = f.code_width(f.encode(text))
+        size = min(height * 0.6, (width - 8) * 1000 / max(1, text_width))
+        if size <= 0:
+            raise ValueError("the stamp is too small for its text")
+        self._annotate(_Text("Stamp", (x1, y1, x2, y2), text, font, size, _color(color), None, "center",  # type: ignore[arg-type]
+                             author, opacity))
 
     def draw_text(self, text: str, x: float, y: float, font: str | TrueTypeFont = "Helvetica", size: float = 12,
                   color: Color | None = None) -> float:
@@ -445,6 +534,7 @@ class Document:
                 else:
                     annot["Dest"] = _destination(page_refs[id(target)], top)
                 annots.append(writer.add(annot))
+            annots.extend(write_annotations(writer.add, page.annotations))
             resources = PdfDictionary()
             if page.fonts:
                 resources["Font"] = PdfDictionary({r: font_refs[n] for r, n in page.fonts.items()})

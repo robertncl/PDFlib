@@ -281,7 +281,7 @@ public final class Editor implements PageOwner {
             if (page.rotated()) {
                 d.put("Rotate", page.getRotation());
             }
-            if (!page.getLinks().isEmpty()) {
+            if (!page.getLinks().isEmpty() || !page.getAnnotations().isEmpty()) {
                 PdfArray annots = new PdfArray();
                 if (reader.resolve(d.get("Annots")) instanceof PdfArray existing) {
                     for (PdfObject item : existing) {
@@ -302,6 +302,9 @@ public final class Editor implements PageOwner {
                         annot.put("Dest", Document.destination(((EditPage) link.target()).ref(), link.top()));
                     }
                     annots.add(c.add(annot));
+                }
+                for (PdfReference ref : Annotation.write(c::add, page.getAnnotations())) {
+                    annots.add(ref);
                 }
                 d.put("Annots", annots);
             }
