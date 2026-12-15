@@ -387,7 +387,7 @@ public final class TextExtractor {
         // composite fonts
         CMap encoding;
         boolean identity = true;
-        boolean ucs2;
+        String predefined; // the codes' encoding, for a predefined CJK CMap
         double defaultWidth = 1000;
         final Map<Long, Double> cidWidths = new HashMap<>();
         final List<double[]> cidWidthRanges = new ArrayList<>(); // {low, high, width}
@@ -501,8 +501,8 @@ public final class TextExtractor {
             } else if (enc instanceof PdfName name) {
                 String value = name.getValue();
                 identity = value.equals("Identity-H") || value.equals("Identity-V");
-                // Predefined Unicode CMaps: the codes are UTF-16 (9.7.5.2, Table 118).
-                ucs2 = value.contains("UCS2") || value.contains("UTF16");
+                // Other predefined CMaps (9.7.5.2, Table 118): the codes are text in a known encoding.
+                predefined = identity ? null : Cjk.kind(value);
             }
             PdfObject descendants = reader.resolve(font.get("DescendantFonts"));
             if (descendants instanceof PdfArray array && array.size() > 0
@@ -560,7 +560,8 @@ public final class TextExtractor {
             }
             int pos = 0;
             while (pos < data.length) {
-                int length = encoding != null ? encoding.codeLength(data, pos) : 2;
+                int length = encoding != null ? encoding.codeLength(data, pos)
+                        : predefined != null ? Cjk.codeLength(predefined, data, pos) : 2;
                 length = Math.max(1, Math.min(length, data.length - pos));
                 result.add(new long[] {length, toInt(Arrays.copyOfRange(data, pos, pos + length))});
                 pos += length;
@@ -578,12 +579,12 @@ public final class TextExtractor {
             if (!composite) {
                 return codes[(int) code];
             }
-            if (ucs2 && size % 2 == 0) {
+            if (predefined != null) {
                 byte[] bytes = new byte[size];
                 for (int i = 0; i < size; i++) {
                     bytes[i] = (byte) (code >> (8 * (size - 1 - i)));
                 }
-                return new String(bytes, StandardCharsets.UTF_16BE);
+                return Cjk.decode(predefined, bytes);
             }
             return "";
         }
@@ -601,6 +602,8 @@ public final class TextExtractor {
             if (!identity && encoding != null) {
                 Integer found = encoding.cid(size, code);
                 cid = found != null ? found : 0;
+            } else if (!identity) {
+                return defaultWidth * scale; // a predefined CMap: the CID is not known
             }
             Double w = cidWidths.get(cid);
             if (w == null) {

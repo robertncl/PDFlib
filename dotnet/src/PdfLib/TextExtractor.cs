@@ -435,7 +435,7 @@ public static class TextExtractor
         // composite fonts
         private CMap? _encoding;
         private bool _identity = true;
-        private bool _ucs2;
+        private string? _predefined; // the codes' encoding, for a predefined CJK CMap
         private double _defaultWidth = 1000;
         private readonly Dictionary<long, double> _cidWidths = new();
         private readonly List<(long Low, long High, double Width)> _cidWidthRanges = new();
@@ -570,8 +570,8 @@ public static class TextExtractor
             else if (enc is PdfName name)
             {
                 _identity = name.Value is "Identity-H" or "Identity-V";
-                // Predefined Unicode CMaps: the codes are UTF-16 (9.7.5.2, Table 118).
-                _ucs2 = name.Value.Contains("UCS2", StringComparison.Ordinal) || name.Value.Contains("UTF16", StringComparison.Ordinal);
+                // Other predefined CMaps (9.7.5.2, Table 118): the codes are text in a known encoding.
+                _predefined = _identity ? null : Cjk.Kind(name.Value);
             }
             if (reader.Resolve(font.Get("DescendantFonts")) is PdfArray descendants && descendants.Count > 0
                 && reader.Resolve(descendants[0]) is PdfDictionary descendant)
@@ -640,7 +640,8 @@ public static class TextExtractor
             int pos = 0;
             while (pos < data.Length)
             {
-                int length = _encoding?.CodeLength(data, pos) ?? 2;
+                int length = _encoding?.CodeLength(data, pos)
+                    ?? (_predefined is not null ? Cjk.CodeLength(_predefined, data, pos) : 2);
                 length = Math.Max(1, Math.Min(length, data.Length - pos));
                 result.Add((length, ToInt(data.AsSpan(pos, length))));
                 pos += length;
@@ -658,14 +659,14 @@ public static class TextExtractor
             {
                 return _codes[code];
             }
-            if (_ucs2 && size % 2 == 0)
+            if (_predefined is not null)
             {
                 var bytes = new byte[size];
                 for (int i = 0; i < size; i++)
                 {
                     bytes[i] = (byte)(code >> (8 * (size - 1 - i)));
                 }
-                return Encoding.BigEndianUnicode.GetString(bytes);
+                return Cjk.Decode(_predefined, bytes);
             }
             return "";
         }
@@ -686,6 +687,10 @@ public static class TextExtractor
             if (!_identity && _encoding is not null)
             {
                 cid = _encoding.Cid(size, code) ?? 0;
+            }
+            else if (!_identity)
+            {
+                return _defaultWidth * Scale; // a predefined CMap: the CID is not known
             }
             if (!_cidWidths.TryGetValue(cid, out w))
             {
