@@ -30,6 +30,7 @@ same calls produce byte-identical files in every language.
 | Editing encrypted files (same passwords, permissions enforced) | ✅ | ✅ | ✅ |
 | Digital signatures: sign (PAdES B-B, RSA) and verify | ✅ | ✅ | ✅ |
 | Tables: wrapped cells, column spans, repeated headers, page breaks | ✅ | ✅ | ✅ |
+| Text extraction from predefined CJK CMaps (Shift-JIS, EUC, GBK, GB 18030, Big5, UHC, UTF-8/16/32) | ✅ | ✅ | ✅ |
 | Tagged PDF: structure tree, reading order, alternate text, artifacts, language | ✅ | ✅ | ✅ |
 | PDF/A-2 and PDF/A-3, levels B and U | ✅ | ✅ | ✅ |
 | TrueType fonts: embedding with subsetting, any Unicode text | ✅ | ✅ | ✅ |
@@ -98,10 +99,27 @@ XObjects, and handles rotated text, text rise, kerning and word spacing. Text
 comes from ToUnicode maps when a font has one; otherwise from the font's
 encoding (Standard, WinAnsi, MacRoman, the Symbol font's, with `Differences`
 and Adobe glyph names, including `uniXXXX` and `uXXXXX`). Composite (Type 0)
-fonts are read through their embedded CMaps, Identity-H/V, and the predefined
-UCS-2 and UTF-16 CMaps. The three languages give the same text.
+fonts are read through their embedded CMaps and Identity-H/V.
 
-Not yet: other predefined CJK CMaps (such as `90ms-RKSJ-H`), Type 3 glyph
+Without a ToUnicode map, text in the predefined CJK CMaps (ISO 32000-1 Table 118) is also read:
+
+- Unicode: UCS-2, UTF-16, UTF-8, UTF-32;
+- Shift-JIS (`90ms-RKSJ-H` and the other RKSJ CMaps) and EUC-JP;
+- the 7-bit JIS, GB and KSC forms (`H`, `GB-H`, `KSC-H`);
+- GBK and GB 18030;
+- Big Five, including HKSCS;
+- Korean EUC and UHC.
+
+The codes are split by the encoding's byte structure and decoded with the platform's own codecs:
+Python codecs, Java charsets, .NET code pages. So no Adobe CMap data ships with the library. The
+three languages give the same text, and PDFBox and PdfPig agree on the CMaps they support. .NET
+has no HKSCS code page, so it reads HKSCS CMaps as plain Big Five.
+
+The CID of each code is not known without the CMap data, so glyph widths there fall back to the
+font's default width. That only affects how spaces between words are inferred.
+
+Not yet: CNS-EUC and Johab CMaps; Identity-H fonts with neither ToUnicode nor an embedded `cmap`,
+which need Adobe's CID-to-Unicode tables; Type 3 glyph
 procedures, marked-content `ActualText`, and text in annotations. For untrusted
 files, the work for one page is capped at two million content operators, so
 forms that draw each other many times over cannot run for hours.

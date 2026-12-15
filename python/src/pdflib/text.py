@@ -20,6 +20,7 @@ import math
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Iterator
 
+from . import _cjk
 from ._encodings import ENCODINGS, NAMES
 from ._standard14 import FONTS as _STANDARD14
 from ._standard14 import WIN_ANSI as _WIN_ANSI_CODES
@@ -394,7 +395,7 @@ class _Font:
         r = reader.resolve
         self.encoding: CMap | None = None
         self.identity = True
-        self.ucs2 = False
+        self.predefined: str | None = None  # the codes' encoding, for a predefined CJK CMap
         encoding = r(font.get("Encoding"))
         if isinstance(encoding, PdfStream):
             try:
@@ -405,8 +406,8 @@ class _Font:
         elif isinstance(encoding, PdfName):
             name = encoding.value
             self.identity = name in ("Identity-H", "Identity-V")
-            # Predefined Unicode CMaps: the codes are UTF-16 (9.7.5.2, Table 118).
-            self.ucs2 = "UCS2" in name or "UTF16" in name
+            # Other predefined CMaps (9.7.5.2, Table 118): the codes are text in a known encoding.
+            self.predefined = None if self.identity else _cjk.kind(name)
         self.default_width = 1000.0
         self.cid_widths: dict[int, float] = {}
         self.cid_width_ranges: list[tuple[int, int, float]] = []
@@ -453,7 +454,12 @@ class _Font:
         pos = 0
         cmap = self.encoding
         while pos < len(data):
-            length = cmap.code_length(data, pos) if cmap is not None else 2
+            if cmap is not None:
+                length = cmap.code_length(data, pos)
+            elif self.predefined is not None:
+                length = _cjk.code_length(self.predefined, data, pos)
+            else:
+                length = 2
             length = max(1, min(length, len(data) - pos))
             codes.append((length, _int(data[pos : pos + length])))
             pos += length
@@ -466,8 +472,8 @@ class _Font:
                 return text
         if not self.composite:
             return self.codes[code]
-        if self.ucs2:
-            return code.to_bytes(size, "big").decode("utf-16-be", errors="replace") if size % 2 == 0 else ""
+        if self.predefined is not None:
+            return _cjk.decode(self.predefined, code.to_bytes(size, "big"))
         return ""
 
     def width(self, size: int, code: int) -> float:
@@ -484,6 +490,8 @@ class _Font:
         if not self.identity and self.encoding is not None:
             found = self.encoding.cid(size, code)
             cid = found if found is not None else 0
+        elif not self.identity:
+            return self.default_width * self.scale  # a predefined CMap: the CID is not known
         w = self.cid_widths.get(cid)
         if w is None:
             w = self.default_width
