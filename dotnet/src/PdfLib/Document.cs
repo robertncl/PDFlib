@@ -28,6 +28,12 @@ public class Page
     private readonly List<Link> _links = new();
     private readonly List<Annotation.New> _annotations = new(); // other annotations, in order
 
+    /// <summary>The next marked-content identifier, in a tagged document (14.7.4.4).</summary>
+    internal int NextMcid { get; set; }
+
+    /// <summary>Whether marked content is open.</summary>
+    internal bool Marking { get; set; }
+
     /// <summary>A link annotation (12.5.6.5): a URI, or a page of the document and the top of the view.</summary>
     internal sealed record Link(double[] Rect, string? Uri, Page? Target, double? Top);
 
@@ -44,6 +50,35 @@ public class Page
 
     /// <summary>The document this page belongs to.</summary>
     public Document? Document => _document as Document;
+
+    /// <summary>
+    /// In a tagged document, makes what is drawn on this page until the returned object is disposed
+    /// one structure element of type <paramref name="tag"/> (a standard structure type, such as
+    /// <c>"H1"</c>, <c>"Figure"</c> or <c>"Span"</c>), with alternate text <paramref name="alt"/>;
+    /// or, with <c>"Artifact"</c>, marks it as decoration that is not part of the content. Drawing
+    /// calls inside make no elements of their own.
+    /// <code>
+    /// using (page.Mark("H1"))
+    /// {
+    ///     page.DrawText("Results", 72, 760, size: 20);
+    /// }
+    /// </code>
+    /// </summary>
+    /// <exception cref="InvalidOperationException">The document is not tagged, or marked content is already open.</exception>
+    public MarkedContent Mark(string tag, string? alt = null)
+    {
+        if (Document is not { Tagged: true })
+        {
+            throw new InvalidOperationException("the document is not tagged; set Document.Tagged first");
+        }
+        Structure.CheckTag(tag, true);
+        if (Marking)
+        {
+            throw new InvalidOperationException("marked content is already open on this page");
+        }
+        Structure.Begin(this, tag, alt);
+        return new MarkedContent(this);
+    }
 
     internal IPageOwner Owner => _document;
 
@@ -294,7 +329,9 @@ public class Page
         {
             _images.Add(new(resource, image));
         }
+        bool marked = Structure.Begin(this, "Figure");
         Content.SaveState().Transform(w, 0, 0, h, x, y).DrawXObject(resource).RestoreState();
+        Structure.End(this, marked);
     }
 
     internal string FontResource(Font font, string text)
@@ -328,13 +365,16 @@ public class Page
         CheckSize(size);
         Font f = font ?? throw new ArgumentNullException(nameof(font));
         byte[] codes = f.Encode(text);
+        string resource = FontResource(f, text);
+        bool marked = Structure.Begin(this, "P");
         Content.SaveState();
         if (color is { } c)
         {
             Content.SetFillRgb(c.Red, c.Green, c.Blue);
         }
-        Content.BeginText().SetFont(FontResource(f, text), size).MoveText(x, y).ShowText(codes).EndText();
+        Content.BeginText().SetFont(resource, size).MoveText(x, y).ShowText(codes).EndText();
         Content.RestoreState();
+        Structure.End(this, marked);
         return f.CodeWidth(codes) * size / 1000;
     }
 
@@ -362,6 +402,7 @@ public class Page
         double lead = leading ?? size * 1.2;
         List<byte[]> lines = f.Wrap(text, size, width);
         string resource = FontResource(f, text);
+        bool marked = Structure.Begin(this, "P");
         Content.SaveState();
         if (color is { } c)
         {
@@ -386,6 +427,7 @@ public class Page
             baseline -= lead;
         }
         Content.EndText().RestoreState();
+        Structure.End(this, marked);
         return baseline + lead + f.Descent * size / 1000;
     }
 
@@ -403,12 +445,14 @@ public class Page
     /// <summary>Draws a straight line.</summary>
     public void DrawLine(double x1, double y1, double x2, double y2, double lineWidth = 1, Color? color = null)
     {
+        bool marked = Structure.Begin(this, "Artifact");
         Content.SaveState().SetLineWidth(lineWidth);
         if (color is { } c)
         {
             Content.SetStrokeRgb(c.Red, c.Green, c.Blue);
         }
         Content.MoveTo(x1, y1).LineTo(x2, y2).Stroke().RestoreState();
+        Structure.End(this, marked);
     }
 
     /// <summary>
@@ -424,6 +468,7 @@ public class Page
         {
             return;
         }
+        bool marked = Structure.Begin(this, "Artifact");
         Content.SaveState();
         if (outline is { } s)
         {
@@ -447,6 +492,7 @@ public class Page
             Content.Stroke();
         }
         Content.RestoreState();
+        Structure.End(this, marked);
     }
 }
 
@@ -479,6 +525,49 @@ public sealed class Document : IPageOwner
         }
     }
     private (string User, string? Owner, Permission Permissions)? _encryption;
+    private bool _tagged;
+    private readonly Structure.Element _structure = new("Document", null);
+    private readonly Stack<Structure.Element> _groups = new();
+
+    /// <summary>The natural language of the text, such as "en-US" (BCP 47; the catalog's Lang, 14.9.2), or null.</summary>
+    public string? Language { get; set; }
+
+    /// <summary>
+    /// Whether the document is tagged (14.8): each drawing call becomes a structure element, in the
+    /// order of the calls; see <see cref="Page.Mark"/> and <see cref="Group"/>.
+    /// </summary>
+    /// <exception cref="InvalidOperationException">Set after pages were added.</exception>
+    public bool Tagged
+    {
+        get => _tagged;
+        set
+        {
+            if (_pages.Count > 0)
+            {
+                throw new InvalidOperationException("set Tagged before adding pages");
+            }
+            _tagged = value;
+        }
+    }
+
+    /// <summary>
+    /// In a tagged document, opens a structure element of type <paramref name="tag"/> (such as
+    /// "Sect", "L" or "LI") that holds the elements made until the returned group is disposed.
+    /// </summary>
+    /// <exception cref="InvalidOperationException">The document is not tagged.</exception>
+    public StructureGroup Group(string tag, string? alt = null)
+    {
+        if (!_tagged)
+        {
+            throw new InvalidOperationException("the document is not tagged; set Tagged first");
+        }
+        Structure.CheckTag(tag, false);
+        var element = new Structure.Element(tag, CurrentGroup, alt);
+        _groups.Push(element);
+        return new StructureGroup(_groups, element);
+    }
+
+    internal Structure.Element CurrentGroup => _groups.TryPeek(out var top) ? top : _structure;
 
     /// <summary>Makes an empty document of the given PDF version.</summary>
     public Document(string version = "1.7")
@@ -632,6 +721,14 @@ public sealed class Document : IPageOwner
         {
             throw new InvalidOperationException("a document needs at least one page");
         }
+        if (_groups.Count > 0)
+        {
+            throw new InvalidOperationException("a structure group is still open; close it first");
+        }
+        if (_pages.Exists(p => p.Marking))
+        {
+            throw new InvalidOperationException("marked content is still open on a page; close it first");
+        }
         var writer = new PdfWriter(Version, Compress, ObjectStreams);
         PdfReference pagesRef = writer.Reserve();
         var pageRefs = new Dictionary<Page, PdfReference>(ReferenceEqualityComparer.Instance); // links may point ahead
@@ -664,6 +761,18 @@ public sealed class Document : IPageOwner
         var objects = new Forms.Objects(o => writer.Add(o), writer.Reserve, (r, o) => writer.Set(r, o));
         var fieldFonts = new Forms.FieldFonts(o => writer.Add(o));
         var formFields = new List<PdfReference>();
+        // In a tagged document, each page with marked content has a key in the parent tree (14.7.4.4).
+        var parentKeys = new Dictionary<Page, int>(ReferenceEqualityComparer.Instance);
+        if (_tagged)
+        {
+            foreach (Page page in _pages)
+            {
+                if (page.NextMcid > 0)
+                {
+                    parentKeys[page] = parentKeys.Count;
+                }
+            }
+        }
         foreach (Page page in _pages)
         {
             PdfReference content = writer.Add(new PdfStream(page.Content.Data));
@@ -729,10 +838,19 @@ public sealed class Document : IPageOwner
             {
                 pageDict.Set("Annots", annots);
             }
+            if (parentKeys.TryGetValue(page, out int key))
+            {
+                pageDict.Set("StructParents", key);
+            }
+            if (_tagged && annots.Count > 0)
+            {
+                pageDict.Set("Tabs", new PdfName("S")); // tab through the annotations in structure order
+            }
             kids.Add(pageRefs[page]);
             writer.Set(pageRefs[page], pageDict);
         }
         writer.Set(pagesRef, new PdfDictionary().Set("Type", new PdfName("Pages")).Set("Kids", kids).Set("Count", kids.Count));
+        PdfReference? tree = _tagged ? Structure.Write(_structure, writer, pageRefs, parentKeys) : null;
         var catalog = new PdfDictionary().Set("Type", new PdfName("Catalog")).Set("Pages", pagesRef);
         if (_bookmarks.Count > 0)
         {
@@ -743,6 +861,15 @@ public sealed class Document : IPageOwner
         if (formFields.Count > 0)
         {
             catalog.Set("AcroForm", Forms.FormDictionary(formFields, fieldFonts, null, o => o!));
+        }
+        if (!string.IsNullOrEmpty(Language))
+        {
+            catalog.Set("Lang", PdfString.Text(Language));
+        }
+        if (tree is not null)
+        {
+            catalog.Set("MarkInfo", new PdfDictionary().Set("Marked", PdfBoolean.True));
+            catalog.Set("StructTreeRoot", tree);
         }
         PdfReference root = writer.Add(catalog);
         PdfDictionary? infoDict = Info.ToDictionary();

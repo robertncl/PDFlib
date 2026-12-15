@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Sequence
 
 from .fonts import StandardFont
+from .structure import _Element, begin, end, marked, tagging
 from .truetype import TrueTypeFont
 
 if TYPE_CHECKING:
@@ -129,6 +130,7 @@ class Table:
         self.align = align
         self.valign = valign
         self._rows: list[_Row] = []
+        self._element: tuple[object, _Element] | None = None  # (document, Table element) when tagged
 
     @property
     def header_rows(self) -> int:
@@ -170,6 +172,7 @@ class _Placed:
     leading: float
     lines: list[bytes]
     content_height: float
+    resource: str = ""
 
 
 def _layout(table: Table, row: _Row, x: float, widths: list[float]) -> tuple[list[_Placed], float]:
@@ -229,23 +232,61 @@ def draw_table(page: "Page", table: Table, x: float, top: float, width: float, b
         index += 1
     if body and not rows:
         return TableResult(page, start, top)  # nothing drawn: no room for the next row, or none left
+    drawn = [*headers, *rows]
+    for placed, _, _ in drawn:  # every font is checked before anything is drawn
+        for p in placed:
+            if p.cell.text:
+                p.resource = page._use_font(p.font, p.cell.text)
+    # In a tagged document the table is a Table element of TR rows of TH and TD cells. A table
+    # drawn on several pages is one element; its header rows on the later pages are artifacts.
+    element = None
+    headers_content = True
+    if tagging(page):
+        if start > 0 and table._element is not None and table._element[0] is page.document:
+            element = table._element[1]
+            headers_content = False
+        else:
+            element = _Element("Table", page.document._current_group())
+            table._element = (page.document, element)
     c = page.content
     c.save_state()
     y = top
-    for placed, height, row in [*headers, *rows]:
-        _draw_row(page, table, row, placed, y, height)
+    for placed, height, row in drawn:
+        _draw_row(page, table, row, placed, y, height, element, not row.header or headers_content)
         y -= height
     c.restore_state()
     return TableResult(page, index, y)
 
 
-def _draw_row(page: "Page", table: Table, row: _Row, placed: list[_Placed], top: float, height: float) -> None:
+def _draw_row(page: "Page", table: Table, row: _Row, placed: list[_Placed], top: float, height: float,
+              element: _Element | None, content: bool) -> None:
     c = page.content
+    tr = None
+    artifact: _Element | None | bool = False
+    if element is not None:
+        if content:
+            tr = _Element("TR", element)
+        else:
+            artifact = begin(page, "Artifact")
+    backgrounds = [(p, p.cell.background or row.background or (table.header_background if row.header else None))
+                   for p in placed]
+    if any(b is not None for _, b in backgrounds):
+        with marked(page, "Artifact"):
+            for p, background in backgrounds:
+                if background is not None:
+                    c.set_fill_rgb(*background).rectangle(p.x, top - height, p.width, height).fill()
     for p in placed:
-        background = p.cell.background or row.background or (table.header_background if row.header else None)
-        if background is not None:
-            c.set_fill_rgb(*background).rectangle(p.x, top - height, p.width, height).fill()
-    for p in placed:
+        cell = None
+        if tr is not None:
+            attributes: dict = {"O": "Table"}
+            if row.header:
+                attributes["Scope"] = "Column"
+            if p.cell.colspan > 1:
+                attributes["ColSpan"] = p.cell.colspan
+            if not p.cell.text:
+                _Element("TH" if row.header else "TD", tr, attributes=attributes)
+                continue
+            cell = begin(page, "TH" if row.header else "TD", attributes=attributes, parent=tr)
         if not p.cell.text:
             continue
         valign = p.cell.valign or table.valign
@@ -257,7 +298,7 @@ def _draw_row(page: "Page", table: Table, row: _Row, placed: list[_Placed], top:
             text_top = top - height + table.padding + p.content_height
         align = p.cell.align or table.align
         c.set_fill_rgb(*(p.cell.color or table.color))  # type: ignore[misc]
-        c.begin_text().set_font(page._use_font(p.font, p.cell.text), p.size)
+        c.begin_text().set_font(p.resource, p.size)
         baseline = text_top - p.font.ascent * p.size / 1000
         for codes in p.lines:
             line_width = p.font.code_width(codes) * p.size / 1000
@@ -271,9 +312,13 @@ def _draw_row(page: "Page", table: Table, row: _Row, placed: list[_Placed], top:
                 c.set_text_matrix(1, 0, 0, 1, left, baseline).show_text(codes)
             baseline -= p.leading
         c.end_text()
+        if cell is not None:
+            end(page, cell)
     if table.border_width > 0:
-        c.set_line_width(table.border_width).set_stroke_rgb(*table.border_color)  # type: ignore[misc]
-        for p in placed:
-            c.rectangle(p.x, top - height, p.width, height)
-        c.stroke()
+        with marked(page, "Artifact"):
+            c.set_line_width(table.border_width).set_stroke_rgb(*table.border_color)  # type: ignore[misc]
+            for p in placed:
+                c.rectangle(p.x, top - height, p.width, height)
+            c.stroke()
+    end(page, artifact)
 

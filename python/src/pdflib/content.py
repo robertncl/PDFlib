@@ -119,6 +119,21 @@ class ContentBuilder:
         self._out += PdfString(codes).to_bytes() + b" "
         return self._op(b"Tj")
 
+    # Marked content (14.6)
+    def begin_marked_content(self, tag: str, mcid: int | None = None) -> "ContentBuilder":
+        """Begin a marked-content sequence: ``/tag BMC``, or with ``mcid`` (a
+        marked-content identifier, for the structure tree) ``/tag <</MCID n>> BDC``."""
+        self._out += PdfName(tag).to_bytes() + b" "
+        if mcid is None:
+            return self._op(b"BMC")
+        if not isinstance(mcid, int) or mcid < 0:
+            raise ValueError("an MCID is a non-negative whole number")
+        self._out += b"<</MCID %d>> " % mcid
+        return self._op(b"BDC")
+
+    def end_marked_content(self) -> "ContentBuilder":
+        return self._op(b"EMC")
+
     # External objects (8.8)
     def draw_xobject(self, resource_name: str) -> "ContentBuilder":
         self._out += PdfName(resource_name).to_bytes() + b" "

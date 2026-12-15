@@ -3,6 +3,7 @@
 from .annotations import Annotation
 from .forms import FieldWidget, FormField
 from .signatures import CertificateInfo, SignatureInfo, Signer
+from .structure import MarkedContent, StructureGroup
 from .tables import Cell, Table, TableResult
 from .assembler import Assembler, merge, split
 from .content import ContentBuilder
@@ -60,7 +61,9 @@ __all__ = [
     "FieldWidget",
     "FormField",
     "SignatureInfo",
+    "MarkedContent",
     "Signer",
+    "StructureGroup",
     "Table",
     "TableResult",
     "DocumentInfo",

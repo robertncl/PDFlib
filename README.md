@@ -30,6 +30,7 @@ same calls produce byte-identical files in every language.
 | Editing encrypted files (same passwords, permissions enforced) | ✅ | ✅ | ✅ |
 | Digital signatures: sign (PAdES B-B, RSA) and verify | ✅ | ✅ | ✅ |
 | Tables: wrapped cells, column spans, repeated headers, page breaks | ✅ | ✅ | ✅ |
+| Tagged PDF: structure tree, reading order, alternate text, artifacts, language | ✅ | ✅ | ✅ |
 | TrueType fonts: embedding with subsetting, any Unicode text | ✅ | ✅ | ✅ |
 | Object streams and cross-reference streams on output | ✅ | ✅ | ✅ |
 
@@ -215,6 +216,61 @@ tallest cell. Header rows (bold on light gray by default) repeat at the top of e
 `page.draw_table` draws the rows that fit above `bottom` and returns the next row to draw.
 That works on the pages of an `Editor` too. `Document.add_table` keeps adding pages until the
 table is done. Not yet: row spans, splitting a row taller than a page, and fixed row heights.
+
+## Tagged PDF
+
+A tagged document carries a structure tree (ISO 32000-1 14.7–14.8). It gives screen readers,
+reflow and text extraction the reading order and the role of each piece of content.
+
+Set `tagged` before adding pages. Each drawing call then becomes one structure element, in the
+order of the calls:
+
+| Call | Element |
+| --- | --- |
+| `draw_text` and `draw_text_box` | `P` |
+| `draw_image` | `Figure` |
+| `draw_table` and `add_table` | `Table` of `TR` rows of `TH` and `TD` cells |
+
+`TH` cells carry column scope and `TD` cells their column span. A table drawn across pages is one
+`Table`. Lines, rectangles, table borders and backgrounds are artifacts, and so are header rows
+repeated on later pages.
+
+```python
+doc = Document()
+doc.tagged = True
+doc.language = "en-US"
+page = doc.add_page()
+with page.mark("H1"):                       # another role for what is drawn inside
+    page.draw_text("Results", 72, 760, size=20)
+page.draw_text_box(summary, 72, 730, 450)   # a P
+with doc.group("L"):                        # an element that holds others
+    with doc.group("LI"):
+        with page.mark("Lbl"):
+            page.draw_text("1.", 72, 680)
+        with page.mark("LBody"):
+            page.draw_text("First point", 90, 680)
+with page.mark("Figure", alt="Sales by region"):
+    page.draw_image(chart, 72, 400, width=300)
+with page.mark("Artifact"):                 # decoration: not read out
+    page.draw_text("Page 1", 290, 30, size=8)
+```
+
+The same calls exist in the other languages:
+
+- **Java:** `doc.setTagged(true)`, `doc.setLanguage("en-US")`, `try (var h = page.mark("H1")) { ... }`,
+  `try (var l = doc.group("L")) { ... }`.
+- **.NET:** `new Document { Tagged = true, Language = "en-US" }`, `using (page.Mark("H1")) { ... }`,
+  `using (doc.Group("L")) { ... }`.
+
+The writer:
+
+- marks content with MCIDs (`BDC`/`EMC`);
+- writes the parent tree, `StructParents` on each page and `MarkInfo`;
+- sets the tab order to structure order on pages with annotations;
+- writes `Lang` whenever `language` is set, tagged or not.
+
+Tags must be standard structure types; there is no role map yet. Not yet: annotations, links and
+form fields in the structure tree, and reading the structure tree back.
 
 ## Links and bookmarks
 

@@ -26,6 +26,8 @@ public class Page {
     private final List<Link> links = new java.util.ArrayList<>();
     private final List<Annotation.New> annotations = new java.util.ArrayList<>(); // other annotations, in order
     private final List<Forms.NewField> fields = new java.util.ArrayList<>(); // form fields made here, in order
+    int nextMcid; // the next marked-content identifier, in a tagged document (14.7.4.4)
+    boolean marking; // whether marked content is open
 
     /** A link annotation (12.5.6.5): a URI, or a page of the document and the top of the view. */
     record Link(double[] rect, String uri, Page target, Double top) {
@@ -38,6 +40,39 @@ public class Page {
         this.document = document;
         this.width = width;
         this.height = height;
+    }
+
+    /** As {@link #mark(String, String)}, with no alternate text. */
+    public MarkedContent mark(String tag) {
+        return mark(tag, null);
+    }
+
+    /**
+     * In a tagged document, makes what is drawn on this page until the returned object is closed
+     * one structure element of type {@code tag} (a standard structure type, such as {@code "H1"},
+     * {@code "Figure"} or {@code "Span"}), with alternate text {@code alt}; or, with
+     * {@code "Artifact"}, marks it as decoration that is not part of the content. Drawing calls
+     * inside make no elements of their own.
+     *
+     * <pre>{@code
+     * try (var heading = page.mark("H1")) {
+     *     page.drawText("Results", 72, 760, "Helvetica", 20);
+     * }
+     * }</pre>
+     *
+     * @throws IllegalStateException if the document is not tagged, or marked content is already open
+     */
+    public MarkedContent mark(String tag, String alt) {
+        Document doc = getDocument();
+        if (doc == null || !doc.isTagged()) {
+            throw new IllegalStateException("the document is not tagged; call Document.setTagged first");
+        }
+        Structure.checkTag(tag, true);
+        if (marking) {
+            throw new IllegalStateException("marked content is already open on this page");
+        }
+        Structure.begin(this, tag, alt, null, null);
+        return new MarkedContent(this);
     }
 
     /** The document this page belongs to, or null for a page of an {@link Editor}. */
@@ -395,12 +430,15 @@ public class Page {
         checkSize(size);
         Font f = java.util.Objects.requireNonNull(font, "font");
         byte[] codes = f.encode(text);
+        String resource = fontResource(f, text);
+        boolean marked = Structure.begin(this, "P");
         content.saveState();
         if (color != null) {
             content.setFillRgb(color.red(), color.green(), color.blue());
         }
-        content.beginText().setFont(fontResource(f, text), size).moveText(x, y).showText(codes).endText();
+        content.beginText().setFont(resource, size).moveText(x, y).showText(codes).endText();
         content.restoreState();
+        Structure.end(this, marked);
         return f.codeWidth(codes) * size / 1000;
     }
 
@@ -442,6 +480,7 @@ public class Page {
         double lead = leading == null ? size * 1.2 : leading;
         List<byte[]> lines = f.wrap(text, size, width);
         String resource = fontResource(f, text);
+        boolean marked = Structure.begin(this, "P");
         content.saveState();
         if (color != null) {
             content.setFillRgb(color.red(), color.green(), color.blue());
@@ -463,6 +502,7 @@ public class Page {
             baseline -= lead;
         }
         content.endText().restoreState();
+        Structure.end(this, marked);
         return baseline + lead + f.getDescent() * size / 1000;
     }
 
@@ -513,16 +553,20 @@ public class Page {
         }
         String resource = document.imageResource(image);
         images.put(resource, image);
+        boolean marked = Structure.begin(this, "Figure");
         content.saveState().transform(w, 0, 0, h, x, y).drawXObject(resource).restoreState();
+        Structure.end(this, marked);
     }
 
     /** Draws a straight line. {@code color} may be null for the current color (black). */
     public void drawLine(double x1, double y1, double x2, double y2, double lineWidth, Color color) {
+        boolean marked = Structure.begin(this, "Artifact");
         content.saveState().setLineWidth(lineWidth);
         if (color != null) {
             content.setStrokeRgb(color.red(), color.green(), color.blue());
         }
         content.moveTo(x1, y1).lineTo(x2, y2).stroke().restoreState();
+        Structure.end(this, marked);
     }
 
     /**
@@ -533,6 +577,7 @@ public class Page {
         if (stroke == null && fill == null) {
             return;
         }
+        boolean marked = Structure.begin(this, "Artifact");
         content.saveState();
         if (stroke != null) {
             content.setLineWidth(lineWidth).setStrokeRgb(stroke.red(), stroke.green(), stroke.blue());
@@ -549,5 +594,6 @@ public class Page {
             content.stroke();
         }
         content.restoreState();
+        Structure.end(this, marked);
     }
 }

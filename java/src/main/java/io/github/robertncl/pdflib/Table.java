@@ -2,7 +2,9 @@ package io.github.robertncl.pdflib;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Map;
 
 /**
  * A table to draw with {@link Page#drawTable} or {@link Document#addTable}: rows of cells with
@@ -32,6 +34,8 @@ public final class Table {
     private Page.Align align = Page.Align.LEFT;
     private Page.VAlign valign = Page.VAlign.TOP;
     private final List<Row> rows = new ArrayList<>();
+    private Document elementDocument; // with element: the Table element, when drawn in a tagged document
+    private Structure.Element element;
 
     /** A table whose columns have these relative widths. */
     public Table(double... widths) {
@@ -254,32 +258,86 @@ public final class Table {
         if (!body.isEmpty() && drawn.isEmpty()) {
             return new TableResult(page, start, top); // nothing drawn: no room for the next row, or none left
         }
+        List<Laid> all = new ArrayList<>(headers);
+        all.addAll(drawn);
+        Map<Placed, String> resources = new IdentityHashMap<>(); // every font is checked before anything is drawn
+        for (Laid laid : all) {
+            for (Placed p : laid.cells()) {
+                if (!p.cell().text.isEmpty()) {
+                    resources.put(p, page.fontResource(p.font(), p.cell().text));
+                }
+            }
+        }
+        // In a tagged document the table is a Table element of TR rows of TH and TD cells. A table
+        // drawn on several pages is one element; its header rows on the later pages are artifacts.
+        Structure.Element tableElement = null;
+        boolean headersContent = true;
+        if (Structure.tagging(page)) {
+            if (start > 0 && element != null && elementDocument == page.getDocument()) {
+                tableElement = element;
+                headersContent = false;
+            } else {
+                tableElement = new Structure.Element("Table", page.getDocument().currentGroup(), null, null);
+                element = tableElement;
+                elementDocument = page.getDocument();
+            }
+        }
         ContentBuilder c = page.getContent();
         c.saveState();
         y = top;
-        List<Laid> all = new ArrayList<>(headers);
-        all.addAll(drawn);
         for (Laid laid : all) {
-            drawRow(page, laid, y);
+            drawRow(page, laid, y, resources, tableElement, !laid.row().header() || headersContent);
             y -= laid.height();
         }
         c.restoreState();
         return new TableResult(page, index, y);
     }
 
-    private void drawRow(Page page, Laid laid, double top) {
+    private void drawRow(Page page, Laid laid, double top, Map<Placed, String> resources,
+            Structure.Element tableElement, boolean isContent) {
         ContentBuilder c = page.getContent();
         double height = laid.height();
         Row row = laid.row();
+        Structure.Element tr = null;
+        boolean artifact = false;
+        if (tableElement != null) {
+            if (isContent) {
+                tr = new Structure.Element("TR", tableElement, null, null);
+            } else {
+                artifact = Structure.begin(page, "Artifact");
+            }
+        }
+        List<Color> backgrounds = new ArrayList<>();
+        boolean anyBackground = false;
         for (Placed p : laid.cells()) {
             Color background = p.cell().background != null ? p.cell().background
                     : row.background() != null ? row.background() : row.header() ? headerBackground : null;
-            if (background != null) {
-                c.setFillRgb(background.red(), background.green(), background.blue())
-                        .rectangle(p.x(), top - height, p.width(), height).fill();
+            backgrounds.add(background);
+            anyBackground |= background != null;
+        }
+        if (anyBackground) {
+            boolean marked = Structure.begin(page, "Artifact");
+            for (int i = 0; i < backgrounds.size(); i++) {
+                Color background = backgrounds.get(i);
+                if (background != null) {
+                    Placed p = laid.cells().get(i);
+                    c.setFillRgb(background.red(), background.green(), background.blue())
+                            .rectangle(p.x(), top - height, p.width(), height).fill();
+                }
             }
+            Structure.end(page, marked);
         }
         for (Placed p : laid.cells()) {
+            boolean cell = false;
+            if (tr != null) {
+                Map<String, Object> attributes = Structure.cellAttributes(row.header(), p.cell().colspan);
+                String tag = row.header() ? "TH" : "TD";
+                if (p.cell().text.isEmpty()) {
+                    new Structure.Element(tag, tr, null, attributes);
+                    continue;
+                }
+                cell = Structure.begin(page, tag, null, attributes, tr);
+            }
             if (p.cell().text.isEmpty()) {
                 continue;
             }
@@ -292,7 +350,7 @@ public final class Table {
             Page.Align a = p.cell().align != null ? p.cell().align : align;
             Color fill = p.cell().color != null ? p.cell().color : color;
             c.setFillRgb(fill.red(), fill.green(), fill.blue());
-            c.beginText().setFont(page.fontResource(p.font(), p.cell().text), p.size());
+            c.beginText().setFont(resources.get(p), p.size());
             double baseline = textTop - p.font().getAscent() * p.size() / 1000;
             for (byte[] codes : p.lines()) {
                 double lineWidth = p.font().codeWidth(codes) * p.size() / 1000;
@@ -307,13 +365,17 @@ public final class Table {
                 baseline -= p.leading();
             }
             c.endText();
+            Structure.end(page, cell);
         }
         if (borderWidth > 0) {
+            boolean marked = Structure.begin(page, "Artifact");
             c.setLineWidth(borderWidth).setStrokeRgb(borderColor.red(), borderColor.green(), borderColor.blue());
             for (Placed p : laid.cells()) {
                 c.rectangle(p.x(), top - height, p.width(), height);
             }
             c.stroke();
+            Structure.end(page, marked);
         }
+        Structure.end(page, artifact);
     }
 }

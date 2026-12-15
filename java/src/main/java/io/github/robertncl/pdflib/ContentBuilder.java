@@ -136,6 +136,30 @@ public final class ContentBuilder {
         return op("Tj");
     }
 
+    /** Begins a marked-content sequence (14.6): {@code /tag BMC}. */
+    public ContentBuilder beginMarkedContent(String tag) {
+        new PdfName(tag).writeTo(out);
+        out.write(' ');
+        return op("BMC");
+    }
+
+    /**
+     * Begins a marked-content sequence with a marked-content identifier, for the structure tree:
+     * {@code /tag <</MCID n>> BDC}.
+     */
+    public ContentBuilder beginMarkedContent(String tag, int mcid) {
+        if (mcid < 0) {
+            throw new IllegalArgumentException("an MCID is a non-negative whole number");
+        }
+        new PdfName(tag).writeTo(out);
+        PdfObject.writeAscii(out, " <</MCID " + mcid + ">> ");
+        return op("BDC");
+    }
+
+    public ContentBuilder endMarkedContent() {
+        return op("EMC");
+    }
+
     public ContentBuilder drawXObject(String resourceName) {
         new PdfName(resourceName).writeTo(out);
         out.write(' ');
