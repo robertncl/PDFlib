@@ -31,7 +31,7 @@ public class FontFormatException : ArgumentException
 /// </para>
 /// <para>
 /// Not done: shaping (ligatures, kerning, complex scripts, right to left text), vertical
-/// writing, CFF outlines (OpenType .otf) and font collections (.ttc).
+/// writing, subsetting CFF outlines (OpenType .otf fonts are embedded whole).
 /// </para>
 /// <para>
 /// Every read is checked against the table it reads from, and composite glyphs are followed once
@@ -58,6 +58,7 @@ public sealed class TrueTypeFont : Font
     private readonly int[] _advances;
     private readonly long[] _loca;
     private readonly bool _subset;
+    private readonly bool _cff;
     private readonly int _italicAngle; // 16.16 fixed point
     private readonly bool _fixedPitch;
     private readonly int _cmapFormat;
@@ -114,36 +115,51 @@ public sealed class TrueTypeFont : Font
         }
     }
 
-    /// <summary>Reads a TrueType font.</summary>
+    /// <summary>
+    /// Reads a TrueType or OpenType font, or font <paramref name="index"/> of a .ttc or .otc
+    /// collection (for a single font, the index is 0).
+    /// </summary>
     /// <exception cref="FontFormatException">The font is damaged, of a kind not supported, or may not be embedded.</exception>
-    public TrueTypeFont(byte[] font)
+    public TrueTypeFont(byte[] font, int index = 0)
     {
         _data = (byte[])font.Clone();
         if (_data.Length < 12)
         {
             throw new FontFormatException("not a TrueType font: too short");
         }
-        string version = Encoding.Latin1.GetString(_data, 0, 4);
-        if (version == "OTTO")
+        int start = 0;
+        if (Encoding.Latin1.GetString(_data, 0, 4) == "ttcf")
         {
-            throw new FontFormatException("OpenType fonts with CFF outlines are not supported yet; use a TrueType font");
+            long fonts = ReadU32(8);
+            if (index < 0 || index >= fonts || 12 + 4 * fonts > _data.Length)
+            {
+                throw new FontFormatException($"the collection has {fonts} fonts; there is no font {index}");
+            }
+            long at = ReadU32(12 + 4 * index);
+            if (at + 12 > _data.Length)
+            {
+                throw new FontFormatException("the collection's font directory lies past its end");
+            }
+            start = (int)at;
         }
-        if (version == "ttcf")
+        else if (index != 0)
         {
-            throw new FontFormatException("font collections (.ttc) are not supported; use a single font");
+            throw new FontFormatException("not a font collection: the only font is font 0");
         }
-        if (version != "\0\u0001\0\0" && version != "true")
+        string version = Encoding.Latin1.GetString(_data, start, 4);
+        if (version != "\0\u0001\0\0" && version != "true" && version != "OTTO")
         {
-            throw new FontFormatException("not a TrueType font");
+            throw new FontFormatException("not a TrueType or OpenType font");
         }
-        int count = _data[4] << 8 | _data[5];
-        if (12 + 16L * count > _data.Length)
+        _cff = version == "OTTO";
+        int count = _data[start + 4] << 8 | _data[start + 5];
+        if (start + 12 + 16L * count > _data.Length)
         {
             throw new FontFormatException("the font's table directory is cut off");
         }
         for (int i = 0; i < count; i++)
         {
-            int record = 12 + 16 * i;
+            int record = start + 12 + 16 * i;
             string tag = Encoding.Latin1.GetString(_data, record, 4);
             long offset = ReadU32(record + 8);
             long length = ReadU32(record + 12);
@@ -153,7 +169,9 @@ public sealed class TrueTypeFont : Font
             }
             _tables.TryAdd(tag, (offset, length));
         }
-        foreach (string tag in new[] { "head", "hhea", "maxp", "hmtx", "loca", "glyf", "cmap" })
+        string[] required = _cff ? new[] { "head", "hhea", "maxp", "hmtx", "CFF ", "cmap" }
+            : new[] { "head", "hhea", "maxp", "hmtx", "loca", "glyf", "cmap" };
+        foreach (string tag in required)
         {
             if (!_tables.ContainsKey(tag))
             {
@@ -190,18 +208,22 @@ public sealed class TrueTypeFont : Font
             _advances[g] = hmtx.U16(4L * Math.Min(g, metrics - 1));
         }
 
-        var loca = new Table(this, "loca");
-        long glyfLength = _tables["glyf"].Length;
-        _loca = new long[NumGlyphs + 1];
-        for (int i = 0; i <= NumGlyphs; i++)
+        _loca = Array.Empty<long>();
+        if (!_cff)
         {
-            _loca[i] = longLoca ? loca.U32(4L * i) : loca.U16(2L * i) * 2L;
-        }
-        for (int i = 0; i < NumGlyphs; i++)
-        {
-            if (!(_loca[i] <= _loca[i + 1] && _loca[i + 1] <= glyfLength))
+            var loca = new Table(this, "loca");
+            long glyfLength = _tables["glyf"].Length;
+            _loca = new long[NumGlyphs + 1];
+            for (int i = 0; i <= NumGlyphs; i++)
             {
-                throw new FontFormatException($"glyph {i} lies outside the glyf table");
+                _loca[i] = longLoca ? loca.U32(4L * i) : loca.U16(2L * i) * 2L;
+            }
+            for (int i = 0; i < NumGlyphs; i++)
+            {
+                if (!(_loca[i] <= _loca[i + 1] && _loca[i + 1] <= glyfLength))
+                {
+                    throw new FontFormatException($"glyph {i} lies outside the glyf table");
+                }
             }
         }
 
@@ -224,7 +246,8 @@ public sealed class TrueTypeFont : Font
         {
             throw new FontFormatException("the font's license allows embedding only its bitmaps (OS/2 fsType)");
         }
-        _subset = (fsType & NoSubsetting) == 0;
+        // CFF outlines are embedded whole: subsetting them is not written yet.
+        _subset = (fsType & NoSubsetting) == 0 && !_cff;
 
         if (_tables.ContainsKey("post"))
         {
@@ -240,8 +263,11 @@ public sealed class TrueTypeFont : Font
         (_cmapFormat, _cmapOffset, _cmapLength) = FindCmap();
     }
 
-    /// <summary>Reads the TrueType font in a file.</summary>
-    public static TrueTypeFont Open(string path) => new(File.ReadAllBytes(path));
+    /// <summary>Reads the .ttf or .otf font in a file, or font <paramref name="index"/> of a .ttc or .otc collection.</summary>
+    public static TrueTypeFont Open(string path, int index = 0) => new(File.ReadAllBytes(path), index);
+
+    /// <summary>Whether the outlines are CFF (an OpenType .otf font), not TrueType.</summary>
+    public bool IsCff => _cff;
 
     private long ReadU32(int p) => (long)_data[p] << 24 | (long)_data[p + 1] << 16 | (long)_data[p + 2] << 8 | _data[p + 3];
 
@@ -581,6 +607,18 @@ public sealed class TrueTypeFont : Font
 
     internal byte[] Program(ISet<int> kept)
     {
+        if (_cff) // the whole font, as a font file of its own (it may come from a collection)
+        {
+            var whole = new SortedDictionary<string, byte[]>(StringComparer.Ordinal);
+            foreach (var (tag, entry) in _tables)
+            {
+                if (tag != "DSIG")
+                {
+                    whole[tag] = _data[(int)entry.Offset..(int)(entry.Offset + entry.Length)];
+                }
+            }
+            return Assemble(whole, 0x4F54544F);
+        }
         var glyfTable = new Table(this, "glyf");
         var glyf = new MemoryStream();
         var loca = new MemoryStream();
@@ -605,26 +643,36 @@ public sealed class TrueTypeFont : Font
         tables["glyf"] = glyf.ToArray();
         tables["loca"] = loca.ToArray();
         byte[] head = tables["head"];
-        head[8] = head[9] = head[10] = head[11] = 0; // checkSumAdjustment, set below
         head[50] = 0;
         head[51] = 1; // long loca offsets
+        return Assemble(tables, 0x00010000);
+    }
 
+    /// <summary>
+    /// A font file of <paramref name="tables"/>, in tag order, with checksums and the head
+    /// table's checkSumAdjustment set.
+    /// </summary>
+    private static byte[] Assemble(SortedDictionary<string, byte[]> tables, uint version)
+    {
         int count = tables.Count;
         int search = 1 << (31 - System.Numerics.BitOperations.LeadingZeroCount((uint)count));
         var font = new MemoryStream();
-        PutU32(font, 0x00010000);
+        PutU32(font, version);
         PutU16(font, count);
         PutU16(font, search * 16);
         PutU16(font, System.Numerics.BitOperations.TrailingZeroCount(search));
         PutU16(font, count * 16 - search * 16);
         long offset = 12 + 16L * count;
         var body = new MemoryStream();
-        long headOffset = 0;
-        foreach (var (tag, bytes) in tables)
+        long headOffset = -1;
+        foreach (var (tag, table) in tables)
         {
+            byte[] bytes = table;
             if (tag == "head")
             {
                 headOffset = offset + body.Length;
+                bytes = (byte[])table.Clone();
+                bytes[8] = bytes[9] = bytes[10] = bytes[11] = 0; // checkSumAdjustment, set below
             }
             font.Write(Encoding.Latin1.GetBytes(tag));
             PutU32(font, Checksum(bytes));
@@ -635,6 +683,10 @@ public sealed class TrueTypeFont : Font
         }
         font.Write(body.ToArray());
         byte[] result = font.ToArray();
+        if (headOffset < 0)
+        {
+            return result;
+        }
         long adjustment = (0xB1B0AFBAL - Checksum(result)) & 0xFFFFFFFFL;
         int p = (int)headOffset + 8;
         result[p] = (byte)(adjustment >> 24);
@@ -763,7 +815,9 @@ public sealed class TrueTypeFont : Font
         List<int> kept = KeptGlyphs(used);
         var baseFont = new PdfName(_subset ? Tag(kept) + "+" + Name : Name);
         byte[] program = Program(new HashSet<int>(kept));
-        PdfReference fontFile = add(new PdfStream(program, new PdfDictionary().Set("Length1", program.Length)));
+        PdfReference fontFile = add(_cff // an OpenType font program (9.9, Table 126)
+            ? new PdfStream(program, new PdfDictionary().Set("Subtype", new PdfName("OpenType")))
+            : new PdfStream(program, new PdfDictionary().Set("Length1", program.Length)));
         int flags = 4 | (_fixedPitch ? 1 : 0) | (_italicAngle != 0 ? 64 : 0); // symbolic (9.8.2)
         var box = new PdfArray();
         foreach (int v in _bbox)
@@ -782,18 +836,23 @@ public sealed class TrueTypeFont : Font
             .Set("Descent", Descent)
             .Set("CapHeight", CapHeight)
             .Set("StemV", 80)
-            .Set("FontFile2", fontFile));
-        PdfReference cidFont = add(new PdfDictionary()
+            .Set(_cff ? "FontFile3" : "FontFile2", fontFile));
+        // CFF outlines make a CIDFontType0, whose CIDs are the glyph numbers of the font's CFF.
+        var cidDictionary = new PdfDictionary()
             .Set("Type", new PdfName("Font"))
-            .Set("Subtype", new PdfName("CIDFontType2"))
+            .Set("Subtype", new PdfName(_cff ? "CIDFontType0" : "CIDFontType2"))
             .Set("BaseFont", baseFont)
             .Set("CIDSystemInfo", new PdfDictionary()
                 .Set("Registry", new PdfString(Encoding.ASCII.GetBytes("Adobe")))
                 .Set("Ordering", new PdfString(Encoding.ASCII.GetBytes("Identity")))
                 .Set("Supplement", 0))
             .Set("FontDescriptor", descriptor)
-            .Set("W", Widths(used))
-            .Set("CIDToGIDMap", new PdfName("Identity")));
+            .Set("W", Widths(used));
+        if (!_cff)
+        {
+            cidDictionary.Set("CIDToGIDMap", new PdfName("Identity"));
+        }
+        PdfReference cidFont = add(cidDictionary);
         PdfReference toUnicode = add(new PdfStream(ToUnicode(used)));
         return add(new PdfDictionary()
             .Set("Type", new PdfName("Font"))

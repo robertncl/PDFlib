@@ -34,6 +34,7 @@ same calls produce byte-identical files in every language.
 | Tagged PDF: structure tree, reading order, alternate text, artifacts, language | ✅ | ✅ | ✅ |
 | PDF/A-2 and PDF/A-3, levels B and U | ✅ | ✅ | ✅ |
 | TrueType fonts: embedding with subsetting, any Unicode text | ✅ | ✅ | ✅ |
+| OpenType CFF fonts (`.otf`, embedded whole) and font collections (`.ttc`, `.otc`) | ✅ | ✅ | ✅ |
 | Object streams and cross-reference streams on output | ✅ | ✅ | ✅ |
 
 ## Reading
@@ -167,18 +168,19 @@ recompressed (PNGs with alpha): each platform's zlib may compress differently.
 
 Font widths come from Adobe's AFM files: see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
-TrueType fonts:
+TrueType and OpenType fonts:
 
 ```python
 from pdflib import TrueTypeFont
 
 font = TrueTypeFont.open("NotoSans-Regular.ttf")   # or TrueTypeFont(data)
+cjk = TrueTypeFont.open("NotoSansCJK-Regular.ttc", index=2)   # font 2 of a collection
 page.draw_text("Привет, мир — Γειά σου — 你好", 72, 700, font=font, size=14)
 page.draw_text_box(long_text, 72, 680, width=450, font=font, size=11)
 ```
 
-Java: `TrueTypeFont.open(path)`, `page.drawText(text, x, y, font, size)`. .NET:
-`TrueTypeFont.Open(path)`, `page.DrawText(text, x, y, font, size)`. Both
+Java: `TrueTypeFont.open(path)` or `open(path, index)`, `page.drawText(text, x, y, font, size)`.
+.NET: `TrueTypeFont.Open(path, index = 0)`, `page.DrawText(text, x, y, font, size)`. Both
 standard fonts and TrueType fonts extend `Font`.
 
 Each document embeds only the glyphs it draws. Composite glyphs bring their
@@ -189,6 +191,11 @@ copied, searched and extracted. Any character the font has a glyph for works,
 including characters past U+FFFF. One font object can be shared by any number
 of documents.
 
+Fonts with CFF outlines (`.otf`, `isCff` / `IsCff`) are embedded whole, without subsetting. They are
+written as an OpenType font program (`FontFile3`, subtype `OpenType`) under a CIDFontType0 font,
+whose CIDs are the font's glyph numbers. A font taken from a collection (`.ttc` or `.otc`, by index)
+is written out as a font file of its own.
+
 The font's embedding permissions are honored (OS/2 `fsType`): a restricted
 font is refused, and a font that may not be subset is embedded whole. Fonts are
 read defensively: a damaged or hostile font raises `FontFormatError`
@@ -196,8 +203,8 @@ read defensively: a damaged or hostile font raises `FontFormatError`
 cannot loop through composite glyphs.
 
 Not yet: text shaping (ligatures, kerning, Arabic, Indic and other complex
-scripts, right-to-left order), vertical writing, OpenType fonts with CFF
-outlines (`.otf`) and font collections (`.ttc`).
+scripts, right-to-left order), vertical writing, and subsetting CFF outlines, which makes large
+`.otf` fonts large in the PDF. CFF2 (variable `.otf`) fonts are refused.
 
 ## Tables
 

@@ -37,7 +37,7 @@ import java.util.function.Function;
  * subsetting are embedded whole.
  *
  * <p>Not done: shaping (ligatures, kerning, complex scripts, right to left text), vertical
- * writing, CFF outlines (OpenType .otf) and font collections (.ttc).
+ * writing, subsetting CFF outlines (OpenType .otf fonts are embedded whole).
  *
  * <p>Every read is checked against the table it reads from, and composite glyphs are followed
  * once each, so a damaged or hostile font throws {@link FontFormatException} instead of reading
@@ -61,6 +61,7 @@ public final class TrueTypeFont extends Font {
     private final int[] advances;
     private final long[] loca;
     private final boolean subset;
+    private final boolean cff;
     private final int italicAngle; // 16.16 fixed point
     private final boolean fixedPitch;
     private final String name;
@@ -118,27 +119,43 @@ public final class TrueTypeFont extends Font {
     }
 
     public TrueTypeFont(byte[] font) {
+        this(font, 0);
+    }
+
+    /**
+     * Reads font {@code index} of a .ttc or .otc collection; for a single .ttf or .otf font, the
+     * index is 0.
+     */
+    public TrueTypeFont(byte[] font, int index) {
         data = font.clone();
         if (data.length < 12) {
             throw new FontFormatException("not a TrueType font: too short");
         }
-        String version = new String(data, 0, 4, StandardCharsets.ISO_8859_1);
-        if (version.equals("OTTO")) {
-            throw new FontFormatException(
-                    "OpenType fonts with CFF outlines are not supported yet; use a TrueType font");
+        int start = 0;
+        if (new String(data, 0, 4, StandardCharsets.ISO_8859_1).equals("ttcf")) {
+            long fonts = u32(data, 8);
+            if (index < 0 || index >= fonts || 12 + 4 * fonts > data.length) {
+                throw new FontFormatException("the collection has " + fonts + " fonts; there is no font " + index);
+            }
+            long at = u32(data, 12 + 4 * index);
+            if (at + 12 > data.length) {
+                throw new FontFormatException("the collection's font directory lies past its end");
+            }
+            start = (int) at;
+        } else if (index != 0) {
+            throw new FontFormatException("not a font collection: the only font is font 0");
         }
-        if (version.equals("ttcf")) {
-            throw new FontFormatException("font collections (.ttc) are not supported; use a single font");
+        String version = new String(data, start, 4, StandardCharsets.ISO_8859_1);
+        if (!version.equals("\0\1\0\0") && !version.equals("true") && !version.equals("OTTO")) {
+            throw new FontFormatException("not a TrueType or OpenType font");
         }
-        if (!version.equals("\0\1\0\0") && !version.equals("true")) {
-            throw new FontFormatException("not a TrueType font");
-        }
-        int count = u16(data, 4);
-        if (12 + 16L * count > data.length) {
+        cff = version.equals("OTTO");
+        int count = u16(data, start + 4);
+        if (start + 12 + 16L * count > data.length) {
             throw new FontFormatException("the font's table directory is cut off");
         }
         for (int i = 0; i < count; i++) {
-            int record = 12 + 16 * i;
+            int record = start + 12 + 16 * i;
             String tag = new String(data, record, 4, StandardCharsets.ISO_8859_1);
             long offset = u32(data, record + 8);
             long length = u32(data, record + 12);
@@ -147,7 +164,9 @@ public final class TrueTypeFont extends Font {
             }
             tables.putIfAbsent(tag, new long[] {offset, length});
         }
-        for (String tag : new String[] {"head", "hhea", "maxp", "hmtx", "loca", "glyf", "cmap"}) {
+        String[] required = cff ? new String[] {"head", "hhea", "maxp", "hmtx", "CFF ", "cmap"}
+                : new String[] {"head", "hhea", "maxp", "hmtx", "loca", "glyf", "cmap"};
+        for (String tag : required) {
             if (!tables.containsKey(tag)) {
                 throw new FontFormatException("the font has no '" + tag + "' table");
             }
@@ -178,15 +197,19 @@ public final class TrueTypeFont extends Font {
             advances[g] = hmtx.u16(4L * Math.min(g, metrics - 1));
         }
 
-        Table locaTable = new Table("loca");
-        long glyfLength = tables.get("glyf")[1];
-        loca = new long[numGlyphs + 1];
-        for (int i = 0; i <= numGlyphs; i++) {
-            loca[i] = longLoca ? locaTable.u32(4L * i) : locaTable.u16(2L * i) * 2L;
-        }
-        for (int i = 0; i < numGlyphs; i++) {
-            if (!(loca[i] <= loca[i + 1] && loca[i + 1] <= glyfLength)) {
-                throw new FontFormatException("glyph " + i + " lies outside the glyf table");
+        if (cff) {
+            loca = new long[0];
+        } else {
+            Table locaTable = new Table("loca");
+            long glyfLength = tables.get("glyf")[1];
+            loca = new long[numGlyphs + 1];
+            for (int i = 0; i <= numGlyphs; i++) {
+                loca[i] = longLoca ? locaTable.u32(4L * i) : locaTable.u16(2L * i) * 2L;
+            }
+            for (int i = 0; i < numGlyphs; i++) {
+                if (!(loca[i] <= loca[i + 1] && loca[i + 1] <= glyfLength)) {
+                    throw new FontFormatException("glyph " + i + " lies outside the glyf table");
+                }
             }
         }
 
@@ -205,7 +228,8 @@ public final class TrueTypeFont extends Font {
         if ((fsType & BITMAP_ONLY) != 0) {
             throw new FontFormatException("the font's license allows embedding only its bitmaps (OS/2 fsType)");
         }
-        subset = (fsType & NO_SUBSETTING) == 0;
+        // CFF outlines are embedded whole: subsetting them is not written yet.
+        subset = (fsType & NO_SUBSETTING) == 0 && !cff;
 
         int angle = 0;
         boolean fixed = false;
@@ -229,6 +253,16 @@ public final class TrueTypeFont extends Font {
 
     public static TrueTypeFont open(Path path) throws IOException {
         return new TrueTypeFont(Files.readAllBytes(path));
+    }
+
+    /** Reads font {@code index} of a .ttc or .otc collection. */
+    public static TrueTypeFont open(Path path, int index) throws IOException {
+        return new TrueTypeFont(Files.readAllBytes(path), index);
+    }
+
+    /** Whether the outlines are CFF (an OpenType .otf font), not TrueType. */
+    public boolean isCff() {
+        return cff;
     }
 
     private static int u16(byte[] b, int p) {
@@ -536,6 +570,17 @@ public final class TrueTypeFont extends Font {
     }
 
     byte[] program(Set<Integer> kept) {
+        if (cff) { // the whole font, as a font file of its own (it may come from a collection)
+            Map<String, byte[]> whole = new TreeMap<>();
+            for (Map.Entry<String, long[]> table : tables.entrySet()) {
+                if (!table.getKey().equals("DSIG")) {
+                    long[] entry = table.getValue();
+                    whole.put(table.getKey(),
+                            java.util.Arrays.copyOfRange(data, (int) entry[0], (int) (entry[0] + entry[1])));
+                }
+            }
+            return assemble(whole, 0x4F54544F);
+        }
         Table glyfTable = new Table("glyf");
         ByteArrayOutputStream glyf = new ByteArrayOutputStream();
         ByteArrayOutputStream newLoca = new ByteArrayOutputStream();
@@ -557,25 +602,33 @@ public final class TrueTypeFont extends Font {
         out.put("glyf", glyf.toByteArray());
         out.put("loca", newLoca.toByteArray());
         byte[] head = out.get("head");
-        head[8] = head[9] = head[10] = head[11] = 0; // checkSumAdjustment, set below
         head[50] = 0;
         head[51] = 1; // long loca offsets
+        return assemble(out, 0x00010000);
+    }
 
+    /**
+     * A font file of {@code tables}, in tag order, with checksums and the head table's
+     * checkSumAdjustment set.
+     */
+    private static byte[] assemble(Map<String, byte[]> out, int version) {
         int count = out.size();
         int search = Integer.highestOneBit(count);
         ByteArrayOutputStream font = new ByteArrayOutputStream();
-        putU32(font, 0x00010000);
+        putU32(font, version);
         putU16(font, count);
         putU16(font, search * 16);
         putU16(font, Integer.numberOfTrailingZeros(search));
         putU16(font, count * 16 - search * 16);
         long offset = 12 + 16L * count;
         ByteArrayOutputStream body = new ByteArrayOutputStream();
-        long headOffset = 0;
+        long headOffset = -1;
         for (Map.Entry<String, byte[]> table : out.entrySet()) {
             byte[] bytes = table.getValue();
             if (table.getKey().equals("head")) {
                 headOffset = offset + body.size();
+                bytes = bytes.clone();
+                bytes[8] = bytes[9] = bytes[10] = bytes[11] = 0; // checkSumAdjustment, set below
             }
             font.writeBytes(table.getKey().getBytes(StandardCharsets.ISO_8859_1));
             putU32(font, checksum(bytes));
@@ -586,6 +639,9 @@ public final class TrueTypeFont extends Font {
         }
         font.writeBytes(body.toByteArray());
         byte[] result = font.toByteArray();
+        if (headOffset < 0) {
+            return result;
+        }
         long adjustment = (0xB1B0AFBAL - checksum(result)) & 0xFFFFFFFFL;
         int p = (int) headOffset + 8;
         result[p] = (byte) (adjustment >> 24);
@@ -700,7 +756,9 @@ public final class TrueTypeFont extends Font {
         List<Integer> kept = keptGlyphs(used);
         PdfName baseFont = new PdfName(subset ? tag(kept) + "+" + name : name);
         byte[] program = program(new HashSet<>(kept));
-        PdfReference fontFile = add.apply(new PdfStream(program, new PdfDictionary().put("Length1", program.length)));
+        PdfReference fontFile = add.apply(cff // an OpenType font program (9.9, Table 126)
+                ? new PdfStream(program, new PdfDictionary().put("Subtype", new PdfName("OpenType")))
+                : new PdfStream(program, new PdfDictionary().put("Length1", program.length)));
         int flags = 4 | (fixedPitch ? 1 : 0) | (italicAngle != 0 ? 64 : 0); // symbolic (9.8.2)
         PdfArray box = new PdfArray();
         for (int v : bbox) {
@@ -718,18 +776,22 @@ public final class TrueTypeFont extends Font {
                 .put("Descent", descent)
                 .put("CapHeight", capHeight)
                 .put("StemV", 80)
-                .put("FontFile2", fontFile));
-        PdfReference cidFont = add.apply(new PdfDictionary()
+                .put(cff ? "FontFile3" : "FontFile2", fontFile));
+        // CFF outlines make a CIDFontType0, whose CIDs are the glyph numbers of the font's CFF.
+        PdfDictionary cidDictionary = new PdfDictionary()
                 .put("Type", new PdfName("Font"))
-                .put("Subtype", new PdfName("CIDFontType2"))
+                .put("Subtype", new PdfName(cff ? "CIDFontType0" : "CIDFontType2"))
                 .put("BaseFont", baseFont)
                 .put("CIDSystemInfo", new PdfDictionary()
                         .put("Registry", new PdfString("Adobe".getBytes(StandardCharsets.US_ASCII)))
                         .put("Ordering", new PdfString("Identity".getBytes(StandardCharsets.US_ASCII)))
                         .put("Supplement", 0))
                 .put("FontDescriptor", descriptor)
-                .put("W", widths(used))
-                .put("CIDToGIDMap", new PdfName("Identity")));
+                .put("W", widths(used));
+        if (!cff) {
+            cidDictionary.put("CIDToGIDMap", new PdfName("Identity"));
+        }
+        PdfReference cidFont = add.apply(cidDictionary);
         PdfReference toUnicode = add.apply(new PdfStream(toUnicode(used)));
         return add.apply(new PdfDictionary()
                 .put("Type", new PdfName("Font"))

@@ -147,11 +147,13 @@ def test_cyclic_composite():
 
 def test_refused_formats():
     original = (DATA / "font.ttf").read_bytes()
-    with pytest.raises(FontFormatError, match="CFF"):
-        TrueTypeFont(b"OTTO" + original[4:])
-    with pytest.raises(FontFormatError, match="collections"):
-        TrueTypeFont(b"ttcf" + original[4:])
-    with pytest.raises(FontFormatError, match="not a TrueType font"):
+    with pytest.raises(FontFormatError, match="no 'CFF ' table"):
+        TrueTypeFont(b"OTTO" + original[4:])  # CFF outlines claimed, but none there
+    with pytest.raises(FontFormatError, match="there is no font 0"):
+        TrueTypeFont(b"ttcf" + original[4:])  # a collection header with a nonsense font count
+    with pytest.raises(FontFormatError, match="only font is font 0"):
+        TrueTypeFont(original, 1)
+    with pytest.raises(FontFormatError, match="not a TrueType or OpenType font"):
         TrueTypeFont(b"%PDF-1.7 not a font")
     with pytest.raises(FontFormatError):
         TrueTypeFont(b"")

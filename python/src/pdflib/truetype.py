@@ -12,8 +12,13 @@ parts of composite glyphs, become empty, so the subset is a valid font with
 the same numbering. Fonts whose OS/2 table forbids embedding are refused;
 fonts that forbid subsetting are embedded whole.
 
+OpenType fonts with CFF outlines are embedded whole, as an OpenType font
+program (FontFile3, Subtype OpenType) under a CIDFontType0 font whose CIDs are
+the CFF's glyph numbers. A font of a collection (.ttc, .otc) is chosen by
+index and written out as a font file of its own.
+
 Not done: shaping (ligatures, kerning, complex scripts, right to left text),
-vertical writing, CFF outlines (OpenType .otf) and font collections (.ttc).
+vertical writing.
 
 Untrusted fonts: every read is checked against the table it reads from, and
 composite glyphs are followed once each, so a damaged or hostile font raises
@@ -80,6 +85,29 @@ class _Reader:
         return self.end - self.start
 
 
+def _assemble(tables: dict[bytes, bytes], version: int) -> bytes:
+    """A font file of ``tables``, in tag order, with checksums and the head
+    table's checkSumAdjustment set."""
+    tags = sorted(tables)
+    search = 1 << (len(tags).bit_length() - 1)
+    out = bytearray(struct.pack(">IHHHH", version, len(tags), search * 16, search.bit_length() - 1,
+                                len(tags) * 16 - search * 16))
+    offset = 12 + 16 * len(tags)
+    body = bytearray()
+    head_offset = -1
+    for tag in tags:
+        table = tables[tag]
+        if tag == b"head":
+            head_offset = offset + len(body)
+            table = table[:8] + b"\0\0\0\0" + table[12:]  # checkSumAdjustment, set below
+        out += struct.pack(">4sIII", tag, _checksum(table), offset + len(body), len(table))
+        body += table + b"\0" * (-len(table) % 4)
+    font = out + body
+    if head_offset >= 0:
+        struct.pack_into(">I", font, head_offset + 8, (0xB1B0AFBA - _checksum(bytes(font))) & 0xFFFFFFFF)
+    return bytes(font)
+
+
 def _checksum(data: bytes) -> int:
     data += b"\0" * (-len(data) % 4)
     return sum(struct.unpack(">%dI" % (len(data) // 4), data)) & 0xFFFFFFFF
@@ -100,28 +128,37 @@ class TrueTypeFont:
     #: Bytes per character code: glyph indexes, two bytes each (Identity-H).
     code_size = 2
 
-    def __init__(self, data: bytes) -> None:
+    def __init__(self, data: bytes, index: int = 0) -> None:
         data = bytes(data)
         self._data = data
         if len(data) < 12:
             raise FontFormatError("not a TrueType font: too short")
-        version = data[:4]
-        if version == b"OTTO":
-            raise FontFormatError("OpenType fonts with CFF outlines are not supported yet; use a TrueType font")
-        if version == b"ttcf":
-            raise FontFormatError("font collections (.ttc) are not supported; use a single font")
-        if version not in (b"\x00\x01\x00\x00", b"true"):
-            raise FontFormatError("not a TrueType font")
-        count = struct.unpack_from(">H", data, 4)[0]
-        if 12 + 16 * count > len(data):
+        start = 0
+        if data[:4] == b"ttcf":  # a collection: pick one of its fonts by index
+            fonts = struct.unpack_from(">I", data, 8)[0]
+            if not isinstance(index, int) or not 0 <= index < fonts or 12 + 4 * fonts > len(data):
+                raise FontFormatError(f"the collection has {fonts} fonts; there is no font {index}")
+            start = struct.unpack_from(">I", data, 12 + 4 * index)[0]
+            if start + 12 > len(data):
+                raise FontFormatError("the collection's font directory lies past its end")
+        elif index != 0:
+            raise FontFormatError("not a font collection: the only font is font 0")
+        version = data[start:start + 4]
+        if version not in (b"\x00\x01\x00\x00", b"true", b"OTTO"):
+            raise FontFormatError("not a TrueType or OpenType font")
+        #: Whether the outlines are CFF (an OpenType .otf font), not TrueType.
+        self.cff = version == b"OTTO"
+        count = struct.unpack_from(">H", data, start + 4)[0]
+        if start + 12 + 16 * count > len(data):
             raise FontFormatError("the font's table directory is cut off")
         self._tables: dict[bytes, tuple[int, int]] = {}
         for i in range(count):
-            tag, _, offset, length = struct.unpack_from(">4sIII", data, 12 + 16 * i)
+            tag, _, offset, length = struct.unpack_from(">4sIII", data, start + 12 + 16 * i)
             if offset + length > len(data):
                 raise FontFormatError(f"the {tag.decode('latin-1')!r} table runs past the end of the font")
             self._tables.setdefault(tag, (offset, length))
-        for tag in (b"head", b"hhea", b"maxp", b"hmtx", b"loca", b"glyf", b"cmap"):
+        outlines = (b"CFF ",) if self.cff else (b"loca", b"glyf")
+        for tag in (b"head", b"hhea", b"maxp", b"hmtx", *outlines, b"cmap"):
             if tag not in self._tables:
                 raise FontFormatError(f"the font has no {tag.decode('latin-1')!r} table")
 
@@ -143,15 +180,17 @@ class TrueTypeFont:
         hmtx = self._table(b"hmtx")
         self._advances = [hmtx.u16(4 * min(g, metrics - 1)) for g in range(self.num_glyphs)]
 
-        loca = self._table(b"loca")
-        glyf_length = self._tables[b"glyf"][1]
-        if self._long_loca:
-            self._loca = [loca.u32(4 * i) for i in range(self.num_glyphs + 1)]
-        else:
-            self._loca = [loca.u16(2 * i) * 2 for i in range(self.num_glyphs + 1)]
-        for i in range(self.num_glyphs):
-            if not self._loca[i] <= self._loca[i + 1] <= glyf_length:
-                raise FontFormatError(f"glyph {i} lies outside the glyf table")
+        self._loca: list[int] = []
+        if not self.cff:
+            loca = self._table(b"loca")
+            glyf_length = self._tables[b"glyf"][1]
+            if self._long_loca:
+                self._loca = [loca.u32(4 * i) for i in range(self.num_glyphs + 1)]
+            else:
+                self._loca = [loca.u16(2 * i) * 2 for i in range(self.num_glyphs + 1)]
+            for i in range(self.num_glyphs):
+                if not self._loca[i] <= self._loca[i + 1] <= glyf_length:
+                    raise FontFormatError(f"glyph {i} lies outside the glyf table")
 
         fs_type = 0
         cap_height = None
@@ -164,7 +203,8 @@ class TrueTypeFont:
             raise FontFormatError("the font's license does not allow embedding it (OS/2 fsType)")
         if fs_type & _BITMAP_ONLY:
             raise FontFormatError("the font's license allows embedding only its bitmaps (OS/2 fsType)")
-        self._subset = not fs_type & _NO_SUBSETTING
+        # CFF outlines are embedded whole: subsetting them is not written yet.
+        self._subset = not fs_type & _NO_SUBSETTING and not self.cff
 
         italic_angle = 0
         fixed_pitch = False
@@ -184,9 +224,10 @@ class TrueTypeFont:
         self._glyph_cache: dict[int, int] = {}
 
     @classmethod
-    def open(cls, path: str | os.PathLike[str]) -> "TrueTypeFont":
+    def open(cls, path: str | os.PathLike[str], index: int = 0) -> "TrueTypeFont":
+        """Read a .ttf or .otf font, or font ``index`` of a .ttc or .otc collection."""
         with open(path, "rb") as f:
-            return cls(f.read())
+            return cls(f.read(), index)
 
     def _table(self, tag: bytes) -> _Reader:
         offset, length = self._tables[tag]
@@ -369,6 +410,10 @@ class TrueTypeFont:
         return self._program(set(self._kept_glyphs(used)))
 
     def _program(self, kept: set[int]) -> bytes:
+        if self.cff:  # the whole font, as a font file of its own (it may come from a collection)
+            tables = {tag: self._data[offset:offset + length]
+                      for tag, (offset, length) in self._tables.items() if tag != b"DSIG"}
+            return _assemble(tables, 0x4F54544F)
         glyf = bytearray()
         loca = []
         for glyph in range(self.num_glyphs):
@@ -389,23 +434,7 @@ class TrueTypeFont:
         struct.pack_into(">I", head, 8, 0)  # checkSumAdjustment, set below
         struct.pack_into(">h", head, 50, 1)  # long loca offsets
         tables[b"head"] = bytes(head)
-
-        tags = sorted(tables)
-        search = 1 << (len(tags).bit_length() - 1)
-        out = bytearray(struct.pack(">IHHHH", 0x00010000, len(tags), search * 16, search.bit_length() - 1,
-                                    len(tags) * 16 - search * 16))
-        offset = 12 + 16 * len(tags)
-        body = bytearray()
-        head_offset = 0
-        for tag in tags:
-            table = tables[tag]
-            if tag == b"head":
-                head_offset = offset + len(body)
-            out += struct.pack(">4sIII", tag, _checksum(table), offset + len(body), len(table))
-            body += table + b"\0" * (-len(table) % 4)
-        font = out + body
-        struct.pack_into(">I", font, head_offset + 8, (0xB1B0AFBA - _checksum(bytes(font))) & 0xFFFFFFFF)
-        return bytes(font)
+        return _assemble(tables, 0x00010000)
 
     def _tag(self, kept: list[int]) -> str:
         """Six capital letters that name the subset (9.6.4), from the glyphs it keeps."""
@@ -451,7 +480,10 @@ class TrueTypeFont:
         kept = self._kept_glyphs(used)
         name = PdfName(f"{self._tag(kept)}+{self.name}" if self._subset else self.name)
         program = self._program(set(kept))
-        font_file = add(PdfStream(program, PdfDictionary({"Length1": len(program)})))
+        if self.cff:  # an OpenType font program (9.9, Table 126)
+            font_file = add(PdfStream(program, PdfDictionary({"Subtype": PdfName("OpenType")})))
+        else:
+            font_file = add(PdfStream(program, PdfDictionary({"Length1": len(program)})))
         flags = 4 | (1 if self._fixed_pitch else 0) | (64 if self._italic_angle else 0)  # symbolic (9.8.2)
         descriptor = add(to_pdf({
             "Type": PdfName("FontDescriptor"),
@@ -464,17 +496,20 @@ class TrueTypeFont:
             "Descent": self.descent,
             "CapHeight": self.cap_height,
             "StemV": 80,
-            "FontFile2": font_file,
+            "FontFile3" if self.cff else "FontFile2": font_file,
         }))
-        cid_font = add(to_pdf({
+        cid_font = {
             "Type": PdfName("Font"),
-            "Subtype": PdfName("CIDFontType2"),
+            # CFF outlines make a CIDFontType0, whose CIDs are the glyph numbers of the font's CFF.
+            "Subtype": PdfName("CIDFontType0" if self.cff else "CIDFontType2"),
             "BaseFont": name,
             "CIDSystemInfo": {"Registry": PdfString(b"Adobe"), "Ordering": PdfString(b"Identity"), "Supplement": 0},
             "FontDescriptor": descriptor,
             "W": self._widths(used),
-            "CIDToGIDMap": PdfName("Identity"),
-        }))
+        }
+        if not self.cff:
+            cid_font["CIDToGIDMap"] = PdfName("Identity")
+        cid_font = add(to_pdf(cid_font))
         to_unicode = add(PdfStream(self._to_unicode(used)))
         return add(to_pdf({
             "Type": PdfName("Font"),
