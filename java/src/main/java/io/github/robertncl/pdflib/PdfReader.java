@@ -201,6 +201,16 @@ public final class PdfReader {
      * What the document allows, as {@link Permission} flags: everything if it is not encrypted or
      * was opened with the owner password.
      */
+    /** The keys of the document, if it is encrypted; null if not. */
+    SecurityHandler security() {
+        return security;
+    }
+
+    /** The object number of the encryption dictionary, or 0. */
+    int encryptNumber() {
+        return encryptNumber;
+    }
+
     public int getPermissions() {
         return security == null ? Permission.ALL : security.permissions;
     }

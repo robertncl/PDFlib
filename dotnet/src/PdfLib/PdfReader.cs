@@ -162,6 +162,12 @@ public sealed class PdfReader
     /// </summary>
     public Permission Permissions => _security?.Permissions ?? Permission.All;
 
+    /// <summary>The keys of the document, if it is encrypted; null if not.</summary>
+    internal SecurityHandler? Security => _security;
+
+    /// <summary>The object number of the encryption dictionary, or 0.</summary>
+    internal int EncryptNumber => _encryptNumber;
+
     /// <summary>The PDF version: the header's, unless the catalog declares a later one.</summary>
     public string Version =>
         Catalog.Get("Version") is PdfName declared && CompareVersions(declared.Value, HeaderVersion) > 0

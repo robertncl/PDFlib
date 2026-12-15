@@ -28,3 +28,8 @@ class PdfUnsupportedError(PdfError):
 
 class PdfPasswordError(PdfError):
     """The document is encrypted and the password given does not open it."""
+
+
+class PdfPermissionError(PdfError):
+    """The document was opened with its user password, and its permissions
+    (7.6.3.2, Table 22) do not allow the change. The owner password allows any."""

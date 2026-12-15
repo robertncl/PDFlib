@@ -514,6 +514,11 @@ final class SecurityHandler {
         return transform(obj, number, 0, true);
     }
 
+    /** Returns a copy of {@code obj} with its strings and stream data encrypted, as object {@code number} {@code generation}. */
+    PdfObject encryptObject(PdfObject obj, int number, int generation) {
+        return transform(obj, number, generation, true);
+    }
+
     private PdfObject strings(PdfObject item, int number, int generation, boolean encrypt) {
         if (item instanceof PdfString s) {
             return new PdfString(crypt(stringMethod, s.getValue(), number, generation, encrypt), s.isHex());

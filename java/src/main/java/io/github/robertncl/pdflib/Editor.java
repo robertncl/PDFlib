@@ -40,6 +40,14 @@ import java.util.function.Function;
  * image names cannot clash with the page's. The page's own content is wrapped in {@code q} and
  * {@code Q}, so whatever graphics state it leaves behind does not move or color the new drawing.
  * Resources shared with other pages are copied, not changed.
+ *
+ * <p>An encrypted document stays encrypted, with its own encryption dictionary, file identifier and
+ * key, so the same passwords open it (7.6). Opened with the owner password, anything may be
+ * changed; opened with the user password, only what its permissions allow (Table 22): drawing,
+ * rotating, changing the information and flattening fields need {@link Permission#MODIFY}, links
+ * and annotations need {@link Permission#ANNOTATE}, new form fields need both, and filling fields in
+ * needs {@link Permission#ANNOTATE} or {@link Permission#FILL_FORMS}. Otherwise
+ * {@link PdfPermissionException} is thrown.
  */
 public final class Editor implements PageOwner {
 
@@ -60,9 +68,6 @@ public final class Editor implements PageOwner {
     private Set<String> fieldNames;
 
     public Editor(PdfReader reader) {
-        if (reader.isEncrypted()) {
-            throw new PdfUnsupportedException("editing encrypted documents is not supported yet");
-        }
         this.reader = reader;
         this.refs = reader.getPageReferences();
     }
@@ -522,6 +527,7 @@ public final class Editor implements PageOwner {
      * uses.
      */
     public byte[] toBytes(boolean incremental) {
+        checkPermissions();
         Changes c = changes(firstNewNumber());
         return incremental ? incremental(c) : whole(c);
     }
@@ -530,10 +536,58 @@ public final class Editor implements PageOwner {
         Files.write(path, toBytes(incremental));
     }
 
+    /**
+     * Throws PdfPermissionException if the changes need a permission the document does not give
+     * (it gives every one to its owner and when not encrypted).
+     */
+    private void checkPermissions() {
+        int allowed = reader.getPermissions();
+        boolean modify = flatten || info.toDictionary() != null;
+        boolean annotate = false;
+        boolean newFields = false;
+        for (EditPage page : pages.values()) {
+            modify |= page.rotated() || page.getContent().getData().length > 0
+                    || page.getUnder().getContent().getData().length > 0;
+            annotate |= !page.getLinks().isEmpty() || !page.getAnnotations().isEmpty();
+            newFields |= !page.getFields().isEmpty();
+        }
+        String refused = null;
+        if (modify && (allowed & Permission.MODIFY) == 0) {
+            refused = "change its content";
+        } else if (annotate && (allowed & Permission.ANNOTATE) == 0) {
+            refused = "add annotations";
+        } else if (newFields && (allowed & (Permission.MODIFY | Permission.ANNOTATE))
+                != (Permission.MODIFY | Permission.ANNOTATE)) {
+            refused = "add form fields";
+        } else if (!fills.isEmpty() && (allowed & (Permission.ANNOTATE | Permission.FILL_FORMS)) == 0) {
+            refused = "fill in its form";
+        }
+        if (refused != null) {
+            throw new PdfPermissionException("the document's permissions do not allow you to " + refused
+                    + "; open it with the owner password");
+        }
+    }
+
+    /**
+     * An object as it is written: encrypted with the document's keys, if it is encrypted, except
+     * for the encryption dictionary itself (7.6.1).
+     */
+    private PdfObject seal(int number, int generation, PdfObject obj) {
+        SecurityHandler security = reader.security();
+        if (security == null || (number == reader.encryptNumber() && number != 0)) {
+            return obj;
+        }
+        return security.encryptObject(obj, number, generation);
+    }
+
     private PdfDictionary trailer(int size, PdfObject infoRef) {
         PdfDictionary trailer = new PdfDictionary().put("Size", size).put("Root", reader.getTrailer().get("Root"));
         if (infoRef != null) {
             trailer.put("Info", infoRef);
+        }
+        PdfObject encrypt = reader.getTrailer().get("Encrypt");
+        if (encrypt != null) {
+            trailer.put("Encrypt", encrypt);
         }
         PdfObject fileId = reader.getTrailer().get("ID");
         if (fileId != null) {
@@ -551,6 +605,9 @@ public final class Editor implements PageOwner {
         stack.push(reader.getTrailer().get("Root"));
         if (c.info != null) {
             stack.push(c.info);
+        }
+        if (reader.getTrailer().get("Encrypt") instanceof PdfReference encrypt) {
+            stack.push(encrypt);
         }
         while (!stack.isEmpty()) {
             PdfObject obj = stack.pop();
@@ -592,7 +649,8 @@ public final class Editor implements PageOwner {
         Map<Integer, Integer> offsets = new HashMap<>();
         for (Map.Entry<Integer, Numbered> entry : objects.entrySet()) {
             offsets.put(entry.getKey(), out.size());
-            writeObject(out, entry.getKey(), entry.getValue().generation(), entry.getValue().obj());
+            writeObject(out, entry.getKey(), entry.getValue().generation(),
+                    seal(entry.getKey(), entry.getValue().generation(), entry.getValue().obj()));
         }
         int xref = out.size();
         PdfObject.writeAscii(out, "xref\n0 " + size + "\n");
@@ -638,11 +696,12 @@ public final class Editor implements PageOwner {
         List<XrefEntry> entries = new ArrayList<>();
         for (Replaced r : c.replaced.values()) {
             entries.add(new XrefEntry(r.ref().getNumber(), r.ref().getGeneration(), out.size()));
-            writeObject(out, r.ref().getNumber(), r.ref().getGeneration(), r.obj());
+            writeObject(out, r.ref().getNumber(), r.ref().getGeneration(),
+                    seal(r.ref().getNumber(), r.ref().getGeneration(), r.obj()));
         }
         for (int i = 0; i < c.added.size(); i++) {
             entries.add(new XrefEntry(c.start + i, 0, out.size()));
-            writeObject(out, c.start + i, 0, c.added.get(i));
+            writeObject(out, c.start + i, 0, seal(c.start + i, 0, c.added.get(i)));
         }
         int oldSize = reader.getTrailer().get("Size") instanceof PdfInteger s ? (int) s.getValue() : 0;
         int size = Math.max(c.start + c.added.size(), oldSize);
