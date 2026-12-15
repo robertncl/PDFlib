@@ -38,6 +38,7 @@ same calls produce byte-identical files in every language.
 | Ligatures (GSUB `liga`) and kerning (GPOS `kern`, `kern` table) for TrueType/OpenType fonts | ✅ | ✅ | ✅ |
 | Object streams and cross-reference streams on output | ✅ | ✅ | ✅ |
 | Image extraction (JPEG and JPEG 2000 as they are, others as PNG); CCITT fax decoding | ✅ | ✅ | ✅ |
+| HTML and CSS to PDF (basic: blocks, inline styles, lists, tables, images, links) | ✅ | ✅ | ✅ |
 
 ## Reading
 
@@ -256,6 +257,56 @@ Not yet: complex shaping (contextual lookups, mark positioning, lookup flags,
 Arabic, Indic and other complex scripts, right-to-left order), kerning for the
 standard fonts, vertical writing, and subsetting CFF outlines, which makes large
 `.otf` fonts large in the PDF. CFF2 (variable `.otf`) fonts are refused.
+
+## HTML
+
+```python
+doc = Document()
+doc.add_html(html, margin=54, font="Times", size=11,
+             fonts={"Noto Sans": (regular, bold, italic, bold_italic)},  # TrueTypeFont, None if missing
+             base_dir="site/")                                        # where <img src="..."> files are
+doc.save("out.pdf")
+```
+
+Java: `doc.addHtml(html, new HtmlOptions().margin(54).font("Times").size(11).addFont("Noto Sans", regular,
+bold, italic, boldItalic).baseDirectory(Path.of("site")))`. .NET: `doc.AddHtml(html, new HtmlOptions { Font =
+"Times", Size = 11, BaseDirectory = "site" }.AddFont("Noto Sans", regular, bold, italic, boldItalic))`.
+
+This is a small layout engine for documents, not a web browser. It lays HTML out on new pages and
+returns the last one. The three languages write the same bytes. What it does:
+
+- **Parsing.** The HTML parser is forgiving: unclosed `p`, `li`, `dt`, `dd` and table elements close
+  themselves, as in browsers. CSS comes from `<style>` elements and `style` attributes.
+- **Selectors.** CSS selectors can be a type, classes and an id (`p`, `.note`, `#top`, `td.total`),
+  in comma-separated lists. Rules with other selectors (descendants, `>`, pseudo-classes) are
+  skipped, and so are `@media` and other at-rules.
+- **Blocks.** `p`, `div` and the sectioning elements, `h1`–`h6`, `blockquote`, `pre`, `hr`, `ul`,
+  `ol` (with `start`, `type` and `value`), `dl` and `table`. Vertical margins collapse as in CSS.
+  `page-break-before`/`-after` (or `break-before`/`-after`) start new pages.
+- **Inline text.** Fonts, sizes, bold, italic, colors, underline, line-through, background colors,
+  `sub`, `sup` and `br`. Lines break at spaces; a word longer than a line breaks between letters.
+- **Links.** `<a href>` makes a link to a web address, or to an element's `id` in the document.
+- **Images.** `img` loads JPEG or PNG from `data:` URIs, and from files under `base_dir` (never
+  outside it); `alt` text stands in for an image that cannot be loaded. Nothing is fetched over a
+  network.
+- **Document information.** Headings become nested bookmarks and `<title>` becomes the document
+  title. In a tagged document, the text is tagged as P, H1–H6, L, LI, Lbl, LBody, BlockQuote,
+  Figure (with `alt`) and Table.
+
+CSS properties: `display` (none, block, inline, list-item), `color`, `background-color`,
+`font-family`, `font-size`, `font-weight`, `font-style`, `text-align` (left, center, right),
+`text-decoration`, `line-height`, `white-space` (pre or not), `margin`, `padding` (added to the
+margin), `vertical-align` (sub, super), `list-style-type`, `width` and `height` (images and tables)
+and `border` (on tables: borders drawn or not).
+
+Font families are `Helvetica`, `Times` and `Courier` (with `sans-serif`, `serif`, `monospace`,
+`Arial`, `Georgia` and other common names mapped to them), or TrueType families you give. The
+standard fonts show only the Windows-1252 characters; other characters show as `?`.
+
+Not supported: floats, positioning, flex and grid layout, borders and padding drawn as boxes,
+justified text, `rowspan`, rich text inside table cells (each cell is plain text in one style),
+backgrounds behind tables, scripts, forms, and CSS selectors beyond the simple ones above. A table
+row taller than a page raises an error.
 
 ## Tables
 

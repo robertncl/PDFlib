@@ -160,6 +160,27 @@ public final class Document implements PageOwner {
         return Font.use(fonts, glyphs, font, text);
     }
 
+    /**
+     * Lays out an HTML document, with its CSS, on new A4 pages with 54-point margins. Returns
+     * the last page. See {@link #addHtml(String, HtmlOptions)}.
+     */
+    public Page addHtml(String html) {
+        return addHtml(html, null);
+    }
+
+    /**
+     * Lays out an HTML document, with its CSS, on new pages, and returns the last page. The
+     * README lists the HTML and CSS it understands: blocks with collapsing margins, inline text
+     * in several fonts, lists, tables, images, links, bookmarks for headings and page breaks.
+     * Standard fonts show only the Windows-1252 characters; others show as {@code ?}, so add
+     * TrueType fonts with {@link HtmlOptions#addFont} for other scripts.
+     *
+     * @throws IllegalArgumentException for bad options, or a table row taller than a page
+     */
+    public Page addHtml(String html, HtmlOptions options) {
+        return Html.render(this, html, options);
+    }
+
     @Override
     public String imageResource(Image image) {
         String resource = images.get(image);

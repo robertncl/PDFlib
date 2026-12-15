@@ -1,0 +1,1673 @@
+"""HTML and CSS to PDF: :meth:`Document.add_html <pdflib.Document.add_html>`.
+
+A small layout engine for documents, not a web browser. It reads HTML with a
+forgiving parser (unclosed ``p``, ``li`` and table elements close themselves)
+and CSS from ``<style>`` elements and ``style`` attributes, and lays the
+document out on pages:
+
+- blocks: ``p``, ``div`` and the other sectioning elements, ``h1``–``h6``,
+  ``blockquote``, ``pre``, ``hr``, lists (``ul``, ``ol``, ``li``, ``dl``) and
+  tables, with vertical margins that collapse as in CSS;
+- inline text: fonts, sizes, bold, italic, colors, underline, line-through,
+  background colors, ``sub`` and ``sup``, ``br``, and links (``a href``) to
+  web addresses or to ``#id`` anchors in the document;
+- images (``img``) from ``data:`` URIs, or files under a base directory;
+- headings become bookmarks; ``<title>`` becomes the document's title; in a
+  tagged document, the text is tagged (P, H1–H6, L, LI, Lbl, LBody,
+  BlockQuote, Figure, Table).
+
+CSS selectors are simple: a type, classes and an id (``p``, ``.note``,
+``#top``, ``td.total``), in comma-separated lists; rules with other selectors
+are skipped. Supported properties: ``display`` (none, block, inline,
+list-item), ``color``, ``background-color``, ``font-family``, ``font-size``,
+``font-weight``, ``font-style``, ``text-align`` (left, center, right),
+``text-decoration``, ``line-height``, ``white-space`` (pre or not),
+``margin``, ``padding`` (added to the margin), ``page-break-before`` and
+``-after`` (and ``break-before``, ``break-after``), ``vertical-align`` (sub,
+super), ``list-style-type``, ``width`` and ``height`` (images, tables) and
+``border`` (tables: drawn or not).
+
+Not supported: floats, positioning, flex and grid layout, borders and
+padding as boxes, justified text, ``rowspan``, rich text inside table cells
+(each cell is plain text in one style), and fetching anything over a network.
+"""
+
+from __future__ import annotations
+
+import base64
+import binascii
+import os
+import re
+from typing import TYPE_CHECKING, Any, Mapping, Sequence
+
+from .fonts import StandardFont, standard_font
+from .images import Image
+from .structure import _Element, begin, begin_part, end, tagging
+from .tables import Cell, Table
+from .truetype import TrueTypeFont
+
+if TYPE_CHECKING:
+    from .document import Bookmark, Document, Page
+
+__all__ = ["render"]
+
+_WS = " \t\n\r\f"
+_LOWER = {c: c + 32 for c in range(65, 91)}
+_MAX_DEPTH = 200  # deeper elements are folded into their parent
+
+
+def _lower(text: str) -> str:
+    """ASCII lower case: tag, attribute and property names."""
+    return text.translate(_LOWER)
+
+
+def _letter(ch: str) -> bool:
+    return "a" <= ch <= "z" or "A" <= ch <= "Z"
+
+
+# -- entities --------------------------------------------------------------
+
+_LATIN1 = ("nbsp iexcl cent pound curren yen brvbar sect uml copy ordf laquo not shy reg macr deg plusmn sup2 sup3 "
+           "acute micro para middot cedil sup1 ordm raquo frac14 frac12 frac34 iquest Agrave Aacute Acirc Atilde Auml "
+           "Aring AElig Ccedil Egrave Eacute Ecirc Euml Igrave Iacute Icirc Iuml ETH Ntilde Ograve Oacute Ocirc Otilde "
+           "Ouml times Oslash Ugrave Uacute Ucirc Uuml Yacute THORN szlig agrave aacute acirc atilde auml aring aelig "
+           "ccedil egrave eacute ecirc euml igrave iacute icirc iuml eth ntilde ograve oacute ocirc otilde ouml divide "
+           "oslash ugrave uacute ucirc uuml yacute thorn yuml").split()
+_OTHER = ("amp 38 lt 60 gt 62 quot 34 apos 39 OElig 338 oelig 339 Scaron 352 scaron 353 Yuml 376 fnof 402 circ 710 "
+          "tilde 732 ensp 8194 emsp 8195 thinsp 8201 zwnj 8204 zwj 8205 lrm 8206 rlm 8207 ndash 8211 mdash 8212 "
+          "lsquo 8216 rsquo 8217 sbquo 8218 ldquo 8220 rdquo 8221 bdquo 8222 dagger 8224 Dagger 8225 bull 8226 "
+          "hellip 8230 permil 8240 prime 8242 Prime 8243 lsaquo 8249 rsaquo 8250 euro 8364 trade 8482 larr 8592 "
+          "uarr 8593 rarr 8594 darr 8595 harr 8596 minus 8722 le 8804 ge 8805 ne 8800 infin 8734").split()
+_ENTITIES: dict[str, str] = {name: chr(0xA0 + i) for i, name in enumerate(_LATIN1)}
+_ENTITIES.update((_OTHER[i], chr(int(_OTHER[i + 1]))) for i in range(0, len(_OTHER), 2))
+
+
+def _decode(text: str) -> str:
+    """Character references (``&amp;``, ``&#233;``, ``&#xE9;``) replaced; unknown ones kept as written."""
+    if "&" not in text:
+        return text
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        j = text.find("&", i)
+        if j < 0:
+            out.append(text[i:])
+            break
+        out.append(text[i:j])
+        k = j + 1
+        if k < n and text[k] == "#":
+            k += 1
+            hexadecimal = k < n and text[k] in "xX"
+            if hexadecimal:
+                k += 1
+            start = k
+            while k < n and (text[k] in "0123456789" or (hexadecimal and text[k] in "abcdefABCDEF")):
+                k += 1
+            if k > start:
+                value = int(text[start:k], 16 if hexadecimal else 10) if k - start <= 8 else 0
+                if value == 0 or value > 0x10FFFF or 0xD800 <= value <= 0xDFFF:
+                    value = 0xFFFD
+                out.append(chr(value))
+                i = k + 1 if k < n and text[k] == ";" else k
+                continue
+        else:
+            while k < n and k - j <= 10 and (_letter(text[k]) or text[k] in "0123456789"):
+                k += 1
+            if k < n and text[k] == ";" and text[j + 1:k] in _ENTITIES:
+                out.append(_ENTITIES[text[j + 1:k]])
+                i = k + 1
+                continue
+        out.append("&")
+        i = j + 1
+    return "".join(out)
+
+
+# -- parsing ---------------------------------------------------------------
+
+class _Node:
+    __slots__ = ("tag", "attrs", "kids")
+
+    def __init__(self, tag: str, attrs: dict[str, str]) -> None:
+        self.tag = tag
+        self.attrs = attrs
+        self.kids: list[_Node | str] = []
+
+
+_VOID = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"}
+_RAW = {"script", "style", "title", "textarea"}
+_CLOSES_P = {"address", "article", "aside", "blockquote", "div", "dl", "fieldset", "figcaption", "figure", "footer",
+             "form", "h1", "h2", "h3", "h4", "h5", "h6", "header", "hr", "main", "nav", "ol", "p", "pre", "section",
+             "table", "ul", "li", "dd", "dt", "center", "details", "summary"}
+_SCOPE = {"#root", "html", "table", "td", "th", "caption", "button", "template"}
+_HEADINGS = {"h1", "h2", "h3", "h4", "h5", "h6"}
+_TABLE_PARTS = {"table", "td", "th", "tr", "thead", "tbody", "tfoot", "caption"}
+
+
+class _Parser:
+    def __init__(self) -> None:
+        self.root = _Node("#root", {})
+        self.stack = [self.root]
+        self.styles: list[str] = []
+        self.title: str | None = None
+        self.pending: list[str] = []  # text not yet added to the open element
+
+    def text(self, text: str) -> None:
+        self.pending.append(text)
+
+    def flush(self) -> None:
+        """Add the text read since the last tag to the open element."""
+        text = "".join(self.pending)
+        self.pending = []
+        if text:
+            self.stack[-1].kids.append(text)
+
+    def close(self, targets: set[str], boundaries: set[str]) -> None:
+        """Close the innermost open element among ``targets`` (and those in it),
+        unless a ``boundaries`` element is met first."""
+        for i in range(len(self.stack) - 1, 0, -1):
+            tag = self.stack[i].tag
+            if tag in targets:
+                del self.stack[i:]
+                return
+            if tag in boundaries:
+                return
+
+    def start(self, tag: str, attrs: dict[str, str], self_closing: bool) -> _Node:
+        self.flush()
+        if tag in _CLOSES_P:
+            self.close({"p"}, _SCOPE)
+        if tag == "li":
+            self.close({"li"}, _SCOPE | {"ul", "ol"})
+        elif tag in ("dd", "dt"):
+            self.close({"dd", "dt"}, _SCOPE | {"dl"})
+        elif tag == "tr":
+            self.close({"tr"}, {"table"})
+        elif tag in ("td", "th"):
+            self.close({"td", "th"}, {"tr", "table"})
+        elif tag in ("thead", "tbody", "tfoot"):
+            self.close({"thead", "tbody", "tfoot"}, {"table"})
+        if tag in _HEADINGS and self.stack[-1].tag in _HEADINGS:
+            self.stack.pop()
+        node = _Node(tag, attrs)
+        self.stack[-1].kids.append(node)
+        if tag not in _VOID and not self_closing and len(self.stack) < _MAX_DEPTH:
+            self.stack.append(node)
+        return node
+
+    def end(self, tag: str) -> None:
+        self.flush()
+        if tag == "br":
+            self.start("br", {}, True)
+            return
+        boundaries = set() if tag in _TABLE_PARTS else {"td", "th", "table", "caption"}
+        self.close({tag}, boundaries)
+
+
+def _parse(source: str) -> _Parser:
+    source = source.replace("\r\n", "\n").replace("\r", "\n")
+    lowered = _lower(source)
+    p = _Parser()
+    n = len(source)
+    i = 0
+    while i < n:
+        j = source.find("<", i)
+        if j < 0:
+            p.text(_decode(source[i:]))
+            break
+        if j > i:
+            p.text(_decode(source[i:j]))
+        i = j
+        if source.startswith("<!--", i):
+            k = source.find("-->", i + 4)
+            i = n if k < 0 else k + 3
+        elif i + 1 < n and source[i + 1] in "!?":
+            k = source.find(">", i)
+            i = n if k < 0 else k + 1
+        elif i + 2 < n and source[i + 1] == "/" and _letter(source[i + 2]):
+            k = i + 2
+            while k < n and source[k] not in _WS and source[k] not in "/>":
+                k += 1
+            name = lowered[i + 2:k]
+            k = source.find(">", k)
+            i = n if k < 0 else k + 1
+            p.end(name)
+        elif i + 1 < n and _letter(source[i + 1]):
+            k = i + 1
+            while k < n and source[k] not in _WS and source[k] not in "/>":
+                k += 1
+            name = lowered[i + 1:k]
+            attrs: dict[str, str] = {}
+            self_closing = False
+            while k < n:
+                while k < n and source[k] in _WS:
+                    k += 1
+                if k >= n:
+                    break
+                if source[k] == ">":
+                    k += 1
+                    break
+                if source.startswith("/>", k):
+                    self_closing = True
+                    k += 2
+                    break
+                if source[k] == "/":
+                    k += 1
+                    continue
+                start = k
+                k += 1
+                while k < n and source[k] not in _WS and source[k] not in "=/>":
+                    k += 1
+                key = lowered[start:k]
+                while k < n and source[k] in _WS:
+                    k += 1
+                value = ""
+                if k < n and source[k] == "=":
+                    k += 1
+                    while k < n and source[k] in _WS:
+                        k += 1
+                    if k < n and source[k] in "\"'":
+                        close = source.find(source[k], k + 1)
+                        if close < 0:
+                            close = n
+                        value = source[k + 1:close]
+                        k = close + 1
+                    else:
+                        start = k
+                        while k < n and source[k] not in _WS and source[k] != ">":
+                            k += 1
+                        value = source[start:k]
+                if key not in attrs:
+                    attrs[key] = _decode(value)
+            i = k
+            node = p.start(name, attrs, self_closing)
+            if name in _RAW and not self_closing:
+                k = lowered.find("</" + name, i)
+                if k < 0:
+                    k = n
+                raw = source[i:k]
+                if p.stack[-1] is node:
+                    p.stack.pop()
+                if name == "style":
+                    p.styles.append(raw)
+                elif name == "title":
+                    if p.title is None:
+                        p.title = " ".join(_split(_decode(raw)))
+                elif name == "textarea":
+                    node.kids.append(_decode(raw))
+                k = source.find(">", k)
+                i = n if k < 0 else k + 1
+            elif name == "pre" and source.startswith("\n", i):
+                i += 1  # a newline just after <pre> is not part of its text
+        else:
+            p.text("<")
+            i += 1
+    p.flush()
+    return p
+
+
+# -- CSS -------------------------------------------------------------------
+
+_SELECTOR = re.compile(r"(\*|[a-zA-Z][a-zA-Z0-9-]*)?((?:[.#][a-zA-Z0-9_-]+)*)")
+_PART = re.compile(r"[.#][a-zA-Z0-9_-]+")
+
+
+class _Rule:
+    __slots__ = ("tag", "ids", "classes", "specificity", "order", "declarations")
+
+    def __init__(self, tag: str | None, ids: list[str], classes: list[str], order: int,
+                 declarations: list[tuple[str, str]]) -> None:
+        self.tag = tag
+        self.ids = ids
+        self.classes = classes
+        self.specificity = len(ids) * 10000 + len(classes) * 100 + (1 if tag is not None else 0)
+        self.order = order
+        self.declarations = declarations
+
+    def matches(self, node: _Node) -> bool:
+        if self.tag is not None and self.tag != node.tag:
+            return False
+        if self.ids and any(node.attrs.get("id") != i for i in self.ids):
+            return False
+        if self.classes:
+            have = _split(node.attrs.get("class", ""))
+            return all(c in have for c in self.classes)
+        return True
+
+
+def _split(text: str) -> list[str]:
+    """Split at HTML whitespace."""
+    out: list[str] = []
+    word = ""
+    for ch in text:
+        if ch in _WS:
+            if word:
+                out.append(word)
+            word = ""
+        else:
+            word += ch
+    if word:
+        out.append(word)
+    return out
+
+
+def _declarations(text: str) -> list[tuple[str, str]]:
+    out: list[tuple[str, str]] = []
+    for item in text.split(";"):
+        colon = item.find(":")
+        if colon < 0:
+            continue
+        name = _lower(item[:colon].strip(_WS))
+        value = item[colon + 1:].strip(_WS)
+        if _lower(value).endswith("important"):  # "!important", or "! important": no priority here
+            head = value[:-9].rstrip(_WS)
+            if head.endswith("!"):
+                value = head[:-1].strip(_WS)
+        if name and value:
+            out.append((name, value))
+    return out
+
+
+def _stylesheet(text: str, rules: list[_Rule]) -> None:
+    """Add the rules of a style sheet, after those in ``rules``."""
+    pieces: list[str] = []  # comments become spaces
+    i = 0
+    while True:
+        start = text.find("/*", i)
+        if start < 0:
+            pieces.append(text[i:])
+            break
+        pieces += [text[i:start], " "]
+        close = text.find("*/", start + 2)
+        if close < 0:
+            break
+        i = close + 2
+    text = "".join(pieces)
+    n = len(text)
+    i = 0
+    while i < n:
+        while i < n and text[i] in _WS:
+            i += 1
+        if i >= n:
+            break
+        if text[i] == "@":  # @media, @page, @import ...: skipped, with their blocks
+            semicolon = text.find(";", i)
+            brace = text.find("{", i)
+            if brace < 0 or 0 <= semicolon < brace:
+                i = n if semicolon < 0 else semicolon + 1
+                continue
+            depth = 0
+            k = brace
+            while k < n:
+                if text[k] == "{":
+                    depth += 1
+                elif text[k] == "}":
+                    depth -= 1
+                    if depth == 0:
+                        break
+                k += 1
+            i = k + 1
+            continue
+        brace = text.find("{", i)
+        if brace < 0:
+            break
+        close = text.find("}", brace)
+        if close < 0:
+            close = n
+        declarations = _declarations(text[brace + 1:close])
+        for selector in text[i:brace].split(","):
+            selector = selector.strip(_WS)
+            m = _SELECTOR.fullmatch(selector)
+            if not selector or m is None:
+                continue
+            tag = _lower(m.group(1)) if m.group(1) and m.group(1) != "*" else None
+            parts = _PART.findall(m.group(2))
+            rules.append(_Rule(tag, [x[1:] for x in parts if x[0] == "#"], [x[1:] for x in parts if x[0] == "."],
+                               len(rules), declarations))
+        i = close + 1
+
+
+_UA = """
+html, body, div, p, h1, h2, h3, h4, h5, h6, ul, ol, dl, dt, dd, blockquote, pre, hr, address, article, aside,
+footer, header, main, nav, section, figure, figcaption, center, form, fieldset, details, summary, caption
+{ display: block }
+li { display: list-item }
+table { display: table; margin-top: 0.5em; margin-bottom: 0.5em }
+head, script, style, title, meta, link, template, base, area, map, col, colgroup { display: none }
+p, ul, ol, dl, blockquote, figure, pre { margin-top: 1em; margin-bottom: 1em }
+h1 { font-size: 2em; margin-top: 0.67em; margin-bottom: 0.67em }
+h2 { font-size: 1.5em; margin-top: 0.83em; margin-bottom: 0.83em }
+h3 { font-size: 1.17em; margin-top: 1em; margin-bottom: 1em }
+h4 { margin-top: 1.33em; margin-bottom: 1.33em }
+h5 { font-size: 0.83em; margin-top: 1.67em; margin-bottom: 1.67em }
+h6 { font-size: 0.67em; margin-top: 2.33em; margin-bottom: 2.33em }
+h1, h2, h3, h4, h5, h6, b, strong, th { font-weight: bold }
+ul, ol { padding-left: 30pt }
+blockquote, figure { margin-left: 30pt; margin-right: 30pt }
+dd { margin-left: 30pt }
+pre, code, kbd, samp, tt { font-family: monospace }
+pre { white-space: pre }
+hr { margin-top: 0.5em; margin-bottom: 0.5em }
+i, em, cite, var, dfn, address { font-style: italic }
+u, ins { text-decoration: underline }
+s, strike, del { text-decoration: line-through }
+small { font-size: smaller }
+big { font-size: larger }
+sub { vertical-align: sub; font-size: smaller }
+sup { vertical-align: super; font-size: smaller }
+mark { background-color: yellow }
+center, th, caption { text-align: center }
+"""
+
+
+def _ua_rules() -> dict[str, list[tuple[str, str]]]:
+    rules: list[_Rule] = []
+    _stylesheet(_UA, rules)
+    out: dict[str, list[tuple[str, str]]] = {}
+    for rule in rules:
+        out.setdefault(rule.tag or "", []).extend(rule.declarations)
+    return out
+
+
+_UA_RULES = _ua_rules()
+
+_NAMED = {
+    "black": (0, 0, 0), "silver": (192, 192, 192), "gray": (128, 128, 128), "grey": (128, 128, 128),
+    "white": (255, 255, 255), "maroon": (128, 0, 0), "red": (255, 0, 0), "purple": (128, 0, 128),
+    "fuchsia": (255, 0, 255), "magenta": (255, 0, 255), "green": (0, 128, 0), "lime": (0, 255, 0),
+    "olive": (128, 128, 0), "yellow": (255, 255, 0), "navy": (0, 0, 128), "blue": (0, 0, 255),
+    "teal": (0, 128, 128), "aqua": (0, 255, 255), "cyan": (0, 255, 255), "orange": (255, 165, 0),
+    "darkgray": (169, 169, 169), "darkgrey": (169, 169, 169), "lightgray": (211, 211, 211),
+    "lightgrey": (211, 211, 211), "brown": (165, 42, 42), "pink": (255, 192, 203), "gold": (255, 215, 0),
+    "darkblue": (0, 0, 139), "darkred": (139, 0, 0), "darkgreen": (0, 100, 0),
+}
+_NUMBER = re.compile(r"([+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+))([a-z%]*)")
+_TRANSPARENT = (-1.0, -1.0, -1.0)  # "no color"
+
+
+def _color(value: str) -> tuple[float, float, float] | None:
+    """A CSS color as RGB from 0 to 1, :data:`_TRANSPARENT`, or None if not one."""
+    v = _lower(value.strip(_WS))
+    if v == "transparent":
+        return _TRANSPARENT
+    if v in _NAMED:
+        r, g, b = _NAMED[v]
+        return (r / 255, g / 255, b / 255)
+    if v.startswith("#") and all(c in "0123456789abcdef" for c in v[1:]):
+        h = v[1:]
+        if len(h) in (3, 4):
+            return (int(h[0], 16) * 17 / 255, int(h[1], 16) * 17 / 255, int(h[2], 16) * 17 / 255)
+        if len(h) in (6, 8):
+            return (int(h[0:2], 16) / 255, int(h[2:4], 16) / 255, int(h[4:6], 16) / 255)
+        return None
+    if (v.startswith("rgb(") or v.startswith("rgba(")) and v.endswith(")"):
+        inner = v[v.index("(") + 1:-1].replace(",", " ").replace("/", " ")
+        parts = _split(inner)
+        if len(parts) < 3:
+            return None
+        out = []
+        for part in parts[:3]:
+            m = _NUMBER.fullmatch(part)
+            if m is None or m.group(2) not in ("", "%"):
+                return None
+            number = float(m.group(1))
+            if m.group(2) == "%":
+                number = number * 255 / 100
+            out.append(min(255.0, max(0.0, number)) / 255)
+        return (out[0], out[1], out[2])
+    return None
+
+
+def _length(value: str, em: float, base: float) -> float | None:
+    """A CSS length in points; None if not one. Numbers without a unit are pixels."""
+    m = _NUMBER.fullmatch(_lower(value.strip(_WS)))
+    if m is None:
+        return None
+    n = float(m.group(1))
+    unit = m.group(2)
+    if unit in ("", "px"):
+        return n * 0.75
+    if unit == "pt":
+        return n
+    if unit == "pc":
+        return n * 12
+    if unit == "in":
+        return n * 72
+    if unit == "cm":
+        return n * 72 / 2.54
+    if unit == "mm":
+        return n * 72 / 25.4
+    if unit == "em":
+        return n * em
+    if unit == "rem":
+        return n * base
+    if unit == "ex":
+        return n * em / 2
+    return None
+
+
+_SIZES = {"xx-small": 0.5625, "x-small": 0.625, "small": 0.8125, "medium": 1.0, "large": 1.125, "x-large": 1.5,
+          "xx-large": 2.0, "xxx-large": 3.0}
+_FONT_TAG_SIZES = ["x-small", "small", "medium", "large", "x-large", "xx-large", "xxx-large"]
+_LIST_TYPES = {"disc", "circle", "square", "decimal", "lower-alpha", "lower-latin", "upper-alpha", "upper-latin",
+               "lower-roman", "upper-roman", "none"}
+_TYPE_ATTR = {"1": "decimal", "a": "lower-alpha", "A": "upper-alpha", "i": "lower-roman", "I": "upper-roman",
+              "disc": "disc", "circle": "circle", "square": "square"}
+
+
+class _Style:
+    __slots__ = ("family", "bold", "italic", "size", "color", "underline", "strike", "align", "line_height",
+                 "lh_abs", "pre", "list_style", "rise", "display", "background", "margin", "padding",
+                 "break_before", "break_after", "width", "width_pct", "height", "border")
+
+    def __init__(self) -> None:
+        self.family: list[str] = []
+        self.bold = False
+        self.italic = False
+        self.size = 12.0
+        self.color: tuple[float, float, float] | None = None
+        self.underline = False
+        self.strike = False
+        self.align = "left"
+        self.line_height = 1.2
+        self.lh_abs: float | None = None
+        self.pre = False
+        self.list_style: str | None = None
+        self.rise = 0.0
+        self.display = "inline"
+        self.background: tuple[float, float, float] | None = None
+        self.margin = [0.0, 0.0, 0.0, 0.0]  # top, right, bottom, left
+        self.padding = [0.0, 0.0, 0.0, 0.0]
+        self.break_before = False
+        self.break_after = False
+        self.width: float | None = None
+        self.width_pct: float | None = None
+        self.height: float | None = None
+        self.border = False
+
+    def child(self) -> "_Style":
+        """A new style with this one's inherited properties."""
+        s = _Style()
+        s.family = self.family
+        s.bold = self.bold
+        s.italic = self.italic
+        s.size = self.size
+        s.color = self.color
+        s.underline = self.underline
+        s.strike = self.strike
+        s.align = self.align
+        s.line_height = self.line_height
+        s.lh_abs = self.lh_abs
+        s.pre = self.pre
+        s.list_style = self.list_style
+        s.rise = self.rise
+        return s
+
+
+def _set_font_size(s: _Style, value: str, parent: _Style, base: float) -> None:
+    v = _lower(value.strip(_WS))
+    size: float | None
+    if v in _SIZES:
+        size = base * _SIZES[v]
+    elif v == "smaller":
+        size = parent.size / 1.2
+    elif v == "larger":
+        size = parent.size * 1.2
+    elif v.endswith("%"):
+        m = _NUMBER.fullmatch(v)
+        size = parent.size * float(m.group(1)) / 100 if m is not None and m.group(2) == "%" else None
+    else:
+        size = _length(v, parent.size, base)
+    if size is not None and size > 0:
+        s.size = min(size, 1000.0)
+
+
+def _box(values: list[str], em: float, base: float) -> list[float] | None:
+    """The four sides of a ``margin`` or ``padding`` shorthand."""
+    sides = []
+    for v in values[:4]:
+        length = 0.0 if _lower(v) == "auto" else _length(v, em, base)
+        if length is None:
+            return None
+        sides.append(max(0.0, length))
+    if not sides:
+        return None
+    if len(sides) == 1:
+        return [sides[0]] * 4
+    if len(sides) == 2:
+        return [sides[0], sides[1], sides[0], sides[1]]
+    if len(sides) == 3:
+        return [sides[0], sides[1], sides[2], sides[1]]
+    return sides
+
+
+_SIDES = {"top": 0, "right": 1, "bottom": 2, "left": 3}
+
+
+def _apply(s: _Style, name: str, value: str, parent: _Style, base: float) -> None:
+    v = _lower(value)
+    if name == "display":
+        if v in ("none", "block", "inline", "list-item", "table"):
+            s.display = v
+        elif v in ("inline-block", "inline-flex", "inline-grid"):
+            s.display = "inline"
+        elif v in ("flex", "grid", "flow-root"):
+            s.display = "block"
+    elif name == "color":
+        color = _color(value)
+        if color is not None and color is not _TRANSPARENT:
+            s.color = color
+    elif name in ("background-color", "background"):
+        for word in _split(value) if name == "background" else [value]:
+            color = _color(word)
+            if color is not None:
+                s.background = None if color is _TRANSPARENT else color
+                break
+    elif name == "font-family":
+        names = [_lower(f.strip(_WS + "\"'")) for f in value.split(",")]
+        s.family = [f for f in names if f]
+    elif name == "font-weight":
+        if v in ("bold", "bolder"):
+            s.bold = True
+        elif v in ("normal", "lighter"):
+            s.bold = False
+        elif v.isdigit() and v.isascii():
+            s.bold = int(v) >= 600
+    elif name == "font-style":
+        if v in ("italic", "oblique"):
+            s.italic = True
+        elif v == "normal":
+            s.italic = False
+    elif name == "text-align":
+        if v in ("left", "start", "justify"):
+            s.align = "left"
+        elif v in ("right", "end"):
+            s.align = "right"
+        elif v == "center":
+            s.align = "center"
+    elif name in ("text-decoration", "text-decoration-line"):
+        words = _split(v)
+        if "none" in words:
+            s.underline = s.strike = False
+        if "underline" in words:
+            s.underline = True
+        if "line-through" in words:
+            s.strike = True
+    elif name == "line-height":
+        m = _NUMBER.fullmatch(v)
+        if v == "normal":
+            s.line_height, s.lh_abs = 1.2, None
+        elif m is not None and m.group(2) == "":
+            s.line_height, s.lh_abs = max(0.0, float(m.group(1))), None
+        elif m is not None and m.group(2) == "%":
+            s.lh_abs = max(0.0, s.size * float(m.group(1)) / 100)
+        else:
+            length = _length(v, s.size, base)
+            if length is not None:
+                s.lh_abs = max(0.0, length)
+    elif name == "white-space":
+        if v in ("pre", "pre-wrap", "break-spaces"):
+            s.pre = True
+        elif v in ("normal", "nowrap", "pre-line"):
+            s.pre = False
+    elif name in ("margin", "padding"):
+        sides = _box(_split(value), s.size, base)
+        if sides is not None:
+            if name == "margin":
+                s.margin = sides
+            else:
+                s.padding = sides
+    elif (name.startswith("margin-") or name.startswith("padding-")) and name[name.index("-") + 1:] in _SIDES:
+        sides = _box([value], s.size, base)
+        if sides is not None:
+            (s.margin if name[0] == "m" else s.padding)[_SIDES[name[name.index("-") + 1:]]] = sides[0]
+    elif name in ("page-break-before", "break-before"):
+        s.break_before = v in ("always", "page", "left", "right")
+    elif name in ("page-break-after", "break-after"):
+        s.break_after = v in ("always", "page", "left", "right")
+    elif name == "vertical-align":
+        if v == "sub":
+            s.rise = parent.rise - parent.size * 0.2
+        elif v == "super":
+            s.rise = parent.rise + parent.size * 0.35
+        elif v == "baseline":
+            s.rise = parent.rise
+    elif name in ("list-style-type", "list-style"):
+        for word in _split(v):
+            if word in _LIST_TYPES:
+                s.list_style = word
+                break
+    elif name in ("width", "height"):
+        m = _NUMBER.fullmatch(v)
+        if name == "width" and m is not None and m.group(2) == "%":
+            s.width_pct = max(0.0, float(m.group(1)))
+            s.width = None
+        else:
+            length = _length(v, s.size, base)
+            if length is not None and length > 0:
+                if name == "width":
+                    s.width, s.width_pct = length, None
+                else:
+                    s.height = length
+    elif name == "border":
+        words = _split(v)
+        s.border = bool(words) and "none" not in words and "hidden" not in words \
+            and not any(_length(w, s.size, base) == 0 for w in words)
+
+
+# -- layout ----------------------------------------------------------------
+
+_STANDARD = {
+    "helvetica": ("Helvetica", "Helvetica-Bold", "Helvetica-Oblique", "Helvetica-BoldOblique"),
+    "times": ("Times-Roman", "Times-Bold", "Times-Italic", "Times-BoldItalic"),
+    "courier": ("Courier", "Courier-Bold", "Courier-Oblique", "Courier-BoldOblique"),
+}
+_ALIASES = {
+    "sans-serif": "helvetica", "arial": "helvetica", "helvetica neue": "helvetica", "verdana": "helvetica",
+    "system-ui": "helvetica", "tahoma": "helvetica", "segoe ui": "helvetica",
+    "serif": "times", "times new roman": "times", "times-roman": "times", "georgia": "times", "cambria": "times",
+    "monospace": "courier", "courier new": "courier", "consolas": "courier", "menlo": "courier",
+    "monaco": "courier", "ui-monospace": "courier",
+}
+_SKIP = {"­", "​", "﻿"}  # soft hyphen, zero-width space, BOM: not drawn
+
+Font = StandardFont | TrueTypeFont
+
+
+class _Part:
+    """Text in one style (a word, part of one, or a space), or an image."""
+
+    __slots__ = ("style", "link", "text", "width", "image", "height", "alt")
+
+    def __init__(self, style: _Style, link: str | None, text: str = "", width: float = 0.0,
+                 image: Image | None = None, height: float = 0.0, alt: str = "") -> None:
+        self.style = style
+        self.link = link
+        self.text = text
+        self.width = width
+        self.image = image
+        self.height = height
+        self.alt = alt
+
+
+class _Atom:
+    """What lines break between: a word (perhaps in several styles, with images)."""
+
+    __slots__ = ("space", "parts", "anchors", "width")
+
+    def __init__(self, space: _Part | None, parts: list[_Part], anchors: list[str], width: float) -> None:
+        self.space = space  # the space before it, if any
+        self.parts = parts
+        self.anchors = anchors
+        self.width = width
+
+
+class _Line:
+    __slots__ = ("parts", "anchors", "width")
+
+    def __init__(self) -> None:
+        self.parts: list[_Part] = []
+        self.anchors: list[str] = []
+        self.width = 0.0
+
+
+class _Layout:
+    def __init__(self, document: "Document", width: float, height: float, margins: Sequence[float], font: str,
+                 size: float, fonts: Mapping[str, Sequence[TrueTypeFont | None]], base_dir: str | None,
+                 bookmarks: bool) -> None:
+        self.doc = document
+        self.page_width = width
+        self.page_height = height
+        self.top = height - margins[0]
+        self.bottom = margins[2]
+        self.left = margins[3]
+        self.right = width - margins[1]
+        self.base = size
+        self.fonts = {_lower(k): v for k, v in fonts.items()}
+        self.default_family = _lower(font)
+        self.base_dir = base_dir
+        self.bookmarks = bookmarks
+        self.rules: list[_Rule] = []
+        self.font_cache: dict[tuple[tuple[str, ...], bool, bool], Font] = {}
+        self.images: dict[str, Image | None] = {}
+        self.page: Page = document.add_page(width, height)
+        self.y = self.top
+        self.pending = 0.0  # a vertical margin not yet applied: margins collapse
+        self.page_used = False
+        self.force_break = False
+        self.backgrounds: list[tuple[tuple[float, float, float], float, float]] = []
+        self.pending_anchors: list[str] = []
+        self.pending_headings: list[tuple[int, str]] = []
+        self.marker: tuple[str, _Style, float] | None = None
+        self.anchors: dict[str, tuple[Page, float]] = {}
+        self.links: list[tuple[Page, float, float, float, float, str]] = []
+        self.outline: list[tuple[int, Bookmark]] = []
+        self.lists: list[list[Any]] = []  # [ordered, type, counter]
+        self.element: _Element | None = None  # the structure element of the paragraph being drawn
+
+    # -- styles and fonts
+
+    def style(self, node: _Node, parent: _Style, parent_tag: str) -> _Style:
+        s = parent.child()
+        declarations: list[tuple[str, str]] = list(_UA_RULES.get(node.tag, ()))
+        if node.tag in ("ul", "ol") and parent_tag in ("li", "ul", "ol"):
+            declarations += [("margin-top", "0"), ("margin-bottom", "0")]
+        if node.tag == "a" and "href" in node.attrs:
+            declarations += [("color", "#0000ee"), ("text-decoration", "underline")]
+        a = node.attrs
+        if "hidden" in a:
+            declarations.append(("display", "none"))
+        if "align" in a and node.tag in ("p", "div", "h1", "h2", "h3", "h4", "h5", "h6", "td", "th", "tr",
+                                          "caption"):
+            declarations.append(("text-align", a["align"]))
+        if "bgcolor" in a:
+            declarations.append(("background-color", a["bgcolor"]))
+        if node.tag == "font":
+            if "color" in a:
+                declarations.append(("color", a["color"]))
+            if "face" in a:
+                declarations.append(("font-family", a["face"]))
+            if a.get("size", "") in ("1", "2", "3", "4", "5", "6", "7"):
+                declarations.append(("font-size", _FONT_TAG_SIZES[int(a["size"]) - 1]))
+        if node.tag in ("img", "table"):
+            for key in ("width", "height"):
+                if key in a:
+                    declarations.append((key, a[key]))
+        if node.tag == "table" and "border" in a:
+            declarations.append(("border", "none" if a["border"].strip(_WS) in ("", "0") else "1px"))
+        if node.tag in ("ol", "ul", "li") and a.get("type", "") in _TYPE_ATTR:
+            declarations.append(("list-style-type", _TYPE_ATTR[a["type"]]))
+        matched = [r for r in self.rules if r.matches(node)]
+        matched.sort(key=lambda r: (r.specificity, r.order))
+        for rule in matched:
+            declarations += rule.declarations
+        if "style" in a:
+            declarations += _declarations(a["style"])
+        for name, value in declarations:  # font sizes first: em lengths depend on them
+            if name == "font-size":
+                _set_font_size(s, value, parent, self.base)
+        for name, value in declarations:
+            if name != "font-size":
+                _apply(s, name, value, parent, self.base)
+        return s
+
+    def font(self, s: _Style) -> Font:
+        key = (tuple(s.family), s.bold, s.italic)
+        font = self.font_cache.get(key)
+        if font is None:
+            font = self.font_cache[key] = self._find_font(s)
+        return font
+
+    def _find_font(self, s: _Style) -> Font:
+        variant = (1 if s.bold else 0) + (2 if s.italic else 0)  # regular, bold, italic, bold italic
+        for name in [*s.family, self.default_family, "helvetica"]:
+            if name in self.fonts:
+                family = self.fonts[name]
+                for v in (variant, variant & 1, variant & 2, 0):
+                    if v < len(family) and family[v] is not None:
+                        return family[v]  # type: ignore[return-value]
+            name = _ALIASES.get(name, name)
+            if name in _STANDARD:
+                return standard_font(_STANDARD[name][variant])
+        raise AssertionError("helvetica is always found")
+
+    @staticmethod
+    def clean(font: Font, text: str) -> str:
+        """``text`` with the characters ``font`` cannot show replaced by ``?``."""
+        if font.can_encode(text):
+            return text
+        question = "?" if font.can_encode("?") else ""
+        return "".join(ch if font.can_encode(ch) else question for ch in text)
+
+    def width(self, s: _Style, text: str) -> float:
+        font = self.font(s)
+        return font.code_width(font.encode(self.clean(font, text))) * s.size / 1000
+
+    def metrics(self, s: _Style) -> tuple[float, float]:
+        """Height above and below the baseline of a line box for ``s``, half-leading included."""
+        font = self.font(s)
+        ascent = font.ascent * s.size / 1000
+        descent = -font.descent * s.size / 1000
+        leading = s.lh_abs if s.lh_abs is not None else s.line_height * s.size
+        half = (leading - (ascent + descent)) / 2
+        return ascent + half + s.rise, descent + half - s.rise
+
+    # -- pages
+
+    def new_page(self) -> None:
+        self.page = self.doc.add_page(self.page_width, self.page_height)
+        self.y = self.top
+        self.pending = 0.0
+        self.page_used = False
+
+    def advance(self, dy: float) -> None:
+        """Move down ``dy``, painting the backgrounds of the blocks we are in."""
+        if dy <= 0:
+            return
+        for color, left, right in self.backgrounds:
+            self.page.draw_rect(left, self.y - dy, right - left, dy, stroke=None, fill=color)
+        self.y -= dy
+
+    def ensure(self, height: float) -> None:
+        """Make room for ``height`` points, on a new page if this one is full, and apply the pending margin."""
+        if self.page_used and (self.force_break or self.y - self.pending - height < self.bottom):
+            self.new_page()
+        self.force_break = False
+        self.advance(self.pending)
+        self.pending = 0.0
+
+    def placed(self, top: float) -> None:
+        """Something is drawn from ``top`` down: anchors and headings waiting for a place get it."""
+        self.page_used = True
+        for name in self.pending_anchors:
+            self.anchors.setdefault(name, (self.page, top))
+        self.pending_anchors = []
+        for level, title in self.pending_headings:
+            while self.outline and self.outline[-1][0] >= level:
+                self.outline.pop()
+            if self.outline:
+                bookmark = self.outline[-1][1].add(title, self.page, top)
+            else:
+                bookmark = self.doc.add_bookmark(title, self.page, top)
+            self.outline.append((level, bookmark))
+        self.pending_headings = []
+
+    # -- blocks
+
+    def flow(self, node: _Node, s: _Style, tag: str) -> None:
+        """Lay out the children of a block: runs of inline content as paragraphs, and blocks."""
+        items: list[tuple[Any, ...]] = []
+        for kid in node.kids:
+            if isinstance(kid, str):
+                items.append(("text", kid, s, None))
+                continue
+            ks = self.style(kid, s, node.tag)
+            if ks.display == "none":
+                continue
+            if ks.display in ("block", "list-item", "table"):
+                self.paragraph(items, s, tag)
+                items = []
+                self.block(kid, ks, node.tag)
+            else:
+                self.inline(kid, ks, None, items)
+        self.paragraph(items, s, tag)
+
+    def block(self, node: _Node, s: _Style, parent_tag: str) -> None:
+        if s.break_before:
+            self.force_break = True
+        self.pending = max(self.pending, s.margin[0] + s.padding[0])
+        saved = (self.left, self.right)
+        self.left += s.margin[3]
+        self.right -= s.margin[1]
+        background = s.background
+        if background is not None:
+            self.ensure(0)
+            self.backgrounds.append((background, self.left, self.right))
+        self.left += s.padding[3]
+        self.right -= s.padding[1]
+        if self.right - self.left < 1:
+            self.right = self.left + 1
+        if "id" in node.attrs:
+            self.pending_anchors.append(node.attrs["id"])
+        tag = node.tag
+        if tag in _HEADINGS and self.bookmarks:
+            title = " ".join(_split(_plain(node)))
+            if title:
+                self.pending_headings.append((int(tag[1]), title))
+        group = None
+        structure = {"ul": "L", "ol": "L", "li": "LI", "blockquote": "BlockQuote"}.get(tag)
+        if structure is not None and self.doc.tagged:
+            group = self.doc.group(structure)
+            group.__enter__()
+        if tag in ("ul", "ol"):
+            ordered = tag == "ol"
+            start = _int(node.attrs.get("start", ""), 1) if ordered else 1
+            self.lists.append([ordered, s.list_style, start])
+            self.flow(node, s, "P")
+            self.lists.pop()
+        elif s.display == "list-item":
+            self.list_item(node, s)
+        elif s.display == "table" or tag == "table":
+            self.table(node, s)
+        elif tag == "hr":
+            self.ensure(1)
+            top = self.y
+            self.placed(top)
+            self.advance(1)
+            self.page.draw_line(self.left, top - 0.5, self.right, top - 0.5, width=1, color=(0.5, 0.5, 0.5))
+        elif tag == "img":
+            items: list[tuple[Any, ...]] = []
+            self.inline(node, s, None, items)
+            self.paragraph(items, s, "P")
+        else:
+            paragraph = "H" + tag[1] if tag in _HEADINGS else "P"
+            self.flow(node, s, paragraph)
+        if group is not None:
+            group.__exit__(None, None, None)
+        self.left, self.right = saved
+        self.pending = max(self.pending, s.margin[2] + s.padding[2])
+        if background is not None:
+            if self.y - self.pending >= self.bottom:
+                self.advance(self.pending)
+            self.pending = 0.0
+            self.backgrounds.pop()
+        if s.break_after:
+            self.force_break = True
+
+    def list_item(self, node: _Node, s: _Style) -> None:
+        marker = ""
+        if self.lists:
+            entry = self.lists[-1]
+            ordered = entry[0]
+            if "value" in node.attrs and ordered:
+                entry[2] = _int(node.attrs["value"], entry[2])
+            unordered = sum(1 for e in self.lists if not e[0])
+            kind = s.list_style or ("decimal" if ordered else ("disc", "circle", "square")[(unordered - 1) % 3])
+            marker = _marker(kind, entry[2], self.font(s))
+            entry[2] += 1
+        elif s.list_style not in (None, "none"):
+            marker = _marker(s.list_style, 1, self.font(s))  # type: ignore[arg-type]
+        self.marker = (marker, s, self.left - s.size / 2) if marker else None
+        self.flow(node, s, "LBody")
+        self.marker = None
+
+    def table(self, node: _Node, s: _Style) -> None:
+        header: list[tuple[_Node, _Style]] = []
+        body: list[tuple[_Node, _Style]] = []
+        foot: list[tuple[_Node, _Style]] = []
+        caption: tuple[_Node, _Style] | None = None
+
+        def rows(parent: _Node, ps: _Style, into: list[tuple[_Node, _Style]] | None) -> None:
+            nonlocal caption
+            for kid in parent.kids:
+                if isinstance(kid, str):
+                    continue
+                ks = self.style(kid, ps, parent.tag)
+                if ks.display == "none":
+                    continue
+                if kid.tag == "tr":
+                    (into if into is not None else body).append((kid, ks))
+                elif kid.tag in ("thead", "tbody", "tfoot"):
+                    rows(kid, ks, header if kid.tag == "thead" else foot if kid.tag == "tfoot" else body)
+                elif kid.tag == "caption" and caption is None:
+                    caption = (kid, ks)
+
+        rows(node, s, None)
+        if not header:  # leading rows of th cells only are header rows
+            while body and _all_th(body[0][0]):
+                header.append(body.pop(0))
+        if not body and not foot:  # nothing to repeat headers above
+            body, header = header, []
+        all_rows = [(r, rs, True) for r, rs in header] + [(r, rs, False) for r, rs in body + foot]
+        built: list[tuple[list[Cell], tuple[float, float, float] | None, bool]] = []
+        columns = 0
+        for row, rs, is_header in all_rows:
+            cells: list[Cell] = []
+            spans = 0
+            for kid in row.kids:
+                if isinstance(kid, str) or kid.tag not in ("td", "th"):
+                    continue
+                cs = self.style(kid, rs, "tr")
+                if cs.display == "none":
+                    continue
+                font = self.font(cs)
+                span = min(max(_int(kid.attrs.get("colspan", ""), 1), 1), 1000)
+                cells.append(Cell(self.clean(font, _cell_text(kid)), colspan=span, font=font, size=cs.size,
+                                  color=cs.color or (0, 0, 0), background=cs.background, align=cs.align))
+                spans += span
+            columns = max(columns, spans)
+            built.append((cells, rs.background, is_header))
+        if caption is not None:
+            self.paragraph([("text", _cell_text(caption[0]), caption[1], None)], caption[1], "Caption")
+        if columns == 0:
+            return
+        available = self.right - self.left
+        width = available
+        if s.width is not None:
+            width = min(s.width, available)
+        elif s.width_pct is not None and s.width_pct > 0:
+            width = min(available * s.width_pct / 100, available)
+        padding = _length(node.attrs["cellpadding"], s.size, self.base) if "cellpadding" in node.attrs else None
+        table = Table(columns, font=self.font(s), size=s.size, color=s.color or (0, 0, 0),
+                      padding=3.0 if padding is None or padding < 0 else padding,
+                      border_width=0.75 if s.border else 0.0, header_background=None)
+        for cells, background, is_header in built:
+            spans = sum(c.colspan for c in cells)
+            cells = cells + [Cell("") for _ in range(columns - spans)]
+            if is_header:
+                table.add_header_row(cells, background=background)
+            else:
+                table.add_row(cells, background=background)
+        self.ensure(0)
+        self.placed(self.y)
+        result = self.doc.add_table(table, self.left, self.y, width, bottom=self.bottom, page=self.page,
+                                    next_top=self.top)
+        self.page = result.page
+        self.y = result.bottom
+        self.page_used = True
+
+    # -- inline content
+
+    def inline(self, node: _Node, s: _Style, link: str | None, items: list[tuple[Any, ...]]) -> None:
+        """Add an inline element's content to ``items``."""
+        if "id" in node.attrs:
+            items.append(("anchor", node.attrs["id"]))
+        if node.tag == "a" and "name" in node.attrs:
+            items.append(("anchor", node.attrs["name"]))
+        if node.tag == "br":
+            items.append(("br", s))
+            return
+        if node.tag == "img":
+            self.image(node, s, link, items)
+            return
+        if node.tag == "a" and "href" in node.attrs:
+            link = node.attrs["href"].strip(_WS)
+        for kid in node.kids:
+            if isinstance(kid, str):
+                items.append(("text", kid, s, link))
+            else:
+                ks = self.style(kid, s, node.tag)
+                if ks.display != "none":
+                    self.inline(kid, ks, link, items)
+
+    def image(self, node: _Node, s: _Style, link: str | None, items: list[tuple[Any, ...]]) -> None:
+        image = self.load(node.attrs.get("src", "").strip(_WS))
+        alt = node.attrs.get("alt", "")
+        if image is None:
+            if alt:
+                items.append(("text", alt, s, link))
+            return
+        available = self.right - self.left
+        width = s.width if s.width is not None else \
+            available * s.width_pct / 100 if s.width_pct is not None and s.width_pct > 0 else None
+        height = s.height
+        if width is None and height is None:
+            width, height = image.width * 0.75, image.height * 0.75
+        elif width is None:
+            width = height * image.width / image.height  # type: ignore[operator]
+        elif height is None:
+            height = width * image.height / image.width
+        assert width is not None and height is not None
+        if width > available:
+            height = height * available / width
+            width = available
+        tallest = self.top - self.bottom
+        if height > tallest:
+            width = width * tallest / height
+            height = tallest
+        if width > 0 and height > 0:
+            items.append(("img", _Part(s, link, width=width, image=image, height=height, alt=alt)))
+
+    def load(self, src: str) -> Image | None:
+        """The image at ``src``; one image for each data URI or file, however often it is used."""
+        key = src
+        path: str | None = None
+        if _lower(src[:5]) != "data:" and self.base_dir is not None and src and "://" not in src \
+                and not src.startswith("/") and not src.startswith("\\"):
+            root = os.path.realpath(self.base_dir)
+            path = os.path.realpath(os.path.join(root, _unquote(src)))
+            key = path if path.startswith(root + os.sep) else ""
+        if key in self.images:
+            return self.images[key]
+        data: bytes | None = None
+        if _lower(src[:5]) == "data:":
+            comma = src.find(",")
+            if comma > 0 and _lower(src[5:comma]).endswith(";base64"):
+                payload = "".join(_split(src[comma + 1:]))
+                payload += "=" * (-len(payload) % 4)
+                try:
+                    data = base64.b64decode(payload, validate=True)
+                except (binascii.Error, ValueError):
+                    data = None
+        elif path is not None and key:
+            try:
+                with open(path, "rb") as f:
+                    data = f.read()
+            except OSError:
+                data = None
+        image = None
+        if data is not None:
+            try:
+                image = Image.from_bytes(data)
+            except ValueError:
+                image = None
+        self.images[key] = image
+        return image
+
+    def paragraph(self, items: list[tuple[Any, ...]], s: _Style, tag: str) -> None:
+        """Lay out a run of inline content as lines."""
+        if not items:
+            return
+        atoms, anchors = self.atoms(items)
+        lines = self.lines(atoms, self.right - self.left)
+        self.element = None
+        for line in lines:
+            self.place(line, s, tag)
+        self.element = None
+        self.pending_anchors += anchors
+
+    def atoms(self, items: list[tuple[Any, ...]]) -> tuple[list[_Atom | _Style], list[str]]:
+        """Break inline content into words; a style stands for a line break in that style."""
+        atoms: list[_Atom | _Style] = []
+        parts: list[_Part] = []
+        space: _Part | None = None
+        anchors: list[str] = []
+        column = 0
+
+        def flush() -> None:
+            nonlocal parts, space, anchors
+            if parts:
+                for part in parts:
+                    if part.image is None:
+                        part.text = "".join(buffers.pop(id(part)))
+                        part.width = self.width(part.style, part.text)
+                atoms.append(_Atom(space, parts, anchors, sum(p.width for p in parts)))
+                parts = []
+                space = None
+                anchors = []
+
+        buffers: dict[int, list[str]] = {}  # the characters of each text part, joined at the end
+
+        def add(ch: str, s: _Style, link: str | None) -> None:
+            if parts and parts[-1].image is None and parts[-1].style is s and parts[-1].link == link:
+                buffers[id(parts[-1])].append(ch)
+            else:
+                part = _Part(s, link)
+                buffers[id(part)] = [ch]
+                parts.append(part)
+
+        for item in items:
+            kind = item[0]
+            if kind == "text":
+                text, s, link = item[1], item[2], item[3]
+                for ch in text:
+                    if ch in _SKIP:
+                        continue
+                    if s.pre:
+                        if ch == "\n":
+                            flush()
+                            atoms.append(s)
+                            space = None
+                            column = 0
+                        elif ch == "\t":
+                            count = 8 - column % 8
+                            for _ in range(count):
+                                add(" ", s, link)
+                            column += count
+                        else:
+                            add(" " if ch == " " else ch, s, link)
+                            column += 1
+                    elif ch in _WS:
+                        flush()
+                        if space is None:
+                            space = _Part(s, link, " ")
+                    else:
+                        add(" " if ch == " " else ch, s, link)
+            elif kind == "br":
+                flush()
+                atoms.append(item[1])
+                space = None
+                column = 0
+            elif kind == "img":
+                parts.append(item[1])
+            else:
+                anchors.append(item[1])
+        flush()
+        return atoms, anchors
+
+    def lines(self, atoms: list[_Atom | _Style], available: float) -> list[_Line]:
+        lines: list[_Line] = []
+        line = _Line()
+        for atom in atoms:
+            if isinstance(atom, _Style):
+                lines.append(line)
+                line = _Line()
+                continue
+            space = None
+            if atom.space is not None and line.parts:
+                space = atom.space
+                space.width = self.width(space.style, " ")
+            if line.parts and line.width + (space.width if space else 0.0) + atom.width > available:
+                lines.append(line)
+                line = _Line()
+                space = None
+            line.anchors += atom.anchors
+            if not line.parts and atom.width > available:
+                pieces = self.split(atom.parts, available)
+                for piece in pieces[:-1]:
+                    line.parts = piece
+                    line.width = sum(p.width for p in piece)
+                    lines.append(line)
+                    line = _Line()
+                line.parts = list(pieces[-1])
+                line.width = sum(p.width for p in line.parts)
+                continue
+            if space is not None:
+                line.parts.append(space)
+                line.width += space.width
+            line.parts += atom.parts
+            line.width += atom.width
+        if line.parts:
+            lines.append(line)
+        else:
+            self.pending_anchors += line.anchors
+        return lines
+
+    def split(self, parts: list[_Part], available: float) -> list[list[_Part]]:
+        """A word too wide for a line, broken between characters."""
+        pieces: list[list[_Part]] = []
+        piece: list[_Part] = []
+        used = 0.0
+        for part in parts:
+            if part.image is not None:
+                if piece and used + part.width > available:
+                    pieces.append(piece)
+                    piece = []
+                    used = 0.0
+                piece.append(part)
+                used += part.width
+                continue
+            chunk = ""
+            chunk_width = 0.0
+            for ch in part.text:
+                w = self.width(part.style, ch)
+                if (piece or chunk) and used + chunk_width + w > available:
+                    if chunk:
+                        piece.append(_Part(part.style, part.link, chunk, chunk_width))
+                    pieces.append(piece)
+                    piece = []
+                    used = 0.0
+                    chunk = ""
+                    chunk_width = 0.0
+                chunk += ch
+                chunk_width += w
+            if chunk:
+                piece.append(_Part(part.style, part.link, chunk, chunk_width))
+                used += chunk_width
+        pieces.append(piece)
+        return pieces
+
+    def place(self, line: _Line, s: _Style, tag: str) -> None:
+        above, below = self.metrics(s)  # every line holds the block's own text height
+        for part in line.parts:
+            if part.image is None:
+                a, b = self.metrics(part.style)
+            else:
+                a, b = part.height + part.style.rise, -part.style.rise
+            above = max(above, a)
+            below = max(below, b)
+        self.ensure(above + below)
+        top = self.y
+        for name in line.anchors:
+            self.anchors.setdefault(name, (self.page, top))
+        self.placed(top)
+        self.advance(above + below)
+        baseline = top - above
+        page = self.page
+        c = page.content
+
+        runs: list[_Part] = []
+        for part in line.parts:
+            last = runs[-1] if runs else None
+            if part.image is None and last is not None and last.image is None and last.style is part.style \
+                    and last.link == part.link:
+                last.text += part.text
+            else:
+                runs.append(_Part(part.style, part.link, part.text, part.width, part.image, part.height, part.alt))
+        codes: list[bytes] = []
+        for run in runs:
+            if run.image is None:
+                font = self.font(run.style)
+                run.text = self.clean(font, run.text)
+                encoded = font.encode(run.text)
+                codes.append(encoded)
+                run.width = font.code_width(encoded) * run.style.size / 1000
+            else:
+                codes.append(b"")
+        total = sum(r.width for r in runs)
+        available = self.right - self.left
+        x = self.left
+        if total < available:
+            if s.align == "center":
+                x += (available - total) / 2
+            elif s.align == "right":
+                x += available - total
+        xs = []
+        for run in runs:
+            xs.append(x)
+            x += run.width
+
+        for run, rx in zip(runs, xs):  # backgrounds of inline elements
+            if run.image is None and run.style.background is not None and run.width > 0:
+                a, b = self.metrics(run.style)
+                page.draw_rect(rx, baseline - b, run.width, a + b, stroke=None, fill=run.style.background)
+
+        if self.marker is not None:
+            text, ms, right = self.marker
+            self.marker = None
+            font = self.font(ms)
+            text = self.clean(font, text)
+            encoded = font.encode(text)
+            mx = right - font.code_width(encoded) * ms.size / 1000
+            opened = begin(page, "Lbl")
+            resource = page._use_font(font, text)
+            c.save_state()
+            if ms.color is not None:
+                c.set_fill_rgb(*ms.color)
+            c.begin_text().set_font(resource, ms.size).set_text_matrix(1, 0, 0, 1, mx, baseline)
+            c.show_kerned(font.kerned(encoded)).end_text().restore_state()
+            end(page, opened)
+
+        if any(r.image is None for r in runs):
+            opened = False
+            if tagging(page):
+                if self.element is None:
+                    self.element = _Element(tag, self.doc._current_group())
+                opened = begin_part(page, self.element)
+            c.save_state().begin_text()
+            current_font: tuple[str, float] | None = None
+            color = (0.0, 0.0, 0.0)
+            for run, rx, encoded in zip(runs, xs, codes):
+                if run.image is not None:
+                    continue
+                font = self.font(run.style)
+                resource = page._use_font(font, run.text)
+                if current_font != (resource, run.style.size):
+                    c.set_font(resource, run.style.size)
+                    current_font = (resource, run.style.size)
+                run_color = run.style.color if run.style.color is not None else (0.0, 0.0, 0.0)
+                if run_color != color:
+                    c.set_fill_rgb(*run_color)
+                    color = run_color
+                c.set_text_matrix(1, 0, 0, 1, rx, baseline + run.style.rise)
+                c.show_kerned(font.kerned(encoded))
+            c.end_text().restore_state()
+            end(page, opened)
+
+        for run, rx in zip(runs, xs):
+            if run.image is not None:
+                resource = self.doc._image_resource(run.image)
+                page.images[resource] = run.image
+                opened = begin(page, "Figure", run.alt or None)
+                c.save_state().transform(run.width, 0, 0, run.height, rx, baseline + run.style.rise)
+                c.draw_xobject(resource).restore_state()
+                end(page, opened)
+
+        for run, rx in zip(runs, xs):  # underline and line-through
+            st = run.style
+            if run.image is None and run.width > 0 and (st.underline or st.strike):
+                color = st.color if st.color is not None else (0.0, 0.0, 0.0)
+                if st.underline:
+                    y = baseline + st.rise - st.size / 10
+                    page.draw_line(rx, y, rx + run.width, y, width=st.size / 20, color=color)
+                if st.strike:
+                    y = baseline + st.rise + st.size * 3 / 10
+                    page.draw_line(rx, y, rx + run.width, y, width=st.size / 20, color=color)
+
+        for run, rx in zip(runs, xs):
+            if run.link is None or run.width <= 0:
+                continue
+            if run.image is None:
+                a, b = self.metrics(run.style)
+                y0, h = baseline - b, a + b
+            else:
+                y0, h = baseline + run.style.rise, run.height
+            if self.links:
+                lp, lx, ly, lw, lh, href = self.links[-1]
+                if lp is page and href == run.link and ly == y0 and lh == h and abs(lx + lw - rx) < 1e-6:
+                    self.links[-1] = (lp, lx, ly, lw + run.width, lh, href)
+                    continue
+            self.links.append((page, rx, y0, run.width, h, run.link))
+
+    def finish(self) -> None:
+        for page, x, y, w, h, href in self.links:
+            if href.startswith("#"):
+                target = self.anchors.get(href[1:])
+                if target is not None:
+                    page.add_page_link(x, y, w, h, target[0], target[1])
+            else:
+                uri = _uri(href)
+                if uri is not None:
+                    page.add_link(x, y, w, h, uri)
+
+
+def _int(text: str, default: int) -> int:
+    text = text.strip(_WS)
+    digits = text[1:] if text[:1] in ("-", "+") else text
+    if not digits or not digits.isascii() or not digits.isdigit() or len(digits) > 9:
+        return default
+    return int(text)
+
+
+def _marker(kind: str, n: int, font: Font) -> str:
+    if kind == "none":
+        return ""
+    candidates = {"disc": ("•", "*"), "circle": ("◦", "–", "-"), "square": ("▪", "■", "·", "-")}.get(kind)
+    if candidates is not None:
+        for c in candidates:
+            if font.can_encode(c):
+                return c
+        return ""
+    if kind in ("lower-alpha", "lower-latin", "upper-alpha", "upper-latin") and n > 0:
+        letters = ""
+        while n > 0:
+            n -= 1
+            letters = chr(ord("a") + n % 26) + letters
+            n //= 26
+        return (letters.upper() if kind.startswith("upper") else letters) + "."
+    if kind in ("lower-roman", "upper-roman") and 0 < n < 4000:
+        numerals = ""
+        for value, letters in ((1000, "m"), (900, "cm"), (500, "d"), (400, "cd"), (100, "c"), (90, "xc"),
+                               (50, "l"), (40, "xl"), (10, "x"), (9, "ix"), (5, "v"), (4, "iv"), (1, "i")):
+            while n >= value:
+                numerals += letters
+                n -= value
+        return (numerals.upper() if kind == "upper-roman" else numerals) + "."
+    return f"{n}."
+
+
+def _plain(node: _Node) -> str:
+    out: list[str] = []
+    for kid in node.kids:
+        if isinstance(kid, str):
+            out.append(kid)
+        elif kid.tag not in ("script", "style"):
+            out.append(_plain(kid))
+    return "".join(out)
+
+
+def _cell_text(node: _Node) -> str:
+    """A table cell's text: whitespace collapsed, lines at ``br`` and between blocks."""
+    lines: list[str] = [""]
+
+    def walk(n: _Node) -> None:
+        for kid in n.kids:
+            if isinstance(kid, str):
+                lines[-1] += kid
+            elif kid.tag == "br":
+                lines.append("")
+            elif kid.tag not in ("script", "style"):
+                block = kid.tag in ("p", "div", "li", "h1", "h2", "h3", "h4", "h5", "h6", "pre", "ul", "ol")
+                if block:
+                    lines.append("")
+                walk(kid)
+                if block:
+                    lines.append("")
+
+    walk(node)
+    cleaned = [" ".join(_split(line.replace(" ", " "))) for line in lines]
+    while cleaned and not cleaned[0]:
+        cleaned.pop(0)
+    while cleaned and not cleaned[-1]:
+        cleaned.pop()
+    return "\n".join(cleaned)
+
+
+def _all_th(row: _Node) -> bool:
+    cells = [k for k in row.kids if isinstance(k, _Node) and k.tag in ("td", "th")]
+    return bool(cells) and all(k.tag == "th" for k in cells)
+
+
+_HEX = "0123456789abcdefABCDEF"
+
+
+def _unquote(path: str) -> str:
+    """Percent-decoding of a relative URL path."""
+    raw = path.encode("utf-8")
+    out = bytearray()
+    i = 0
+    while i < len(raw):
+        if raw[i] == 0x25 and i + 2 < len(raw) and chr(raw[i + 1]) in _HEX and chr(raw[i + 2]) in _HEX:
+            out.append(int(raw[i + 1:i + 3], 16))
+            i += 3
+        else:
+            out.append(raw[i])
+            i += 1
+    return out.decode("utf-8", "replace")
+
+
+def _uri(href: str) -> str | None:
+    """A link's address as printable ASCII, other characters percent-encoded; None for script links."""
+    if not href or _lower(href).startswith("javascript:"):
+        return None
+    out = []
+    for ch in href:
+        if 0x21 <= ord(ch) <= 0x7E:
+            out.append(ch)
+        else:
+            out.extend(f"%{b:02X}" for b in ch.encode("utf-8"))
+    return "".join(out)
+
+
+def render(document: "Document", html: str, *, width: float, height: float, margins: Sequence[float], font: str,
+           size: float, fonts: Mapping[str, TrueTypeFont | Sequence[TrueTypeFont | None]] | None,
+           base_dir: str | None, bookmarks: bool) -> "Page":
+    if not isinstance(html, str):
+        raise TypeError("html is a string")
+    if len(margins) != 4 or any(not 0 <= m for m in margins):
+        raise ValueError("margins are four numbers of at least 0: top, right, bottom, left")
+    if margins[0] + margins[2] >= height or margins[1] + margins[3] >= width:
+        raise ValueError("the margins leave no room on the page")
+    if not 0 < size <= 1000:
+        raise ValueError("size must be a positive number of points, up to 1000")
+    families: dict[str, Sequence[TrueTypeFont | None]] = {}
+    for name, value in (fonts or {}).items():
+        family = [value] if isinstance(value, TrueTypeFont) else list(value)
+        if not family or len(family) > 4 or family[0] is None \
+                or any(f is not None and not isinstance(f, TrueTypeFont) for f in family):
+            raise ValueError(f"font family {name!r}: give a TrueTypeFont, or up to four: regular, bold, italic, "
+                             "bold italic (None for a missing one)")
+        families[name] = family
+    parsed = _parse(html)
+    layout = _Layout(document, width, height, margins, font, size, families, base_dir, bookmarks)
+    for sheet in parsed.styles:
+        _stylesheet(sheet, layout.rules)
+    root = _Style()
+    root.size = size
+    root.family = [_lower(font)]
+    root.display = "block"
+    layout.flow(parsed.root, root, "P")
+    layout.finish()
+    if parsed.title and document.info.title is None:
+        document.info.title = parsed.title
+    return layout.page

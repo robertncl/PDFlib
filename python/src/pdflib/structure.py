@@ -125,6 +125,20 @@ def begin(page: Any, tag: str, alt: str | None = None, attributes: dict[str, Any
     return element
 
 
+def begin_part(page: Any, element: _Element) -> bool:
+    """Open marked content on ``page`` that is one more part of ``element``,
+    made earlier (a paragraph that goes on over lines and pages), if drawing
+    on the page is tagged. Returns whether it opened; end it with :func:`end`."""
+    if not tagging(page):
+        return False
+    page._marking = True
+    mcid = page._next_mcid
+    page._next_mcid += 1
+    element.kids.append((page, mcid))
+    page.content.begin_marked_content(element.tag, mcid)
+    return True
+
+
 def end(page: Any, opened: _Element | None | bool) -> None:
     if opened is not False:
         page._marking = False

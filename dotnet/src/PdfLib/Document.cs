@@ -334,6 +334,17 @@ public class Page
         Structure.End(this, marked);
     }
 
+    /// <summary>The resource name of <paramref name="image"/> on this page, which now uses it.</summary>
+    internal string UseImage(Image image)
+    {
+        string resource = _document.ImageResource(image);
+        if (!_images.Exists(i => i.Key == resource))
+        {
+            _images.Add(new(resource, image));
+        }
+        return resource;
+    }
+
     internal string FontResource(Font font, string text)
     {
         string resource = _document.FontResource(font, text);
@@ -620,6 +631,16 @@ public sealed class Document : IPageOwner
 
     /// <summary>The top-level bookmarks, in order.</summary>
     public IReadOnlyList<Bookmark> Bookmarks => _bookmarks;
+
+    /// <summary>
+    /// Lays out an HTML document, with its CSS, on new pages, and returns the last page. The README
+    /// lists the HTML and CSS it understands: blocks with collapsing margins, inline text in several
+    /// fonts, lists, tables, images, links, bookmarks for headings and page breaks. Standard fonts
+    /// show only the Windows-1252 characters; others show as <c>?</c>, so add TrueType fonts with
+    /// <see cref="HtmlOptions.AddFont"/> for other scripts.
+    /// </summary>
+    /// <exception cref="ArgumentException">For bad options, or a table row taller than a page.</exception>
+    public Page AddHtml(string html, HtmlOptions? options = null) => Html.Render(this, html, options);
 
     /// <summary>
     /// Adds a top-level bookmark that opens <paramref name="page"/> of this document (with

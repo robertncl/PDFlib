@@ -1037,8 +1037,98 @@ def images_pdf():
     return b.out
 
 
+def sample_html():
+    """An HTML document for the HTML layout tests: every feature, in a few pages."""
+    import base64
+    with open(os.path.join(HERE, "rgb.jpg"), "rb") as f:
+        jpeg = base64.b64encode(f.read()).decode("ascii")
+    rows = "".join(f"<tr><td>Row {i}</td><td align=right>{i * i}</td><td>{'x' * (i % 7)}</td></tr>\n"
+                   for i in range(1, 61))
+    html = f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>  The   HTML sample </title>
+<style>
+/* a comment */
+@media print {{ p {{ color: red }} }}
+@import url(ignored.css);
+body {{ font-family: Georgia, serif; font-size: 11pt }}
+h1, h2 {{ color: #036 }}
+h2 {{ page-break-before: always; border-bottom: 1px solid }}
+.note {{ background-color: #ffc; color: rgb(120, 0, 0); margin: 6pt 20pt; padding: 4pt }}
+p.small, .tiny {{ font-size: 8pt; line-height: 1.5 }}
+#closing {{ text-align: right; font-style: italic }}
+ul li {{ color: green }}
+.hidden {{ display: none }}
+.mono {{ font-family: "Courier New", monospace; white-space: pre }}
+td.total {{ font-weight: bold; background: #eee }}
+.test-font {{ font-family: 'PdfLib Test'; font-size: 14pt }}
+</style>
+</head>
+<body>
+<h1 id="top">HTML &amp; CSS sample</h1>
+<p>Text in <b>bold</b>, <i>italic</i>, <b><i>both</i></b>, <u>underlined</u>, <s>struck</s>, <mark>marked</mark>,
+<code>code()</code>, <small>small</small> and <big>big</big>; H<sub>2</sub>O and E&nbsp;=&nbsp;mc<sup>2</sup>.
+Links: <a href="https://example.com/a path?q=ü">outside</a>, <a href="#closing">to the end</a> and
+<a href="#nowhere">to nothing</a>.
+<span style="color: blue; background-color: #def">A span with color</span> and <font color="purple" size="5">a font tag</font>.
+<p class="note">A note: a paragraph with a background and margins, long enough to wrap over more than one line,
+so that the background is painted behind every line of it and behind its padding.</p>
+<p class=small>Small print, one and a half lines apart, with a word too long for any line:
+Pneumonoultramicroscopicsilicovolcanoconiosis-pneumonoultramicroscopicsilicovolcanoconiosis-pneumonoultramicroscopicsilicovolcanoconiosis-pneumonoultramicroscopicsilicovolcanoconiosis.
+<p style="text-align: center">Centered text.<br>On two lines.</p>
+<p align="right">Right-aligned by attribute.</p>
+<div class="hidden">This text is not shown.</div>
+<p hidden>Nor this.</p>
+<ul>
+  <li>First item
+  <li>Second item, with a list in it:
+    <ul><li>Nested one<li>Nested two<ul><li>Third level</ul></ul>
+  <li style="list-style-type: square">Square
+</ul>
+<ol start=7><li>Seven<li>Eight<li value=20>Twenty<li>Twenty-one</ol>
+<ol type=a><li>Alpha<li>Beta</ol>
+<ol style="list-style-type: upper-roman"><li>One<li>Two<li>Three<li>Four</ol>
+<dl><dt>Term</dt><dd>Its definition, indented.</dd></dl>
+<blockquote>A quotation, indented on both sides. <blockquote>And a quotation in it.</blockquote></blockquote>
+<pre>
+preformatted   text
+	with a tab, &lt;tags&gt; and   spaces
+</pre>
+<p class="mono">  pre by CSS  </p>
+<p class="test-font">Hello, world! Привет 中文 😀 ÄZ and ? unknown</p>
+<p>Images: <img src="data:image/jpeg;base64,{jpeg}" alt="RGB test image" width="32"> inline,
+<img src="gray.jpg" alt="Gray test image" style="height: 24pt"> from a file,
+<img src="missing.png" alt="[missing image]"> missing, <img src="../generate.py" alt="[outside]"> outside the folder,
+and <img src="data:image/png;base64,not-base64!" alt="[bad data]"> bad data.</p>
+<center>Centered by the center element.</center>
+<hr>
+<h3>Third level</h3><h4>Fourth</h4><h5>Fifth</h5><h6>Sixth</h6>
+<p>Entities: &lt; &gt; &quot; &apos; &copy; &eacute;&egrave;&ccedil; &euro; &#169; &#xA9; &unknown; &amp &#0; &mdash;&hellip;
+Whitespace     collapses
+across lines.</p>
+<h2 id="tables">Tables</h2>
+<table border="1" cellpadding="4">
+<caption>A table caption</caption>
+<thead><tr><th>Name</th><th>Square</th><th>Marks</th></tr></thead>
+<tbody>
+{rows}<tr><td class="total" colspan="2">Total, spanning two columns</td><td>&mdash;</td></tr>
+</tbody>
+</table>
+<table style="width: 50%"><tr><th>Plain<th>Header<tr><td>No border<td>Half width</table>
+<p style="page-break-after: always">Before a forced page break.</p>
+<h2>Last chapter</h2>
+<p id="closing">The end. Back to <a href="#top">the top</a> or <a href="#tables">the tables</a>.</p>
+</body>
+</html>
+"""
+    return html.encode("utf-8")
+
+
 def main():
     files = {
+        "sample.html": sample_html(),
         "classic.pdf": classic()[0].out,
         "incremental.pdf": incremental(),
         "xref-stream.pdf": xref_stream(),

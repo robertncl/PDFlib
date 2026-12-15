@@ -1,0 +1,138 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>  The   HTML sample </title>
+<style>
+/* a comment */
+@media print { p { color: red } }
+@import url(ignored.css);
+body { font-family: Georgia, serif; font-size: 11pt }
+h1, h2 { color: #036 }
+h2 { page-break-before: always; border-bottom: 1px solid }
+.note { background-color: #ffc; color: rgb(120, 0, 0); margin: 6pt 20pt; padding: 4pt }
+p.small, .tiny { font-size: 8pt; line-height: 1.5 }
+#closing { text-align: right; font-style: italic }
+ul li { color: green }
+.hidden { display: none }
+.mono { font-family: "Courier New", monospace; white-space: pre }
+td.total { font-weight: bold; background: #eee }
+.test-font { font-family: 'PdfLib Test'; font-size: 14pt }
+</style>
+</head>
+<body>
+<h1 id="top">HTML &amp; CSS sample</h1>
+<p>Text in <b>bold</b>, <i>italic</i>, <b><i>both</i></b>, <u>underlined</u>, <s>struck</s>, <mark>marked</mark>,
+<code>code()</code>, <small>small</small> and <big>big</big>; H<sub>2</sub>O and E&nbsp;=&nbsp;mc<sup>2</sup>.
+Links: <a href="https://example.com/a path?q=ü">outside</a>, <a href="#closing">to the end</a> and
+<a href="#nowhere">to nothing</a>.
+<span style="color: blue; background-color: #def">A span with color</span> and <font color="purple" size="5">a font tag</font>.
+<p class="note">A note: a paragraph with a background and margins, long enough to wrap over more than one line,
+so that the background is painted behind every line of it and behind its padding.</p>
+<p class=small>Small print, one and a half lines apart, with a word too long for any line:
+Pneumonoultramicroscopicsilicovolcanoconiosis-pneumonoultramicroscopicsilicovolcanoconiosis-pneumonoultramicroscopicsilicovolcanoconiosis-pneumonoultramicroscopicsilicovolcanoconiosis.
+<p style="text-align: center">Centered text.<br>On two lines.</p>
+<p align="right">Right-aligned by attribute.</p>
+<div class="hidden">This text is not shown.</div>
+<p hidden>Nor this.</p>
+<ul>
+  <li>First item
+  <li>Second item, with a list in it:
+    <ul><li>Nested one<li>Nested two<ul><li>Third level</ul></ul>
+  <li style="list-style-type: square">Square
+</ul>
+<ol start=7><li>Seven<li>Eight<li value=20>Twenty<li>Twenty-one</ol>
+<ol type=a><li>Alpha<li>Beta</ol>
+<ol style="list-style-type: upper-roman"><li>One<li>Two<li>Three<li>Four</ol>
+<dl><dt>Term</dt><dd>Its definition, indented.</dd></dl>
+<blockquote>A quotation, indented on both sides. <blockquote>And a quotation in it.</blockquote></blockquote>
+<pre>
+preformatted   text
+	with a tab, &lt;tags&gt; and   spaces
+</pre>
+<p class="mono">  pre by CSS  </p>
+<p class="test-font">Hello, world! Привет 中文 😀 ÄZ and ? unknown</p>
+<p>Images: <img src="data:image/jpeg;base64,/9j/4AAQSkZJRgABAgAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/2wBDAQkJCQwLDBgNDRgyIRwhMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjL/wAARCAAIABADASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwDi65CiivpfDv8A5if+3P8A24+v48/5h/8At/8A9tP/2Q==" alt="RGB test image" width="32"> inline,
+<img src="gray.jpg" alt="Gray test image" style="height: 24pt"> from a file,
+<img src="missing.png" alt="[missing image]"> missing, <img src="../generate.py" alt="[outside]"> outside the folder,
+and <img src="data:image/png;base64,not-base64!" alt="[bad data]"> bad data.</p>
+<center>Centered by the center element.</center>
+<hr>
+<h3>Third level</h3><h4>Fourth</h4><h5>Fifth</h5><h6>Sixth</h6>
+<p>Entities: &lt; &gt; &quot; &apos; &copy; &eacute;&egrave;&ccedil; &euro; &#169; &#xA9; &unknown; &amp &#0; &mdash;&hellip;
+Whitespace     collapses
+across lines.</p>
+<h2 id="tables">Tables</h2>
+<table border="1" cellpadding="4">
+<caption>A table caption</caption>
+<thead><tr><th>Name</th><th>Square</th><th>Marks</th></tr></thead>
+<tbody>
+<tr><td>Row 1</td><td align=right>1</td><td>x</td></tr>
+<tr><td>Row 2</td><td align=right>4</td><td>xx</td></tr>
+<tr><td>Row 3</td><td align=right>9</td><td>xxx</td></tr>
+<tr><td>Row 4</td><td align=right>16</td><td>xxxx</td></tr>
+<tr><td>Row 5</td><td align=right>25</td><td>xxxxx</td></tr>
+<tr><td>Row 6</td><td align=right>36</td><td>xxxxxx</td></tr>
+<tr><td>Row 7</td><td align=right>49</td><td></td></tr>
+<tr><td>Row 8</td><td align=right>64</td><td>x</td></tr>
+<tr><td>Row 9</td><td align=right>81</td><td>xx</td></tr>
+<tr><td>Row 10</td><td align=right>100</td><td>xxx</td></tr>
+<tr><td>Row 11</td><td align=right>121</td><td>xxxx</td></tr>
+<tr><td>Row 12</td><td align=right>144</td><td>xxxxx</td></tr>
+<tr><td>Row 13</td><td align=right>169</td><td>xxxxxx</td></tr>
+<tr><td>Row 14</td><td align=right>196</td><td></td></tr>
+<tr><td>Row 15</td><td align=right>225</td><td>x</td></tr>
+<tr><td>Row 16</td><td align=right>256</td><td>xx</td></tr>
+<tr><td>Row 17</td><td align=right>289</td><td>xxx</td></tr>
+<tr><td>Row 18</td><td align=right>324</td><td>xxxx</td></tr>
+<tr><td>Row 19</td><td align=right>361</td><td>xxxxx</td></tr>
+<tr><td>Row 20</td><td align=right>400</td><td>xxxxxx</td></tr>
+<tr><td>Row 21</td><td align=right>441</td><td></td></tr>
+<tr><td>Row 22</td><td align=right>484</td><td>x</td></tr>
+<tr><td>Row 23</td><td align=right>529</td><td>xx</td></tr>
+<tr><td>Row 24</td><td align=right>576</td><td>xxx</td></tr>
+<tr><td>Row 25</td><td align=right>625</td><td>xxxx</td></tr>
+<tr><td>Row 26</td><td align=right>676</td><td>xxxxx</td></tr>
+<tr><td>Row 27</td><td align=right>729</td><td>xxxxxx</td></tr>
+<tr><td>Row 28</td><td align=right>784</td><td></td></tr>
+<tr><td>Row 29</td><td align=right>841</td><td>x</td></tr>
+<tr><td>Row 30</td><td align=right>900</td><td>xx</td></tr>
+<tr><td>Row 31</td><td align=right>961</td><td>xxx</td></tr>
+<tr><td>Row 32</td><td align=right>1024</td><td>xxxx</td></tr>
+<tr><td>Row 33</td><td align=right>1089</td><td>xxxxx</td></tr>
+<tr><td>Row 34</td><td align=right>1156</td><td>xxxxxx</td></tr>
+<tr><td>Row 35</td><td align=right>1225</td><td></td></tr>
+<tr><td>Row 36</td><td align=right>1296</td><td>x</td></tr>
+<tr><td>Row 37</td><td align=right>1369</td><td>xx</td></tr>
+<tr><td>Row 38</td><td align=right>1444</td><td>xxx</td></tr>
+<tr><td>Row 39</td><td align=right>1521</td><td>xxxx</td></tr>
+<tr><td>Row 40</td><td align=right>1600</td><td>xxxxx</td></tr>
+<tr><td>Row 41</td><td align=right>1681</td><td>xxxxxx</td></tr>
+<tr><td>Row 42</td><td align=right>1764</td><td></td></tr>
+<tr><td>Row 43</td><td align=right>1849</td><td>x</td></tr>
+<tr><td>Row 44</td><td align=right>1936</td><td>xx</td></tr>
+<tr><td>Row 45</td><td align=right>2025</td><td>xxx</td></tr>
+<tr><td>Row 46</td><td align=right>2116</td><td>xxxx</td></tr>
+<tr><td>Row 47</td><td align=right>2209</td><td>xxxxx</td></tr>
+<tr><td>Row 48</td><td align=right>2304</td><td>xxxxxx</td></tr>
+<tr><td>Row 49</td><td align=right>2401</td><td></td></tr>
+<tr><td>Row 50</td><td align=right>2500</td><td>x</td></tr>
+<tr><td>Row 51</td><td align=right>2601</td><td>xx</td></tr>
+<tr><td>Row 52</td><td align=right>2704</td><td>xxx</td></tr>
+<tr><td>Row 53</td><td align=right>2809</td><td>xxxx</td></tr>
+<tr><td>Row 54</td><td align=right>2916</td><td>xxxxx</td></tr>
+<tr><td>Row 55</td><td align=right>3025</td><td>xxxxxx</td></tr>
+<tr><td>Row 56</td><td align=right>3136</td><td></td></tr>
+<tr><td>Row 57</td><td align=right>3249</td><td>x</td></tr>
+<tr><td>Row 58</td><td align=right>3364</td><td>xx</td></tr>
+<tr><td>Row 59</td><td align=right>3481</td><td>xxx</td></tr>
+<tr><td>Row 60</td><td align=right>3600</td><td>xxxx</td></tr>
+<tr><td class="total" colspan="2">Total, spanning two columns</td><td>&mdash;</td></tr>
+</tbody>
+</table>
+<table style="width: 50%"><tr><th>Plain<th>Header<tr><td>No border<td>Half width</table>
+<p style="page-break-after: always">Before a forced page break.</p>
+<h2>Last chapter</h2>
+<p id="closing">The end. Back to <a href="#top">the top</a> or <a href="#tables">the tables</a>.</p>
+</body>
+</html>

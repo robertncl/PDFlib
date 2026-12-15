@@ -113,6 +113,13 @@ public class Page {
         return Collections.unmodifiableMap(images);
     }
 
+    /** The resource name of {@code image} on this page, which now uses it. */
+    String useImage(Image image) {
+        String resource = document.imageResource(image);
+        images.put(resource, image);
+        return resource;
+    }
+
     String fontResource(Font font, String text) {
         String resource = document.fontResource(font, text);
         fonts.put(resource, font);
