@@ -260,6 +260,12 @@ public sealed class PdfReader
     /// </summary>
     public List<FormField> GetFields() => Forms.Read(this);
 
+    /// <summary>
+    /// The document's signatures, each checked: see <see cref="SignatureInfo"/>. Empty signature
+    /// fields are left out.
+    /// </summary>
+    public List<SignatureInfo> GetSignatures() => Signatures.Read(this);
+
     /// <summary>The annotations on a page (zero-based index), in the order the page lists them.</summary>
     public List<Annotation> GetAnnotations(int page) => Annotation.Read(this, page);
 

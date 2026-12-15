@@ -76,8 +76,10 @@ public sealed class EditPage : Page
 
     internal bool Flatten { get; set; } // set by the editor when the page's fields are flattened
 
+    internal bool Signature { get; set; } // set by the editor when a new signature field goes on the page
+
     internal bool Changed => Rotated || Links.Count > 0 || Annotations.Count > 0 || Fields.Count > 0 || Flatten
-        || Content.Data.Length > 0 || _under.Content.Data.Length > 0;
+        || Signature || Content.Data.Length > 0 || _under.Content.Data.Length > 0;
 }
 
 /// <summary>
@@ -274,6 +276,85 @@ public sealed class Editor : IPageOwner
     /// </summary>
     public void FlattenFields() => _flatten = true;
 
+    /// <summary>A signature to make: see <see cref="Sign(PdfLib.Signer, SignatureOptions?)"/>.</summary>
+    private sealed record Signing(Signer Signer, string Name, Forms.Node? Node, int Page, double[] Rect,
+        string? Reason, string? Location, string? ContactInfo, DateTimeOffset Time);
+
+    private Signing? _signing;
+
+    /// <summary>
+    /// Signs the document when it is written (12.8). The signature covers the whole file as
+    /// written, so it is the last change: sign once an edit, and write incrementally to keep
+    /// earlier signatures valid.
+    /// </summary>
+    /// <remarks>
+    /// The options name an empty signature field of the document to sign, or the new field to make
+    /// (Signature1, Signature2... by default) on a page (the first by default). A rectangle makes the
+    /// new field visible, showing who signed and when; without one the signature is invisible. The
+    /// signing time is now unless the options give one.
+    /// </remarks>
+    public void Sign(Signer signer, SignatureOptions? options = null)
+    {
+        ArgumentNullException.ThrowIfNull(signer);
+        options ??= new SignatureOptions();
+        if (_signing is not null)
+        {
+            throw new InvalidOperationException("a document is signed once an edit: save it, then sign it again");
+        }
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        DateTimeOffset time = options.Time ?? new DateTimeOffset(now.Ticks - now.Ticks % TimeSpan.TicksPerSecond, TimeSpan.Zero);
+        string? field = options.Field;
+        Forms.Node? node = field is not null && FieldNodes().TryGetValue(field, out Forms.Node? found) ? found : null;
+        if (node is not null)
+        {
+            if (node.Kind() != "signature")
+            {
+                throw new ArgumentException($"the field '{field}' is not a signature field");
+            }
+            if (node.Get("V") is not null)
+            {
+                throw new ArgumentException($"the field '{field}' is already signed");
+            }
+            if (options.Rect is not null)
+            {
+                throw new ArgumentException("an existing field keeps its place: give no rect");
+            }
+            if (node.Reference is null || node.Widgets.Count == 0)
+            {
+                throw new PdfUnsupportedException("the signature field is not an indirect object with a widget");
+            }
+            _signing = new Signing(signer, node.Name, node, 0, new double[4], options.Reason, options.Location,
+                options.ContactInfo, time);
+            return;
+        }
+        IPageOwner owner = this;
+        if (field is null)
+        {
+            for (int number = 1; ; number++)
+            {
+                try
+                {
+                    owner.ClaimFieldName("Signature" + number);
+                    field = "Signature" + number;
+                    break;
+                }
+                catch (ArgumentException)
+                {
+                    // taken: try the next number
+                }
+            }
+        }
+        else
+        {
+            Forms.CheckName(field);
+            owner.ClaimFieldName(field);
+        }
+        double[] rect = options.Rect is var (x, y, w, h) ? Annotation.Box(x, y, w, h) : new double[4];
+        Page(options.Page).Signature = true;
+        _signing = new Signing(signer, field, null, options.Page, rect, options.Reason, options.Location,
+            options.ContactInfo, time);
+    }
+
     void IPageOwner.ClaimFieldName(string name)
     {
         _fieldNames ??= new HashSet<string>(Forms.Prefixes(FieldNodes().Keys));
@@ -304,6 +385,10 @@ public sealed class Editor : IPageOwner
         internal List<PdfObject> Added { get; } = new();
 
         internal PdfObject? Info { get; set; }
+
+        internal PdfReference? Signature { get; set; } // the signature dictionary, whose value is filled in last
+
+        internal PdfReference? SignatureWidget { get; set; }
 
         internal PdfReference Add(PdfObject obj)
         {
@@ -340,6 +425,11 @@ public sealed class Editor : IPageOwner
                 }
             }
             return Reader.Resolve(obj);
+        }
+        if (_flatten && _signing is not null)
+        {
+            throw new InvalidOperationException(
+                "a document cannot be flattened and signed in one edit: flatten, save, then sign");
         }
         if (_flatten)
         {
@@ -506,7 +596,8 @@ public sealed class Editor : IPageOwner
             {
                 d.Set("Rotate", page.Rotation);
             }
-            if (page.Links.Count > 0 || page.Annotations.Count > 0 || page.Fields.Count > 0 || page.Flatten)
+            if (page.Links.Count > 0 || page.Annotations.Count > 0 || page.Fields.Count > 0 || page.Flatten
+                || page.Signature)
             {
                 foreach (Page.Link link in page.Links)
                 {
@@ -534,6 +625,12 @@ public sealed class Editor : IPageOwner
                     Forms.WriteFields(objects, page.Fields, page.Reference, fieldFonts, formFields, widgets);
                     annots.AddRange(widgets);
                 }
+                if (page.Signature)
+                {
+                    c.SignatureWidget = c.Reserve(); // written last, once the signature dictionary is
+                    formFields.Add(c.SignatureWidget);
+                    annots.Add(c.SignatureWidget);
+                }
                 if (annots.Count > 0)
                 {
                     d.Set("Annots", new PdfArray(annots));
@@ -554,9 +651,15 @@ public sealed class Editor : IPageOwner
             root.Remove("AcroForm");
             c.Replaced[rootRef.Number] = (rootRef, root);
         }
-        else if (formFields.Count > 0)
+        else if (formFields.Count > 0 || _signing is not null)
         {
             PdfDictionary form = Forms.FormDictionary(formFields, fieldFonts, acro, Current);
+            if (_signing is not null)
+            {
+                // SignaturesExist and AppendOnly (12.7.2, Table 219).
+                long flags = Current(form.Get("SigFlags")) is PdfInteger f ? f.Value : 0;
+                form.Set("SigFlags", new PdfInteger(flags | 3));
+            }
             if (acroEntry is PdfReference acroRef && acro is not null)
             {
                 c.Replaced[acroRef.Number] = (acroRef, form);
@@ -580,7 +683,59 @@ public sealed class Editor : IPageOwner
             }
             c.Info = c.Add(merged);
         }
+
+        // The signature: its dictionary, then its field or widgets.
+        if (_signing is Signing signing)
+        {
+            c.Signature = c.Add(Signatures.SignatureDictionary(signing.Signer, signing.Time, signing.Reason,
+                signing.Location, signing.ContactInfo));
+            List<string> lines = Signatures.AppearanceLines(signing.Signer, signing.Time, signing.Reason, signing.Location);
+            if (signing.Node is null)
+            {
+                double[] r = signing.Rect;
+                c.Set(c.SignatureWidget!, new PdfDictionary()
+                    .Set("Type", new PdfName("Annot"))
+                    .Set("Subtype", new PdfName("Widget"))
+                    .Set("FT", new PdfName("Sig"))
+                    .Set("T", PdfString.Text(signing.Name))
+                    .Set("V", c.Signature)
+                    .Set("F", 132)
+                    .Set("Rect", PdfArray.Of(r[0], r[1], r[2], r[3]))
+                    .Set("P", _pages[signing.Page].Reference)
+                    .Set("AP", new PdfDictionary().Set("N", SignatureLook(c, lines, r[2] - r[0], r[3] - r[1]))));
+            }
+            else
+            {
+                Forms.Node node = signing.Node;
+                PdfReference fieldRef = node.Reference!;
+                PdfDictionary field = Copy((PdfDictionary)Current(fieldRef));
+                field.Set("V", c.Signature);
+                c.Replaced[fieldRef.Number] = (fieldRef, field);
+                foreach (Forms.Widget widget in node.Widgets)
+                {
+                    if (widget.Reference is not PdfReference widgetRef || Forms.RectOf(Reader, widget.Dictionary) is not double[] rect)
+                    {
+                        continue;
+                    }
+                    PdfDictionary target = widgetRef.Number == fieldRef.Number ? field : Copy((PdfDictionary)Current(widgetRef));
+                    target.Set("AP", new PdfDictionary().Set("N", SignatureLook(c, lines, rect[2] - rect[0], rect[3] - rect[1])));
+                    c.Replaced[widgetRef.Number] = (widgetRef, target);
+                }
+            }
+        }
         return c;
+    }
+
+    /// <summary>A signature widget's appearance: empty when it has no size.</summary>
+    private static PdfReference SignatureLook(Changes c, List<string> lines, double width, double height)
+    {
+        if (width <= 0 || height <= 0)
+        {
+            return c.Add(Forms.Form(Array.Empty<byte>(), 0, 0));
+        }
+        PdfReference font = c.Add(StandardFont.Of("Helvetica").ToDictionary());
+        return c.Add(Forms.Form(Signatures.Appearance(lines, width, height), width, height,
+            new PdfDictionary().Set("Font", new PdfDictionary().Set("Helv", font))));
     }
 
     private int FirstNewNumber()
@@ -602,7 +757,13 @@ public sealed class Editor : IPageOwner
     {
         CheckPermissions();
         Changes c = GetChanges(FirstNewNumber());
-        return incremental ? Incremental(c) : Whole(c);
+        var offsets = new Dictionary<int, long>();
+        byte[] output = incremental ? Incremental(c, offsets) : Whole(c, offsets);
+        if (c.Signature is PdfReference signature)
+        {
+            Signatures.Finish(output, (int)offsets[signature.Number], _signing!.Signer);
+        }
+        return output;
     }
 
     /// <summary>Writes the edited document to <paramref name="path"/>; see <see cref="ToBytes"/>.</summary>
@@ -635,6 +796,15 @@ public sealed class Editor : IPageOwner
         else if (_fills.Count > 0 && (allowed & (Permission.Annotate | Permission.FillForms)) == 0)
         {
             refused = "fill in its form";
+        }
+        else if (_signing is { Node: null } && (allowed & (Permission.Modify | Permission.Annotate))
+            != (Permission.Modify | Permission.Annotate))
+        {
+            refused = "add a signature field";
+        }
+        else if (_signing is { Node: not null } && (allowed & (Permission.Annotate | Permission.FillForms)) == 0)
+        {
+            refused = "sign it";
         }
         if (refused is not null)
         {
@@ -675,7 +845,7 @@ public sealed class Editor : IPageOwner
         return trailer;
     }
 
-    private byte[] Whole(Changes c)
+    private byte[] Whole(Changes c, Dictionary<int, long> offsets)
     {
         var objects = new SortedDictionary<int, (int Generation, PdfObject Object)>();
         var stack = new Stack<PdfObject?>();
@@ -747,7 +917,6 @@ public sealed class Editor : IPageOwner
         PdfObject.WriteAscii(output, "%PDF-" + Reader.HeaderVersion + "\n");
         output.Write(new byte[] { (byte)'%', 0xE2, 0xE3, 0xCF, 0xD3, (byte)'\n' });
         int size = objects.Count == 0 ? 1 : objects.Keys.Last() + 1;
-        var offsets = new Dictionary<int, long>();
         foreach (var (number, (generation, obj)) in objects)
         {
             offsets[number] = output.Position;
@@ -784,7 +953,7 @@ public sealed class Editor : IPageOwner
         return output.ToArray();
     }
 
-    private byte[] Incremental(Changes c)
+    private byte[] Incremental(Changes c, Dictionary<int, long> offsets)
     {
         if (Reader.StartXref is not long startXref)
         {
@@ -864,6 +1033,10 @@ public sealed class Editor : IPageOwner
             Trailer(size, c.Info).Set("Prev", startXref).WriteTo(output);
         }
         PdfObject.WriteAscii(output, $"\nstartxref\n{xref}\n%%EOF\n");
+        foreach (var (number, _, offset) in entries)
+        {
+            offsets[number] = offset;
+        }
         return output.ToArray();
     }
 

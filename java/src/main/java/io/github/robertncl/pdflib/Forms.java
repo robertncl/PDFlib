@@ -209,7 +209,7 @@ final class Forms {
         return out;
     }
 
-    private static double[] rectOf(PdfReader reader, PdfDictionary d) {
+    static double[] rectOf(PdfReader reader, PdfDictionary d) {
         double[] v = numbers(reader::resolve, d.get("Rect"));
         if (v == null || v.length != 4) {
             return null;

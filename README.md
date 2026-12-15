@@ -28,6 +28,7 @@ same calls produce byte-identical files in every language.
 | Compressed output (FlateDecode), LZWDecode reading | ✅ | ✅ | ✅ |
 | Editing: stamps, watermarks, rotation, links, info; incremental update | ✅ | ✅ | ✅ |
 | Editing encrypted files (same passwords, permissions enforced) | ✅ | ✅ | ✅ |
+| Digital signatures: sign (PAdES B-B, RSA) and verify | ✅ | ✅ | ✅ |
 | TrueType fonts: embedding with subsetting, any Unicode text | ✅ | ✅ | ✅ |
 | Object streams and cross-reference streams on output | ✅ | ✅ | ✅ |
 
@@ -70,7 +71,10 @@ The shared test files in `testdata/` are built byte by byte by
 `testdata/generate.py`, without using this library. The exceptions are the
 JPEGs (`make_jpegs.java`, Java's ImageIO) and the encrypted files
 (`make_encrypted.java` with PDFBox, `make_encrypted_pypdf.py` with pypdf), which
-come from independent implementations on purpose.
+come from independent implementations on purpose. `testdata/signing/` holds keys and
+certificates made with OpenSSL (`make_keys.sh`). They exist only for the tests: the private
+keys are public, so trust nothing they sign. It also holds a file whose signature OpenSSL made
+(`make_signed.py`).
 
 ## Extracting text
 
@@ -355,6 +359,53 @@ editor.save("secret-filled.pdf", incremental=True)  # opens with the same passwo
 
 Not yet: changing a document's passwords or encryption while editing it, and
 removing pages.
+
+## Digital signatures
+
+```python
+from pdflib import Editor, PdfReader, Signer
+
+signer = Signer(open("key.pem").read(), open("cert.pem").read() + open("ca.pem").read())
+editor = Editor(PdfReader("contract.pdf"))
+editor.sign(signer, rect=(72, 72, 200, 50), reason="I agree", location="Hanoi")
+editor.save("contract-signed.pdf", incremental=True)
+
+for sig in PdfReader("contract-signed.pdf").signatures():
+    print(sig.name, sig.signer, sig.signing_time, sig.valid, sig.covers_document, sig.problem)
+```
+
+Java: `Signer.fromPem(key, certificates)`, `Signer.of(privateKey, chain, "SHA-256")` (from a
+`KeyStore`, such as a PKCS #12 file), `editor.sign(signer, new SignatureOptions().rect(72, 72,
+200, 50).reason("I agree"))`, `reader.getSignatures()`. .NET: `Signer.FromPem(key, certificates)`,
+`Signer.FromCertificate(x509WithKey, chain)`, `editor.Sign(signer, new SignatureOptions { Rect =
+(72, 72, 200, 50), Reason = "I agree" })`, `reader.GetSignatures()`. In all three,
+`Signer.external` / `External` takes the certificates and a function that signs. That lets the
+key stay in a hardware token or a cloud key service, and in Python it is the way to use a
+PKCS #12 file.
+
+A signature covers the whole file except its own value, so it is the last change of an edit
+(ISO 32000-1, 12.8). Write the file incrementally to keep earlier signatures valid. `sign`
+makes a new field (invisible, or visible with a rectangle showing who signed and when) or
+signs an empty signature field the document already has. The signature is
+`ETSI.CAdES.detached`, PAdES baseline B-B (ETSI EN 319 142-1): a CMS SignedData message
+(RFC 5652), signed with RSA PKCS #1 v1.5 over SHA-256, SHA-384 or SHA-512. Its signed
+attributes are the content type, the message digest and the signing certificate (RFC 5035).
+The signing time goes in the signature dictionary. Signatures in encrypted files work too:
+their value stays unencrypted, as readers expect. Signing is deterministic, so all three
+languages write the same bytes. OpenSSL verifies them in the tests.
+
+`signatures()` checks every signature it finds, `adbe.pkcs7.detached` or
+`ETSI.CAdES.detached`:
+
+- the byte range must leave out exactly the signature value and nothing else;
+- the signed bytes must match the message digest (`intact`);
+- the signature must match the signer's certificate (`valid`);
+- `covers_document` is false if anything was appended after signing.
+
+It does not decide whether to trust the certificate: chains, revocation and time stamps are
+the application's business. Not yet: ECDSA and RSA-PSS keys, time stamps and long-term
+validation (PAdES B-T, B-LT, B-LTA), certification signatures (DocMDP), encrypted private
+keys, and reading what changed after a signature.
 
 ## Merging and splitting
 

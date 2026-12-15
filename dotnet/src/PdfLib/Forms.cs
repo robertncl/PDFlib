@@ -209,7 +209,7 @@ internal static class Forms
         return output;
     }
 
-    private static double[]? RectOf(PdfReader reader, PdfDictionary d)
+    internal static double[]? RectOf(PdfReader reader, PdfDictionary d)
     {
         double[]? v = Numbers(o => reader.Resolve(o), d.Get("Rect"));
         if (v is not { Length: 4 })

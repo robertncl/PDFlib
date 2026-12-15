@@ -5,6 +5,9 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.OffsetDateTime;
+import java.time.ZoneOffset;
+import java.time.temporal.ChronoUnit;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
@@ -66,6 +69,12 @@ public final class Editor implements PageOwner {
     private final Map<String, Forms.Fill> fills = new LinkedHashMap<>(); // values set, in the order first set
     private boolean flatten;
     private Set<String> fieldNames;
+    private Signing signing;
+
+    /** A signature to make: see {@link #sign(Signer, SignatureOptions)}. */
+    private record Signing(Signer signer, String name, Forms.Node node, int page, double[] rect, String reason,
+            String location, String contactInfo, OffsetDateTime time) {
+    }
 
     public Editor(PdfReader reader) {
         this.reader = reader;
@@ -213,6 +222,66 @@ public final class Editor implements PageOwner {
         flatten = true;
     }
 
+    /** Signs the document, in a new invisible field; see {@link #sign(Signer, SignatureOptions)}. */
+    public void sign(Signer signer) {
+        sign(signer, new SignatureOptions());
+    }
+
+    /**
+     * Signs the document when it is written (12.8). The signature covers the whole file as
+     * written, so it is the last change: sign once an edit, and write incrementally to keep
+     * earlier signatures valid.
+     *
+     * <p>The options name an empty signature field of the document to sign, or the new field to
+     * make (Signature1, Signature2... by default) on a page (the first by default). A rectangle
+     * makes the new field visible, showing who signed and when; without one the signature is
+     * invisible. The signing time is now unless the options give one.
+     */
+    public void sign(Signer signer, SignatureOptions options) {
+        java.util.Objects.requireNonNull(signer, "signer");
+        if (signing != null) {
+            throw new IllegalStateException("a document is signed once an edit: save it, then sign it again");
+        }
+        OffsetDateTime time = options.time != null ? options.time
+                : OffsetDateTime.now(ZoneOffset.UTC).truncatedTo(ChronoUnit.SECONDS);
+        String field = options.field;
+        Forms.Node node = field != null ? fields().get(field) : null;
+        if (node != null) {
+            if (!node.kind().equals("signature")) {
+                throw new IllegalArgumentException("the field '" + field + "' is not a signature field");
+            }
+            if (node.inherited.get("V") != null) {
+                throw new IllegalArgumentException("the field '" + field + "' is already signed");
+            }
+            if (options.rect != null) {
+                throw new IllegalArgumentException("an existing field keeps its place: give no rect");
+            }
+            if (node.ref == null || node.widgets.isEmpty()) {
+                throw new PdfUnsupportedException("the signature field is not an indirect object with a widget");
+            }
+            signing = new Signing(signer, node.name, node, 0, new double[4], options.reason, options.location,
+                    options.contactInfo, time);
+            return;
+        }
+        if (field == null) {
+            for (int number = 1; ; number++) {
+                try {
+                    claimFieldName("Signature" + number);
+                    field = "Signature" + number;
+                    break;
+                } catch (IllegalArgumentException e) {
+                    // taken: try the next number
+                }
+            }
+        } else {
+            Forms.checkName(field);
+            claimFieldName(field);
+        }
+        page(options.page).signature = true;
+        signing = new Signing(signer, field, null, options.page, options.rect != null ? options.rect : new double[4],
+                options.reason, options.location, options.contactInfo, time);
+    }
+
     @Override
     public void claimFieldName(String name) {
         if (fieldNames == null) {
@@ -241,6 +310,8 @@ public final class Editor implements PageOwner {
         final TreeMap<Integer, Replaced> replaced = new TreeMap<>();
         final List<PdfObject> added = new ArrayList<>();
         PdfObject info;
+        PdfReference signature; // the signature dictionary, whose value is filled in last
+        PdfReference signatureWidget;
 
         Changes(int start) {
             this.start = start;
@@ -282,6 +353,10 @@ public final class Editor implements PageOwner {
             }
             return reader.resolve(obj);
         };
+        if (flatten && signing != null) {
+            throw new IllegalStateException(
+                    "a document cannot be flattened and signed in one edit: flatten, save, then sign");
+        }
         if (flatten) {
             for (EditPage page : pages.values()) {
                 if (!page.getFields().isEmpty()) {
@@ -449,7 +524,7 @@ public final class Editor implements PageOwner {
                 d.put("Rotate", page.getRotation());
             }
             if (!page.getLinks().isEmpty() || !page.getAnnotations().isEmpty() || !page.getFields().isEmpty()
-                    || page.flatten) {
+                    || page.flatten || page.signature) {
                 for (Page.Link link : page.getLinks()) {
                     double[] r = link.rect();
                     PdfDictionary annot = new PdfDictionary()
@@ -471,6 +546,11 @@ public final class Editor implements PageOwner {
                     Forms.writeFields(objects, page.getFields(), page.ref(), fieldFonts, formFields, widgets);
                     annots.addAll(widgets);
                 }
+                if (page.signature) {
+                    c.signatureWidget = c.reserve(); // written last, once the signature dictionary is
+                    formFields.add(c.signatureWidget);
+                    annots.add(c.signatureWidget);
+                }
                 if (!annots.isEmpty()) {
                     d.put("Annots", new PdfArray(annots));
                 } else {
@@ -485,8 +565,13 @@ public final class Editor implements PageOwner {
             PdfDictionary root = new PdfDictionary(((PdfDictionary) current.apply(catalogRef)).entries());
             root.remove("AcroForm");
             c.replaced.put(((PdfReference) catalogRef).getNumber(), new Replaced((PdfReference) catalogRef, root));
-        } else if (!formFields.isEmpty()) {
+        } else if (!formFields.isEmpty() || signing != null) {
             PdfDictionary form = Forms.formDictionary(formFields, fieldFonts, acro, current);
+            if (signing != null) {
+                // SignaturesExist and AppendOnly (12.7.2, Table 219).
+                long flags = current.apply(form.get("SigFlags")) instanceof PdfInteger f ? f.getValue() : 0;
+                form.put("SigFlags", new PdfInteger(flags | 3));
+            }
             if (acroEntry instanceof PdfReference acroRef && acro != null) {
                 c.replaced.put(acroRef.getNumber(), new Replaced(acroRef, form));
             } else {
@@ -504,7 +589,54 @@ public final class Editor implements PageOwner {
             fields.entries().forEach(merged::put);
             c.info = c.add(merged);
         }
+
+        // The signature: its dictionary, then its field or widgets.
+        if (signing != null) {
+            c.signature = c.add(Signatures.signatureDictionary(signing.signer(), signing.time(), signing.reason(),
+                    signing.location(), signing.contactInfo()));
+            List<String> lines = Signatures.appearanceLines(signing.signer(), signing.time(), signing.reason(),
+                    signing.location());
+            if (signing.node() == null) {
+                double[] r = signing.rect();
+                c.set(c.signatureWidget, new PdfDictionary()
+                        .put("Type", new PdfName("Annot"))
+                        .put("Subtype", new PdfName("Widget"))
+                        .put("FT", new PdfName("Sig"))
+                        .put("T", PdfString.text(signing.name()))
+                        .put("V", c.signature)
+                        .put("F", 132)
+                        .put("Rect", PdfArray.of(r[0], r[1], r[2], r[3]))
+                        .put("P", pages.get(signing.page()).ref())
+                        .put("AP", new PdfDictionary().put("N", signatureLook(c, lines, r[2] - r[0], r[3] - r[1]))));
+            } else {
+                Forms.Node node = signing.node();
+                PdfDictionary field = new PdfDictionary(((PdfDictionary) current.apply(node.ref)).entries());
+                field.put("V", c.signature);
+                c.replaced.put(node.ref.getNumber(), new Replaced(node.ref, field));
+                for (Forms.Widget widget : node.widgets) {
+                    double[] rect = Forms.rectOf(reader, widget.dictionary());
+                    if (widget.ref() == null || rect == null) {
+                        continue;
+                    }
+                    PdfDictionary target = widget.ref().getNumber() == node.ref.getNumber() ? field
+                            : new PdfDictionary(((PdfDictionary) current.apply(widget.ref())).entries());
+                    target.put("AP", new PdfDictionary().put("N",
+                            signatureLook(c, lines, rect[2] - rect[0], rect[3] - rect[1])));
+                    c.replaced.put(widget.ref().getNumber(), new Replaced(widget.ref(), target));
+                }
+            }
+        }
         return c;
+    }
+
+    /** A signature widget's appearance: empty when it has no size. */
+    private static PdfReference signatureLook(Changes c, List<String> lines, double width, double height) {
+        if (width <= 0 || height <= 0) {
+            return c.add(Forms.form(new byte[0], 0, 0, null, null));
+        }
+        PdfReference font = c.add(StandardFont.of("Helvetica").toDictionary());
+        return c.add(Forms.form(Signatures.appearance(lines, width, height), width, height,
+                new PdfDictionary().put("Font", new PdfDictionary().put("Helv", font)), null));
     }
 
     private int firstNewNumber() {
@@ -529,7 +661,12 @@ public final class Editor implements PageOwner {
     public byte[] toBytes(boolean incremental) {
         checkPermissions();
         Changes c = changes(firstNewNumber());
-        return incremental ? incremental(c) : whole(c);
+        Map<Integer, Integer> offsets = new HashMap<>();
+        byte[] out = incremental ? incremental(c, offsets) : whole(c, offsets);
+        if (c.signature != null) {
+            Signatures.finish(out, offsets.get(c.signature.getNumber()), signing.signer());
+        }
+        return out;
     }
 
     public void save(Path path, boolean incremental) throws IOException {
@@ -561,6 +698,12 @@ public final class Editor implements PageOwner {
             refused = "add form fields";
         } else if (!fills.isEmpty() && (allowed & (Permission.ANNOTATE | Permission.FILL_FORMS)) == 0) {
             refused = "fill in its form";
+        } else if (signing != null && signing.node() == null && (allowed & (Permission.MODIFY | Permission.ANNOTATE))
+                != (Permission.MODIFY | Permission.ANNOTATE)) {
+            refused = "add a signature field";
+        } else if (signing != null && signing.node() != null
+                && (allowed & (Permission.ANNOTATE | Permission.FILL_FORMS)) == 0) {
+            refused = "sign it";
         }
         if (refused != null) {
             throw new PdfPermissionException("the document's permissions do not allow you to " + refused
@@ -599,7 +742,7 @@ public final class Editor implements PageOwner {
     private record Numbered(int generation, PdfObject obj) {
     }
 
-    private byte[] whole(Changes c) {
+    private byte[] whole(Changes c, Map<Integer, Integer> offsets) {
         TreeMap<Integer, Numbered> objects = new TreeMap<>();
         Deque<PdfObject> stack = new ArrayDeque<>();
         stack.push(reader.getTrailer().get("Root"));
@@ -646,7 +789,6 @@ public final class Editor implements PageOwner {
         PdfObject.writeAscii(out, "%PDF-" + reader.getHeaderVersion() + "\n");
         out.writeBytes(new byte[] {'%', (byte) 0xE2, (byte) 0xE3, (byte) 0xCF, (byte) 0xD3, '\n'});
         int size = objects.isEmpty() ? 1 : objects.lastKey() + 1;
-        Map<Integer, Integer> offsets = new HashMap<>();
         for (Map.Entry<Integer, Numbered> entry : objects.entrySet()) {
             offsets.put(entry.getKey(), out.size());
             writeObject(out, entry.getKey(), entry.getValue().generation(),
@@ -682,7 +824,7 @@ public final class Editor implements PageOwner {
     private record XrefEntry(int number, int generation, int offset) {
     }
 
-    private byte[] incremental(Changes c) {
+    private byte[] incremental(Changes c, Map<Integer, Integer> offsets) {
         if (reader.startxref == null) {
             throw new PdfSyntaxException("the file's cross-reference information is damaged, so it cannot be "
                     + "updated in place; save it whole instead");
@@ -747,6 +889,9 @@ public final class Editor implements PageOwner {
             trailer(size, c.info).put("Prev", reader.startxref).writeTo(out);
         }
         PdfObject.writeAscii(out, "\nstartxref\n" + xref + "\n%%EOF\n");
+        for (XrefEntry e : entries) {
+            offsets.put(e.number(), e.offset());
+        }
         return out.toByteArray();
     }
 

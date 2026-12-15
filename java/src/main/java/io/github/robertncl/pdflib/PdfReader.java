@@ -309,6 +309,14 @@ public final class PdfReader {
         return Forms.read(this);
     }
 
+    /**
+     * The document's signatures, each checked: see {@link SignatureInfo}. Empty signature fields
+     * are left out.
+     */
+    public List<SignatureInfo> getSignatures() {
+        return Signatures.read(this);
+    }
+
     /** The annotations on a page (zero-based index), in the order the page lists them. */
     public List<Annotation> getAnnotations(int page) {
         return Annotation.read(this, page);

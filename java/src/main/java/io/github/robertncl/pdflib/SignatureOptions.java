@@ -1,0 +1,60 @@
+package io.github.robertncl.pdflib;
+
+import java.time.OffsetDateTime;
+
+/**
+ * How {@link Editor#sign(Signer, SignatureOptions)} signs: the field, where a new one goes, and
+ * what is recorded with the signature. Setters return this options object, so calls can be chained.
+ */
+public final class SignatureOptions {
+
+    String field;
+    int page;
+    double[] rect;
+    String reason;
+    String location;
+    String contactInfo;
+    OffsetDateTime time;
+
+    /**
+     * An empty signature field of the document to sign, or the new field to make; by default a new
+     * field named Signature1, Signature2...
+     */
+    public SignatureOptions field(String name) {
+        this.field = name;
+        return this;
+    }
+
+    /** The page (from zero) of a new field; the first by default. */
+    public SignatureOptions page(int index) {
+        this.page = index;
+        return this;
+    }
+
+    /** Makes a new field visible, showing who signed and when; it is invisible by default. */
+    public SignatureOptions rect(double x, double y, double width, double height) {
+        this.rect = Annotation.box(x, y, width, height);
+        return this;
+    }
+
+    public SignatureOptions reason(String reason) {
+        this.reason = reason;
+        return this;
+    }
+
+    public SignatureOptions location(String location) {
+        this.location = location;
+        return this;
+    }
+
+    public SignatureOptions contactInfo(String contactInfo) {
+        this.contactInfo = contactInfo;
+        return this;
+    }
+
+    /** The signing time; now by default. */
+    public SignatureOptions time(OffsetDateTime time) {
+        this.time = time;
+        return this;
+    }
+}
