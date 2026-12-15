@@ -37,6 +37,7 @@ same calls produce byte-identical files in every language.
 | OpenType CFF fonts (`.otf`, embedded whole) and font collections (`.ttc`, `.otc`) | ✅ | ✅ | ✅ |
 | Ligatures (GSUB `liga`) and kerning (GPOS `kern`, `kern` table) for TrueType/OpenType fonts | ✅ | ✅ | ✅ |
 | Object streams and cross-reference streams on output | ✅ | ✅ | ✅ |
+| Image extraction (JPEG and JPEG 2000 as they are, others as PNG); CCITT fax decoding | ✅ | ✅ | ✅ |
 
 ## Reading
 
@@ -125,6 +126,45 @@ which need Adobe's CID-to-Unicode tables; Type 3 glyph
 procedures, marked-content `ActualText`, and text in annotations. For untrusted
 files, the work for one page is capped at two million content operators, so
 forms that draw each other many times over cannot run for hours.
+
+## Extracting images
+
+```python
+for image in reader.images(0):           # first page
+    with open(f"{image.name.replace('/', '-')}.{image.format}", "wb") as f:
+        f.write(image.data)
+    print(image.name, image.width, image.height, image.color_space, image.filter)
+```
+
+Java: `reader.getImages(0)`, a list of `PageImage` records. .NET: `reader.GetImages(0)`.
+
+The images are the page's image XObjects, including those in the forms it uses: an image in form
+`Fm1` is named `Fm1/Im1`. An image used twice is listed once. Each comes back as a file:
+
+| Image | `format` | `data` |
+| --- | --- | --- |
+| DCTDecode | `jpg` | the JPEG data, unchanged |
+| JPXDecode | `jp2` | the JPEG 2000 data, unchanged |
+| Gray, RGB, CMYK, indexed or ICC-based, 1 to 16 bits a component, any other filter (CCITT fax included) | `png` | a PNG of the decoded pixels |
+| Anything else: JBIG2, Lab, Separation, DeviceN | `raw` | the data with the filters before the image codec undone |
+
+PNGs keep gray, indexed and 8- and 16-bit RGB images at their depth. CMYK is converted to RGB
+without color management, as (1 − C)(1 − K) and so on, and RGB below 8 bits becomes 8-bit RGB.
+Decode arrays are applied: one that only inverts keeps the depth, and any other makes 8 bits a
+component (16 stays 16). Stencil masks (`ImageMask`) are gray, black where they paint. The decoded
+pixels are the same in all three languages, though the PNG bytes may not be, since each zlib
+compresses differently. PDFBox (Java) and PdfPig (.NET) decode the test images to the same pixels.
+
+`CCITTFaxDecode` is also a filter now (ISO 32000-1, 7.4.6). It handles Group 3 one-dimensional
+coding (`K` 0), mixed one- and two-dimensional coding (`K` > 0) and Group 4 (`K` < 0), with or
+without EOL codes, byte alignment, `Rows` and the end-of-block code. A damaged line ends the image
+there, and missing lines up to `Rows` are white. Uncompressed mode, a rarely used T.4 extension, is
+not supported.
+
+Not yet: decoding the pixels of JPEG, JPEG 2000 and JBIG2 images (they come back as they are);
+inline images (`BI` … `EI` in content streams); soft masks (`SMask`) and color-key masking,
+which are not applied; color management, since ICC profiles are read only for their number of
+components.
 
 ## Making documents
 

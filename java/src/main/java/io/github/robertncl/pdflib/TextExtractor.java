@@ -1055,7 +1055,7 @@ public final class TextExtractor {
         return layout(extractChunks(reader, page));
     }
 
-    private static PdfObject inherited(PdfReader reader, PdfDictionary page, String key) {
+    static PdfObject inherited(PdfReader reader, PdfDictionary page, String key) {
         PdfObject node = page;
         Set<Integer> seen = new HashSet<>();
         for (int i = 0; i < 64; i++) {

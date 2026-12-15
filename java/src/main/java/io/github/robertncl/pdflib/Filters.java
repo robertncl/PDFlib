@@ -10,15 +10,17 @@ import java.util.zip.Inflater;
  * Stream filters (decoding), from ISO 32000-1:2008 section 7.4.
  *
  * <p>Supported: FlateDecode and LZWDecode (both with PNG and TIFF predictors),
- * ASCIIHexDecode, ASCII85Decode and RunLengthDecode; Crypt passes data through, because the
- * reader decrypts streams before decoding them. Image codecs (DCTDecode, JPXDecode,
- * CCITTFaxDecode, JBIG2Decode) throw {@link PdfUnsupportedException}.
+ * ASCIIHexDecode, ASCII85Decode, RunLengthDecode and CCITTFaxDecode; Crypt passes data through,
+ * because the reader decrypts streams before decoding them. The other image codecs (DCTDecode,
+ * JPXDecode, JBIG2Decode) throw {@link PdfUnsupportedException}: see {@link PageImage} for getting
+ * those images out as they are.
  * {@link #flateEncode} compresses data for writing.
  */
 public final class Filters {
 
     public static final List<String> SUPPORTED_FILTERS =
-            List.of("FlateDecode", "LZWDecode", "ASCIIHexDecode", "ASCII85Decode", "RunLengthDecode");
+            List.of("FlateDecode", "LZWDecode", "ASCIIHexDecode", "ASCII85Decode", "RunLengthDecode",
+                    "CCITTFaxDecode");
 
     /**
      * The most bytes one filter may produce (256 MiB). A few kilobytes of Flate data can
@@ -94,6 +96,11 @@ public final class Filters {
                 return applyPredictor(lzw(data, intParm(parms, "EarlyChange", 1), maxSize), parms);
             case "Crypt": // decryption has already happened in the reader (7.4.10)
                 return data;
+            case "CCITTFaxDecode": // 7.4.6, Table 11
+                return Ccitt.decode(data, intParm(parms, "K", 0), boolParm(parms, "EndOfLine", false),
+                        boolParm(parms, "EncodedByteAlign", false), intParm(parms, "Columns", 1728),
+                        intParm(parms, "Rows", 0), boolParm(parms, "EndOfBlock", true),
+                        boolParm(parms, "BlackIs1", false), maxSize);
             default:
                 throw new PdfUnsupportedException("the " + name + " filter is not supported yet");
         }
@@ -234,6 +241,15 @@ public final class Filters {
             inflater.end();
         }
         return out.toArray();
+    }
+
+    private static boolean boolParm(PdfDictionary parms, String key, boolean defaultValue) {
+        PdfObject value = parms == null ? null : parms.get(key);
+        return value instanceof PdfBoolean b ? b.getValue() : defaultValue;
+    }
+
+    static String canonicalName(String name) {
+        return ALIASES.getOrDefault(name, name);
     }
 
     private static int intParm(PdfDictionary parms, String key, int defaultValue) {

@@ -31,6 +31,7 @@ from .parser import Parser
 from .security import Permission, SecurityHandler
 
 if TYPE_CHECKING:
+    from .page_images import PageImage
     from .annotations import Annotation
     from .forms import FormField
     from .signatures import SignatureInfo
@@ -228,6 +229,13 @@ class PdfReader:
     def outline(self) -> list[OutlineItem]:
         """The document's bookmarks (12.3.3), top-level items first, each with its children."""
         return read_outline(self)
+
+    def images(self, page: int) -> list["PageImage"]:
+        """The images of a page (index from 0), from its resources and those of
+        the forms it uses: see :class:`~pdflib.page_images.PageImage`."""
+        from .page_images import page_images
+        from .text import _inherited
+        return page_images(self, _inherited(self, self.pages[page], "Resources"))
 
     def extract_text(self, page: int) -> str:
         """The text on a page (zero-based index), in reading order, a line of text per line.

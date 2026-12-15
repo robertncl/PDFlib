@@ -1,10 +1,11 @@
 """Stream filters (decoding), implemented from ISO 32000-1:2008 section 7.4.
 
 Supported: FlateDecode and LZWDecode (both with PNG and TIFF predictors),
-ASCIIHexDecode, ASCII85Decode and RunLengthDecode; Crypt passes data through,
-because the reader decrypts streams before decoding them. Image codecs
-(DCTDecode, JPXDecode, CCITTFaxDecode, JBIG2Decode) raise
-:class:`PdfUnsupportedError`. :func:`flate_encode` compresses data for writing.
+ASCIIHexDecode, ASCII85Decode, RunLengthDecode and CCITTFaxDecode; Crypt
+passes data through, because the reader decrypts streams before decoding
+them. The other image codecs (DCTDecode, JPXDecode, JBIG2Decode) raise
+:class:`PdfUnsupportedError`: see :mod:`pdflib.page_images` for getting
+those images out as they are. :func:`flate_encode` compresses data for writing.
 """
 
 from __future__ import annotations
@@ -12,8 +13,9 @@ from __future__ import annotations
 import zlib
 from collections.abc import Sequence
 
+from . import _ccitt
 from .errors import PdfSyntaxError, PdfUnsupportedError
-from .objects import PdfArray, PdfDictionary, PdfInteger, PdfName, PdfNull, PdfObject
+from .objects import PdfArray, PdfBoolean, PdfDictionary, PdfInteger, PdfName, PdfNull, PdfObject
 
 __all__ = ["decode", "apply_predictor", "flate_encode", "SUPPORTED_FILTERS", "MAX_DECODED_SIZE"]
 
@@ -28,7 +30,8 @@ _ALIASES = {
     "CCF": "CCITTFaxDecode",
 }
 
-SUPPORTED_FILTERS = ("FlateDecode", "LZWDecode", "ASCIIHexDecode", "ASCII85Decode", "RunLengthDecode")
+SUPPORTED_FILTERS = ("FlateDecode", "LZWDecode", "ASCIIHexDecode", "ASCII85Decode", "RunLengthDecode",
+                     "CCITTFaxDecode")
 
 _WHITESPACE = b"\x00\t\n\x0c\r "
 
@@ -85,6 +88,12 @@ def _decode_one(data: bytes, name: str, parms: PdfDictionary | None, max_size: i
         return _run_length(data, max_size)
     if name == "LZWDecode":
         return apply_predictor(_lzw(data, _int_parm(parms, "EarlyChange", 1), max_size), parms)
+    if name == "CCITTFaxDecode":  # 7.4.6, Table 11
+        return _ccitt.decode(data, k=_int_parm(parms, "K", 0), end_of_line=_bool_parm(parms, "EndOfLine", False),
+                             byte_align=_bool_parm(parms, "EncodedByteAlign", False),
+                             columns=_int_parm(parms, "Columns", 1728), rows=_int_parm(parms, "Rows", 0),
+                             end_of_block=_bool_parm(parms, "EndOfBlock", True),
+                             black_is_1=_bool_parm(parms, "BlackIs1", False), max_size=max_size)
     raise PdfUnsupportedError(f"the {name} filter is not supported yet")
 
 
@@ -165,6 +174,11 @@ def _lzw(data: bytes, early_change: int, max_size: int) -> bytes:
 def _int_parm(parms: PdfDictionary | None, key: str, default: int) -> int:
     value = parms.get(key) if parms is not None else None
     return value.value if isinstance(value, PdfInteger) else default
+
+
+def _bool_parm(parms: PdfDictionary | None, key: str, default: bool) -> bool:
+    value = parms.get(key) if parms is not None else None
+    return value.value if isinstance(value, PdfBoolean) else default
 
 
 def apply_predictor(data: bytes, parms: PdfDictionary | None) -> bytes:

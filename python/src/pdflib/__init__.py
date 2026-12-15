@@ -33,6 +33,7 @@ from .objects import (
     to_pdf,
 )
 from .outline import OutlineItem
+from .page_images import PageImage
 from .parser import Parser
 from .reader import PdfReader
 from .security import Permission
@@ -78,6 +79,7 @@ __all__ = [
     "NULL",
     "TRUE",
     "OutlineItem",
+    "PageImage",
     "PdfArray",
     "PdfBoolean",
     "PdfDictionary",

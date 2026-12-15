@@ -762,6 +762,281 @@ def shaping_font(layout):
     return sfnt(tables, 0x00010000)
 
 
+# -- CCITT fax coding (ITU-T T.4 and T.6), to make CCITTFaxDecode test images.
+
+CCITT_WHITE = """
+00110101 0 000111 1 0111 2 1000 3 1011 4 1100 5 1110 6 1111 7 10011 8 10100 9 00111 10 01000 11 001000 12 000011 13
+110100 14 110101 15 101010 16 101011 17 0100111 18 0001100 19 0001000 20 0010111 21 0000011 22 0000100 23 0101000 24
+0101011 25 0010011 26 0100100 27 0011000 28 00000010 29 00000011 30 00011010 31 00011011 32 00010010 33 00010011 34
+00010100 35 00010101 36 00010110 37 00010111 38 00101000 39 00101001 40 00101010 41 00101011 42 00101100 43
+00101101 44 00000100 45 00000101 46 00001010 47 00001011 48 01010010 49 01010011 50 01010100 51 01010101 52
+00100100 53 00100101 54 01011000 55 01011001 56 01011010 57 01011011 58 01001010 59 01001011 60 00110010 61
+00110011 62 00110100 63 11011 64 10010 128 010111 192 0110111 256 00110110 320 00110111 384 01100100 448
+01100101 512 01101000 576 01100111 640 011001100 704 011001101 768 011010010 832 011010011 896 011010100 960
+011010101 1024 011010110 1088 011010111 1152 011011000 1216 011011001 1280 011011010 1344 011011011 1408
+010011000 1472 010011001 1536 010011010 1600 011000 1664 010011011 1728
+"""
+CCITT_BLACK = """
+0000110111 0 010 1 11 2 10 3 011 4 0011 5 0010 6 00011 7 000101 8 000100 9 0000100 10 0000101 11 0000111 12
+00000100 13 00000111 14 000011000 15 0000010111 16 0000011000 17 0000001000 18 00001100111 19 00001101000 20
+00001101100 21 00000110111 22 00000101000 23 00000010111 24 00000011000 25 000011001010 26 000011001011 27
+000011001100 28 000011001101 29 000001101000 30 000001101001 31 000001101010 32 000001101011 33 000011010010 34
+000011010011 35 000011010100 36 000011010101 37 000011010110 38 000011010111 39 000001101100 40 000001101101 41
+000011011010 42 000011011011 43 000001010100 44 000001010101 45 000001010110 46 000001010111 47 000001100100 48
+000001100101 49 000001010010 50 000001010011 51 000000100100 52 000000110111 53 000000111000 54 000000100111 55
+000000101000 56 000001011000 57 000001011001 58 000000101011 59 000000101100 60 000001011010 61 000001100110 62
+000001100111 63 0000001111 64 000011001000 128 000011001001 192 000001011011 256 000000110011 320
+000000110100 384 000000110101 448 0000001101100 512 0000001101101 576 0000001001010 640 0000001001011 704
+0000001001100 768 0000001001101 832 0000001110010 896 0000001110011 960 0000001110100 1024 0000001110101 1088
+0000001110110 1152 0000001110111 1216 0000001010010 1280 0000001010011 1344 0000001010100 1408
+0000001010101 1472 0000001011010 1536 0000001011011 1600 0000001100100 1664 0000001100101 1728
+"""
+CCITT_EXTENDED = """
+00000001000 1792 00000001100 1856 00000001101 1920 000000010010 1984 000000010011 2048 000000010100 2112
+000000010101 2176 000000010110 2240 000000010111 2304 000000011100 2368 000000011101 2432 000000011110 2496
+000000011111 2560
+"""
+CCITT_EOL = "000000000001"
+
+
+def ccitt_codes(text):
+    words = (text + CCITT_EXTENDED).split()
+    return {int(run): bits for bits, run in zip(words[::2], words[1::2])}
+
+
+CCITT_RUNS = (ccitt_codes(CCITT_WHITE), ccitt_codes(CCITT_BLACK))
+
+
+def ccitt_run(run, color):
+    """The codes for one run: make-up codes (2560 as often as needed), then a terminating code."""
+    codes = CCITT_RUNS[color]
+    out = ""
+    while run > 2560:
+        out += codes[2560]
+        run -= 2560
+    if run >= 64:
+        out += codes[run // 64 * 64]
+        run %= 64
+    return out + codes[run]
+
+
+def ccitt_changes(row):
+    """A row of pixels (1 black) as its changing elements: where the color changes, from white."""
+    changes, color = [], 0
+    for x, pixel in enumerate(row):
+        if pixel != color:
+            changes.append(x)
+            color = pixel
+    return changes
+
+
+def ccitt_1d(row):
+    changes = ccitt_changes(row) + [len(row)]
+    out, start = "", 0
+    for i, change in enumerate(changes):
+        out += ccitt_run(change - start, i % 2)
+        start = change
+        if change == len(row):
+            break
+    return out
+
+
+def ccitt_2d(row, reference):
+    """T.4 4.2.1.3.4 / T.6: code a line against the line above (changing elements)."""
+    columns = len(row)
+    cur = ccitt_changes(row) + [columns, columns]
+    ref = reference + [columns, columns]
+    out, a0, color = "", -1, 0
+    while a0 < columns:
+        a1 = next(c for c in cur if c > a0)
+        a2 = next((c for c in cur if c > a1), columns)
+        b = next(i for i, c in enumerate(ref) if c > a0 and i % 2 == color)
+        b1, b2 = ref[b], ref[b + 1] if b + 1 < len(ref) else columns
+        if b2 < a1:
+            out += "0001"  # pass
+            a0 = b2
+        elif abs(a1 - b1) <= 3:
+            out += {0: "1", 1: "011", -1: "010", 2: "000011", -2: "000010", 3: "0000011", -3: "0000010"}[a1 - b1]
+            a0, color = a1, color ^ 1
+        else:
+            out += "001" + ccitt_run(a1 - max(a0, 0), color) + ccitt_run(a2 - a1, color ^ 1)
+            a0 = a2
+    return out
+
+
+def ccitt_encode(rows, k, end_of_line=False, byte_align=False, end_of_block=True):
+    """Encode rows of pixels as CCITTFaxDecode expects with these parameters."""
+    bits = ""
+    reference = []
+    for y, row in enumerate(rows):
+        two_d = k < 0 or (k > 0 and y % k != 0)
+        if k >= 0 and end_of_line:
+            if byte_align:  # fill so that the EOL ends on a byte boundary
+                bits += "0" * (-(len(bits) + 12) % 8)
+            bits += CCITT_EOL
+        elif byte_align:
+            bits += "0" * (-len(bits) % 8)
+        if k > 0:
+            bits += "0" if two_d else "1"
+        bits += ccitt_2d(row, reference) if two_d else ccitt_1d(row)
+        reference = ccitt_changes(row)
+    if end_of_block:
+        if k < 0:
+            bits += CCITT_EOL * 2  # EOFB
+        else:
+            bits += (CCITT_EOL + ("1" if k > 0 else "")) * 6  # RTC
+    bits += "0" * (-len(bits) % 8)
+    return int(bits, 2).to_bytes(len(bits) // 8, "big") if bits else b""
+
+
+def fax_rows(width, height, seed):
+    """Rows of pixels (1 black) with runs of every length up to past 2560, rows
+    like the one above (vertical modes) and rows unlike it (pass and horizontal)."""
+    state = seed
+    def rand(n):  # a small LCG: the same rows on every platform  # noqa: E306
+        nonlocal state
+        state = (state * 1103515245 + 12345) & 0x7FFFFFFF
+        return state % n
+    rows = []
+    for y in range(height):
+        if y % 4 == 1 and rows:  # the row above, its edges moved by up to 3
+            above = ccitt_changes(rows[-1])
+            moved = sorted({min(width, max(0, c + rand(7) - 3)) for c in above})
+            changes = [c for c in moved if c < width]
+        else:
+            changes, x = [], 0
+            lengths = [y * 2 + i for i in range(3)] if y < 32 else []
+            while x < width:
+                if lengths:
+                    run = lengths.pop()
+                elif y % 4 == 3:
+                    run = 1 + rand(3000)
+                else:
+                    run = 1 + rand(200 if y % 2 else 1800)
+                x += run
+                if x < width:
+                    changes.append(x)
+        row, color, start = [], 0, 0
+        for change in changes + [width]:
+            row += [color] * (change - start)
+            start, color = change, color ^ 1
+        rows.append(row)
+    return rows
+
+
+def all_codes_runs(width=5300):
+    """Rows of runs (white, black, white) that use every terminating and make-up
+    code of both colors: run i is 64 * (i % 41) + i."""
+    rows = []
+    for i in range(64):
+        white = 64 * (i % 41) + i
+        black = 64 * ((i + 20) % 41) + (63 - i)
+        rows.append([white, black, width - white - black])
+    return rows
+
+
+def ccitt_runs_1d(rows):
+    """One-dimensional coding of rows given as runs (zero-length runs included)."""
+    bits = "".join(ccitt_run(run, i % 2) for runs in rows for i, run in enumerate(runs))
+    bits += "0" * (-len(bits) % 8)
+    return int(bits, 2).to_bytes(len(bits) // 8, "big")
+
+
+def runs_to_rows(rows):
+    out = []
+    for runs in rows:
+        row = []
+        for i, run in enumerate(runs):
+            row += [i % 2] * run
+        out.append(row)
+    return out
+
+
+def pack_bits(rows, black_is_1=False):
+    """Rows of pixels (1 black) as 1-bit image data, rows padded to a byte."""
+    out = bytearray()
+    for row in rows:
+        bits = "".join(str(p if black_is_1 else 1 - p) for p in row)
+        bits += "0" * (-len(bits) % 8)
+        out += int(bits, 2).to_bytes(len(bits) // 8, "big")
+    return bytes(out)
+
+
+# The CCITT images of images.pdf: name, width, height, seed, DecodeParms, encoder options.
+CCITT_IMAGES = [
+    ("Im1", 2700, 24, 1, "/K -1 /Columns 2700 /Rows 24", dict(k=-1)),
+    ("Im2", 300, 20, 2, "/K 0 /Columns 300 /Rows 20 /EncodedByteAlign true /BlackIs1 true",
+     dict(k=0, byte_align=True)),
+    ("Im3", 300, 20, 3, "/K 4 /Columns 300 /EndOfLine true", dict(k=4, end_of_line=True)),
+    ("Im4", 1000, 30, 4, "/K -1 /Columns 1000 /Rows 30 /EncodedByteAlign true /EndOfBlock false",
+     dict(k=-1, byte_align=True, end_of_block=False)),
+    ("Im5", 500, 12, 5, "/Columns 500", dict(k=0)),
+]
+
+
+def images_pdf():
+    """A page with one image of each kind the image extraction reads."""
+    b = Builder(b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n")
+    objects = []
+
+    def image(name, entries, data):
+        objects.append((name, b"<< /Type /XObject /Subtype /Image " + entries + b" /Length %d >>\nstream\n" % len(data)
+                        + data + b"\nendstream"))
+
+    for name, width, height, seed, parms, options in CCITT_IMAGES:
+        rows = fax_rows(width, height, seed)
+        black_is_1 = b"/BlackIs1 true" in parms.encode()
+        image(name, b"/Width %d /Height %d /ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /CCITTFaxDecode"
+              b" /DecodeParms << %s >>" % (width, height, parms.encode())
+              + (b" /Decode [1 0]" if black_is_1 else b""), ccitt_encode(rows, **options))
+    image("Im17", b"/Width 5300 /Height 64 /ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /CCITTFaxDecode"
+          b" /DecodeParms << /K 0 /Columns 5300 /Rows 64 >>", ccitt_runs_1d(all_codes_runs()))
+    with open(os.path.join(HERE, "rgb.jpg"), "rb") as f:
+        jpeg = f.read()
+    image("Im6", b"/Width 16 /Height 8 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode", jpeg)
+    rgb = bytes([255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255,
+                 10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120,
+                 0, 0, 0, 128, 128, 128, 200, 100, 50, 1, 2, 3])
+    image("Im7", b"/Width 4 /Height 3 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode",
+          zlib.compress(rgb))
+    image("Im8", b"/Width 10 /Height 2 /ColorSpace /DeviceGray /BitsPerComponent 1 /Decode [1 0]",
+          bytes([0b10110000, 0b01000000, 0b01001111, 0b11000000]))
+    image("Im9", b"/Width 5 /Height 2 /ColorSpace [/Indexed /DeviceRGB 3 <FF0000 00FF00 0000FF 808080>]"
+          b" /BitsPerComponent 4", bytes([0x01, 0x23, 0x00, 0x32, 0x10, 0x30]))
+    image("Im10", b"/Width 2 /Height 2 /ColorSpace /DeviceCMYK /BitsPerComponent 8",
+          bytes([0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 255, 0, 128, 255, 64]))
+    image("Im11", b"/Width 2 /Height 1 /ColorSpace /DeviceRGB /BitsPerComponent 16",
+          bytes([0xFF, 0xFF, 0x80, 0x00, 0x00, 0x01, 0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC]))
+    image("Im12", b"/Width 9 /Height 2 /ImageMask true", bytes([0b10101010, 0b10000000, 0b11110000, 0b01111111]))
+    image("Im13", b"/Width 3 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8", bytes([0, 128, 255]))
+    image("Im14", b"/Width 8 /Height 8 /ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /JBIG2Decode",
+          b"\x00\x00\x00\x00 not real JBIG2 segments")
+    objects.append(("ICC", b"<< /N 3 /Alternate /DeviceRGB /Length 0 >>\nstream\n\nendstream"))
+    image("Im15", b"/Width 1 /Height 2 /ColorSpace [/ICCBased ICCREF] /BitsPerComponent 8", bytes([1, 2, 3, 4, 5, 6]))
+    image("Im16", b"/Width 4 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 2 /Decode [0.25 0.75]",
+          bytes([0b00011011]))
+    form_content = b"q 10 0 0 10 0 0 cm /Im13 Do Q"
+    objects.append(("Fm1", b"<< /Type /XObject /Subtype /Form /BBox [0 0 10 10] /Resources << /XObject"
+                     b" << /Im13 IM13REF >> >> /Length %d >>\nstream\n" % len(form_content) + form_content
+                     + b"\nendstream"))
+
+    numbers = {name: 5 + i for i, (name, _) in enumerate(objects)}
+    names = [name for name, _ in objects if name.startswith(("Im", "Fm")) and name != "Im13"]
+    content = b"".join(b"q 20 0 0 20 %d %d cm /%s Do Q\n" % (20 + 30 * (i % 6), 700 - 40 * (i // 6), n.encode())
+                       for i, n in enumerate(names))
+    b.obj(1, b"<< /Type /Catalog /Pages 2 0 R >>")
+    b.obj(2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 612 792] >>")
+    resources = b" ".join(b"/%s %d 0 R" % (n.encode(), numbers[n]) for n in names)
+    b.obj(3, b"<< /Type /Page /Parent 2 0 R /Contents 4 0 R /Resources << /XObject << %s >> >> >>" % resources)
+    b.obj(4, b"<< /Length %d >>\nstream\n" % len(content) + content + b"\nendstream")
+    for name, body in objects:
+        body = body.replace(b"ICCREF", b"%d 0 R" % numbers["ICC"]).replace(b"IM13REF", b"%d 0 R" % numbers["Im13"])
+        b.obj(numbers[name], body)
+    size = 5 + len(objects)
+    b.xref_table([(0, ["f"]), (1, list(range(1, size)))], b"<< /Size %d /Root 1 0 R >>" % size)
+    return b.out
+
+
 def main():
     files = {
         "classic.pdf": classic()[0].out,
@@ -781,6 +1056,7 @@ def main():
         "fonts.ttc": collection([ttf_font(), cff_font()]),
         "font-shaping.ttf": shaping_font(layout=True),
         "font-kern.ttf": shaping_font(layout=False),
+        "images.pdf": images_pdf(),
         "lzw-zeros.bin": lzw_encode(bytes(2_000_000)),  # 2 MB from a few KB: for size limits
         **png_files(),
     }
