@@ -97,15 +97,17 @@ public class TrueTypeFontTests
     }
 
     [Theory]
-    [InlineData("OTTO", "CFF")]
-    [InlineData("ttcf", "collections")]
-    [InlineData("%PDF", "not a TrueType")]
+    [InlineData("OTTO", "no 'CFF ' table")]
+    [InlineData("ttcf", "there is no font 0")]
+    [InlineData("%PDF", "not a TrueType or OpenType font")]
     public void RefusedFormats(string magic, string message)
     {
         byte[] data = File.ReadAllBytes(TestData("font.ttf"));
         System.Text.Encoding.Latin1.GetBytes(magic).CopyTo(data, 0);
         Assert.Contains(message, Assert.Throws<FontFormatException>(() => new TrueTypeFont(data)).Message);
         Assert.Throws<FontFormatException>(() => new TrueTypeFont(Array.Empty<byte>()));
+        Assert.Contains("only font is font 0", Assert.Throws<FontFormatException>(
+            () => new TrueTypeFont(File.ReadAllBytes(TestData("font.ttf")), 1)).Message);
     }
 
     [Fact]

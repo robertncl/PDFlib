@@ -495,6 +495,126 @@ def ttf_font(fs_type=0, with_format_12=True, cyclic=False):
     return bytes(font)
 
 
+def sfnt(tables, version):
+    """A font file of the tables, in tag order, with checksums and checkSumAdjustment."""
+    tags = sorted(tables)
+    search = 2 ** (len(tags).bit_length() - 1)
+    out = struct.pack(">IHHHH", version, len(tags), search * 16, search.bit_length() - 1, len(tags) * 16 - search * 16)
+    offset = 12 + 16 * len(tags)
+    body = b""
+    for tag in tags:
+        data = tables[tag]
+        out += struct.pack(">4sIII", tag, ttf_checksum(data), offset + len(body), len(data))
+        body += data + b"\0" * (-len(data) % 4)
+    font = bytearray(out + body)
+    head = offset + sum(len(tables[t]) + (-len(tables[t]) % 4) for t in tags[: tags.index(b"head")])
+    struct.pack_into(">I", font, head + 8, (0xB1B0AFBA - ttf_checksum(bytes(font))) & 0xFFFFFFFF)
+    return bytes(font)
+
+
+def cff_number(v):
+    """A Type 2 charstring number (Adobe Technical Note 5177, 3.2)."""
+    if -107 <= v <= 107:
+        return bytes([v + 139])
+    if 108 <= v <= 1131:
+        v -= 108
+        return bytes([(v >> 8) + 247, v & 0xFF])
+    if -1131 <= v <= -108:
+        v = -v - 108
+        return bytes([(v >> 8) + 251, v & 0xFF])
+    return b"\x1c" + struct.pack(">h", v)
+
+
+def cff_index(items):
+    """A CFF INDEX (Adobe Technical Note 5176, 5) with 4-byte offsets."""
+    if not items:
+        return b"\0\0"
+    offsets = [1]
+    for item in items:
+        offsets.append(offsets[-1] + len(item))
+    return struct.pack(">HB", len(items), 4) + b"".join(struct.pack(">I", o) for o in offsets) + b"".join(items)
+
+
+def cff_table(widths):
+    """A CFF font: a box glyph of each width (an empty glyph for a width of 569, the space)."""
+    charstrings = []
+    for w in widths:
+        cs = cff_number(w)
+        if w != 569:
+            cs += cff_number(50) + cff_number(0) + b"\x15"  # rmoveto
+            cs += cff_number(w - 100) + cff_number(1400) + cff_number(-(w - 100)) + b"\x06"  # hlineto
+        charstrings.append(cs + b"\x0e")  # endchar
+    private = cff_number(0) + b"\x14"  # defaultWidthX 0, so each charstring starts with its width
+
+    # Charset format 0: glyph i is named by standard string i (space, exclam, ...), which is enough here.
+    charset = b"\0" + b"".join(struct.pack(">H", sid) for sid in range(1, len(widths)))
+
+    def top(charset_offset, charstrings_offset, private_offset):
+        number = lambda v: b"\x1d" + struct.pack(">i", v)  # noqa: E731 - a fixed-size number
+        return (number(charset_offset) + b"\x0f" + number(charstrings_offset) + b"\x11" + number(len(private))
+                + number(private_offset) + b"\x12")
+
+    header = bytes([1, 0, 4, 4])
+    name = cff_index([b"PdfLibTestCFF-Regular"])
+    strings = cff_index([])
+    subrs = cff_index([])
+    top_size = len(cff_index([top(0, 0, 0)]))
+    charstrings_offset = len(header) + len(name) + top_size + len(strings) + len(subrs)
+    charstrings_index = cff_index(charstrings)
+    charset_offset = charstrings_offset + len(charstrings_index)
+    private_offset = charset_offset + len(charset)
+    return (header + name + cff_index([top(charset_offset, charstrings_offset, private_offset)]) + strings + subrs
+            + charstrings_index + charset + private)
+
+
+def cff_font():
+    """An OpenType font with CFF outlines: a box glyph for each character of FONT_TEXT."""
+    units = 1000
+    chars = sorted(set(FONT_TEXT))
+    widths = [500]  # .notdef
+    mapping = {}
+    for i, char in enumerate(chars):
+        mapping[ord(char)] = len(widths)
+        widths.append(569 if char == " " else 600 + 23 * i)
+    count = len(widths)
+    tables = {
+        b"head": struct.pack(">IIIIHHqqhhhhHHhhh", 0x00010000, 0x00010000, 0, 0x5F0F3CF5, 0x0003, units,
+                             0, 0, 0, -200, 1500, 1400, 0, 8, 2, 0, 0),
+        b"hhea": struct.pack(">IhhhHhhhhhhhhhhhH", 0x00010000, 800, -200, 0, max(widths), 0, -200, 1500,
+                             1400, 1, 0, 0, 0, 0, 0, 0, count),
+        b"maxp": struct.pack(">IH", 0x00005000, count),
+        b"OS/2": struct.pack(">HhHHH", 4, 600, 400, 5, 0) + bytes(58)
+                 + struct.pack(">hhhHH", 800, -200, 0, 1400, 200) + bytes(8)
+                 + struct.pack(">hhHHH", 500, 700, 0, 32, 0),
+        b"hmtx": b"".join(struct.pack(">Hh", w, 50) for w in widths),
+        b"cmap": ttf_cmap(mapping),
+        b"post": struct.pack(">IihhIIIII", 0x00030000, 0, -100, 50, 0, 0, 0, 0, 0),
+        b"CFF ": cff_table(widths),
+    }
+    ps_name = "PdfLibTestCFF-Regular".encode("utf-16-be")
+    tables[b"name"] = struct.pack(">HHH", 0, 1, 18) + struct.pack(">HHHHHH", 3, 1, 0x409, 6, len(ps_name), 0) + ps_name
+    return sfnt(tables, 0x4F54544F)
+
+
+def collection(fonts):
+    """A font collection (OpenType, TTC header version 1.0) of whole fonts, one after another."""
+    header = 12 + 4 * len(fonts)
+    out = bytearray(struct.pack(">4sII", b"ttcf", 0x00010000, len(fonts)))
+    body = bytearray()
+    starts = []
+    for font in fonts:
+        start = header + len(body)
+        starts.append(start)
+        font = bytearray(font)
+        count = struct.unpack_from(">H", font, 4)[0]
+        for i in range(count):  # table offsets count from the start of the collection
+            entry = 12 + 16 * i + 8
+            struct.pack_into(">I", font, entry, struct.unpack_from(">I", font, entry)[0] + start)
+        body += font + b"\0" * (-len(font) % 4)
+    out += b"".join(struct.pack(">I", s) for s in starts)
+    return bytes(out + body)
+
+
 def main():
     files = {
         "classic.pdf": classic()[0].out,
@@ -510,6 +630,8 @@ def main():
         "font-restricted.ttf": ttf_font(fs_type=0x0002),
         "font-no-subset.ttf": ttf_font(fs_type=0x0100),
         "font-cyclic.ttf": ttf_font(cyclic=True),
+        "font.otf": cff_font(),
+        "fonts.ttc": collection([ttf_font(), cff_font()]),
         "lzw-zeros.bin": lzw_encode(bytes(2_000_000)),  # 2 MB from a few KB: for size limits
         **png_files(),
     }

@@ -132,13 +132,16 @@ class TrueTypeFontTest {
     @Test
     void refusedFormats() throws Exception {
         byte[] original = Files.readAllBytes(TESTDATA.resolve("font.ttf"));
-        for (String[] c : new String[][] {{"OTTO", "CFF"}, {"ttcf", "collections"}, {"%PDF", "not a TrueType"}}) {
+        for (String[] c : new String[][] {{"OTTO", "no 'CFF ' table"}, {"ttcf", "there is no font 0"},
+                {"%PDF", "not a TrueType or OpenType font"}}) {
             byte[] data = original.clone();
             System.arraycopy(c[0].getBytes(java.nio.charset.StandardCharsets.ISO_8859_1), 0, data, 0, 4);
             FontFormatException e = assertThrows(FontFormatException.class, () -> new TrueTypeFont(data));
             assertTrue(e.getMessage().contains(c[1]), e.getMessage());
         }
         assertThrows(FontFormatException.class, () -> new TrueTypeFont(new byte[0]));
+        FontFormatException e = assertThrows(FontFormatException.class, () -> new TrueTypeFont(original, 1));
+        assertTrue(e.getMessage().contains("only font is font 0"), e.getMessage());
     }
 
     @Test
