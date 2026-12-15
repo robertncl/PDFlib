@@ -14,8 +14,9 @@ import java.util.Map;
  * <p>Each page is copied with everything it uses: its content streams, fonts, images,
  * annotations and the attributes it inherits from the source page tree. An object shared by
  * several copied pages of one source (a font, an image) is copied once. Links from a copied page
- * to another copied page are kept; links to pages left out become null. Document-level features
- * (outlines, named destinations, forms, the structure tree) are not copied. Pages of an encrypted
+ * to another copied page are kept; links to pages left out become null. Bookmarks are kept: the
+ * entries that open a copied page, and those above them, point to the copies. Other document-level
+ * features (named destinations, forms, the structure tree) are not copied. Pages of an encrypted
  * source are copied decrypted; call {@link #encrypt} to encrypt the result.
  *
  * <pre>{@code
@@ -26,6 +27,12 @@ import java.util.Map;
  * }</pre>
  */
 public final class Assembler {
+
+    // Each addPages call that keeps bookmarks: its reader, its first page's position, its pages.
+    private record OutlineSource(PdfReader reader, int first, int[] indexes) {
+    }
+
+    private final List<OutlineSource> outlines = new ArrayList<>();
 
     private record Selected(PdfReader reader, int index) {
     }
@@ -76,16 +83,30 @@ public final class Assembler {
         return pages.size();
     }
 
-    /** Appends every page of {@code reader}, in order. */
+    /** Appends every page of {@code reader}, in order, with its bookmarks. */
     public void addPages(PdfReader reader) {
-        int count = checkedCount(reader);
-        for (int i = 0; i < count; i++) {
-            pages.add(new Selected(reader, i));
+        int[] all = new int[checkedCount(reader)];
+        for (int i = 0; i < all.length; i++) {
+            all[i] = i;
         }
+        addPages(reader, all, true);
     }
 
-    /** Appends pages of {@code reader} by zero-based index. A page may be added more than once. */
+    /**
+     * Appends pages of {@code reader} by zero-based index, with their bookmarks. A page may be
+     * added more than once.
+     */
     public void addPages(PdfReader reader, int... indexes) {
+        addPages(reader, indexes, true);
+    }
+
+    /**
+     * Appends pages of {@code reader} by zero-based index. With {@code bookmarks}, the reader's
+     * bookmarks for these pages are added to the result's: those that open one of them, pointing
+     * to its first copy here, and those above them (which open their first entry's page if their
+     * own page is left out). A bookmark's view becomes the top of its page at the height it gave, or the whole page.
+     */
+    public void addPages(PdfReader reader, int[] indexes, boolean bookmarks) {
         int count = checkedCount(reader);
         for (int index : indexes) {
             if (index < 0 || index >= count) {
@@ -93,9 +114,70 @@ public final class Assembler {
                         "page index " + index + " is out of range for a document of " + count + " pages");
             }
         }
+        if (bookmarks && indexes.length > 0) {
+            outlines.add(new OutlineSource(reader, pages.size(), indexes.clone()));
+        }
         for (int index : indexes) {
             pages.add(new Selected(reader, index));
         }
+    }
+
+    /** The result's bookmarks: for each addPages call, its reader's bookmarks renumbered to positions in the result. */
+    private List<OutlineItem> outline() {
+        Map<PdfReader, List<OutlineItem>> read = new IdentityHashMap<>();
+        List<OutlineItem> out = new ArrayList<>();
+        for (OutlineSource source : outlines) {
+            List<OutlineItem> items = read.computeIfAbsent(source.reader(), PdfReader::getOutline);
+            Map<Integer, Integer> position = new java.util.HashMap<>();
+            for (int offset = 0; offset < source.indexes().length; offset++) {
+                position.putIfAbsent(source.indexes()[offset], source.first() + offset);
+            }
+            out.addAll(renumber(items, position));
+        }
+        return out;
+    }
+
+    /**
+     * Copies of the items that open a page in {@code position}, or have such an item below them,
+     * with pages renumbered; done without recursion, so deep outlines cannot overflow the stack.
+     */
+    private static List<OutlineItem> renumber(List<OutlineItem> items, Map<Integer, Integer> position) {
+        Map<OutlineItem, OutlineItem> kept = new IdentityHashMap<>();
+        java.util.ArrayDeque<Object[]> stack = new java.util.ArrayDeque<>();
+        for (int i = items.size() - 1; i >= 0; i--) {
+            stack.push(new Object[] {items.get(i), false});
+        }
+        while (!stack.isEmpty()) {
+            Object[] next = stack.pop();
+            OutlineItem item = (OutlineItem) next[0];
+            if (!(Boolean) next[1]) {
+                stack.push(new Object[] {item, true});
+                for (int i = item.children().size() - 1; i >= 0; i--) {
+                    stack.push(new Object[] {item.children().get(i), false});
+                }
+                continue;
+            }
+            List<OutlineItem> children = new ArrayList<>();
+            for (OutlineItem child : item.children()) {
+                if (kept.get(child) != null) {
+                    children.add(kept.get(child));
+                }
+            }
+            Integer page = item.page() == null ? null : position.get(item.page());
+            if (page != null) {
+                kept.put(item, new OutlineItem(item.title(), page, item.top(), item.open(), children));
+            } else if (!children.isEmpty()) {
+                // Its own page is left out: it opens its first entry's page instead (whole page).
+                kept.put(item, new OutlineItem(item.title(), children.get(0).page(), null, item.open(), children));
+            }
+        }
+        List<OutlineItem> out = new ArrayList<>();
+        for (OutlineItem item : items) {
+            if (kept.get(item) != null) {
+                out.add(kept.get(item));
+            }
+        }
+        return out;
     }
 
     private static int checkedCount(PdfReader reader) {
@@ -146,9 +228,17 @@ public final class Assembler {
                 .put("Type", new PdfName("Pages"))
                 .put("Kids", new PdfArray(targets))
                 .put("Count", targets.size()));
-        PdfReference catalog = writer.add(new PdfDictionary()
+        PdfDictionary catalogDict = new PdfDictionary()
                 .put("Type", new PdfName("Catalog"))
-                .put("Pages", rootPages));
+                .put("Pages", rootPages);
+        List<OutlineItem> items = outline();
+        if (!items.isEmpty()) {
+            catalogDict.put("Outlines", Document.writeOutline(writer, items, OutlineItem::title, OutlineItem::open,
+                    OutlineItem::children,
+                    item -> item.page() == null ? null : Document.destination(targets.get(item.page()), item.top())));
+            catalogDict.put("PageMode", new PdfName("UseOutlines"));
+        }
+        PdfReference catalog = writer.add(catalogDict);
         PdfDictionary infoDict = info == null ? null : info.toDictionary();
         PdfReference infoRef = infoDict == null ? null : writer.add(infoDict);
         if (encryption != null) {

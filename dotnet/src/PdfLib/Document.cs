@@ -518,7 +518,8 @@ public sealed class Document : IPageOwner
         var catalog = new PdfDictionary().Set("Type", new PdfName("Catalog")).Set("Pages", pagesRef);
         if (_bookmarks.Count > 0)
         {
-            catalog.Set("Outlines", WriteOutline(writer, pageRefs));
+            catalog.Set("Outlines", WriteOutline<Bookmark>(writer, _bookmarks, b => b.Title, b => b.Open, b => b.Children,
+                b => Destination(pageRefs[b.Page], b.Top)));
             catalog.Set("PageMode", new PdfName("UseOutlines"));
         }
         PdfReference root = writer.Add(catalog);
@@ -531,42 +532,46 @@ public sealed class Document : IPageOwner
         return writer.ToBytes(root, info);
     }
 
-    private sealed record Placed(Bookmark Item, PdfReference? Ref, PdfReference Parent, IReadOnlyList<Bookmark> Siblings, int Index);
+    private sealed record Placed<T>(T Item, PdfReference? Ref, PdfReference Parent, IReadOnlyList<T> Siblings, int Index);
 
-    /// <summary>The outline (12.3.3): its root, then the items in order, each before its children.</summary>
-    private PdfReference WriteOutline(PdfWriter writer, Dictionary<Page, PdfReference> pageRefs)
+    /// <summary>
+    /// Writes an outline (12.3.3): its root, then the items in order, each before its children.
+    /// <paramref name="destination"/> gives each item's destination, or null for none.
+    /// </summary>
+    internal static PdfReference WriteOutline<T>(PdfWriter writer, IReadOnlyList<T> items, Func<T, string> title,
+        Func<T, bool> open, Func<T, IReadOnlyList<T>> childrenOf, Func<T, PdfArray?> destination) where T : class
     {
         PdfReference root = writer.Reserve();
-        var order = new List<Placed>();
-        var stack = new Stack<Placed>();
-        for (int i = _bookmarks.Count - 1; i >= 0; i--)
+        var order = new List<Placed<T>>();
+        var stack = new Stack<Placed<T>>();
+        for (int i = items.Count - 1; i >= 0; i--)
         {
-            stack.Push(new Placed(_bookmarks[i], null, root, _bookmarks, i));
+            stack.Push(new Placed<T>(items[i], null, root, items, i));
         }
-        var refs = new Dictionary<Bookmark, PdfReference>(ReferenceEqualityComparer.Instance);
+        var refs = new Dictionary<T, PdfReference>(ReferenceEqualityComparer.Instance);
         while (stack.Count > 0)
         {
-            Placed next = stack.Pop();
+            Placed<T> next = stack.Pop();
             PdfReference reference = writer.Reserve();
             order.Add(next with { Ref = reference });
             refs[next.Item] = reference;
-            IReadOnlyList<Bookmark> children = next.Item.Children;
+            IReadOnlyList<T> children = childrenOf(next.Item);
             for (int i = children.Count - 1; i >= 0; i--)
             {
-                stack.Push(new Placed(children[i], null, reference, children, i));
+                stack.Push(new Placed<T>(children[i], null, reference, children, i));
             }
         }
         // Visible descendants of each item: for the Count entries, children before parents.
-        var visible = new Dictionary<Bookmark, int>(ReferenceEqualityComparer.Instance);
+        var visible = new Dictionary<T, int>(ReferenceEqualityComparer.Instance);
         for (int i = order.Count - 1; i >= 0; i--)
         {
-            Bookmark item = order[i].Item;
-            visible[item] = item.Children.Sum(c => 1 + (c.Open ? visible[c] : 0));
+            T item = order[i].Item;
+            visible[item] = childrenOf(item).Sum(c => 1 + (open(c) ? visible[c] : 0));
         }
-        foreach (Placed placed in order)
+        foreach (Placed<T> placed in order)
         {
-            Bookmark item = placed.Item;
-            var entry = new PdfDictionary().Set("Title", PdfString.Text(item.Title)).Set("Parent", placed.Parent);
+            T item = placed.Item;
+            var entry = new PdfDictionary().Set("Title", PdfString.Text(title(item))).Set("Parent", placed.Parent);
             if (placed.Index > 0)
             {
                 entry.Set("Prev", refs[placed.Siblings[placed.Index - 1]]);
@@ -575,18 +580,22 @@ public sealed class Document : IPageOwner
             {
                 entry.Set("Next", refs[placed.Siblings[placed.Index + 1]]);
             }
-            if (item.Children.Count > 0)
+            IReadOnlyList<T> children = childrenOf(item);
+            if (children.Count > 0)
             {
-                entry.Set("First", refs[item.Children[0]]);
-                entry.Set("Last", refs[item.Children[^1]]);
-                entry.Set("Count", item.Open ? visible[item] : -visible[item]);
+                entry.Set("First", refs[children[0]]);
+                entry.Set("Last", refs[children[^1]]);
+                entry.Set("Count", open(item) ? visible[item] : -visible[item]);
             }
-            entry.Set("Dest", Destination(pageRefs[item.Page], item.Top));
+            if (destination(item) is { } dest)
+            {
+                entry.Set("Dest", dest);
+            }
             writer.Set(placed.Ref!, entry);
         }
-        int total = _bookmarks.Sum(b => 1 + (b.Open ? visible[b] : 0));
+        int total = items.Sum(b => 1 + (open(b) ? visible[b] : 0));
         writer.Set(root, new PdfDictionary().Set("Type", new PdfName("Outlines"))
-            .Set("First", refs[_bookmarks[0]]).Set("Last", refs[_bookmarks[^1]]).Set("Count", total));
+            .Set("First", refs[items[0]]).Set("Last", refs[items[^1]]).Set("Count", total));
         return root;
     }
 

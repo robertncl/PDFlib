@@ -1,5 +1,6 @@
 import hashlib
 import sys
+import time
 from io import BytesIO
 from pathlib import Path
 
@@ -222,3 +223,95 @@ def test_merge_sample_is_identical_across_languages():
     data = merge_sample()
     assert len(pypdf.PdfReader(BytesIO(data), strict=True).pages) == 6
     assert hashlib.sha256(data).hexdigest() == MERGE_SAMPLE_SHA256
+
+
+# -- bookmarks ---------------------------------------------------------------
+
+
+def bookmarked():
+    """Three pages with bookmarks: built the same way in the Java and .NET suites."""
+    doc = Document()
+    pages = [doc.add_page() for _ in range(3)]
+    for i, page in enumerate(pages):
+        page.draw_text(f"Page {i + 1}", 72, 700)
+    one = doc.add_bookmark("Chapter 1", pages[0])
+    one.add("Section 1.1", pages[1], top=500)
+    two = doc.add_bookmark("Chapter 2", pages[2], open=False)
+    two.add("Section 2.1", pages[2], top=300)
+    doc.add_bookmark("Árvíztűrő", pages[1])
+    return PdfReader(doc.to_bytes())
+
+
+def outline_sample():
+    """Built the same way in the Java and .NET suites; see OUTLINE_SAMPLE_SHA256."""
+    source = bookmarked()
+    out = Assembler()
+    out.add_pages(source)               # every page: all bookmarks, pages 0-2
+    out.add_pages(source, [2, 1])       # Chapter 1 (page left out) opens 1.1's page, 4; Chapter 2 -> 3
+    out.add_pages(source, [0], bookmarks=False)
+    return out.to_bytes()
+
+
+OUTLINE_SAMPLE_SHA256 = "e0c932ac3b3ed31d0ab17104e610d915bd1a0c8a3d9924176020a66192dfaa88"
+
+
+def flat(items, depth=0):
+    for item in items:
+        yield depth, item.title, item.page, item.top, item.open
+        yield from flat(item.children, depth + 1)
+
+
+def test_bookmarks_are_kept():
+    reader = PdfReader(outline_sample())
+    assert len(reader.pages) == 6
+    # Items without children read as closed: only a parent has a Count to say otherwise.
+    assert list(flat(reader.outline())) == [
+        (0, "Chapter 1", 0, None, True), (1, "Section 1.1", 1, 500.0, False),
+        (0, "Chapter 2", 2, None, False), (1, "Section 2.1", 2, 300.0, False),
+        (0, "Árvíztűrő", 1, None, False),
+        (0, "Chapter 1", 4, None, True), (1, "Section 1.1", 4, 500.0, False),
+        (0, "Chapter 2", 3, None, False), (1, "Section 2.1", 3, 300.0, False),
+        (0, "Árvíztűrő", 4, None, False),
+    ]
+    assert reader.catalog["PageMode"] == PdfName("UseOutlines")
+
+
+def test_outline_sample_is_identical_across_languages():
+    assert hashlib.sha256(outline_sample()).hexdigest() == OUTLINE_SAMPLE_SHA256
+
+
+def test_bookmarks_agree_with_pypdf():
+    pdf = pypdf.PdfReader(BytesIO(outline_sample()), strict=True)
+    titles = [item.title for item in pdf.outline if not isinstance(item, list)]
+    assert titles == ["Chapter 1", "Chapter 2", "Árvíztűrő"] * 2
+    second = [item for item in pdf.outline if not isinstance(item, list)][4]
+    assert pdf.get_destination_page_number(second) == 3
+
+
+def test_split_keeps_bookmarks():
+    parts = [PdfReader(p) for p in split(bookmarked())]
+    assert [list(flat(p.outline())) for p in parts] == [
+        [(0, "Chapter 1", 0, None, False)],
+        [(0, "Chapter 1", 0, None, True), (1, "Section 1.1", 0, 500.0, False), (0, "Árvíztűrő", 0, None, False)],
+        [(0, "Chapter 2", 0, None, False), (1, "Section 2.1", 0, 300.0, False)],
+    ]
+
+
+def test_no_bookmarks():
+    out = Assembler()
+    out.add_pages(bookmarked(), bookmarks=False)
+    reader = PdfReader(out.to_bytes())
+    assert reader.outline() == [] and "Outlines" not in reader.catalog
+
+
+def test_deep_outline_is_quick():
+    doc = Document()
+    page = doc.add_page()
+    item = doc.add_bookmark("0", page)
+    for i in range(1, 5000):
+        item = item.add(str(i), page)
+    source = PdfReader(doc.to_bytes())
+    start = time.perf_counter()
+    reader = PdfReader(merge([source, source]))
+    assert time.perf_counter() - start < 5
+    assert len(list(flat(reader.outline()))) == 128  # the reader stops at depth 64 (MAX_DEPTH)
