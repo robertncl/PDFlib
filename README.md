@@ -24,6 +24,7 @@ same calls produce byte-identical files in every language.
 | Text extraction | ✅ | ✅ | ✅ |
 | Links and bookmarks (write and read) | ✅ | ✅ | ✅ |
 | Annotations: notes, markup, shapes, ink, free text, stamps (write and read) | ✅ | ✅ | ✅ |
+| Forms (AcroForm): create, read, fill, flatten | ✅ | ✅ | ✅ |
 | Compressed output (FlateDecode), LZWDecode reading | ✅ | ✅ | ✅ |
 | Editing: stamps, watermarks, rotation, links, info; incremental update | ✅ | ✅ | ✅ |
 | TrueType fonts: embedding with subsetting, any Unicode text | ✅ | ✅ | ✅ |
@@ -245,6 +246,62 @@ the rectangle, Contents, the author (T), the color (C), a link's URI and the
 whole dictionary, and reads at most 100,000 annotations a page. Not yet:
 replies and pop-up annotations, polygons and polylines, file attachments,
 sound, and editing or removing annotations a file already has.
+
+## Forms
+
+Interactive forms (AcroForm, ISO 32000-1, 12.7): text fields, check boxes,
+radio buttons, combo boxes and list boxes. Every field is written with
+appearance streams, so it shows its value in any viewer, and its text is
+drawn in one of the standard 14 fonts.
+
+```python
+page.add_text_field("name", 140, 700, 200, 20, "Ann")
+page.add_text_field("notes", 140, 600, 200, 80, multiline=True, size=10)
+page.add_text_field("pin", 140, 560, 80, 20, password=True, max_length=4)
+page.add_checkbox("agree", 140, 530, checked=True)              # states Yes and Off
+page.add_radio_group("size", [("S", 140, 500), ("M", 160, 500)], selected="M")
+page.add_combo_box("country", 140, 460, 120, 20, ["France", "Japan"], "Japan")
+page.add_list_box("color", 140, 380, 120, 60, ["Red", "Green", "Blue"])
+
+for f in PdfReader("form.pdf").fields():            # full names, kinds, values
+    print(f.name, f.kind, f.value, f.options, f.widgets)
+
+editor = Editor(PdfReader("form.pdf"))
+editor.set_field("name", "Bob")                     # text or a choice
+editor.set_field("agree", False)                    # a check box
+editor.set_field("size", "S")                       # a radio button's value
+editor.save("filled.pdf", incremental=True)
+
+editor = Editor(PdfReader("filled.pdf"))
+editor.flatten_fields()                             # draw the fields into the pages
+editor.save("flat.pdf")
+```
+
+Field names are unique and have no periods; a field read from a file has its
+full name, the parts joined by periods (`address.city`). Options for new
+fields: `font`, `size` (0 fits the text to the field), `color`, `align`,
+`border` and `background` (None for none), `multiline`, `password`,
+`max_length`, `read_only`, `required`, and `editable` for a combo box. Java:
+`page.addTextField`, `addCheckbox`, `addRadioGroup` (with `RadioButton`s),
+`addComboBox`, `addListBox`, each with an optional `FieldOptions` built with
+chained setters; `reader.getFields()`, `editor.setField`, `editor.flattenFields()`.
+.NET: `AddTextField` and the others with a `FieldOptions` initializer
+(`new FieldOptions { Multiline = true }`), `GetFields`, `SetField`,
+`FlattenFields`. Fields can also be added to the pages of an `Editor`; they
+join the document's form.
+
+Filling a field gives it a new appearance in the font, size, color and
+alignment its default appearance (DA) names, with its border and background,
+turned as its widget is (MK R). If the DA names a font that is not one of the
+standard 14 (a subset prefix such as `ABCDEF+` is ignored), Helvetica stands
+in; text the standard fonts cannot show (outside Windows-1252) is refused. Flattening draws
+each visible widget's appearance into its page, as a viewer places it (12.5.5),
+drops hidden widgets and removes the form; fields added in the same edit must
+be saved before they can be flattened. Reading follows the field tree with
+inherited values, at most 64 levels deep and 100,000 nodes, and stops at loops.
+Not yet: push buttons and signature fields (made or filled), multiple
+selections in list boxes, comb and rich-text fields, JavaScript actions and
+calculations, XFA forms, and editing encrypted forms.
 
 ## Editing existing documents
 

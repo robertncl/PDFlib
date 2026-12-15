@@ -291,6 +291,14 @@ public final class PdfReader {
         return TextExtractor.extractText(this, page(page));
     }
 
+    /**
+     * The fields of the document's interactive form, in the order of its field tree; empty if it
+     * has no form.
+     */
+    public List<FormField> getFields() {
+        return Forms.read(this);
+    }
+
     /** The annotations on a page (zero-based index), in the order the page lists them. */
     public List<Annotation> getAnnotations(int page) {
         return Annotation.read(this, page);

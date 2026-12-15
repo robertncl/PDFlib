@@ -1,0 +1,1006 @@
+"""Interactive forms: making fields, reading them, filling them in and flattening them.
+
+Implemented from ISO 32000-1:2008, section 12.7 "Interactive Forms": the
+interactive form dictionary (12.7.2), the field tree and inheritance (12.7.3),
+text fields (12.7.4.3), check boxes and radio buttons (12.7.4.2), choice fields
+(12.7.4.4) and variable text with its default appearance string (12.7.3.3);
+and from 12.5 the widget annotations that show fields on a page and their
+appearance streams (12.5.5, 12.5.6.19).
+
+Make fields with the ``add_`` methods of a page (:meth:`Page.add_text_field`
+and the others); read them with :meth:`PdfReader.fields`; fill and flatten them
+with :meth:`Editor.set_field` and :meth:`Editor.flatten_fields`.
+
+Every field is written with appearance streams, so it shows its value in any
+viewer without the viewer building one. Text is shown in one of the standard
+14 fonts.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Callable, Sequence
+
+from .annotations import _box, _finite
+from .content import ContentBuilder, _num
+from .fonts import STANDARD_FONTS, StandardFont, standard_font
+from .objects import (
+    PdfArray, PdfDictionary, PdfInteger, PdfName, PdfObject, PdfReal, PdfReference, PdfStream, PdfString,
+)
+
+if TYPE_CHECKING:
+    from .reader import PdfReader
+
+__all__ = ["FormField", "FieldWidget"]
+
+Color = Sequence[float]
+
+# Field flags (12.7.3.1, tables 221, 226, 228, 230), as bit values.
+READ_ONLY = 1 << 0
+REQUIRED = 1 << 1
+MULTILINE = 1 << 12
+PASSWORD = 1 << 13
+NO_TOGGLE_TO_OFF = 1 << 14
+RADIO = 1 << 15
+PUSHBUTTON = 1 << 16
+COMBO = 1 << 17
+EDIT = 1 << 18
+MULTI_SELECT = 1 << 21
+
+_PRINT = 4  # annotation flag (12.5.3)
+_HIDDEN = 2
+_ALIGNS = ("left", "center", "right")
+_SELECTED = (0.6, 0.75, 0.86)  # the background of a chosen item in a list box
+_KAPPA = 0.5522847498
+
+# Resource names for the standard fonts in the form's default resources (DR).
+_FONT_NAMES = {
+    "Helvetica": "Helv", "Helvetica-Bold": "HeBo", "Helvetica-Oblique": "HeOb", "Helvetica-BoldOblique": "HeBO",
+    "Times-Roman": "TiRo", "Times-Bold": "TiBo", "Times-Italic": "TiIt", "Times-BoldItalic": "TiBI",
+    "Courier": "Cour", "Courier-Bold": "CoBo", "Courier-Oblique": "CoOb", "Courier-BoldOblique": "CoBO",
+    "Symbol": "Symb", "ZapfDingbats": "ZaDb",
+}
+
+
+# -- reading -------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class FieldWidget:
+    """Where a field is shown: the page (zero-based, or None if no page lists
+    the widget) and the rectangle (left, bottom, right, top)."""
+
+    page: int | None
+    rect: tuple[float, float, float, float] | None
+
+
+@dataclass(frozen=True)
+class FormField:
+    """A field of a document's interactive form (12.7.3).
+
+    ``kind`` is ``"text"``, ``"checkbox"``, ``"radio"``, ``"button"`` (a push
+    button), ``"combo"``, ``"list"``, ``"signature"``, or ``""`` if the file
+    does not say. ``value`` is the field's value: the text, the chosen option,
+    or the name of a button's state (``"Off"`` when not checked); None if it
+    has none. ``values`` lists every chosen option of a list box that allows
+    several, and is ``(value,)`` otherwise. ``options`` are a choice field's
+    options (their export values), or the "on" states of check boxes and radio
+    buttons.
+    """
+
+    name: str
+    kind: str
+    value: str | None
+    values: tuple[str, ...]
+    options: tuple[str, ...]
+    flags: int
+    widgets: tuple[FieldWidget, ...]
+    dictionary: PdfDictionary = field(repr=False, compare=False)
+
+    @property
+    def read_only(self) -> bool:
+        return bool(self.flags & READ_ONLY)
+
+    @property
+    def required(self) -> bool:
+        return bool(self.flags & REQUIRED)
+
+
+_MAX_DEPTH = 64
+_MAX_NODES = 100_000
+_INHERITED = ("FT", "Ff", "V", "DA", "Q", "Opt", "MaxLen")
+
+
+@dataclass
+class _Node:
+    """A terminal field as the editor needs it: where it lives and what it inherits."""
+
+    name: str
+    ref: PdfReference | None
+    dictionary: PdfDictionary
+    inherited: dict[str, PdfObject]
+    widgets: list[tuple[PdfReference | None, PdfDictionary]]
+
+    def kind(self, reader: "PdfReader") -> str:
+        ft = self.inherited.get("FT")
+        flags = _flags(self.inherited.get("Ff"))
+        if ft == PdfName("Tx"):
+            return "text"
+        if ft == PdfName("Btn"):
+            return "button" if flags & PUSHBUTTON else "radio" if flags & RADIO else "checkbox"
+        if ft == PdfName("Ch"):
+            return "combo" if flags & COMBO else "list"
+        if ft == PdfName("Sig"):
+            return "signature"
+        return ""
+
+
+def _flags(obj: PdfObject | None) -> int:
+    """Field flags as a signed 32-bit number, as Java and .NET hold them."""
+    if not isinstance(obj, PdfInteger):
+        return 0
+    value = obj.value & 0xFFFFFFFF
+    return value - (1 << 32) if value & 0x80000000 else value
+
+
+def _field_nodes(reader: "PdfReader") -> list[_Node]:
+    """The terminal fields of the form, in the order of the field tree. Loops,
+    depth and size are bounded, so a damaged or hostile tree cannot hang the reader."""
+    acro = reader.resolve(reader.catalog.get("AcroForm"))
+    if not isinstance(acro, PdfDictionary):
+        return []
+    fields = reader.resolve(acro.get("Fields"))
+    if not isinstance(fields, PdfArray):
+        return []
+    out: list[_Node] = []
+    seen: set[int] = set()
+    count = 0
+    # Iterative depth-first walk, kept in document order: (item, parent name, inherited, depth).
+    stack: list[tuple[PdfObject, str, dict[str, PdfObject], int]] = [(f, "", {}, 0) for f in reversed(list(fields))]
+    while stack:
+        item, parent_name, inherited, depth = stack.pop()
+        count += 1
+        if count > _MAX_NODES:
+            break
+        if isinstance(item, PdfReference):
+            if item.number in seen:
+                continue
+            seen.add(item.number)
+        d = reader.resolve(item)
+        if not isinstance(d, PdfDictionary):
+            continue
+        partial = reader.resolve(d.get("T"))
+        partial_name = partial.to_text() if isinstance(partial, PdfString) else ""
+        name = f"{parent_name}.{partial_name}" if parent_name and partial_name else partial_name or parent_name
+        mine = dict(inherited)
+        for key in _INHERITED:
+            if key in d:
+                mine[key] = reader.resolve(d[key])
+        kids = reader.resolve(d.get("Kids"))
+        kid_items = list(kids) if isinstance(kids, PdfArray) else []
+        resolved = [reader.resolve(k) for k in kid_items]
+        if any(isinstance(k, PdfDictionary) and "T" in k for k in resolved):
+            if depth + 1 < _MAX_DEPTH:
+                for kid, value in reversed(list(zip(kid_items, resolved))):
+                    if isinstance(value, PdfDictionary) and "T" in value:
+                        stack.append((kid, name, mine, depth + 1))
+            continue
+        ref = item if isinstance(item, PdfReference) else None
+        if kid_items:
+            widgets = [(k if isinstance(k, PdfReference) else None, v)
+                       for k, v in zip(kid_items, resolved) if isinstance(v, PdfDictionary)]
+        else:
+            widgets = [(ref, d)]
+        out.append(_Node(name, ref, d, mine, widgets))
+    return out
+
+
+def _widget_pages(reader: "PdfReader") -> dict[int, int]:
+    """Object number of each annotation listed by a page -> the page index."""
+    pages: dict[int, int] = {}
+    for index, page in enumerate(reader.pages):
+        annots = reader.resolve(page.get("Annots"))
+        if isinstance(annots, PdfArray):
+            for item in list(annots)[:_MAX_NODES]:
+                if isinstance(item, PdfReference):
+                    pages.setdefault(item.number, index)
+    return pages
+
+
+def _rect_of(reader: "PdfReader", d: PdfDictionary) -> tuple[float, float, float, float] | None:
+    values = _numbers(reader, d.get("Rect"))
+    if values is None or len(values) != 4:
+        return None
+    x1, y1, x2, y2 = values
+    return min(x1, x2), min(y1, y2), max(x1, x2), max(y1, y2)
+
+
+def _numbers(reader: "PdfReader", obj: PdfObject | None) -> list[float] | None:
+    array = reader.resolve(obj)
+    if not isinstance(array, PdfArray):
+        return None
+    out = []
+    for item in array:
+        value = reader.resolve(item)
+        if not isinstance(value, (PdfInteger, PdfReal)):
+            return None
+        out.append(float(value.value))
+    return out
+
+
+def _value_text(obj: PdfObject | None) -> str | None:
+    if isinstance(obj, PdfString):
+        return obj.to_text()
+    if isinstance(obj, PdfName):
+        return obj.value
+    return None
+
+
+def _on_states(reader: "PdfReader", widgets: list[tuple[PdfReference | None, PdfDictionary]]) -> list[str]:
+    states: list[str] = []
+    for _, widget in widgets:
+        ap = reader.resolve(widget.get("AP"))
+        normal = reader.resolve(ap.get("N")) if isinstance(ap, PdfDictionary) else None
+        if isinstance(normal, PdfDictionary) and not isinstance(normal, PdfStream):
+            for key in normal:
+                if key != "Off" and key not in states:
+                    states.append(key)
+    return states
+
+
+def _choice_options(reader: "PdfReader", opt: PdfObject | None) -> list[tuple[str, str]]:
+    """A choice field's options as (export value, shown text)."""
+    out: list[tuple[str, str]] = []
+    if not isinstance(opt, PdfArray):
+        return out
+    for item in list(opt)[:_MAX_NODES]:
+        item = reader.resolve(item)
+        if isinstance(item, PdfString):
+            out.append((item.to_text(), item.to_text()))
+        elif isinstance(item, PdfArray) and len(item) == 2:
+            export, shown = (reader.resolve(v) for v in item)
+            if isinstance(export, PdfString) and isinstance(shown, PdfString):
+                out.append((export.to_text(), shown.to_text()))
+    return out
+
+
+def read_fields(reader: "PdfReader") -> list[FormField]:
+    pages = _widget_pages(reader)
+    out = []
+    for node in _field_nodes(reader):
+        kind = node.kind(reader)
+        v = node.inherited.get("V")
+        if isinstance(v, PdfArray):
+            values = tuple(t for t in (_value_text(reader.resolve(i)) for i in v) if t is not None)
+            value = values[0] if values else None
+        else:
+            value = _value_text(v)
+            values = (value,) if value is not None else ()
+        if kind in ("checkbox", "radio"):
+            options = tuple(_on_states(reader, node.widgets))
+        else:
+            options = tuple(export for export, _ in _choice_options(reader, node.inherited.get("Opt")))
+        widgets = tuple(FieldWidget(pages.get(ref.number) if ref is not None else None, _rect_of(reader, w))
+                        for ref, w in node.widgets)
+        out.append(FormField(node.name, kind, value, values, options, _flags(node.inherited.get("Ff")), widgets,
+                             node.dictionary))
+    return out
+
+
+# -- appearances ---------------------------------------------------------------
+
+
+def _color_op(color: Sequence[float], stroke: bool) -> bytes:
+    """The operator that sets a gray, RGB or CMYK color (8.6.8)."""
+    ops = {1: b"G" if stroke else b"g", 3: b"RG" if stroke else b"rg", 4: b"K" if stroke else b"k"}
+    return b" ".join([_num(v) for v in color] + [ops[len(color)]])
+
+
+@dataclass
+class _Look:
+    """How a field is drawn: its widget's size, border and background, and the text style."""
+
+    width: float
+    height: float
+    font: StandardFont
+    font_name: str
+    size: float  # 0 means: fit the field
+    color: tuple[float, ...]
+    align: int = 0
+    border: tuple[float, ...] | None = (0.0,)
+    border_width: float = 1.0
+    background: tuple[float, ...] | None = None
+
+    @property
+    def inset(self) -> float:
+        return self.border_width if self.border is not None else 0.0
+
+    def frame(self, c: ContentBuilder, round: bool = False) -> None:
+        w, h, bw = self.width, self.height, self.border_width
+        if self.background is not None:
+            c.raw(_color_op(self.background, False))
+            if round:
+                _circle(c, w / 2, h / 2, min(w, h) / 2)
+            else:
+                c.rectangle(0, 0, w, h)
+            c.fill()
+        if self.border is not None and bw > 0:
+            c.set_line_width(bw)
+            c.raw(_color_op(self.border, True))
+            if round:
+                _circle(c, w / 2, h / 2, (min(w, h) - bw) / 2)
+            else:
+                c.rectangle(bw / 2, bw / 2, w - bw, h - bw)
+            c.stroke()
+
+
+def _circle(c: ContentBuilder, cx: float, cy: float, r: float) -> None:
+    k = r * _KAPPA
+    c.move_to(cx + r, cy)
+    c.curve_to(cx + r, cy + k, cx + k, cy + r, cx, cy + r)
+    c.curve_to(cx - k, cy + r, cx - r, cy + k, cx - r, cy)
+    c.curve_to(cx - r, cy - k, cx - k, cy - r, cx, cy - r)
+    c.curve_to(cx + k, cy - r, cx + r, cy - k, cx + r, cy)
+    c.close_path()
+
+
+def _auto_size(look: _Look, codes: bytes) -> float:
+    """The font size for a single line of text that fits the field: as tall as the
+    field allows, at most 12 points, and narrow enough for the text."""
+    font = look.font
+    pad = look.inset + 2
+    size = (look.height - 2 * pad) * 1000 / (font.ascent - font.descent)
+    size = min(size, 12.0)
+    text_width = font.code_width(codes)
+    if text_width > 0:
+        size = min(size, (look.width - 2 * pad) * 1000 / text_width)
+    return max(size, 1.0)
+
+
+def _text_appearance(look: _Look, text: str, multiline: bool) -> bytes:
+    """Variable text in a field (12.7.3.3): the frame, then the text clipped to the
+    field inside a marked-content sequence tagged Tx."""
+    from .document import wrap_text
+
+    c = ContentBuilder()
+    look.frame(c)
+    c.raw(b"/Tx BMC")
+    inset = look.inset
+    pad = inset + 2
+    font = look.font
+    c.save_state().rectangle(inset, inset, look.width - 2 * inset, look.height - 2 * inset).raw(b"W n")
+    if text:
+        if multiline:
+            size = look.size or 12.0
+            lines = wrap_text(font, text, size, max(look.width - 2 * pad, 1.0))
+            baseline = look.height - pad - font.ascent * size / 1000
+        else:
+            codes = font.encode(text)
+            size = look.size or _auto_size(look, codes)
+            lines = [codes]
+            baseline = (look.height - (font.ascent - font.descent) * size / 1000) / 2 - font.descent * size / 1000
+        c.begin_text().set_font(look.font_name, size).raw(_color_op(look.color, False))
+        for codes in lines:
+            x = _aligned(look, codes, size)
+            c.set_text_matrix(1, 0, 0, 1, x, baseline)
+            if codes:
+                c.show_text(codes)
+            baseline -= size * 1.2
+        c.end_text()
+    c.restore_state().raw(b"EMC")
+    return c.data
+
+
+def _aligned(look: _Look, codes: bytes, size: float) -> float:
+    pad = look.inset + 2
+    if look.align == 0:
+        return pad
+    width = look.font.code_width(codes) * size / 1000
+    return (look.width - width) / 2 if look.align == 1 else look.width - pad - width
+
+
+def _list_appearance(look: _Look, shown: Sequence[str], selected: set[int]) -> bytes:
+    """A list box: one option a line, the chosen ones on a colored band."""
+    c = ContentBuilder()
+    look.frame(c)
+    c.raw(b"/Tx BMC")
+    inset = look.inset
+    font = look.font
+    size = look.size or 12.0
+    leading = size * 1.2
+    c.save_state().rectangle(inset, inset, look.width - 2 * inset, look.height - 2 * inset).raw(b"W n")
+    top = look.height - inset - 1
+    for i in sorted(selected):
+        c.set_fill_rgb(*_SELECTED).rectangle(inset, top - (i + 1) * leading, look.width - 2 * inset, leading).fill()
+    if shown:
+        c.begin_text().set_font(look.font_name, size).raw(_color_op(look.color, False))
+        for i, text in enumerate(shown):
+            codes = font.encode(text)
+            baseline = top - i * leading - (leading - (font.ascent - font.descent) * size / 1000) / 2 \
+                - font.ascent * size / 1000
+            c.set_text_matrix(1, 0, 0, 1, _aligned(look, codes, size), baseline)
+            if codes:
+                c.show_text(codes)
+        c.end_text()
+    c.restore_state().raw(b"EMC")
+    return c.data
+
+
+def _check_appearance(look: _Look, on: bool) -> bytes:
+    c = ContentBuilder()
+    look.frame(c)
+    if on:
+        w, h = look.width, look.height
+        c.set_line_width(min(w, h) * 0.1).raw(_color_op(look.color, True)).raw(b"1 J 1 j")
+        c.move_to(w * 0.2, h * 0.52).line_to(w * 0.42, h * 0.28).line_to(w * 0.8, h * 0.75).stroke()
+    return c.data
+
+
+def _radio_appearance(look: _Look, on: bool) -> bytes:
+    c = ContentBuilder()
+    look.frame(c, round=True)
+    if on:
+        c.raw(_color_op(look.color, False))
+        _circle(c, look.width / 2, look.height / 2, min(look.width, look.height) * 0.25)
+        c.fill()
+    return c.data
+
+
+def _form(data: bytes, width: float, height: float, resources: PdfDictionary | None = None,
+          matrix: list[float] | None = None) -> PdfStream:
+    d = PdfDictionary({"Type": PdfName("XObject"), "Subtype": PdfName("Form"), "BBox": [0, 0, width, height]})
+    if matrix is not None:
+        d["Matrix"] = matrix
+    if resources is not None:
+        d["Resources"] = resources
+    return PdfStream(data, d)
+
+
+# -- new fields ------------------------------------------------------------------
+
+
+class _Objects:
+    """What field writing needs from a writer: add an object, or reserve a number
+    and set its object later."""
+
+    def __init__(self, add: Callable[[object], PdfReference], reserve: Callable[[], PdfReference],
+                 set: Callable[[PdfReference, object], None]) -> None:
+        self.add = add
+        self.reserve = reserve
+        self.set = set
+
+
+def _rgb(color: Color | None, name: str) -> tuple[float, float, float] | None:
+    if color is None:
+        return None
+    if len(color) != 3 or not all(isinstance(v, (int, float)) and 0 <= v <= 1 for v in color):
+        raise ValueError(f"{name} is three numbers from 0 to 1")
+    return float(color[0]), float(color[1]), float(color[2])
+
+
+def _check_name(name: str) -> str:
+    if not isinstance(name, str) or not name:
+        raise ValueError("a field needs a name")
+    if "." in name:
+        raise ValueError("a field name cannot contain '.', which separates the parts of a full name")
+    return name
+
+
+class _NewField:
+    """A field made on a page. Subclasses write its widget dictionaries and appearances."""
+
+    def __init__(self, name: str, font: str | None, size: float, color: Color, border: Color | None,
+                 background: Color | None, read_only: bool, required: bool) -> None:
+        self.name = _check_name(name)
+        self.font = standard_font(font) if font is not None else None
+        _finite(size)
+        if size < 0:
+            raise ValueError("font size cannot be negative (0 fits the text to the field)")
+        self.size = float(size)
+        self.color = _rgb(color, "color")
+        if self.color is None:
+            raise ValueError("color is three numbers from 0 to 1")
+        self.border = _rgb(border, "border")
+        self.background = _rgb(background, "background")
+        self.flags = (READ_ONLY if read_only else 0) | (REQUIRED if required else 0)
+
+    def look(self, width: float, height: float, font_name: str = "", align: int = 0) -> _Look:
+        return _Look(width, height, self.font or standard_font("Helvetica"), font_name, self.size, self.color,
+                     align, self.border, 1.0, self.background)
+
+    def widget_entries(self, d: PdfDictionary, rect: Sequence[float], page: PdfReference) -> None:
+        d["Rect"] = list(rect)
+        d["F"] = _PRINT
+        d["P"] = page
+        mk = PdfDictionary()
+        if self.border is not None:
+            mk["BC"] = list(self.border)
+        if self.background is not None:
+            mk["BG"] = list(self.background)
+        if mk:
+            d["MK"] = mk
+        if self.border is not None:
+            d["BS"] = {"W": 1, "S": PdfName("S")}
+
+    def da(self, font_name: str) -> PdfString:
+        r, g, b = self.color  # type: ignore[misc]
+        return PdfString(b"/%s %s Tf %s %s %s rg" % (font_name.encode("latin-1"), _num(self.size), _num(r), _num(g),
+                                                       _num(b)))
+
+    def write(self, objects: _Objects, page: PdfReference,
+              fonts: "_FieldFonts") -> tuple[PdfReference, list[PdfReference]]:
+        """Writes the field; returns its reference and its widgets'."""
+        raise NotImplementedError
+
+
+class _FieldFonts:
+    """The fonts of the form's default resources (DR), by standard font name:
+    the resource name and the font object."""
+
+    def __init__(self, add: Callable[[object], PdfReference], taken: dict[str, PdfObject] | None = None) -> None:
+        self._add = add
+        self._taken = dict(taken or {})  # resource name -> font, from the file being edited
+        self.used: dict[str, tuple[str, PdfReference]] = {}
+
+    def use(self, font: StandardFont) -> tuple[str, PdfReference]:
+        entry = self.used.get(font.name)
+        if entry is None:
+            base = _FONT_NAMES[font.name]
+            name, number = base, 1
+            while name in self._taken:
+                number += 1
+                name = f"{base}{number}"
+            entry = self.used[font.name] = (name, self._add(font.to_dictionary()))
+        return entry
+
+
+class _TextField(_NewField):
+    def __init__(self, name: str, rect: tuple[float, float, float, float], value: str, font: str, size: float,
+                 color: Color, align: str, multiline: bool, password: bool, max_length: int | None,
+                 border: Color | None, background: Color | None, read_only: bool, required: bool) -> None:
+        super().__init__(name, font, size, color, border, background, read_only, required)
+        if align not in _ALIGNS:
+            raise ValueError("align is 'left', 'center' or 'right'")
+        if max_length is not None and (not isinstance(max_length, int) or max_length < 1):
+            raise ValueError("max_length is a whole number of at least 1")
+        value = str(value)
+        if max_length is not None and len(value) > max_length:
+            raise ValueError(f"the value is longer than max_length ({max_length})")
+        # Fails now for characters the font cannot show; only a multiline field takes line breaks.
+        self.font.encode(value.replace("\n", "") if multiline else value)  # type: ignore[union-attr]
+        self.rect = rect
+        self.value = value
+        self.align = _ALIGNS.index(align)
+        self.max_length = max_length
+        self.flags |= (MULTILINE if multiline else 0) | (PASSWORD if password else 0)
+
+    def write(self, objects: _Objects, page: PdfReference,
+              fonts: _FieldFonts) -> tuple[PdfReference, list[PdfReference]]:
+        font_name, font_ref = fonts.use(self.font)  # type: ignore[arg-type]
+        x1, y1, x2, y2 = self.rect
+        look = self.look(x2 - x1, y2 - y1, font_name, self.align)
+        shown = "*" * len(self.value) if self.flags & PASSWORD else self.value
+        data = _text_appearance(look, shown, bool(self.flags & MULTILINE))
+        normal = objects.add(_form(data, look.width, look.height, PdfDictionary({"Font": {font_name: font_ref}})))
+        d = PdfDictionary({"Type": PdfName("Annot"), "Subtype": PdfName("Widget"), "FT": PdfName("Tx"),
+                           "T": PdfString.text(self.name)})
+        if self.flags:
+            d["Ff"] = self.flags
+        if self.value:
+            d["V"] = PdfString.text(self.value)
+        d["DA"] = self.da(font_name)
+        if self.align:
+            d["Q"] = self.align
+        if self.max_length is not None:
+            d["MaxLen"] = self.max_length
+        self.widget_entries(d, self.rect, page)
+        d["AP"] = {"N": normal}
+        ref = objects.add(d)
+        return ref, [ref]
+
+
+class _Checkbox(_NewField):
+    def __init__(self, name: str, x: float, y: float, size: float, checked: bool, color: Color,
+                 border: Color | None, background: Color | None, read_only: bool, required: bool) -> None:
+        super().__init__(name, None, 0, color, border, background, read_only, required)
+        self.rect = _box(x, y, size, size)
+        self.checked = bool(checked)
+
+    def write(self, objects: _Objects, page: PdfReference,
+              fonts: _FieldFonts) -> tuple[PdfReference, list[PdfReference]]:
+        look = self.look(self.rect[2] - self.rect[0], self.rect[3] - self.rect[1])
+        on = objects.add(_form(_check_appearance(look, True), look.width, look.height))
+        off = objects.add(_form(_check_appearance(look, False), look.width, look.height))
+        state = PdfName("Yes" if self.checked else "Off")
+        d = PdfDictionary({"Type": PdfName("Annot"), "Subtype": PdfName("Widget"), "FT": PdfName("Btn"),
+                           "T": PdfString.text(self.name)})
+        if self.flags:
+            d["Ff"] = self.flags
+        d["V"] = state
+        self.widget_entries(d, self.rect, page)
+        d["AS"] = state
+        d["AP"] = {"N": {"Yes": on, "Off": off}}
+        ref = objects.add(d)
+        return ref, [ref]
+
+
+class _RadioGroup(_NewField):
+    def __init__(self, name: str, buttons: Sequence[tuple[str, float, float]], selected: str | None, size: float,
+                 color: Color, border: Color | None, background: Color | None, read_only: bool,
+                 required: bool) -> None:
+        super().__init__(name, None, 0, color, border, background, read_only, required)
+        if not buttons:
+            raise ValueError("a radio group needs at least one button")
+        self.buttons = []
+        for value, x, y in buttons:
+            if not isinstance(value, str) or not value or value == "Off":
+                raise ValueError("each radio button needs a value, which cannot be 'Off'")
+            if any(value == v for v, _ in self.buttons):
+                raise ValueError(f"two radio buttons have the value {value!r}")
+            self.buttons.append((value, _box(x, y, size, size)))
+        if selected is not None and selected not in [v for v, _ in self.buttons]:
+            raise ValueError(f"{selected!r} is not the value of one of the buttons")
+        self.selected = selected
+        self.flags |= RADIO | NO_TOGGLE_TO_OFF
+
+    def write(self, objects: _Objects, page: PdfReference,
+              fonts: _FieldFonts) -> tuple[PdfReference, list[PdfReference]]:
+        parent = objects.reserve()
+        kids = []
+        for value, rect in self.buttons:
+            look = self.look(rect[2] - rect[0], rect[3] - rect[1])
+            on = objects.add(_form(_radio_appearance(look, True), look.width, look.height))
+            off = objects.add(_form(_radio_appearance(look, False), look.width, look.height))
+            d = PdfDictionary({"Type": PdfName("Annot"), "Subtype": PdfName("Widget"), "Parent": parent})
+            self.widget_entries(d, rect, page)
+            d["AS"] = PdfName(value if value == self.selected else "Off")
+            d["AP"] = {"N": {value: on, "Off": off}}
+            kids.append(objects.add(d))
+        objects.set(parent, {"FT": PdfName("Btn"), "T": PdfString.text(self.name), "Ff": self.flags,
+                             "V": PdfName(self.selected if self.selected is not None else "Off"), "Kids": kids})
+        return parent, kids
+
+
+class _Choice(_NewField):
+    def __init__(self, name: str, rect: tuple[float, float, float, float], options: Sequence[str],
+                 value: str | None, combo: bool, editable: bool, font: str, size: float, color: Color,
+                 border: Color | None, background: Color | None, read_only: bool, required: bool) -> None:
+        super().__init__(name, font, size, color, border, background, read_only, required)
+        options = [str(o) for o in options]
+        if not options:
+            raise ValueError("a choice field needs at least one option")
+        if len(set(options)) != len(options):
+            raise ValueError("the options must differ")
+        for option in options:
+            self.font.encode(option)  # type: ignore[union-attr]
+        if value is not None:
+            value = str(value)
+            if value not in options and not (combo and editable):
+                raise ValueError(f"{value!r} is not one of the options")
+            self.font.encode(value)  # type: ignore[union-attr]
+        self.rect = rect
+        self.options = options
+        self.value = value
+        self.combo = combo
+        self.flags |= (COMBO if combo else 0) | (EDIT if combo and editable else 0)
+
+    def write(self, objects: _Objects, page: PdfReference,
+              fonts: _FieldFonts) -> tuple[PdfReference, list[PdfReference]]:
+        font_name, font_ref = fonts.use(self.font)  # type: ignore[arg-type]
+        x1, y1, x2, y2 = self.rect
+        look = self.look(x2 - x1, y2 - y1, font_name)
+        if self.combo:
+            data = _text_appearance(look, self.value or "", False)
+        else:
+            selected = {self.options.index(self.value)} if self.value is not None else set()
+            data = _list_appearance(look, self.options, selected)
+        normal = objects.add(_form(data, look.width, look.height, PdfDictionary({"Font": {font_name: font_ref}})))
+        d = PdfDictionary({"Type": PdfName("Annot"), "Subtype": PdfName("Widget"), "FT": PdfName("Ch"),
+                           "T": PdfString.text(self.name)})
+        if self.flags:
+            d["Ff"] = self.flags
+        if self.value is not None:
+            d["V"] = PdfString.text(self.value)
+        d["DA"] = self.da(font_name)
+        d["Opt"] = [PdfString.text(o) for o in self.options]
+        if not self.combo and self.value is not None:
+            d["I"] = [self.options.index(self.value)]
+        self.widget_entries(d, self.rect, page)
+        d["AP"] = {"N": normal}
+        ref = objects.add(d)
+        return ref, [ref]
+
+
+def write_fields(objects: _Objects, fields: Sequence[_NewField], page: PdfReference,
+                 fonts: _FieldFonts) -> tuple[list[PdfReference], list[PdfReference]]:
+    """Writes a page's new fields; returns the fields' references (for the form's
+    Fields) and the widgets' (for the page's Annots)."""
+    field_refs: list[PdfReference] = []
+    widget_refs: list[PdfReference] = []
+    for f in fields:
+        ref, widgets = f.write(objects, page, fonts)
+        field_refs.append(ref)
+        widget_refs.extend(widgets)
+    return field_refs, widget_refs
+
+
+def form_dictionary(fields: list[PdfReference], fonts: _FieldFonts, existing: PdfDictionary | None = None,
+                    resolve: Callable[[PdfObject | None], PdfObject] = lambda o: o) -> PdfDictionary:  # type: ignore[assignment,return-value]
+    """The interactive form dictionary (12.7.2): an existing one with the new
+    fields and fonts added, or a new one."""
+    d = PdfDictionary(existing) if existing is not None else PdfDictionary()
+    old = resolve(d.get("Fields"))
+    d["Fields"] = [*(old if isinstance(old, PdfArray) else []), *fields]
+    if fonts.used:
+        dr = resolve(d.get("DR"))
+        dr = PdfDictionary(dr) if isinstance(dr, PdfDictionary) else PdfDictionary()
+        font_dict = resolve(dr.get("Font"))
+        font_dict = PdfDictionary(font_dict) if isinstance(font_dict, PdfDictionary) else PdfDictionary()
+        for name, ref in fonts.used.values():
+            font_dict[name] = ref
+        dr["Font"] = font_dict
+        d["DR"] = dr
+    return d
+
+
+# -- filling and flattening ------------------------------------------------------
+
+
+def _parse_da(da: PdfObject | None) -> tuple[str | None, float, tuple[float, ...]]:
+    """The font resource name, size and color of a default appearance string
+    (12.7.3.3), such as ``/Helv 0 Tf 0 g``. Unreadable parts get defaults."""
+    font_name: str | None = None
+    size = 0.0
+    color: tuple[float, ...] = (0.0,)
+    if not isinstance(da, PdfString):
+        return font_name, size, color
+    tokens = [t for t in _WHITESPACE.split(da.value.decode("latin-1")) if t][:1000]
+    for i, token in enumerate(tokens):
+        if token == "Tf" and i >= 2 and tokens[i - 2].startswith("/") and _NUMBER.match(tokens[i - 1]):
+            font_name = tokens[i - 2][1:]
+            size = abs(float(tokens[i - 1]))
+        elif token in ("g", "rg", "k"):
+            count = {"g": 1, "rg": 3, "k": 4}[token]
+            if i >= count and all(_NUMBER.match(t) for t in tokens[i - count:i]):
+                color = tuple(min(1.0, max(0.0, float(t))) for t in tokens[i - count:i])
+    if size > 10_000:
+        size = 0.0
+    return font_name, size, color
+
+
+# A number as content streams write them (7.3.3): no exponents, no "inf" or "nan".
+_NUMBER = re.compile(r"[+-]?(?:[0-9]+\.?[0-9]*|\.[0-9]+)\Z")
+_WHITESPACE = re.compile(r"[\x00\t\n\x0c\r ]+")  # white-space characters (7.2.2)
+
+
+def _standard_for(reader: "PdfReader", acro: PdfDictionary, font_name: str | None) -> StandardFont:
+    """The standard font to draw a field's text with: the one its default
+    appearance names, if that is a standard font, else Helvetica."""
+    if font_name is not None:
+        dr = reader.resolve(acro.get("DR"))
+        fonts = reader.resolve(dr.get("Font")) if isinstance(dr, PdfDictionary) else None
+        font = reader.resolve(fonts.get(font_name)) if isinstance(fonts, PdfDictionary) else None
+        base = reader.resolve(font.get("BaseFont")) if isinstance(font, PdfDictionary) else None
+        if isinstance(base, PdfName):
+            name = base.value.split("+", 1)[1] if len(base.value) > 7 and base.value[6] == "+" else base.value
+            if name in STANDARD_FONTS:
+                return standard_font(name)
+    return standard_font("Helvetica")
+
+
+def _widget_look(reader: "PdfReader", widget: PdfDictionary, font: StandardFont, font_name: str, size: float,
+                 color: tuple[float, ...], align: int) -> tuple[_Look, list[float] | None]:
+    """The look of an existing widget, and the appearance's Matrix for a rotated one."""
+    rect = _rect_of(reader, widget) or (0.0, 0.0, 0.0, 0.0)
+    width, height = rect[2] - rect[0], rect[3] - rect[1]
+    mk = reader.resolve(widget.get("MK"))
+    border = background = None
+    rotation = 0
+    if isinstance(mk, PdfDictionary):
+        bc = _numbers(reader, mk.get("BC"))
+        bg = _numbers(reader, mk.get("BG"))
+        border = tuple(min(1.0, max(0.0, v)) for v in bc) if bc and len(bc) in (1, 3, 4) else None
+        background = tuple(min(1.0, max(0.0, v)) for v in bg) if bg and len(bg) in (1, 3, 4) else None
+        r = reader.resolve(mk.get("R"))
+        rotation = r.value % 360 // 90 * 90 if isinstance(r, PdfInteger) else 0
+    border_width = 1.0
+    bs = reader.resolve(widget.get("BS"))
+    if isinstance(bs, PdfDictionary):
+        w = reader.resolve(bs.get("W"))
+        if isinstance(w, (PdfInteger, PdfReal)) and 0 <= w.value < 100:
+            border_width = float(w.value)
+    matrix = None
+    if rotation in (90, 270):
+        width, height = height, width
+    if rotation:
+        matrix = {90: [0, 1, -1, 0, 0, 0], 180: [-1, 0, 0, -1, 0, 0], 270: [0, -1, 1, 0, 0, 0]}[rotation]
+    return _Look(width, height, font, font_name, size, color, align, border, border_width, background), matrix
+
+
+class _Fill:
+    """A value set on an existing field, worked out when it is set: the field's
+    new dictionary and each widget's."""
+
+    def __init__(self, node: _Node, value: PdfObject, widget_states: list[PdfName | None],
+                 appearances: list[tuple[bytes, _Look, list[float] | None]] | None, font: StandardFont | None,
+                 font_name: str | None, index: int | None) -> None:
+        self.node = node
+        self.value = value
+        self.widget_states = widget_states  # for buttons: each widget's new AS
+        self.appearances = appearances  # for text and choices: each widget's new appearance
+        self.font = font
+        self.font_name = font_name
+        self.index = index  # a list box's chosen option
+
+
+def plan_fill(reader: "PdfReader", node: _Node, value: str | bool) -> _Fill:
+    """Checks a value for a field and works out what changes; raises ValueError if
+    the field cannot take it."""
+    kind = node.kind(reader)
+    if node.ref is None:
+        raise ValueError(f"field {node.name!r} is not an indirect object, so it cannot be changed")
+    if any(ref is None for ref, _ in node.widgets):
+        raise ValueError(f"a widget of field {node.name!r} is not an indirect object, so it cannot be changed")
+    if kind in ("checkbox", "radio"):
+        states = _on_states(reader, node.widgets)
+        if isinstance(value, bool):
+            if kind == "radio":
+                raise ValueError(f"field {node.name!r} is a radio group: give the value of a button")
+            state = (states[0] if states else "Yes") if value else "Off"
+        elif isinstance(value, str):
+            state = value
+            if state != "Off" and state not in states:
+                raise ValueError(f"field {node.name!r} has no state {value!r}; it has: {', '.join(states + ['Off'])}")
+        else:
+            raise ValueError("a check box or radio button takes True, False or the name of a state")
+        widget_states = []
+        for _, widget in node.widgets:
+            own = _on_states(reader, [(None, widget)])
+            widget_states.append(PdfName(state if state in own else "Off"))
+        return _Fill(node, PdfName(state), widget_states, None, None, None, None)
+    if kind not in ("text", "combo", "list"):
+        raise ValueError(f"field {node.name!r} is a {kind or 'field of unknown type'}, which cannot be filled in")
+    if not isinstance(value, str):
+        raise ValueError(f"field {node.name!r} takes text")
+    flags = _flags(node.inherited.get("Ff"))
+    acro = reader.resolve(reader.catalog.get("AcroForm"))
+    acro = acro if isinstance(acro, PdfDictionary) else PdfDictionary()
+    da = node.inherited.get("DA", reader.resolve(acro.get("DA")))
+    font_name, size, color = _parse_da(da)
+    font_name = font_name or "Helv"
+    font = _standard_for(reader, acro, font_name)
+    q = node.inherited.get("Q", reader.resolve(acro.get("Q")))
+    align = q.value if isinstance(q, PdfInteger) and q.value in (0, 1, 2) else 0
+    index = None
+    shown = value
+    options = _choice_options(reader, node.inherited.get("Opt"))
+    if kind == "text":
+        max_len = node.inherited.get("MaxLen")
+        if isinstance(max_len, PdfInteger) and len(value) > max_len.value:
+            raise ValueError(f"field {node.name!r} takes at most {max_len.value} characters")
+        if flags & PASSWORD:
+            shown = "*" * len(value)
+    else:
+        exports = [e for e, _ in options]
+        if value in exports:
+            index = exports.index(value)
+            shown = options[index][1]
+        elif not (kind == "combo" and flags & EDIT):
+            raise ValueError(f"{value!r} is not one of the options of field {node.name!r}")
+    multiline = kind == "text" and bool(flags & MULTILINE)
+    font.encode(shown.replace("\n", "") if multiline else shown)  # raises ValueError for characters it cannot show
+    appearances = []
+    for _, widget in node.widgets:
+        look, matrix = _widget_look(reader, widget, font, font_name, size, color, align)
+        if kind == "list":
+            data = _list_appearance(look, [s for _, s in options], {index} if index is not None else set())
+        else:
+            data = _text_appearance(look, shown, multiline)
+        appearances.append((data, look, matrix))
+    return _Fill(node, PdfString.text(value), [], appearances, font, font_name, index)
+
+
+def apply_fills(reader: "PdfReader", fills: Sequence[_Fill], add: Callable[[object], PdfReference],
+                replaced: dict[int, tuple[PdfReference, PdfObject]]) -> None:
+    """Writes the new field and widget dictionaries (and appearances) into ``replaced``."""
+    fonts: dict[str, PdfReference] = {}
+
+    def changed(ref: PdfReference, original: PdfDictionary) -> PdfDictionary:
+        entry = replaced.get(ref.number)
+        if entry is None:
+            entry = replaced[ref.number] = (ref, PdfDictionary(original))
+        return entry[1]  # type: ignore[return-value]
+
+    for fill in fills:
+        node = fill.node
+        field_dict = changed(node.ref, node.dictionary)  # type: ignore[arg-type]
+        field_dict["V"] = fill.value
+        if fill.index is not None:
+            field_dict["I"] = [fill.index]
+        elif "I" in field_dict:
+            del field_dict["I"]
+        for i, (ref, widget) in enumerate(node.widgets):
+            w = changed(ref, widget)  # type: ignore[arg-type]
+            if fill.appearances is None:
+                w["AS"] = fill.widget_states[i]
+                continue
+            data, look, matrix = fill.appearances[i]
+            font_ref = fonts.get(fill.font.name)  # type: ignore[union-attr]
+            if font_ref is None:
+                font_ref = fonts[fill.font.name] = add(fill.font.to_dictionary())  # type: ignore[union-attr]
+            w["AP"] = {"N": add(_form(data, look.width, look.height,
+                                      PdfDictionary({"Font": {fill.font_name: font_ref}}), matrix))}
+
+
+def flatten_page(resolve: Callable[[PdfObject | None], PdfObject], annots: Sequence[PdfObject],
+                 add: Callable[[object], PdfReference]) -> tuple[list[PdfObject], list[tuple[PdfReference, list[float]]]]:
+    """Splits a page's annotations into those that stay and the widgets to draw in
+    the page instead: (appearance form XObject, matrix for ``cm``) pairs, in the
+    order of the page's annotations. ``resolve`` sees the edit's new and changed
+    objects, so a field filled in the same edit is drawn with its new value.
+
+    The matrix maps the appearance's box, after its own Matrix, onto the
+    widget's rectangle, as a viewer does (12.5.5)."""
+    keep: list[PdfObject] = []
+    draws: list[tuple[PdfReference, list[float]]] = []
+    for item in annots:
+        d = resolve(item)
+        if not isinstance(d, PdfDictionary) or resolve(d.get("Subtype")) != PdfName("Widget"):
+            keep.append(item)
+            continue
+        flags = resolve(d.get("F"))
+        if isinstance(flags, PdfInteger) and flags.value & _HIDDEN:
+            continue
+        ap = resolve(d.get("AP"))
+        normal_ref = ap.get("N") if isinstance(ap, PdfDictionary) else None
+        normal = resolve(normal_ref)
+        if isinstance(normal, PdfDictionary):
+            state = resolve(d.get("AS"))
+            normal_ref = normal.get(state.value) if isinstance(state, PdfName) else None
+            normal = resolve(normal_ref)
+        if not isinstance(normal, PdfStream):
+            continue
+        rect = _numbers_with(resolve, d.get("Rect"))
+        bbox = _numbers_with(resolve, normal.dictionary.get("BBox"))
+        matrix = _numbers_with(resolve, normal.dictionary.get("Matrix"))
+        if rect is None or len(rect) != 4 or bbox is None or len(bbox) != 4:
+            continue
+        x1, y1 = min(rect[0], rect[2]), min(rect[1], rect[3])
+        x2, y2 = max(rect[0], rect[2]), max(rect[1], rect[3])
+        if matrix is None or len(matrix) != 6:
+            matrix = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+        a, b, c, m_d, e, f = matrix
+        xs = []
+        ys = []
+        for x, y in ((bbox[0], bbox[1]), (bbox[2], bbox[1]), (bbox[0], bbox[3]), (bbox[2], bbox[3])):
+            xs.append(a * x + c * y + e)
+            ys.append(b * x + m_d * y + f)
+        box_w = max(xs) - min(xs)
+        box_h = max(ys) - min(ys)
+        if not (box_w > 0 and box_h > 0):
+            continue
+        sx = (x2 - x1) / box_w
+        sy = (y2 - y1) / box_h
+        cm = [sx, 0.0, 0.0, sy, x1 - min(xs) * sx, y1 - min(ys) * sy]
+        if resolve(normal.dictionary.get("Subtype")) != PdfName("Form") or not isinstance(normal_ref, PdfReference):
+            # Only a form XObject can be drawn with Do; an appearance stream may lack the entries.
+            fixed = PdfStream(normal.data, PdfDictionary(normal.dictionary))
+            fixed.dictionary["Type"] = PdfName("XObject")
+            fixed.dictionary["Subtype"] = PdfName("Form")
+            normal_ref = add(fixed)
+        draws.append((normal_ref, cm))
+    return keep, draws
+
+
+def _numbers_with(resolve: Callable[[PdfObject | None], PdfObject], obj: PdfObject | None) -> list[float] | None:
+    array = resolve(obj)
+    if not isinstance(array, PdfArray):
+        return None
+    out = []
+    for item in array:
+        value = resolve(item)
+        if not isinstance(value, (PdfInteger, PdfReal)):
+            return None
+        out.append(float(value.value))
+    return out

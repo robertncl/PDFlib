@@ -1,0 +1,1265 @@
+using System.Text;
+using System.Text.RegularExpressions;
+
+namespace PdfLib;
+
+/// <summary>
+/// Interactive forms (ISO 32000-1:2008, 12.7): making fields, reading the field tree, filling
+/// fields in and flattening them. Fields are shown by widget annotations (12.5.6.19) with
+/// appearance streams (12.5.5), written here, so they look the same in every viewer.
+/// </summary>
+internal static class Forms
+{
+    // Field flags (12.7.3.1, tables 221, 226, 228, 230), as bit values.
+    internal const int ReadOnly = 1;
+    internal const int Required = 1 << 1;
+    internal const int Multiline = 1 << 12;
+    internal const int Password = 1 << 13;
+    internal const int NoToggleToOff = 1 << 14;
+    internal const int Radio = 1 << 15;
+    internal const int Pushbutton = 1 << 16;
+    internal const int Combo = 1 << 17;
+    internal const int Edit = 1 << 18;
+
+    private const int Print = 4; // annotation flags (12.5.3)
+    private const int Hidden = 2;
+    private static readonly double[] Selected = { 0.6, 0.75, 0.86 }; // the background of a chosen item in a list box
+    private const double Kappa = 0.5522847498;
+    private const int MaxDepth = 64;
+    private const int MaxNodes = 100_000;
+    private static readonly string[] InheritedKeys = { "FT", "Ff", "V", "DA", "Q", "Opt", "MaxLen" };
+    // A number as content streams write them (7.3.3): no exponents, no "Infinity" or "NaN".
+    private static readonly Regex Number = new(@"^[+-]?(?:[0-9]+\.?[0-9]*|\.[0-9]+)$", RegexOptions.CultureInvariant);
+    private static readonly Regex Whitespace = new(@"[\x00\t\n\x0c\r ]+", RegexOptions.CultureInvariant); // 7.2.2
+
+    /// <summary>Resource names for the standard fonts in the form's default resources (DR).</summary>
+    private static readonly Dictionary<string, string> FontNames = new()
+    {
+        ["Helvetica"] = "Helv", ["Helvetica-Bold"] = "HeBo", ["Helvetica-Oblique"] = "HeOb",
+        ["Helvetica-BoldOblique"] = "HeBO", ["Times-Roman"] = "TiRo", ["Times-Bold"] = "TiBo",
+        ["Times-Italic"] = "TiIt", ["Times-BoldItalic"] = "TiBI", ["Courier"] = "Cour", ["Courier-Bold"] = "CoBo",
+        ["Courier-Oblique"] = "CoOb", ["Courier-BoldOblique"] = "CoBO", ["Symbol"] = "Symb", ["ZapfDingbats"] = "ZaDb",
+    };
+
+    internal static PdfDictionary Copy(PdfDictionary source)
+    {
+        var copy = new PdfDictionary();
+        foreach (var (key, value) in source)
+        {
+            copy.Set(key, value);
+        }
+        return copy;
+    }
+
+    // -- reading ---------------------------------------------------------------------------------
+
+    internal sealed record Widget(PdfReference? Reference, PdfDictionary Dictionary);
+
+    /// <summary>A terminal field as the editor needs it: where it lives and what it inherits.</summary>
+    internal sealed record Node(string Name, PdfReference? Reference, PdfDictionary Dictionary,
+        Dictionary<string, PdfObject> Inherited, List<Widget> Widgets)
+    {
+        internal PdfObject? Get(string key) => Inherited.TryGetValue(key, out PdfObject? value) ? value : null;
+
+        internal string Kind()
+        {
+            PdfObject? ft = Get("FT");
+            int flags = Flags(Get("Ff"));
+            if (new PdfName("Tx").Equals(ft))
+            {
+                return "text";
+            }
+            if (new PdfName("Btn").Equals(ft))
+            {
+                return (flags & Pushbutton) != 0 ? "button" : (flags & Radio) != 0 ? "radio" : "checkbox";
+            }
+            if (new PdfName("Ch").Equals(ft))
+            {
+                return (flags & Combo) != 0 ? "combo" : "list";
+            }
+            return new PdfName("Sig").Equals(ft) ? "signature" : "";
+        }
+    }
+
+    internal static int Flags(PdfObject? obj) => obj is PdfInteger i ? unchecked((int)i.Value) : 0;
+
+    /// <summary>
+    /// The terminal fields of the form, in the order of the field tree. Loops, depth and size are
+    /// bounded, so a damaged or hostile tree cannot hang the reader.
+    /// </summary>
+    internal static List<Node> FieldNodes(PdfReader reader)
+    {
+        var output = new List<Node>();
+        if (reader.Resolve(reader.Catalog.Get("AcroForm")) is not PdfDictionary acro
+            || reader.Resolve(acro.Get("Fields")) is not PdfArray fields)
+        {
+            return output;
+        }
+        var seen = new HashSet<int>();
+        var stack = new Stack<(PdfObject Item, string ParentName, Dictionary<string, PdfObject> Inherited, int Depth)>();
+        for (int i = fields.Count - 1; i >= 0; i--)
+        {
+            stack.Push((fields[i], "", new Dictionary<string, PdfObject>(), 0));
+        }
+        int count = 0;
+        while (stack.Count > 0)
+        {
+            var (item, parentName, inherited, depth) = stack.Pop();
+            if (++count > MaxNodes)
+            {
+                break;
+            }
+            if (item is PdfReference r && !seen.Add(r.Number))
+            {
+                continue;
+            }
+            if (reader.Resolve(item) is not PdfDictionary d)
+            {
+                continue;
+            }
+            string partial = reader.Resolve(d.Get("T")) is PdfString t ? t.ToText() : "";
+            string name = parentName.Length > 0 && partial.Length > 0 ? parentName + "." + partial
+                : partial.Length == 0 ? parentName : partial;
+            var mine = new Dictionary<string, PdfObject>(inherited);
+            foreach (string key in InheritedKeys)
+            {
+                if (d.ContainsKey(key))
+                {
+                    mine[key] = reader.Resolve(d.Get(key));
+                }
+            }
+            List<PdfObject> kidItems = reader.Resolve(d.Get("Kids")) is PdfArray kids ? kids.ToList() : new List<PdfObject>();
+            List<PdfObject> resolved = kidItems.Select(k => reader.Resolve(k)).ToList();
+            if (resolved.Any(k => k is PdfDictionary kd && kd.ContainsKey("T")))
+            {
+                if (depth + 1 < MaxDepth)
+                {
+                    for (int i = kidItems.Count - 1; i >= 0; i--)
+                    {
+                        if (resolved[i] is PdfDictionary kd && kd.ContainsKey("T"))
+                        {
+                            stack.Push((kidItems[i], name, mine, depth + 1));
+                        }
+                    }
+                }
+                continue;
+            }
+            PdfReference? reference = item as PdfReference;
+            var widgets = new List<Widget>();
+            if (kidItems.Count == 0)
+            {
+                widgets.Add(new Widget(reference, d));
+            }
+            else
+            {
+                for (int i = 0; i < kidItems.Count; i++)
+                {
+                    if (resolved[i] is PdfDictionary w)
+                    {
+                        widgets.Add(new Widget(kidItems[i] as PdfReference, w));
+                    }
+                }
+            }
+            output.Add(new Node(name, reference, d, mine, widgets));
+        }
+        return output;
+    }
+
+    /// <summary>Object number of each annotation listed by a page -> the page index.</summary>
+    private static Dictionary<int, int> WidgetPages(PdfReader reader)
+    {
+        var pages = new Dictionary<int, int>();
+        for (int index = 0; index < reader.Pages.Count; index++)
+        {
+            if (reader.Resolve(reader.Pages[index].Get("Annots")) is PdfArray annots)
+            {
+                foreach (PdfObject item in annots.Take(MaxNodes))
+                {
+                    if (item is PdfReference r)
+                    {
+                        pages.TryAdd(r.Number, index);
+                    }
+                }
+            }
+        }
+        return pages;
+    }
+
+    internal static double[]? Numbers(Func<PdfObject?, PdfObject> resolve, PdfObject? obj)
+    {
+        if (resolve(obj) is not PdfArray array)
+        {
+            return null;
+        }
+        var output = new double[array.Count];
+        for (int i = 0; i < output.Length; i++)
+        {
+            switch (resolve(array[i]))
+            {
+                case PdfInteger n:
+                    output[i] = n.Value;
+                    break;
+                case PdfReal real:
+                    output[i] = real.Value;
+                    break;
+                default:
+                    return null;
+            }
+        }
+        return output;
+    }
+
+    private static double[]? RectOf(PdfReader reader, PdfDictionary d)
+    {
+        double[]? v = Numbers(o => reader.Resolve(o), d.Get("Rect"));
+        if (v is not { Length: 4 })
+        {
+            return null;
+        }
+        return new[] { Math.Min(v[0], v[2]), Math.Min(v[1], v[3]), Math.Max(v[0], v[2]), Math.Max(v[1], v[3]) };
+    }
+
+    private static string? ValueText(PdfObject? obj) => obj switch
+    {
+        PdfString s => s.ToText(),
+        PdfName n => n.Value,
+        _ => null,
+    };
+
+    internal static List<string> OnStates(PdfReader reader, IEnumerable<Widget> widgets)
+    {
+        var states = new List<string>();
+        foreach (Widget widget in widgets)
+        {
+            if (reader.Resolve(widget.Dictionary.Get("AP")) is PdfDictionary ap
+                && reader.Resolve(ap.Get("N")) is PdfDictionary normal)
+            {
+                foreach (string key in normal.Keys)
+                {
+                    if (key != "Off" && !states.Contains(key))
+                    {
+                        states.Add(key);
+                    }
+                }
+            }
+        }
+        return states;
+    }
+
+    /// <summary>A choice field's options as (export value, shown text).</summary>
+    private static List<(string Export, string Shown)> ChoiceOptions(PdfReader reader, PdfObject? opt)
+    {
+        var output = new List<(string, string)>();
+        if (opt is not PdfArray array)
+        {
+            return output;
+        }
+        foreach (PdfObject entry in array.Take(MaxNodes))
+        {
+            PdfObject item = reader.Resolve(entry);
+            if (item is PdfString s)
+            {
+                output.Add((s.ToText(), s.ToText()));
+            }
+            else if (item is PdfArray { Count: 2 } pair && reader.Resolve(pair[0]) is PdfString export
+                && reader.Resolve(pair[1]) is PdfString shown)
+            {
+                output.Add((export.ToText(), shown.ToText()));
+            }
+        }
+        return output;
+    }
+
+    internal static List<FormField> Read(PdfReader reader)
+    {
+        Dictionary<int, int> pages = WidgetPages(reader);
+        var output = new List<FormField>();
+        foreach (Node node in FieldNodes(reader))
+        {
+            string kind = node.Kind();
+            PdfObject? v = node.Get("V");
+            string? value;
+            var values = new List<string>();
+            if (v is PdfArray array)
+            {
+                foreach (PdfObject item in array)
+                {
+                    if (ValueText(reader.Resolve(item)) is string text)
+                    {
+                        values.Add(text);
+                    }
+                }
+                value = values.Count > 0 ? values[0] : null;
+            }
+            else
+            {
+                value = ValueText(v);
+                if (value is not null)
+                {
+                    values.Add(value);
+                }
+            }
+            List<string> options = kind is "checkbox" or "radio"
+                ? OnStates(reader, node.Widgets)
+                : ChoiceOptions(reader, node.Get("Opt")).Select(o => o.Export).ToList();
+            var widgets = node.Widgets.Select(w => new FieldWidget(
+                w.Reference is not null && pages.TryGetValue(w.Reference.Number, out int page) ? page : null,
+                RectOf(reader, w.Dictionary))).ToList();
+            output.Add(new FormField(node.Name, kind, value, values, options, Flags(node.Get("Ff")), widgets,
+                node.Dictionary));
+        }
+        return output;
+    }
+
+    // -- appearances -----------------------------------------------------------------------------
+
+    /// <summary>The operator that sets a gray, RGB or CMYK color (8.6.8).</summary>
+    internal static byte[] ColorOp(double[] color, bool stroke)
+    {
+        var output = new StringBuilder();
+        foreach (double v in color)
+        {
+            output.Append(PdfReal.Format(v)).Append(' ');
+        }
+        output.Append(color.Length switch
+        {
+            1 => stroke ? "G" : "g",
+            3 => stroke ? "RG" : "rg",
+            _ => stroke ? "K" : "k",
+        });
+        return Encoding.ASCII.GetBytes(output.ToString());
+    }
+
+    private static double[]? Rgb(Color? color) => color is Color c ? new[] { c.Red, c.Green, c.Blue } : null;
+
+    /// <summary>How a field is drawn: its widget's size, border and background, and the text style.</summary>
+    internal sealed record Look(double Width, double Height, StandardFont Font, string FontName, double Size,
+        double[] Color, int Align, double[]? Border, double BorderWidth, double[]? Background)
+    {
+        internal double Inset => Border is not null ? BorderWidth : 0.0;
+
+        internal void Frame(ContentBuilder c, bool round)
+        {
+            double w = Width, h = Height, bw = BorderWidth;
+            if (Background is not null)
+            {
+                c.Raw(ColorOp(Background, false));
+                if (round)
+                {
+                    Circle(c, w / 2, h / 2, Math.Min(w, h) / 2);
+                }
+                else
+                {
+                    c.Rectangle(0, 0, w, h);
+                }
+                c.Fill();
+            }
+            if (Border is not null && bw > 0)
+            {
+                c.SetLineWidth(bw);
+                c.Raw(ColorOp(Border, true));
+                if (round)
+                {
+                    Circle(c, w / 2, h / 2, (Math.Min(w, h) - bw) / 2);
+                }
+                else
+                {
+                    c.Rectangle(bw / 2, bw / 2, w - bw, h - bw);
+                }
+                c.Stroke();
+            }
+        }
+    }
+
+    private static void Circle(ContentBuilder c, double cx, double cy, double r)
+    {
+        double k = r * Kappa;
+        c.MoveTo(cx + r, cy);
+        c.CurveTo(cx + r, cy + k, cx + k, cy + r, cx, cy + r);
+        c.CurveTo(cx - k, cy + r, cx - r, cy + k, cx - r, cy);
+        c.CurveTo(cx - r, cy - k, cx - k, cy - r, cx, cy - r);
+        c.CurveTo(cx + k, cy - r, cx + r, cy - k, cx + r, cy);
+        c.ClosePath();
+    }
+
+    /// <summary>
+    /// The font size for a single line of text that fits the field: as tall as the field allows,
+    /// at most 12 points, and narrow enough for the text.
+    /// </summary>
+    private static double AutoSize(Look look, byte[] codes)
+    {
+        StandardFont font = look.Font;
+        double pad = look.Inset + 2;
+        double size = (look.Height - 2 * pad) * 1000 / (font.Ascent - font.Descent);
+        size = Math.Min(size, 12.0);
+        int textWidth = font.CodeWidth(codes);
+        if (textWidth > 0)
+        {
+            size = Math.Min(size, (look.Width - 2 * pad) * 1000 / textWidth);
+        }
+        return Math.Max(size, 1.0);
+    }
+
+    private static readonly byte[] Tx = Encoding.ASCII.GetBytes("/Tx BMC");
+    private static readonly byte[] Clip = Encoding.ASCII.GetBytes("W n");
+    private static readonly byte[] Emc = Encoding.ASCII.GetBytes("EMC");
+
+    /// <summary>
+    /// Variable text in a field (12.7.3.3): the frame, then the text clipped to the field inside a
+    /// marked-content sequence tagged Tx.
+    /// </summary>
+    internal static byte[] TextAppearance(Look look, string text, bool multiline)
+    {
+        var c = new ContentBuilder();
+        look.Frame(c, false);
+        c.Raw(Tx);
+        double inset = look.Inset;
+        double pad = inset + 2;
+        StandardFont font = look.Font;
+        c.SaveState().Rectangle(inset, inset, look.Width - 2 * inset, look.Height - 2 * inset).Raw(Clip);
+        if (text.Length > 0)
+        {
+            double size;
+            List<byte[]> lines;
+            double baseline;
+            if (multiline)
+            {
+                size = look.Size != 0 ? look.Size : 12.0;
+                lines = font.Wrap(text, size, Math.Max(look.Width - 2 * pad, 1.0));
+                baseline = look.Height - pad - font.Ascent * size / 1000;
+            }
+            else
+            {
+                byte[] codes = font.Encode(text);
+                size = look.Size != 0 ? look.Size : AutoSize(look, codes);
+                lines = new List<byte[]> { codes };
+                baseline = (look.Height - (font.Ascent - font.Descent) * size / 1000) / 2 - font.Descent * size / 1000;
+            }
+            c.BeginText().SetFont(look.FontName, size).Raw(ColorOp(look.Color, false));
+            foreach (byte[] codes in lines)
+            {
+                double x = Aligned(look, codes, size);
+                c.SetTextMatrix(1, 0, 0, 1, x, baseline);
+                if (codes.Length > 0)
+                {
+                    c.ShowText(codes);
+                }
+                baseline -= size * 1.2;
+            }
+            c.EndText();
+        }
+        c.RestoreState().Raw(Emc);
+        return c.Data;
+    }
+
+    private static double Aligned(Look look, byte[] codes, double size)
+    {
+        double pad = look.Inset + 2;
+        if (look.Align == 0)
+        {
+            return pad;
+        }
+        double width = look.Font.CodeWidth(codes) * size / 1000;
+        return look.Align == 1 ? (look.Width - width) / 2 : look.Width - pad - width;
+    }
+
+    /// <summary>A list box: one option a line, the chosen one (-1 for none) on a colored band.</summary>
+    internal static byte[] ListAppearance(Look look, IReadOnlyList<string> shown, int selected)
+    {
+        var c = new ContentBuilder();
+        look.Frame(c, false);
+        c.Raw(Tx);
+        double inset = look.Inset;
+        StandardFont font = look.Font;
+        double size = look.Size != 0 ? look.Size : 12.0;
+        double leading = size * 1.2;
+        c.SaveState().Rectangle(inset, inset, look.Width - 2 * inset, look.Height - 2 * inset).Raw(Clip);
+        double top = look.Height - inset - 1;
+        if (selected >= 0)
+        {
+            c.SetFillRgb(Selected[0], Selected[1], Selected[2])
+                .Rectangle(inset, top - (selected + 1) * leading, look.Width - 2 * inset, leading).Fill();
+        }
+        if (shown.Count > 0)
+        {
+            c.BeginText().SetFont(look.FontName, size).Raw(ColorOp(look.Color, false));
+            for (int i = 0; i < shown.Count; i++)
+            {
+                byte[] codes = font.Encode(shown[i]);
+                double baseline = top - i * leading - (leading - (font.Ascent - font.Descent) * size / 1000) / 2
+                    - font.Ascent * size / 1000;
+                c.SetTextMatrix(1, 0, 0, 1, Aligned(look, codes, size), baseline);
+                if (codes.Length > 0)
+                {
+                    c.ShowText(codes);
+                }
+            }
+            c.EndText();
+        }
+        c.RestoreState().Raw(Emc);
+        return c.Data;
+    }
+
+    private static byte[] CheckAppearance(Look look, bool on)
+    {
+        var c = new ContentBuilder();
+        look.Frame(c, false);
+        if (on)
+        {
+            double w = look.Width, h = look.Height;
+            c.SetLineWidth(Math.Min(w, h) * 0.1).Raw(ColorOp(look.Color, true)).Raw(Encoding.ASCII.GetBytes("1 J 1 j"));
+            c.MoveTo(w * 0.2, h * 0.52).LineTo(w * 0.42, h * 0.28).LineTo(w * 0.8, h * 0.75).Stroke();
+        }
+        return c.Data;
+    }
+
+    private static byte[] RadioAppearance(Look look, bool on)
+    {
+        var c = new ContentBuilder();
+        look.Frame(c, true);
+        if (on)
+        {
+            c.Raw(ColorOp(look.Color, false));
+            Circle(c, look.Width / 2, look.Height / 2, Math.Min(look.Width, look.Height) * 0.25);
+            c.Fill();
+        }
+        return c.Data;
+    }
+
+    internal static PdfStream Form(byte[] data, double width, double height, PdfDictionary? resources = null,
+        double[]? matrix = null)
+    {
+        var d = new PdfDictionary().Set("Type", new PdfName("XObject")).Set("Subtype", new PdfName("Form"))
+            .Set("BBox", PdfArray.Of(0, 0, width, height));
+        if (matrix is not null)
+        {
+            d.Set("Matrix", Annotation.Array(matrix));
+        }
+        if (resources is not null)
+        {
+            d.Set("Resources", resources);
+        }
+        return new PdfStream(data, d);
+    }
+
+    // -- new fields ------------------------------------------------------------------------------
+
+    /// <summary>What field writing needs from a writer: add an object, or reserve a number and set it later.</summary>
+    internal sealed record Objects(Func<PdfObject, PdfReference> Add, Func<PdfReference> Reserve,
+        Action<PdfReference, PdfObject> Set);
+
+    /// <summary>The fonts of the form's default resources (DR): resource name and font object, by font name.</summary>
+    internal sealed class FieldFonts
+    {
+        private readonly Func<PdfObject, PdfReference> _add;
+        private readonly HashSet<string> _taken;
+
+        internal FieldFonts(Func<PdfObject, PdfReference> add, IEnumerable<string>? taken = null)
+        {
+            _add = add;
+            _taken = new HashSet<string>(taken ?? Array.Empty<string>());
+        }
+
+        // Font name -> (resource name, reference), in order of first use.
+        internal List<(string Font, string Name, PdfReference Reference)> Used { get; } = new();
+
+        internal (string Name, PdfReference Reference) Use(StandardFont font)
+        {
+            foreach (var entry in Used)
+            {
+                if (entry.Font == font.Name)
+                {
+                    return (entry.Name, entry.Reference);
+                }
+            }
+            string baseName = FontNames[font.Name];
+            string name = baseName;
+            int number = 1;
+            while (_taken.Contains(name))
+            {
+                number++;
+                name = baseName + number;
+            }
+            PdfReference reference = _add(font.ToDictionary());
+            Used.Add((font.Name, name, reference));
+            return (name, reference);
+        }
+    }
+
+    internal static void CheckName(string name)
+    {
+        if (string.IsNullOrEmpty(name))
+        {
+            throw new ArgumentException("a field needs a name");
+        }
+        if (name.Contains('.'))
+        {
+            throw new ArgumentException("a field name cannot contain '.', which separates the parts of a full name");
+        }
+    }
+
+    /// <summary>A field made on a page. Subclasses write its widget dictionaries and appearances.</summary>
+    internal abstract class NewField
+    {
+        protected NewField(string name, string? font, double size, FieldOptions o)
+        {
+            CheckName(name);
+            Name = name;
+            Font = font is not null ? StandardFont.Of(font) : null;
+            Annotation.Finite(size);
+            if (size < 0)
+            {
+                throw new ArgumentException("font size cannot be negative (0 fits the text to the field)");
+            }
+            Size = size;
+            Color = Rgb(o.Color)!;
+            Border = Rgb(o.Border);
+            Background = Rgb(o.Background);
+            FieldFlags = (o.ReadOnly ? ReadOnly : 0) | (o.Required ? Required : 0);
+        }
+
+        internal string Name { get; }
+        protected StandardFont? Font { get; }
+        protected double Size { get; }
+        protected double[] Color { get; }
+        protected double[]? Border { get; }
+        protected double[]? Background { get; }
+        protected int FieldFlags { get; set; }
+
+        protected Look MakeLook(double width, double height, string fontName, int align) =>
+            new(width, height, Font ?? StandardFont.Of("Helvetica"), fontName, Size, Color, align, Border, 1.0,
+                Background);
+
+        protected void WidgetEntries(PdfDictionary d, double[] rect, PdfReference page)
+        {
+            d.Set("Rect", Annotation.Array(rect)).Set("F", Print).Set("P", page);
+            var mk = new PdfDictionary();
+            if (Border is not null)
+            {
+                mk.Set("BC", Annotation.Array(Border));
+            }
+            if (Background is not null)
+            {
+                mk.Set("BG", Annotation.Array(Background));
+            }
+            if (mk.Count > 0)
+            {
+                d.Set("MK", mk);
+            }
+            if (Border is not null)
+            {
+                d.Set("BS", new PdfDictionary().Set("W", 1).Set("S", new PdfName("S")));
+            }
+        }
+
+        protected PdfString Da(string fontName) => new(Encoding.Latin1.GetBytes(
+            $"/{fontName} {PdfReal.Format(Size)} Tf {PdfReal.Format(Color[0])} {PdfReal.Format(Color[1])} {PdfReal.Format(Color[2])} rg"));
+
+        protected PdfDictionary NewWidget(string ft)
+        {
+            var d = new PdfDictionary().Set("Type", new PdfName("Annot")).Set("Subtype", new PdfName("Widget"))
+                .Set("FT", new PdfName(ft)).Set("T", PdfString.Text(Name));
+            if (FieldFlags != 0)
+            {
+                d.Set("Ff", FieldFlags);
+            }
+            return d;
+        }
+
+        /// <summary>Writes the field; returns its reference and its widgets'.</summary>
+        internal abstract (PdfReference Field, List<PdfReference> Widgets) Write(Objects objects, PdfReference page,
+            FieldFonts fonts);
+    }
+
+    internal sealed class TextField : NewField
+    {
+        private readonly double[] _rect;
+        private readonly string _value;
+        private readonly int _align;
+        private readonly int _maxLength;
+
+        internal TextField(string name, double[] rect, string? value, FieldOptions o) : base(name, o.Font, o.Size, o)
+        {
+            if (o.MaxLength < 0)
+            {
+                throw new ArgumentException("max length is a whole number of at least 1 (0 for no limit)");
+            }
+            value ??= "";
+            if (o.MaxLength > 0 && value.Length > o.MaxLength)
+            {
+                throw new ArgumentException($"the value is longer than max length ({o.MaxLength})");
+            }
+            // Fails now for characters the font cannot show; only a multiline field takes line breaks.
+            Font!.Encode(o.Multiline ? value.Replace("\n", "") : value);
+            _rect = rect;
+            _value = value;
+            _align = (int)o.Align;
+            _maxLength = o.MaxLength;
+            FieldFlags |= (o.Multiline ? Multiline : 0) | (o.Password ? Password : 0);
+        }
+
+        internal override (PdfReference, List<PdfReference>) Write(Objects objects, PdfReference page, FieldFonts fonts)
+        {
+            var (fontName, fontRef) = fonts.Use(Font!);
+            Look look = MakeLook(_rect[2] - _rect[0], _rect[3] - _rect[1], fontName, _align);
+            string shown = (FieldFlags & Password) != 0 ? new string('*', _value.Length) : _value;
+            byte[] data = TextAppearance(look, shown, (FieldFlags & Multiline) != 0);
+            PdfReference normal = objects.Add(Form(data, look.Width, look.Height,
+                new PdfDictionary().Set("Font", new PdfDictionary().Set(fontName, fontRef))));
+            PdfDictionary d = NewWidget("Tx");
+            if (_value.Length > 0)
+            {
+                d.Set("V", PdfString.Text(_value));
+            }
+            d.Set("DA", Da(fontName));
+            if (_align != 0)
+            {
+                d.Set("Q", _align);
+            }
+            if (_maxLength > 0)
+            {
+                d.Set("MaxLen", _maxLength);
+            }
+            WidgetEntries(d, _rect, page);
+            d.Set("AP", new PdfDictionary().Set("N", normal));
+            PdfReference reference = objects.Add(d);
+            return (reference, new List<PdfReference> { reference });
+        }
+    }
+
+    internal sealed class Checkbox : NewField
+    {
+        private readonly double[] _rect;
+        private readonly bool _checked;
+
+        internal Checkbox(string name, double x, double y, double size, bool isChecked, FieldOptions o)
+            : base(name, null, 0, o)
+        {
+            _rect = Annotation.Box(x, y, size, size);
+            _checked = isChecked;
+        }
+
+        internal override (PdfReference, List<PdfReference>) Write(Objects objects, PdfReference page, FieldFonts fonts)
+        {
+            Look look = MakeLook(_rect[2] - _rect[0], _rect[3] - _rect[1], "", 0);
+            PdfReference on = objects.Add(Form(CheckAppearance(look, true), look.Width, look.Height));
+            PdfReference off = objects.Add(Form(CheckAppearance(look, false), look.Width, look.Height));
+            var state = new PdfName(_checked ? "Yes" : "Off");
+            PdfDictionary d = NewWidget("Btn");
+            d.Set("V", state);
+            WidgetEntries(d, _rect, page);
+            d.Set("AS", state);
+            d.Set("AP", new PdfDictionary().Set("N", new PdfDictionary().Set("Yes", on).Set("Off", off)));
+            PdfReference reference = objects.Add(d);
+            return (reference, new List<PdfReference> { reference });
+        }
+    }
+
+    internal sealed class RadioGroup : NewField
+    {
+        private readonly List<(string Value, double[] Rect)> _buttons = new();
+        private readonly string? _selected;
+
+        internal RadioGroup(string name, IReadOnlyList<(string Value, double X, double Y)> buttons, string? selected,
+            double size, FieldOptions o) : base(name, null, 0, o)
+        {
+            if (buttons is null || buttons.Count == 0)
+            {
+                throw new ArgumentException("a radio group needs at least one button");
+            }
+            foreach (var (value, x, y) in buttons)
+            {
+                if (string.IsNullOrEmpty(value) || value == "Off")
+                {
+                    throw new ArgumentException("each radio button needs a value, which cannot be 'Off'");
+                }
+                if (_buttons.Any(b => b.Value == value))
+                {
+                    throw new ArgumentException($"two radio buttons have the value '{value}'");
+                }
+                _buttons.Add((value, Annotation.Box(x, y, size, size)));
+            }
+            if (selected is not null && _buttons.All(b => b.Value != selected))
+            {
+                throw new ArgumentException($"'{selected}' is not the value of one of the buttons");
+            }
+            _selected = selected;
+            FieldFlags |= Radio | NoToggleToOff;
+        }
+
+        internal override (PdfReference, List<PdfReference>) Write(Objects objects, PdfReference page, FieldFonts fonts)
+        {
+            PdfReference parent = objects.Reserve();
+            var kids = new List<PdfReference>();
+            foreach (var (value, rect) in _buttons)
+            {
+                Look look = MakeLook(rect[2] - rect[0], rect[3] - rect[1], "", 0);
+                PdfReference on = objects.Add(Form(RadioAppearance(look, true), look.Width, look.Height));
+                PdfReference off = objects.Add(Form(RadioAppearance(look, false), look.Width, look.Height));
+                var d = new PdfDictionary().Set("Type", new PdfName("Annot")).Set("Subtype", new PdfName("Widget"))
+                    .Set("Parent", parent);
+                WidgetEntries(d, rect, page);
+                d.Set("AS", new PdfName(value == _selected ? value : "Off"));
+                d.Set("AP", new PdfDictionary().Set("N", new PdfDictionary().Set(value, on).Set("Off", off)));
+                kids.Add(objects.Add(d));
+            }
+            objects.Set(parent, new PdfDictionary().Set("FT", new PdfName("Btn")).Set("T", PdfString.Text(Name))
+                .Set("Ff", FieldFlags).Set("V", new PdfName(_selected ?? "Off")).Set("Kids", new PdfArray(kids)));
+            return (parent, kids);
+        }
+    }
+
+    internal sealed class Choice : NewField
+    {
+        private readonly double[] _rect;
+        private readonly List<string> _options;
+        private readonly string? _value;
+        private readonly bool _combo;
+
+        internal Choice(string name, double[] rect, IReadOnlyList<string> options, string? value, bool combo,
+            FieldOptions o) : base(name, o.Font, o.Size, o)
+        {
+            if (options is null || options.Count == 0)
+            {
+                throw new ArgumentException("a choice field needs at least one option");
+            }
+            if (options.Distinct().Count() != options.Count)
+            {
+                throw new ArgumentException("the options must differ");
+            }
+            foreach (string option in options)
+            {
+                Font!.Encode(option);
+            }
+            if (value is not null)
+            {
+                if (!options.Contains(value) && !(combo && o.Editable))
+                {
+                    throw new ArgumentException($"'{value}' is not one of the options");
+                }
+                Font!.Encode(value);
+            }
+            _rect = rect;
+            _options = options.ToList();
+            _value = value;
+            _combo = combo;
+            FieldFlags |= (combo ? Combo : 0) | (combo && o.Editable ? Edit : 0);
+        }
+
+        internal override (PdfReference, List<PdfReference>) Write(Objects objects, PdfReference page, FieldFonts fonts)
+        {
+            var (fontName, fontRef) = fonts.Use(Font!);
+            Look look = MakeLook(_rect[2] - _rect[0], _rect[3] - _rect[1], fontName, 0);
+            byte[] data = _combo ? TextAppearance(look, _value ?? "", false)
+                : ListAppearance(look, _options, _value is null ? -1 : _options.IndexOf(_value));
+            PdfReference normal = objects.Add(Form(data, look.Width, look.Height,
+                new PdfDictionary().Set("Font", new PdfDictionary().Set(fontName, fontRef))));
+            PdfDictionary d = NewWidget("Ch");
+            if (_value is not null)
+            {
+                d.Set("V", PdfString.Text(_value));
+            }
+            d.Set("DA", Da(fontName));
+            d.Set("Opt", new PdfArray(_options.Select(o => (object?)PdfString.Text(o))));
+            if (!_combo && _value is not null)
+            {
+                d.Set("I", PdfArray.Of(_options.IndexOf(_value)));
+            }
+            WidgetEntries(d, _rect, page);
+            d.Set("AP", new PdfDictionary().Set("N", normal));
+            PdfReference reference = objects.Add(d);
+            return (reference, new List<PdfReference> { reference });
+        }
+    }
+
+    /// <summary>
+    /// Writes a page's new fields: adds the fields' references to <paramref name="fieldRefs"/> (for
+    /// the form's Fields) and the widgets' to <paramref name="widgetRefs"/> (for the page's Annots).
+    /// </summary>
+    internal static void WriteFields(Objects objects, IEnumerable<NewField> fields, PdfReference page,
+        FieldFonts fonts, List<PdfReference> fieldRefs, List<PdfReference> widgetRefs)
+    {
+        foreach (NewField field in fields)
+        {
+            var (reference, widgets) = field.Write(objects, page, fonts);
+            fieldRefs.Add(reference);
+            widgetRefs.AddRange(widgets);
+        }
+    }
+
+    /// <summary>The interactive form dictionary (12.7.2): an existing one with the new fields and fonts added, or a new one.</summary>
+    internal static PdfDictionary FormDictionary(List<PdfReference> fields, FieldFonts fonts, PdfDictionary? existing,
+        Func<PdfObject?, PdfObject> resolve)
+    {
+        PdfDictionary d = existing is not null ? Copy(existing) : new PdfDictionary();
+        var all = new PdfArray();
+        if (resolve(d.Get("Fields")) is PdfArray old)
+        {
+            foreach (PdfObject item in old)
+            {
+                all.Add(item);
+            }
+        }
+        foreach (PdfReference field in fields)
+        {
+            all.Add(field);
+        }
+        d.Set("Fields", all);
+        if (fonts.Used.Count > 0)
+        {
+            PdfDictionary dr = resolve(d.Get("DR")) is PdfDictionary r ? Copy(r) : new PdfDictionary();
+            PdfDictionary fontDict = resolve(dr.Get("Font")) is PdfDictionary f ? Copy(f) : new PdfDictionary();
+            foreach (var (_, name, reference) in fonts.Used)
+            {
+                fontDict.Set(name, reference);
+            }
+            dr.Set("Font", fontDict);
+            d.Set("DR", dr);
+        }
+        return d;
+    }
+
+    // -- filling and flattening ------------------------------------------------------------------
+
+    /// <summary>
+    /// The font resource name, size and color of a default appearance string (12.7.3.3), such as
+    /// <c>/Helv 0 Tf 0 g</c>. Unreadable parts get defaults.
+    /// </summary>
+    internal static (string? FontName, double Size, double[] Color) ParseDa(PdfObject? da)
+    {
+        string? fontName = null;
+        double size = 0;
+        double[] color = { 0.0 };
+        if (da is not PdfString s)
+        {
+            return (null, 0, color);
+        }
+        List<string> tokens = Whitespace.Split(Encoding.Latin1.GetString(s.Value.Span))
+            .Where(t => t.Length > 0).Take(1000).ToList();
+        for (int i = 0; i < tokens.Count; i++)
+        {
+            string token = tokens[i];
+            if (token == "Tf" && i >= 2 && tokens[i - 2].StartsWith('/') && Number.IsMatch(tokens[i - 1]))
+            {
+                fontName = tokens[i - 2][1..];
+                size = Math.Abs(double.Parse(tokens[i - 1], System.Globalization.CultureInfo.InvariantCulture));
+            }
+            else if (token is "g" or "rg" or "k")
+            {
+                int count = token == "g" ? 1 : token == "rg" ? 3 : 4;
+                if (i >= count && tokens.Skip(i - count).Take(count).All(t => Number.IsMatch(t)))
+                {
+                    color = tokens.Skip(i - count).Take(count).Select(t =>
+                        Math.Min(1.0, Math.Max(0.0, double.Parse(t, System.Globalization.CultureInfo.InvariantCulture))))
+                        .ToArray();
+                }
+            }
+        }
+        if (size > 10_000)
+        {
+            size = 0;
+        }
+        return (fontName, size, color);
+    }
+
+    /// <summary>The standard font to draw a field's text with: the one its default appearance names, if standard; else Helvetica.</summary>
+    private static StandardFont StandardFor(PdfReader reader, PdfDictionary acro, string? fontName)
+    {
+        if (fontName is not null && reader.Resolve(acro.Get("DR")) is PdfDictionary dr
+            && reader.Resolve(dr.Get("Font")) is PdfDictionary fonts
+            && reader.Resolve(fonts.Get(fontName)) is PdfDictionary font
+            && reader.Resolve(font.Get("BaseFont")) is PdfName baseFont)
+        {
+            string name = baseFont.Value;
+            if (name.Length > 7 && name[6] == '+')
+            {
+                name = name[7..];
+            }
+            if (StandardFont.Names.Contains(name))
+            {
+                return StandardFont.Of(name);
+            }
+        }
+        return StandardFont.Of("Helvetica");
+    }
+
+    private static double[]? Clamped(double[]? values) =>
+        values is { Length: 1 or 3 or 4 } ? values.Select(v => Math.Min(1.0, Math.Max(0.0, v))).ToArray() : null;
+
+    /// <summary>The look of an existing widget, and the appearance's Matrix for a rotated one (or null).</summary>
+    private static (Look Look, double[]? Matrix) WidgetLook(PdfReader reader, PdfDictionary widget, StandardFont font,
+        string fontName, double size, double[] color, int align)
+    {
+        double[] rect = RectOf(reader, widget) ?? new double[4];
+        double width = rect[2] - rect[0];
+        double height = rect[3] - rect[1];
+        double[]? border = null;
+        double[]? background = null;
+        int rotation = 0;
+        if (reader.Resolve(widget.Get("MK")) is PdfDictionary mk)
+        {
+            border = Clamped(Numbers(o => reader.Resolve(o), mk.Get("BC")));
+            background = Clamped(Numbers(o => reader.Resolve(o), mk.Get("BG")));
+            if (reader.Resolve(mk.Get("R")) is PdfInteger r)
+            {
+                rotation = (int)(((r.Value % 360) + 360) % 360 / 90 * 90);
+            }
+        }
+        double borderWidth = 1.0;
+        if (reader.Resolve(widget.Get("BS")) is PdfDictionary bs)
+        {
+            double value = reader.Resolve(bs.Get("W")) switch
+            {
+                PdfInteger i => i.Value,
+                PdfReal real => real.Value,
+                _ => -1,
+            };
+            if (value >= 0 && value < 100)
+            {
+                borderWidth = value;
+            }
+        }
+        if (rotation is 90 or 270)
+        {
+            (width, height) = (height, width);
+        }
+        double[]? matrix = rotation switch
+        {
+            90 => new double[] { 0, 1, -1, 0, 0, 0 },
+            180 => new double[] { -1, 0, 0, -1, 0, 0 },
+            270 => new double[] { 0, -1, 1, 0, 0, 0 },
+            _ => null,
+        };
+        return (new Look(width, height, font, fontName, size, color, align, border, borderWidth, background), matrix);
+    }
+
+    /// <summary>A value set on an existing field, worked out when it is set.</summary>
+    internal sealed record Fill(Node Node, PdfObject Value, List<PdfName> WidgetStates,
+        List<(byte[] Data, Look Look, double[]? Matrix)>? Appearances, StandardFont? Font, string? FontName, int Index);
+
+    /// <summary>Checks a value (a string or a bool) for a field and works out what changes.</summary>
+    internal static Fill PlanFill(PdfReader reader, Node node, object value)
+    {
+        string kind = node.Kind();
+        if (node.Reference is null)
+        {
+            throw new ArgumentException($"field '{node.Name}' is not an indirect object, so it cannot be changed");
+        }
+        if (node.Widgets.Any(w => w.Reference is null))
+        {
+            throw new ArgumentException($"a widget of field '{node.Name}' is not an indirect object, so it cannot be changed");
+        }
+        if (kind is "checkbox" or "radio")
+        {
+            List<string> states = OnStates(reader, node.Widgets);
+            string state;
+            if (value is bool b)
+            {
+                if (kind == "radio")
+                {
+                    throw new ArgumentException($"field '{node.Name}' is a radio group: give the value of a button");
+                }
+                state = b ? (states.Count > 0 ? states[0] : "Yes") : "Off";
+            }
+            else
+            {
+                state = (string)value;
+                if (state != "Off" && !states.Contains(state))
+                {
+                    throw new ArgumentException(
+                        $"field '{node.Name}' has no state '{value}'; it has: {string.Join(", ", states.Append("Off"))}");
+                }
+            }
+            var widgetStates = node.Widgets
+                .Select(w => new PdfName(OnStates(reader, new[] { w }).Contains(state) ? state : "Off")).ToList();
+            return new Fill(node, new PdfName(state), widgetStates, null, null, null, -1);
+        }
+        if (kind is not ("text" or "combo" or "list"))
+        {
+            throw new ArgumentException(
+                $"field '{node.Name}' is a {(kind.Length == 0 ? "field of unknown type" : kind)}, which cannot be filled in");
+        }
+        if (value is not string text)
+        {
+            throw new ArgumentException($"field '{node.Name}' takes text");
+        }
+        int flags = Flags(node.Get("Ff"));
+        PdfDictionary acro = reader.Resolve(reader.Catalog.Get("AcroForm")) as PdfDictionary ?? new PdfDictionary();
+        var (daFont, daSize, daColor) = ParseDa(node.Inherited.ContainsKey("DA") ? node.Get("DA") : reader.Resolve(acro.Get("DA")));
+        string fontName = daFont ?? "Helv";
+        StandardFont font = StandardFor(reader, acro, fontName);
+        PdfObject? q = node.Inherited.ContainsKey("Q") ? node.Get("Q") : reader.Resolve(acro.Get("Q"));
+        int align = q is PdfInteger qi && qi.Value is >= 0 and <= 2 ? (int)qi.Value : 0;
+        int index = -1;
+        string shown = text;
+        var options = ChoiceOptions(reader, node.Get("Opt"));
+        if (kind == "text")
+        {
+            if (node.Get("MaxLen") is PdfInteger maxLen && text.Length > maxLen.Value)
+            {
+                throw new ArgumentException($"field '{node.Name}' takes at most {maxLen.Value} characters");
+            }
+            if ((flags & Password) != 0)
+            {
+                shown = new string('*', text.Length);
+            }
+        }
+        else
+        {
+            index = options.FindIndex(o => o.Export == text);
+            if (index >= 0)
+            {
+                shown = options[index].Shown;
+            }
+            else if (!(kind == "combo" && (flags & Edit) != 0))
+            {
+                throw new ArgumentException($"'{text}' is not one of the options of field '{node.Name}'");
+            }
+        }
+        bool multiline = kind == "text" && (flags & Multiline) != 0;
+        font.Encode(multiline ? shown.Replace("\n", "") : shown); // throws for characters it cannot show
+        var shownOptions = options.Select(o => o.Shown).ToList();
+        var appearances = new List<(byte[], Look, double[]?)>();
+        foreach (Widget w in node.Widgets)
+        {
+            var (look, matrix) = WidgetLook(reader, w.Dictionary, font, fontName, daSize, daColor, align);
+            byte[] data = kind == "list" ? ListAppearance(look, shownOptions, index) : TextAppearance(look, shown, multiline);
+            appearances.Add((data, look, matrix));
+        }
+        return new Fill(node, PdfString.Text(text), new List<PdfName>(), appearances, font, fontName, index);
+    }
+
+    /// <summary>Writes the new field and widget dictionaries (and appearances); <paramref name="changed"/> gives each object's new copy.</summary>
+    internal static void ApplyFills(IEnumerable<Fill> fills, Func<PdfObject, PdfReference> add,
+        Func<PdfReference, PdfDictionary, PdfDictionary> changed)
+    {
+        var fonts = new Dictionary<string, PdfReference>();
+        foreach (Fill fill in fills)
+        {
+            Node node = fill.Node;
+            PdfDictionary field = changed(node.Reference!, node.Dictionary);
+            field.Set("V", fill.Value);
+            if (fill.Index >= 0)
+            {
+                field.Set("I", PdfArray.Of(fill.Index));
+            }
+            else
+            {
+                field.Remove("I");
+            }
+            for (int i = 0; i < node.Widgets.Count; i++)
+            {
+                Widget widget = node.Widgets[i];
+                PdfDictionary w = changed(widget.Reference!, widget.Dictionary);
+                if (fill.Appearances is null)
+                {
+                    w.Set("AS", fill.WidgetStates[i]);
+                    continue;
+                }
+                var (data, look, matrix) = fill.Appearances[i];
+                if (!fonts.TryGetValue(fill.Font!.Name, out PdfReference? fontRef))
+                {
+                    fontRef = fonts[fill.Font.Name] = add(fill.Font.ToDictionary());
+                }
+                w.Set("AP", new PdfDictionary().Set("N", add(Form(data, look.Width, look.Height,
+                    new PdfDictionary().Set("Font", new PdfDictionary().Set(fill.FontName!, fontRef)), matrix))));
+            }
+        }
+    }
+
+    internal sealed record Draw(PdfReference Form, double[] Cm);
+
+    /// <summary>
+    /// Splits a page's annotations: returns those that stay, and adds to <paramref name="draws"/>
+    /// the widgets to draw in the page instead, in the order of the page's annotations.
+    /// <paramref name="resolve"/> sees the edit's new and changed objects. The matrix maps the
+    /// appearance's box, after its own Matrix, onto the widget's rectangle, as a viewer does (12.5.5).
+    /// </summary>
+    internal static List<PdfObject> FlattenPage(Func<PdfObject?, PdfObject> resolve, IEnumerable<PdfObject> annots,
+        Func<PdfObject, PdfReference> add, List<Draw> draws)
+    {
+        var keep = new List<PdfObject>();
+        foreach (PdfObject item in annots)
+        {
+            if (resolve(item) is not PdfDictionary d || !new PdfName("Widget").Equals(resolve(d.Get("Subtype"))))
+            {
+                keep.Add(item);
+                continue;
+            }
+            if (resolve(d.Get("F")) is PdfInteger f && (f.Value & Hidden) != 0)
+            {
+                continue;
+            }
+            PdfObject? normalRef = resolve(d.Get("AP")) is PdfDictionary ap ? ap.Get("N") : null;
+            PdfObject normal = resolve(normalRef);
+            if (normal is PdfDictionary states)
+            {
+                normalRef = resolve(d.Get("AS")) is PdfName state ? states.Get(state.Value) : null;
+                normal = resolve(normalRef);
+            }
+            if (normal is not PdfStream stream)
+            {
+                continue;
+            }
+            double[]? rect = Numbers(resolve, d.Get("Rect"));
+            double[]? bbox = Numbers(resolve, stream.Dictionary.Get("BBox"));
+            double[]? matrix = Numbers(resolve, stream.Dictionary.Get("Matrix"));
+            if (rect is not { Length: 4 } || bbox is not { Length: 4 })
+            {
+                continue;
+            }
+            double x1 = Math.Min(rect[0], rect[2]), y1 = Math.Min(rect[1], rect[3]);
+            double x2 = Math.Max(rect[0], rect[2]), y2 = Math.Max(rect[1], rect[3]);
+            if (matrix is not { Length: 6 })
+            {
+                matrix = new double[] { 1, 0, 0, 1, 0, 0 };
+            }
+            double minX = double.PositiveInfinity, minY = double.PositiveInfinity;
+            double maxX = double.NegativeInfinity, maxY = double.NegativeInfinity;
+            foreach (var (px, py) in new[] { (bbox[0], bbox[1]), (bbox[2], bbox[1]), (bbox[0], bbox[3]), (bbox[2], bbox[3]) })
+            {
+                double x = matrix[0] * px + matrix[2] * py + matrix[4];
+                double y = matrix[1] * px + matrix[3] * py + matrix[5];
+                minX = Math.Min(minX, x);
+                maxX = Math.Max(maxX, x);
+                minY = Math.Min(minY, y);
+                maxY = Math.Max(maxY, y);
+            }
+            double boxW = maxX - minX, boxH = maxY - minY;
+            if (!(boxW > 0 && boxH > 0))
+            {
+                continue;
+            }
+            double sx = (x2 - x1) / boxW;
+            double sy = (y2 - y1) / boxH;
+            double[] cm = { sx, 0, 0, sy, x1 - minX * sx, y1 - minY * sy };
+            PdfReference form;
+            if (!new PdfName("Form").Equals(resolve(stream.Dictionary.Get("Subtype"))) || normalRef is not PdfReference r)
+            {
+                // Only a form XObject can be drawn with Do; an appearance stream may lack the entries.
+                PdfDictionary fixedDict = Copy(stream.Dictionary);
+                fixedDict.Set("Type", new PdfName("XObject")).Set("Subtype", new PdfName("Form"));
+                form = add(new PdfStream(stream.Data, fixedDict));
+            }
+            else
+            {
+                form = r;
+            }
+            draws.Add(new Draw(form, cm));
+        }
+        return keep;
+    }
+
+    /// <summary>Every full name and the names of its parents: "a.b.c" gives "a", "a.b" and "a.b.c".</summary>
+    internal static IEnumerable<string> Prefixes(IEnumerable<string> names)
+    {
+        foreach (string full in names)
+        {
+            string[] parts = full.Split('.');
+            for (int i = 1; i <= parts.Length; i++)
+            {
+                yield return string.Join(".", parts.Take(i));
+            }
+        }
+    }
+}

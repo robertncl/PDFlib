@@ -32,6 +32,7 @@ from .security import Permission, SecurityHandler
 
 if TYPE_CHECKING:
     from .annotations import Annotation
+    from .forms import FormField
 
 __all__ = ["PdfReader"]
 
@@ -201,6 +202,13 @@ class PdfReader:
     def decode_stream(self, stream: PdfStream) -> bytes:
         """Return a stream's data with its filters undone."""
         return self._decode(stream)
+
+    def fields(self) -> list["FormField"]:
+        """The fields of the document's interactive form, in the order of its
+        field tree: see :class:`~pdflib.forms.FormField`. Empty if it has no form."""
+        from .forms import read_fields
+
+        return read_fields(self)
 
     def annotations(self, page: int) -> list["Annotation"]:
         """The annotations on a page (zero-based index), in the order the page
