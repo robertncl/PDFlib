@@ -62,12 +62,21 @@ public sealed class TrueTypeFont : Font
     private readonly int _italicAngle; // 16.16 fixed point
     private readonly bool _fixedPitch;
     private readonly int _cmapFormat;
+    private Layout.Substitutions? _substitutions;
+    private Layout.Kerning? _kerns;
+    private readonly Dictionary<long, int> _pairCache = new();
+
+    /// <summary>Whether to use the font's ligatures (GSUB <c>liga</c>). Set it before drawing with the font.</summary>
+    public bool Ligatures { get; set; } = true;
+
+    /// <summary>Whether to kern (GPOS <c>kern</c>, else the <c>kern</c> table). Set it before drawing with the font.</summary>
+    public bool Kerning { get; set; } = true;
     private readonly long _cmapOffset;
     private readonly long _cmapLength;
     private readonly ConcurrentDictionary<int, int> _glyphCache = new();
 
     /// <summary>A bounds-checked big-endian reader over one table.</summary>
-    private readonly struct Table
+    private readonly struct Table : Layout.IReader
     {
         private readonly byte[] _data;
         private readonly long _start;
@@ -92,6 +101,20 @@ public sealed class TrueTypeFont : Font
                 throw new FontFormatException($"the {_tag} table is too short");
             }
             return (int)(_start + offset);
+        }
+
+        public string Tag(long offset)
+        {
+            int p = Check(offset, 4);
+            return Encoding.Latin1.GetString(_data, p, 4);
+        }
+
+        public void Require(long offset, long size)
+        {
+            if (offset < 0 || size < 0 || _start + offset + size > _end)
+            {
+                throw new FontFormatException($"the {_tag} table is too short");
+            }
         }
 
         public int U16(long offset)
@@ -452,20 +475,77 @@ public sealed class TrueTypeFont : Font
         return result < NumGlyphs ? result : 0;
     }
 
-    private List<int> Glyphs(string text)
+    /// <summary>The font's ligatures and kerning, read at first use. A damaged layout table is left out.</summary>
+    private (Layout.Substitutions, Layout.Kerning) ReadLayout()
     {
-        var glyphs = new List<int>(text.Length);
+        if (_substitutions is null || _kerns is null)
+        {
+            try
+            {
+                _substitutions = new Layout.Substitutions(Optional("GSUB"), NumGlyphs);
+            }
+            catch (FontFormatException)
+            {
+                _substitutions = new Layout.Substitutions(null, NumGlyphs);
+            }
+            try
+            {
+                _kerns = new Layout.Kerning(Optional("GPOS"), Optional("kern"));
+            }
+            catch (FontFormatException)
+            {
+                _kerns = new Layout.Kerning(null, null);
+            }
+        }
+        return (_substitutions, _kerns);
+    }
+
+    private Layout.IReader? Optional(string tag) => _tables.ContainsKey(tag) ? new Table(this, tag) : null;
+
+    /// <summary>
+    /// The glyphs that draw <paramref name="text"/>, each with the text it stands for. With
+    /// <paramref name="strict"/>, a character the font has no glyph for throws. Ligatures form
+    /// within runs of text between spaces.
+    /// </summary>
+    private List<Layout.Shaped> Shape(string text, bool strict = true)
+    {
+        var glyphs = new List<Layout.Shaped>(text.Length);
         foreach (Rune rune in text.EnumerateRunes())
         {
             int glyph = Glyph(rune.Value);
-            if (glyph == 0)
+            if (glyph == 0 && strict)
             {
                 throw new ArgumentException($"{Name} has no glyph for '{rune}' (U+{rune.Value:X4})");
             }
-            glyphs.Add(glyph);
+            glyphs.Add(new Layout.Shaped(glyph, rune.ToString()));
         }
-        return glyphs;
+        if (!Ligatures)
+        {
+            return glyphs;
+        }
+        var (substitutions, _) = ReadLayout();
+        if (substitutions.IsEmpty)
+        {
+            return glyphs;
+        }
+        var output = new List<Layout.Shaped>(glyphs.Count);
+        int start = 0;
+        for (int i = 0; i <= glyphs.Count; i++)
+        {
+            if (i == glyphs.Count || glyphs[i].Text == " ")
+            {
+                output.AddRange(substitutions.Apply(glyphs.GetRange(start, i - start)));
+                if (i < glyphs.Count)
+                {
+                    output.Add(glyphs[i]);
+                }
+                start = i + 1;
+            }
+        }
+        return output;
     }
+
+    private List<int> Glyphs(string text) => Shape(text).Select(s => s.Glyph).ToList();
 
     /// <summary>Returns the character codes for <paramref name="text"/>: glyph indexes, two bytes each.</summary>
     /// <exception cref="ArgumentException">The font has no glyph for a character.</exception>
@@ -496,41 +576,82 @@ public sealed class TrueTypeFont : Font
 
     private int GlyphWidth(int glyph) => Scale(_advances[glyph]);
 
-    /// <inheritdoc/>
+    /// <summary>Total advance width of character codes, kerning included, in thousandths of the font size.</summary>
     public override int CodeWidth(ReadOnlySpan<byte> codes)
     {
         int total = 0;
         for (int i = 0; i + 1 < codes.Length; i += 2)
         {
             total += GlyphWidth(codes[i] << 8 | codes[i + 1]);
+            if (Kerning && i > 0)
+            {
+                total += Pair(codes[i - 2] << 8 | codes[i - 1], codes[i] << 8 | codes[i + 1]);
+            }
         }
         return total;
     }
 
-    /// <inheritdoc/>
-    public override double Width(string text, double size)
+    /// <summary>The kerning between two glyphs, in thousandths of the font size.</summary>
+    private int Pair(int left, int right)
     {
-        int total = 0;
-        foreach (int glyph in Glyphs(text))
+        if (!Kerning)
         {
-            total += GlyphWidth(glyph);
+            return 0;
         }
-        return total * size / 1000;
+        long key = (long)left << 16 | (long)right;
+        if (!_pairCache.TryGetValue(key, out int value))
+        {
+            var (_, kerns) = ReadLayout();
+            value = _pairCache[key] = kerns.IsEmpty ? 0 : Scale(kerns.Pair(left, right));
+        }
+        return value;
     }
+
+    /// <inheritdoc/>
+    internal override int Kern(ReadOnlySpan<byte> left, ReadOnlySpan<byte> right)
+    {
+        if (left.Length < 2 || right.Length < 2)
+        {
+            return 0;
+        }
+        return Pair(left[^2] << 8 | left[^1], right[0] << 8 | right[1]);
+    }
+
+    /// <inheritdoc/>
+    internal override List<object> Kerned(byte[] codes)
+    {
+        var parts = new List<object>();
+        int start = 0;
+        for (int i = 2; i + 1 < codes.Length; i += 2)
+        {
+            int kern = Pair(codes[i - 2] << 8 | codes[i - 1], codes[i] << 8 | codes[i + 1]);
+            if (kern != 0)
+            {
+                parts.Add(codes[start..i]);
+                parts.Add(-kern);
+                start = i;
+            }
+        }
+        parts.Add(codes[start..(codes.Length / 2 * 2)]);
+        return parts;
+    }
+
+    /// <inheritdoc/>
+    public override double Width(string text, double size) => CodeWidth(Encode(text)) * size / 1000;
 
     /// <inheritdoc/>
     public override string ToString() => $"TrueTypeFont({Name})";
 
     // -- embedding --------------------------------------------------------------------------------
 
-    /// <summary>Notes the glyphs <paramref name="text"/> draws, each with the first character it stood for.</summary>
+    /// <summary>Notes the glyphs <paramref name="text"/> draws, each with the first text it stood for.</summary>
     internal void Record(Dictionary<int, string> used, string text)
     {
-        foreach (Rune rune in text.EnumerateRunes())
+        foreach (string line in text.Split('\n'))
         {
-            if (rune.Value != '\n')
+            foreach (var shaped in Shape(line, strict: false))
             {
-                used.TryAdd(Glyph(rune.Value), rune.ToString());
+                used.TryAdd(shaped.Glyph, shaped.Text);
             }
         }
     }

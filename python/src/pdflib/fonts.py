@@ -73,6 +73,14 @@ class StandardFont:
         """Advance width of ``text`` at ``size`` points, in points."""
         return self.code_width(self.encode(text)) * size / 1000
 
+    def kern_between(self, left: bytes, right: bytes) -> int:
+        """Kerning between two runs of codes: none for the standard fonts."""
+        return 0
+
+    def kerned(self, codes: bytes) -> list[bytes | int]:
+        """``codes`` as TJ operands: the standard fonts are not kerned."""
+        return [codes]
+
     def to_dictionary(self) -> PdfDictionary:
         """The font dictionary to put in a PDF file."""
         d = PdfDictionary({"Type": PdfName("Font"), "Subtype": PdfName("Type1"), "BaseFont": PdfName(self.name)})

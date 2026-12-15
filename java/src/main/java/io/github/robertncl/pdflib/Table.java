@@ -360,7 +360,7 @@ public final class Table {
                     case RIGHT -> p.x() + p.width() - padding - lineWidth;
                 };
                 if (codes.length > 0) {
-                    c.setTextMatrix(1, 0, 0, 1, left, baseline).showText(codes);
+                    c.setTextMatrix(1, 0, 0, 1, left, baseline).showKerned(p.font().kerned(codes));
                 }
                 baseline -= p.leading();
             }

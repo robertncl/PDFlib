@@ -119,6 +119,37 @@ public sealed class ContentBuilder
         return Op("Tj");
     }
 
+    /// <summary>
+    /// Shows runs of codes (<c>byte[]</c>) with position adjustments (<c>int</c>, in thousandths
+    /// of the font size) between them (TJ, 9.4.3); one run alone is shown with Tj.
+    /// </summary>
+    public ContentBuilder ShowKerned(IReadOnlyList<object> parts)
+    {
+        if (parts.Count == 1)
+        {
+            return ShowText((byte[])parts[0]);
+        }
+        _output.WriteByte((byte)'[');
+        for (int i = 0; i < parts.Count; i++)
+        {
+            if (i > 0)
+            {
+                _output.WriteByte((byte)' ');
+            }
+            if (parts[i] is byte[] codes)
+            {
+                new PdfString(codes).WriteTo(_output);
+            }
+            else
+            {
+                PdfObject.WriteAscii(_output, PdfReal.Format((int)parts[i]));
+            }
+        }
+        _output.WriteByte((byte)']');
+        _output.WriteByte((byte)' ');
+        return Op("TJ");
+    }
+
     /// <summary>Begins a marked-content sequence (14.6): <c>/tag BMC</c>.</summary>
     public ContentBuilder BeginMarkedContent(string tag)
     {
