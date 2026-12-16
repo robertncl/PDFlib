@@ -61,7 +61,7 @@ public sealed class EditPage : Page
 
     internal PdfDictionary Dictionary { get; }
 
-    internal bool Rotated { get; private set; }
+    internal bool RotationChanged { get; private set; }
 
     /// <summary>Turns the page clockwise by a multiple of 90 degrees (negative turns it back).</summary>
     public void Rotate(int degrees)
@@ -71,14 +71,14 @@ public sealed class EditPage : Page
             throw new ArgumentException("pages turn by multiples of 90 degrees", nameof(degrees));
         }
         Rotation = (((Rotation + degrees) % 360) + 360) % 360;
-        Rotated = true;
+        RotationChanged = true;
     }
 
     internal bool Flatten { get; set; } // set by the editor when the page's fields are flattened
 
     internal bool Signature { get; set; } // set by the editor when a new signature field goes on the page
 
-    internal bool Changed => Rotated || Links.Count > 0 || Annotations.Count > 0 || Fields.Count > 0 || Flatten
+    internal bool Changed => RotationChanged || Links.Count > 0 || Annotations.Count > 0 || Fields.Count > 0 || Flatten
         || Signature || Content.Data.Length > 0 || _under.Content.Data.Length > 0;
 }
 
@@ -538,6 +538,10 @@ public sealed class Editor : IPageOwner
                         }
                         own.Set("XObject", imageDict);
                     }
+                    if (layer.Opacities.Count > 0)
+                    {
+                        own.Set("ExtGState", layer.ExtGStateResources());
+                    }
                     IReadOnlyList<double> box = page.Box;
                     PdfReference form = c.Add(new PdfStream(layer.Content.Data, new PdfDictionary()
                         .Set("Type", new PdfName("XObject")).Set("Subtype", new PdfName("Form"))
@@ -592,7 +596,7 @@ public sealed class Editor : IPageOwner
                 newContents.Add(c.Add(new PdfStream(Encoding.Latin1.GetBytes(after))));
                 d.Set("Contents", newContents);
             }
-            if (page.Rotated)
+            if (page.RotationChanged)
             {
                 d.Set("Rotate", page.Rotation);
             }
@@ -756,6 +760,11 @@ public sealed class Editor : IPageOwner
     public byte[] ToBytes(bool incremental = false)
     {
         CheckPermissions();
+        if (_pages.Values.Any(p => p.Scopes.Count > 0 || p.Under.Scopes.Count > 0))
+        {
+            throw new InvalidOperationException(
+                "a graphics scope (opacity, transform or clip) is still open on a page; close it first");
+        }
         Changes c = GetChanges(FirstNewNumber());
         var offsets = new Dictionary<int, long>();
         byte[] output = incremental ? Incremental(c, offsets) : Whole(c, offsets);
@@ -777,7 +786,7 @@ public sealed class Editor : IPageOwner
     {
         Permission allowed = Reader.Permissions;
         bool modify = _flatten || Info.ToDictionary() is not null || _pages.Values.Any(p =>
-            p.Rotated || p.Content.Data.Length > 0 || p.Under.Content.Data.Length > 0);
+            p.RotationChanged || p.Content.Data.Length > 0 || p.Under.Content.Data.Length > 0);
         bool annotate = _pages.Values.Any(p => p.Links.Count > 0 || p.Annotations.Count > 0);
         bool newFields = _pages.Values.Any(p => p.Fields.Count > 0);
         string? refused = null;

@@ -13,7 +13,7 @@ public sealed class ContentBuilder
     /// <summary>The content stream so far.</summary>
     public byte[] Data => _output.ToArray();
 
-    private ContentBuilder Op(string op, params double[] operands)
+    internal ContentBuilder Op(string op, params double[] operands)
     {
         foreach (double operand in operands)
         {
@@ -59,6 +59,66 @@ public sealed class ContentBuilder
 
     /// <summary>G</summary>
     public ContentBuilder SetStrokeGray(double gray) => Op("G", gray);
+
+    /// <summary>J: 0 butt, 1 round, 2 projecting square (Table 54).</summary>
+    public ContentBuilder SetLineCap(int cap) => Op("J", cap);
+
+    /// <summary>j: 0 miter, 1 round, 2 bevel (Table 55).</summary>
+    public ContentBuilder SetLineJoin(int join) => Op("j", join);
+
+    /// <summary>d: dashes and gaps, in turn, starting <paramref name="phase"/> into the pattern (8.4.3.6).</summary>
+    public ContentBuilder SetDash(IReadOnlyList<double> lengths, double phase)
+    {
+        _output.WriteByte((byte)'[');
+        for (int i = 0; i < lengths.Count; i++)
+        {
+            if (i > 0)
+            {
+                _output.WriteByte((byte)' ');
+            }
+            PdfObject.WriteAscii(_output, PdfReal.Format(lengths[i]));
+        }
+        PdfObject.WriteAscii(_output, "] ");
+        return Op("d", phase);
+    }
+
+    /// <summary>gs: applies an ExtGState resource (8.4.5).</summary>
+    public ContentBuilder SetGraphicsState(string resourceName)
+    {
+        new PdfName(resourceName).WriteTo(_output);
+        _output.WriteByte((byte)' ');
+        return Op("gs");
+    }
+
+    /// <summary>k</summary>
+    public ContentBuilder SetFillCmyk(double c, double m, double y, double k) => Op("k", c, m, y, k);
+
+    /// <summary>K</summary>
+    public ContentBuilder SetStrokeCmyk(double c, double m, double y, double k) => Op("K", c, m, y, k);
+
+    /// <summary>Sets the fill or stroke color in its device color space (8.6.8): g/G, rg/RG or k/K.</summary>
+    public ContentBuilder SetPaint(Paint paint, bool stroke)
+    {
+        IReadOnlyList<double> v = paint.Components;
+        return v.Count switch
+        {
+            1 => stroke ? SetStrokeGray(v[0]) : SetFillGray(v[0]),
+            3 => stroke ? SetStrokeRgb(v[0], v[1], v[2]) : SetFillRgb(v[0], v[1], v[2]),
+            _ => stroke ? SetStrokeCmyk(v[0], v[1], v[2], v[3]) : SetFillCmyk(v[0], v[1], v[2], v[3]),
+        };
+    }
+
+    /// <summary>f*</summary>
+    public ContentBuilder FillEvenOdd() => Op("f*");
+
+    /// <summary>B*</summary>
+    public ContentBuilder FillAndStrokeEvenOdd() => Op("B*");
+
+    /// <summary>n: ends the path without painting it (after a clip).</summary>
+    public ContentBuilder EndPath() => Op("n");
+
+    /// <summary>W or W*: intersects the clipping path with the current path (8.5.4).</summary>
+    public ContentBuilder Clip(bool evenOdd = false) => Op(evenOdd ? "W*" : "W");
 
     /// <summary>m</summary>
     public ContentBuilder MoveTo(double x, double y) => Op("m", x, y);

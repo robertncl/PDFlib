@@ -39,6 +39,7 @@ same calls produce byte-identical files in every language.
 | Object streams and cross-reference streams on output | ✅ | ✅ | ✅ |
 | Image extraction (JPEG and JPEG 2000 as they are, others as PNG); CCITT fax decoding | ✅ | ✅ | ✅ |
 | HTML and CSS to PDF (basic: blocks, inline styles, lists, tables, images, links) | ✅ | ✅ | ✅ |
+| Vector graphics: paths, circles, ellipses, polygons, rounded rectangles, dashes, caps, joins; gray, RGB and CMYK; opacity; transforms; clipping | ✅ | ✅ | ✅ |
 
 ## Reading
 
@@ -214,6 +215,60 @@ recompressed (PNGs with alpha, and interlaced PNGs): each platform's zlib may
 compress differently.
 
 Font widths come from Adobe's AFM files: see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
+Shapes and graphics:
+
+```python
+from pdflib import Shape
+
+page.draw_circle(300, 400, 50, stroke=None, fill=(0, 0.5, 1, 0))        # a CMYK fill
+page.draw_rect(72, 600, 200, 80, fill=0.95, radius=10, dash=[4, 2])     # gray, rounded, dashed
+page.draw_polygon([(72, 300), (122, 380), (172, 300)], fill=(0, 0.6, 0), join="round")
+page.draw_line(72, 280, 522, 280, 3, (1, 0, 0), cap="round")
+arrow = Shape().move_to(0, 0).line_to(40, 0).line_to(40, 10).curve_to(30, 20, 10, 20, 0, 10).close()
+page.draw_shape(arrow, stroke=(0, 0, 1), fill=None, line_width=2)
+
+with page.opacity(0.3), page.rotated(45, 300, 420):     # partly transparent, turned 45° about a point
+    page.draw_text("DRAFT", 150, 420, size=96, color=(1, 0, 0))
+with page.clip(Shape().circle(150, 150, 60)):           # draw only inside the circle
+    page.draw_image(logo, 90, 90, width=120)
+```
+
+A color is a gray level (`0.5`), an RGB triple or a CMYK quadruple, each component from 0 to 1.
+`draw_shape` strokes and fills any `Shape`: subpaths of lines, Bézier curves, rectangles
+(optionally rounded), ellipses, circles and polygons, with the nonzero or even-odd rule
+(`even_odd=True`). Lines take a width, a dash pattern (`dash`, `dash_phase`), a cap (`"butt"`,
+`"round"`, `"square"`) and a join (`"miter"`, `"round"`, `"bevel"`). Ellipses are four Bézier curves,
+which is within 0.03% of the radius.
+
+`opacity`, `transform` (any invertible matrix), `rotated` and `clip` change what is drawn until the
+block ends; they nest, and the page cannot be written while one is open. The same opacity is one
+ExtGState resource however often it is used. These work on the layers of an `Editor` page too.
+
+Java uses a `ShapeStyle` builder and try-with-resources:
+
+```java
+page.drawCircle(300, 400, 50, new ShapeStyle().stroke(null).fill(Paint.cmyk(0, 0.5, 1, 0)));
+page.drawRect(72, 600, 200, 80, 10, new ShapeStyle().fill(Paint.gray(0.95)).dash(4, 2));
+try (var faint = page.opacity(0.3); var turned = page.rotated(45, 300, 420)) {
+    page.drawText("DRAFT", 150, 420, "Helvetica", 96, Color.rgb(1, 0, 0));
+}
+```
+
+.NET uses `ShapeStyle` with init properties and `using`:
+
+```csharp
+page.DrawCircle(300, 400, 50, new ShapeStyle { Stroke = null, Fill = Paint.Cmyk(0, 0.5, 1, 0) });
+using (page.Opacity(0.3))
+using (page.Rotated(45, 300, 420))
+{
+    page.DrawText("DRAFT", 150, 420, "Helvetica", 96, new Color(1, 0, 0));
+}
+```
+
+`Paint` is gray, RGB or CMYK; a `Color` is an RGB `Paint`, so it works wherever a `Paint` does.
+
+Not yet: shadings and gradients, patterns, blend modes, soft masks, and ICC-based or spot colors.
 
 TrueType and OpenType fonts:
 
@@ -436,7 +491,7 @@ conformant:
 - standard (non-embedded) fonts, including the default Helvetica, so pass a `TrueTypeFont`;
 - encryption;
 - form fields and free-text or stamp annotations, which draw with standard fonts;
-- CMYK images;
+- CMYK images and CMYK colors, since the output intent is sRGB;
 - PDF 2.0;
 - pages larger than 14,400 points.
 

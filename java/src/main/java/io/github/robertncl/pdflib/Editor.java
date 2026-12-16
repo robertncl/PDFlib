@@ -473,6 +473,9 @@ public final class Editor implements PageOwner {
                         layer.getImages().forEach((resource, image) -> imageDict.put(resource, imageRefs.get(image)));
                         own.put("XObject", imageDict);
                     }
+                    if (!layer.getOpacities().isEmpty()) {
+                        own.put("ExtGState", layer.extGStateResources());
+                    }
                     double[] box = page.getBox();
                     PdfReference form = c.add(new PdfStream(layer.getContent().getData(), new PdfDictionary()
                             .put("Type", new PdfName("XObject")).put("Subtype", new PdfName("Form"))
@@ -660,6 +663,12 @@ public final class Editor implements PageOwner {
      */
     public byte[] toBytes(boolean incremental) {
         checkPermissions();
+        for (EditPage page : pages.values()) {
+            if (!page.scopes.isEmpty() || !page.getUnder().scopes.isEmpty()) {
+                throw new IllegalStateException(
+                        "a graphics scope (opacity, transform or clip) is still open on a page; close it first");
+            }
+        }
         Changes c = changes(firstNewNumber());
         Map<Integer, Integer> offsets = new HashMap<>();
         byte[] out = incremental ? incremental(c, offsets) : whole(c, offsets);

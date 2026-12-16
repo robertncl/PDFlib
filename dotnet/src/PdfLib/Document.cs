@@ -34,6 +34,15 @@ public class Page
     /// <summary>Whether marked content is open.</summary>
     internal bool Marking { get; set; }
 
+    // Graphics state parameter dictionaries (8.4.5) this page uses: resource name -> opacity.
+    private readonly List<KeyValuePair<string, double>> _opacities = new();
+
+    /// <summary>The open graphics scopes (opacity, transformation, clipping), innermost last.</summary>
+    internal List<GraphicsScope> Scopes { get; } = new();
+
+    /// <summary>Whether a CMYK color was used, which PDF/A with an sRGB output intent forbids.</summary>
+    internal bool UsesCmyk { get; private set; }
+
     /// <summary>A link annotation (12.5.6.5): a URI, or a page of the document and the top of the view.</summary>
     internal sealed record Link(double[] Rect, string? Uri, Page? Target, double? Top);
 
@@ -364,14 +373,14 @@ public class Page
     }
 
     /// <summary>Draws one line of text with its baseline starting at (x, y). Returns its width in points.</summary>
-    public double DrawText(string text, double x, double y, string font = "Helvetica", double size = 12, Color? color = null) =>
+    public double DrawText(string text, double x, double y, string font = "Helvetica", double size = 12, Paint? color = null) =>
         DrawText(text, x, y, StandardFont.Of(font), size, color);
 
     /// <summary>
     /// Draws one line of text with its baseline starting at (x, y), in a standard font or a
     /// <see cref="TrueTypeFont"/>. Returns its width in points.
     /// </summary>
-    public double DrawText(string text, double x, double y, Font font, double size = 12, Color? color = null)
+    public double DrawText(string text, double x, double y, Font font, double size = 12, Paint? color = null)
     {
         CheckSize(size);
         Font f = font ?? throw new ArgumentNullException(nameof(font));
@@ -381,7 +390,7 @@ public class Page
         Content.SaveState();
         if (color is { } c)
         {
-            Content.SetFillRgb(c.Red, c.Green, c.Blue);
+            SetPaint(c, false);
         }
         Content.BeginText().SetFont(resource, size).MoveText(x, y).ShowKerned(f.Kerned(codes)).EndText();
         Content.RestoreState();
@@ -397,12 +406,12 @@ public class Page
     /// Returns the y coordinate of the bottom of the last line.
     /// </summary>
     public double DrawTextBox(string text, double x, double y, double width, string font = "Helvetica",
-        double size = 12, double? leading = null, Align align = Align.Left, Color? color = null) =>
+        double size = 12, double? leading = null, Align align = Align.Left, Paint? color = null) =>
         DrawTextBox(text, x, y, width, StandardFont.Of(font), size, leading, align, color);
 
     /// <summary>As the other <c>DrawTextBox</c>, in a standard font or a <see cref="TrueTypeFont"/>.</summary>
     public double DrawTextBox(string text, double x, double y, double width, Font font,
-        double size = 12, double? leading = null, Align align = Align.Left, Color? color = null)
+        double size = 12, double? leading = null, Align align = Align.Left, Paint? color = null)
     {
         if (!(width > 0))
         {
@@ -417,7 +426,7 @@ public class Page
         Content.SaveState();
         if (color is { } c)
         {
-            Content.SetFillRgb(c.Red, c.Green, c.Blue);
+            SetPaint(c, false);
         }
         Content.BeginText().SetFont(resource, size);
         double baseline = y - f.Ascent * size / 1000;
@@ -454,13 +463,40 @@ public class Page
         (table ?? throw new ArgumentNullException(nameof(table))).Draw(this, x, top, width, bottom, start);
 
     /// <summary>Draws a straight line.</summary>
-    public void DrawLine(double x1, double y1, double x2, double y2, double lineWidth = 1, Color? color = null)
+    public void DrawLine(double x1, double y1, double x2, double y2, double lineWidth = 1, Paint? color = null) =>
+        DrawLine(x1, y1, x2, y2, lineWidth, color, null);
+
+    /// <summary>
+    /// Draws a straight line in the style's stroke color, width, dash pattern and cap; nothing if the
+    /// style has no stroke color.
+    /// </summary>
+    public void DrawLine(double x1, double y1, double x2, double y2, ShapeStyle style)
     {
+        if (style.Stroke is { } stroke)
+        {
+            DrawLine(x1, y1, x2, y2, style.LineWidth, stroke, style);
+        }
+    }
+
+    private void DrawLine(double x1, double y1, double x2, double y2, double lineWidth, Paint? color, ShapeStyle? style)
+    {
+        if (!(double.IsFinite(lineWidth) && lineWidth >= 0))
+        {
+            throw new ArgumentException("line width must be a finite number, at least 0", nameof(lineWidth));
+        }
         bool marked = Structure.Begin(this, "Artifact");
-        Content.SaveState().SetLineWidth(lineWidth);
+        Content.SaveState();
+        if (style is null)
+        {
+            Content.SetLineWidth(lineWidth);
+        }
+        else
+        {
+            style.ApplyStroke(Content);
+        }
         if (color is { } c)
         {
-            Content.SetStrokeRgb(c.Red, c.Green, c.Blue);
+            SetPaint(c, true);
         }
         Content.MoveTo(x1, y1).LineTo(x2, y2).Stroke().RestoreState();
         Structure.End(this, marked);
@@ -471,10 +507,26 @@ public class Page
     /// in black; pass <paramref name="noStroke"/> for no outline and a <paramref name="fill"/> color
     /// to fill it.
     /// </summary>
-    public void DrawRect(double x, double y, double width, double height, Color? stroke = null, Color? fill = null,
-        double lineWidth = 1, bool noStroke = false)
+    public void DrawRect(double x, double y, double width, double height, Paint? stroke = null, Paint? fill = null,
+        double lineWidth = 1, bool noStroke = false) =>
+        DrawRect(x, y, width, height, 0, new ShapeStyle
+        {
+            Stroke = noStroke ? null : stroke ?? Color.Black, Fill = fill, LineWidth = lineWidth,
+        });
+
+    /// <summary>
+    /// Draws a rectangle with its lower-left corner at (x, y), its corners rounded with
+    /// <paramref name="radius"/> (0 for square corners), in <paramref name="style"/>.
+    /// </summary>
+    public void DrawRect(double x, double y, double width, double height, double radius, ShapeStyle style)
     {
-        Color? outline = noStroke ? null : stroke ?? Color.Black;
+        if (radius != 0)
+        {
+            DrawShape(new Shape().Rect(x, y, width, height, radius), style);
+            return;
+        }
+        Paint? outline = style.Stroke;
+        Paint? fill = style.Fill;
         if (outline is null && fill is null)
         {
             return;
@@ -483,11 +535,19 @@ public class Page
         Content.SaveState();
         if (outline is { } s)
         {
-            Content.SetLineWidth(lineWidth).SetStrokeRgb(s.Red, s.Green, s.Blue);
+            if (style.HasStrokeOptions)
+            {
+                style.ApplyStroke(Content);
+            }
+            else
+            {
+                Content.SetLineWidth(style.LineWidth);
+            }
+            SetPaint(s, true);
         }
         if (fill is { } f)
         {
-            Content.SetFillRgb(f.Red, f.Green, f.Blue);
+            SetPaint(f, false);
         }
         Content.Rectangle(x, y, width, height);
         if (outline is not null && fill is not null)
@@ -504,6 +564,193 @@ public class Page
         }
         Content.RestoreState();
         Structure.End(this, marked);
+    }
+
+    /// <summary>
+    /// Strokes <paramref name="shape"/> with the style's outline (black by default) and fills it with
+    /// its fill (none by default): see <see cref="ShapeStyle"/>.
+    /// </summary>
+    public void DrawShape(Shape shape, ShapeStyle? style = null)
+    {
+        if (shape is null || shape.IsEmpty)
+        {
+            throw new ArgumentException("DrawShape needs a Shape with at least one subpath", nameof(shape));
+        }
+        style ??= new ShapeStyle();
+        Paint? outline = style.Stroke;
+        Paint? fill = style.Fill;
+        if (outline is null && fill is null)
+        {
+            return;
+        }
+        bool marked = Structure.Begin(this, "Artifact");
+        Content.SaveState();
+        if (outline is { } s)
+        {
+            style.ApplyStroke(Content);
+            SetPaint(s, true);
+        }
+        if (fill is { } f)
+        {
+            SetPaint(f, false);
+        }
+        shape.WriteTo(Content);
+        if (outline is not null && fill is not null)
+        {
+            if (style.EvenOdd)
+            {
+                Content.FillAndStrokeEvenOdd();
+            }
+            else
+            {
+                Content.FillAndStroke();
+            }
+        }
+        else if (fill is not null)
+        {
+            if (style.EvenOdd)
+            {
+                Content.FillEvenOdd();
+            }
+            else
+            {
+                Content.Fill();
+            }
+        }
+        else
+        {
+            Content.Stroke();
+        }
+        Content.RestoreState();
+        Structure.End(this, marked);
+    }
+
+    /// <summary>Draws a circle centered at (x, y).</summary>
+    public void DrawCircle(double x, double y, double radius, ShapeStyle? style = null) =>
+        DrawShape(new Shape().Circle(x, y, radius), style);
+
+    /// <summary>Draws the ellipse that fits the rectangle with its lower-left corner at (x, y).</summary>
+    public void DrawEllipse(double x, double y, double width, double height, ShapeStyle? style = null) =>
+        DrawShape(new Shape().Ellipse(x, y, width, height), style);
+
+    /// <summary>Draws the closed polygon through the points <c>x0, y0, x1, y1, ...</c>.</summary>
+    public void DrawPolygon(ShapeStyle? style, params double[] xy) => DrawShape(new Shape().Polygon(xy), style);
+
+    /// <summary>Draws straight lines through the points <c>x0, y0, x1, y1, ...</c>, not closed.</summary>
+    public void DrawPolyline(ShapeStyle? style, params double[] xy) => DrawShape(new Shape().Polyline(xy), style);
+
+    /// <summary>
+    /// Makes what is drawn on this page until the returned scope is disposed partly transparent:
+    /// <paramref name="alpha"/> from 0 (invisible) to 1 (opaque), for strokes and fills, text and
+    /// images (11.3.7.2).
+    /// </summary>
+    public GraphicsScope Opacity(double alpha)
+    {
+        if (!(alpha is >= 0 and <= 1))
+        {
+            throw new ArgumentException("opacity is a number from 0 to 1", nameof(alpha));
+        }
+        string? resource = null;
+        foreach (var (name, value) in _opacities)
+        {
+            if (value == alpha)
+            {
+                resource = name;
+                break;
+            }
+        }
+        if (resource is null)
+        {
+            resource = "GS" + (_opacities.Count + 1);
+            _opacities.Add(new(resource, alpha));
+        }
+        Content.SaveState().SetGraphicsState(resource);
+        return new GraphicsScope(this);
+    }
+
+    /// <summary>
+    /// Transforms what is drawn on this page until the returned scope is disposed by the matrix
+    /// [a b c d e f] (8.3.4): a point (x, y) is drawn at (a·x + c·y + e, b·x + d·y + f).
+    /// </summary>
+    public GraphicsScope Transform(double a, double b, double c, double d, double e, double f)
+    {
+        if (new[] { a, b, c, d, e, f }.Any(v => !double.IsFinite(v)))
+        {
+            throw new ArgumentException("the numbers must be finite");
+        }
+        if (a * d - b * c == 0)
+        {
+            throw new ArgumentException("the matrix cannot be inverted");
+        }
+        Content.SaveState().Transform(a, b, c, d, e, f);
+        return new GraphicsScope(this);
+    }
+
+    /// <summary>
+    /// Rotates what is drawn on this page until the returned scope is disposed by
+    /// <paramref name="degrees"/> counterclockwise about (x, y).
+    /// </summary>
+    public GraphicsScope Rotated(double degrees, double x = 0, double y = 0)
+    {
+        if (!(double.IsFinite(degrees) && double.IsFinite(x) && double.IsFinite(y)))
+        {
+            throw new ArgumentException("the numbers must be finite");
+        }
+        double cos, sin;
+        if (degrees % 90 == 0) // exact, rather than nearly 0 or 1
+        {
+            int quarter = (int)(((degrees % 360) + 360) % 360) / 90;
+            cos = new double[] { 1, 0, -1, 0 }[quarter];
+            sin = new double[] { 0, 1, 0, -1 }[quarter];
+        }
+        else
+        {
+            double radians = degrees * (Math.PI / 180);
+            cos = Math.Cos(radians);
+            sin = Math.Sin(radians);
+        }
+        return Transform(cos, sin, -sin, cos, x - cos * x + sin * y, y - sin * x - cos * y);
+    }
+
+    /// <summary>
+    /// Draws only inside <paramref name="shape"/> on this page until the returned scope is disposed
+    /// (8.5.4). With <paramref name="evenOdd"/>, areas where subpaths overlap an even number of
+    /// times are outside.
+    /// </summary>
+    public GraphicsScope Clip(Shape shape, bool evenOdd = false)
+    {
+        if (shape is null || shape.IsEmpty)
+        {
+            throw new ArgumentException("Clip needs a Shape with at least one subpath", nameof(shape));
+        }
+        Content.SaveState();
+        shape.WriteTo(Content);
+        Content.Clip(evenOdd).EndPath();
+        return new GraphicsScope(this);
+    }
+
+    /// <summary>Resource names of the opacities this page uses (ExtGState), in order of first use.</summary>
+    public IReadOnlyList<KeyValuePair<string, double>> Opacities => _opacities;
+
+    /// <summary>The ExtGState resources for this page's opacities: stroking (CA) and nonstroking (ca) alike.</summary>
+    internal PdfDictionary ExtGStateResources()
+    {
+        var states = new PdfDictionary();
+        foreach (var (name, alpha) in _opacities)
+        {
+            states.Set(name, new PdfDictionary()
+                .Set("Type", new PdfName("ExtGState")).Set("CA", new PdfReal(alpha)).Set("ca", new PdfReal(alpha)));
+        }
+        return states;
+    }
+
+    private void SetPaint(Paint paint, bool stroke)
+    {
+        if (paint.IsCmyk)
+        {
+            UsesCmyk = true;
+        }
+        Content.SetPaint(paint, stroke);
     }
 }
 
@@ -763,6 +1010,11 @@ public sealed class Document : IPageOwner
         {
             throw new InvalidOperationException("marked content is still open on a page; close it first");
         }
+        if (_pages.Exists(p => p.Scopes.Count > 0))
+        {
+            throw new InvalidOperationException(
+                "a graphics scope (opacity, transform or clip) is still open on a page; close it first");
+        }
         if (_pdfa is not null)
         {
             Pdfa.Check(_pdfa, Version, _encryption is not null, _fonts, _pages, _images);
@@ -869,6 +1121,10 @@ public sealed class Document : IPageOwner
                     xobjects.Set(resource, imageRefs[image]);
                 }
                 resources.Set("XObject", xobjects);
+            }
+            if (page.Opacities.Count > 0)
+            {
+                resources.Set("ExtGState", page.ExtGStateResources());
             }
             var pageDict = new PdfDictionary()
                 .Set("Type", new PdfName("Page"))

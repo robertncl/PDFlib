@@ -253,6 +253,10 @@ internal static class Pdfa
             {
                 throw new InvalidOperationException("form fields use standard fonts, which PDF/A does not allow");
             }
+            if (page.UsesCmyk)
+            {
+                throw new InvalidOperationException("PDF/A with an sRGB output intent cannot use CMYK colors");
+            }
         }
         foreach (Image image in images)
         {

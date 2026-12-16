@@ -167,6 +167,8 @@ def check(doc: "Document") -> None:
             raise ValueError("free text and stamp annotations use a standard font, which PDF/A does not allow")
         if page.fields:
             raise ValueError("form fields use standard fonts, which PDF/A does not allow")
+        if page._cmyk:
+            raise ValueError("PDF/A with an sRGB output intent cannot use CMYK colors")
     for _, image in doc._images.values():
         if image.xobject.dictionary.get("ColorSpace") == PdfName("DeviceCMYK"):
             raise ValueError("PDF/A with an sRGB output intent cannot hold CMYK images")

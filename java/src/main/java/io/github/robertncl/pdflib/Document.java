@@ -319,6 +319,10 @@ public final class Document implements PageOwner {
             if (page.marking) {
                 throw new IllegalStateException("marked content is still open on a page; close it first");
             }
+            if (!page.scopes.isEmpty()) {
+                throw new IllegalStateException(
+                        "a graphics scope (opacity, transform or clip) is still open on a page; close it first");
+            }
         }
         if (pdfa != null) {
             Pdfa.check(pdfa, version, encryption != null, fonts.keySet(), pages, imageOrder);
@@ -410,6 +414,9 @@ public final class Document implements PageOwner {
                 PdfDictionary xobjects = new PdfDictionary();
                 page.getImages().forEach((resource, image) -> xobjects.put(resource, imageRefs.get(image)));
                 resources.put("XObject", xobjects);
+            }
+            if (!page.getOpacities().isEmpty()) {
+                resources.put("ExtGState", page.extGStateResources());
             }
             PdfDictionary pageDict = new PdfDictionary()
                     .put("Type", new PdfName("Page"))

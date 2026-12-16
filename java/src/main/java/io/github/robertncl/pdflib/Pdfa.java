@@ -228,6 +228,9 @@ final class Pdfa {
             if (!page.getFields().isEmpty()) {
                 throw new IllegalStateException("form fields use standard fonts, which PDF/A does not allow");
             }
+            if (page.cmyk) {
+                throw new IllegalStateException("PDF/A with an sRGB output intent cannot use CMYK colors");
+            }
         }
         for (Image image : images) {
             if (new PdfName("DeviceCMYK").equals(image.getXObject().getDictionary().get("ColorSpace"))) {
