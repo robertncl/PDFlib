@@ -218,10 +218,11 @@ public static class Filters
                 output.Write(buffer, 0, count);
             }
         }
-        catch (InvalidDataException e)
+        catch (Exception e) when (e is InvalidDataException or IOException)
         {
             // Truncated data still gives what could be decoded, which many damaged
-            // files need; data that is corrupt from the start is an error.
+            // files need; data that is corrupt from the start is an error. (Some corrupt
+            // data makes zlib fail with an IOException, ZLibException, instead.)
             if (output.Length == 0)
             {
                 throw new PdfSyntaxException($"corrupt FlateDecode data: {e.Message}");

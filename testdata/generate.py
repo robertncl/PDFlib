@@ -144,6 +144,64 @@ def length_chain(links=2000):
     return b.out
 
 
+def xref_stream_bomb(claimed=50_000_000):
+    """A sound file whose older cross-reference stream, about a hundred bytes of
+    Flate data compressed twice, claims 50 million free objects. Readers must not
+    build a table that large: a file cannot hold more objects than it has bytes."""
+    b = Builder(b"%PDF-1.5\n%\xe2\xe3\xcf\xd3\n")
+    b.obj(1, b"<< /Type /Catalog /Pages 2 0 R >>")
+    b.obj(2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>")
+    b.obj(3, b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>")
+    packed = zlib.compress(zlib.compress(bytes(claimed), 9), 9)
+    b.obj(4, b"<< /Type /XRef /Size %d /W [1 0 0] /Index [5 %d] /Filter [/FlateDecode /FlateDecode]"
+             b" /Length %d >>\nstream\n" % (claimed + 5, claimed, len(packed)) + packed + b"\nendstream")
+    xref_offset = len(b.out)
+    rows = b"".join(bytes([1]) + b.offsets[n].to_bytes(4, "big") for n in (1, 2, 3))
+    b.obj(5, b"<< /Type /XRef /Size 4 /W [1 4 0] /Index [1 3] /Root 1 0 R /Prev %d /Length %d >>"
+             b"\nstream\n" % (b.offsets[4], len(rows)) + rows + b"\nendstream")
+    assert b.offsets[5] == xref_offset
+    b.out += b"startxref\n%d\n%%%%EOF\n" % xref_offset
+    return b.out
+
+
+def object_stream_cache(padding=30_000_000):
+    """Objects 10 to 13 are the strings (s1) to (s4), in three object streams that
+    each decode to 30 MB (the object, then spaces), so that keeping every decoded
+    stream would take 90 MB; object 13 is in the first stream again. Object 14 is
+    in a stream that claims a billion objects. Readers keep decoded streams up to
+    a budget, and still read every object."""
+    b = Builder(b"%PDF-1.5\n%\xe2\xe3\xcf\xd3\n")
+    b.obj(1, b"<< /Type /Catalog /Pages 2 0 R >>")
+    b.obj(2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>")
+    b.obj(3, b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>")
+    streams = {4: [(10, b"(s1)"), (13, b"(s4)")], 5: [(11, b"(s2)")], 6: [(12, b"(s3)")]}
+    rows = {n: bytes([1]) + b.offsets[n].to_bytes(4, "big") + bytes(2) for n in (1, 2, 3)}
+    for number, objects in streams.items():
+        header, body = bytearray(), bytearray()
+        for index, (obj, text) in enumerate(objects):
+            header += b"%d %d " % (obj, len(body))
+            body += text + b" "
+            rows[obj] = bytes([2]) + number.to_bytes(4, "big") + index.to_bytes(2, "big")
+        body += b" " * (padding - len(body))
+        packed = zlib.compress(zlib.compress(bytes(header) + bytes(body), 9), 9)
+        b.obj(number, b"<< /Type /ObjStm /N %d /First %d /Filter [/FlateDecode /FlateDecode] /Length %d >>"
+                      b"\nstream\n" % (len(objects), len(header), len(packed)) + packed + b"\nendstream")
+        rows[number] = bytes([1]) + b.offsets[number].to_bytes(4, "big") + bytes(2)
+    packed = zlib.compress(b"14 0 (s5) ")
+    b.obj(7, b"<< /Type /ObjStm /N 1000000000 /First 5 /Filter /FlateDecode /Length %d >>"
+             b"\nstream\n" % len(packed) + packed + b"\nendstream")
+    rows[7] = bytes([1]) + b.offsets[7].to_bytes(4, "big") + bytes(2)
+    rows[14] = bytes([2]) + (7).to_bytes(4, "big") + bytes(2)
+    xref_offset = len(b.out)
+    rows[8] = bytes([1]) + xref_offset.to_bytes(4, "big") + bytes(2)
+    data = b"".join(rows.get(n, bytes(7)) for n in range(15))
+    b.obj(8, b"<< /Type /XRef /Size 15 /W [1 4 2] /Root 1 0 R /Length %d >>\nstream\n" % len(data)
+             + data + b"\nendstream")
+    assert b.offsets[8] == xref_offset
+    b.out += b"startxref\n%d\n%%%%EOF\n" % xref_offset
+    return b.out
+
+
 def png_chunk(kind, data):
     return len(data).to_bytes(4, "big") + kind + data + zlib.crc32(kind + data).to_bytes(4, "big")
 
@@ -1135,6 +1193,8 @@ def main():
         "broken-xref.pdf": classic(shift=13)[0].out,
         "no-xref.pdf": no_xref(),
         "length-chain.pdf": length_chain(),
+        "xref-stream-bomb.pdf": xref_stream_bomb(),
+        "object-stream-cache.pdf": object_stream_cache(),
         "text.pdf": text_pdf(),
         "lzw.pdf": lzw_pdf(),
         "font.ttf": ttf_font(),

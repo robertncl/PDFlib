@@ -126,6 +126,25 @@ def test_long_length_chain_does_not_overflow_the_stack():
         reader.get(number)
 
 
+def test_xref_stream_cannot_claim_more_objects_than_the_file_holds():
+    # A cross-reference stream of about a hundred bytes claims 50 million objects.
+    reader = open_fixture("xref-stream-bomb.pdf")
+    assert reader.repaired
+    assert len(reader.pages) == 1
+    assert len(reader.object_numbers) < 10
+
+
+def test_decoded_object_streams_are_kept_within_a_budget():
+    # Three object streams decode to 30 MB each; object 13 is in the first one again.
+    reader = open_fixture("object-stream-cache.pdf")
+    assert not reader.repaired
+    for number, text in ((10, b"s1"), (11, b"s2"), (12, b"s3"), (13, b"s4")):
+        assert reader.get(number) == PdfString(text)
+        assert reader._object_stream_bytes <= 64 * 1024 * 1024
+    with pytest.raises(PdfSyntaxError, match="more objects than the file"):
+        reader.get(14)  # its stream claims a billion objects
+
+
 def test_round_trip_through_writer():
     writer = PdfWriter("1.6")
     pages = writer.reserve()

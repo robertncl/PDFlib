@@ -223,7 +223,11 @@ public final class Filters {
             // which many damaged files need.
             while (!inflater.finished()) {
                 int count = inflater.inflate(buffer);
-                if (count == 0 && (inflater.needsInput() || inflater.needsDictionary())) {
+                if (count == 0 && inflater.needsDictionary()) {
+                    // PDF defines no preset dictionary, so nothing can be decoded.
+                    throw new PdfSyntaxException("corrupt FlateDecode data: it needs a preset dictionary");
+                }
+                if (count == 0 && inflater.needsInput()) {
                     break;
                 }
                 if (out.size() + (long) count > maxSize) {

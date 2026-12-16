@@ -68,6 +68,14 @@ public final class PdfReader {
     private final Set<Integer> resolving = new HashSet<>();
     // Objects being read at once; a few suffice for any real file.
     private static final int MAX_NESTED_LOADS = 32;
+    // Cross-reference streams and object streams are compressed, so a few hundred bytes can claim
+    // millions of objects. A file cannot hold more objects than it has bytes, so no more are listed
+    // than that (and never fewer than this many, for small files with sparse numbering).
+    private static final int MIN_OBJECT_LIMIT = 1 << 18;
+    // Decoded object streams are kept to read more objects from them, up to this many bytes in all.
+    private static final long OBJECT_STREAM_CACHE = 64L * 1024 * 1024;
+    private long objectStreamBytes;
+    private long xrefRows;
     private PdfDictionary trailer = new PdfDictionary();
     // The newest cross-reference section, for incremental updates (7.5.6): its offset (null after
     // a rebuild) and whether it is a stream.
@@ -157,8 +165,17 @@ public final class PdfReader {
         security = SecurityHandler.open(encrypt, fileId, password);
         // Objects read so far (to find the catalog or the encryption dictionary) were not decrypted.
         cache.clear();
-        objectStreams.clear();
+        clearObjectStreams();
         pages = null;
+    }
+
+    private void clearObjectStreams() {
+        objectStreams.clear();
+        objectStreamBytes = 0;
+    }
+
+    private long maxObjects() {
+        return Math.max(data.length, MIN_OBJECT_LIMIT);
     }
 
     // -- public API --------------------------------------------------------
@@ -490,12 +507,15 @@ public final class PdfReader {
             throw new PdfSyntaxException("object " + number + " is not an object stream");
         }
         PdfStream stream = (PdfStream) obj;
-        byte[] decoded = decode(stream);
         PdfObject count = resolve(stream.getDictionary().get("N"));
         PdfObject first = resolve(stream.getDictionary().get("First"));
         if (!(count instanceof PdfInteger) || !(first instanceof PdfInteger)) {
             throw new PdfSyntaxException("object stream " + number + " lacks N or First");
         }
+        if (((PdfInteger) count).getValue() > maxObjects()) {
+            throw new PdfSyntaxException("object stream " + number + " holds more objects than the file can");
+        }
+        byte[] decoded = decode(stream);
         Parser parser = new Parser(decoded);
         List<long[]> offsets = new ArrayList<>();
         for (long i = 0; i < ((PdfInteger) count).getValue(); i++) {
@@ -510,7 +530,13 @@ public final class PdfReader {
         }
         starts.add((long) decoded.length);
         ObjectStream result = new ObjectStream(decoded, offsets, sortedBounds(starts, decoded.length));
+        // Keep decoded streams for the objects still to be read from them, but not without limit:
+        // each can be hundreds of megabytes, and a hostile file can have many.
+        if (objectStreamBytes + decoded.length > OBJECT_STREAM_CACHE) {
+            clearObjectStreams();
+        }
         objectStreams.put(number, result);
+        objectStreamBytes += decoded.length;
         return result;
     }
 
@@ -534,6 +560,7 @@ public final class PdfReader {
     private List<Long> readXrefChain(long offset) {
         Set<Long> seen = new HashSet<>();
         xrefStreamBytes = 0;
+        xrefRows = 0;
         boolean first = true;
         Long next = offset;
         while (next != null) {
@@ -642,7 +669,10 @@ public final class PdfReader {
         if (xrefStreamBytes > data.length) {
             throw new PdfSyntaxException("cross-reference streams overlap");
         }
-        byte[] decoded = Filters.decode(stream.getData(), d.get("Filter"), d.get("DecodeParms"));
+        // No more rows than the file can have objects, so nothing more needs decoding.
+        long room = Math.max(0, maxObjects() - xrefRows) * row;
+        byte[] decoded = Filters.decode(stream.getData(), d.get("Filter"), d.get("DecodeParms"),
+                (int) Math.min(Filters.MAX_DECODED_SIZE, room));
         int pos = 0;
         for (int r = 0; r + 1 < ranges.size(); r += 2) {
             long start = ranges.get(r);
@@ -651,6 +681,7 @@ public final class PdfReader {
                 if (pos + row > decoded.length) {
                     return d;
                 }
+                xrefRows++;
                 long[] fields = new long[3];
                 for (int f = 0; f < 3; f++) {
                     long value = 0;
@@ -682,7 +713,7 @@ public final class PdfReader {
         startxref = null; // the file's own sections are wrong: nothing to update
         entries.clear();
         cache.clear();
-        objectStreams.clear();
+        clearObjectStreams();
         pages = null;
         String text = new String(data, StandardCharsets.ISO_8859_1);
         // Keep file order (as Python's dict does), so later scans see objects in that order.
@@ -748,7 +779,7 @@ public final class PdfReader {
             } catch (PdfException e) {
                 continue;
             }
-            for (int index = 0; index < stream.offsets().size(); index++) {
+            for (int index = 0; index < stream.offsets().size() && entries.size() < maxObjects(); index++) {
                 long number = stream.offsets().get(index)[0];
                 if (number >= 1 && number <= Integer.MAX_VALUE) {
                     entries.putIfAbsent((int) number, Entry.compressed(streamNumber, index));

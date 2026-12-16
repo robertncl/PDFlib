@@ -174,6 +174,31 @@ public class PdfReaderTests
         }
     }
 
+    [Fact]
+    public void XrefStreamCannotClaimMoreObjectsThanTheFileHolds()
+    {
+        // A cross-reference stream of about a hundred bytes claims 50 million objects.
+        PdfReader reader = Fixture("xref-stream-bomb.pdf");
+        Assert.True(reader.IsRepaired);
+        Assert.Single(reader.Pages);
+        Assert.True(reader.ObjectNumbers.Count < 10);
+    }
+
+    [Fact]
+    public void DecodedObjectStreamsAreKeptWithinABudget()
+    {
+        // Three object streams decode to 30 MB each; object 13 is in the first one again.
+        PdfReader reader = Fixture("object-stream-cache.pdf");
+        Assert.False(reader.IsRepaired);
+        Assert.Equal(Str("s1"), reader.Get(10));
+        Assert.Equal(Str("s2"), reader.Get(11));
+        Assert.Equal(Str("s3"), reader.Get(12));
+        Assert.Equal(Str("s4"), reader.Get(13));
+        // Its stream claims a billion objects.
+        var e = Assert.Throws<PdfSyntaxException>(() => reader.Get(14));
+        Assert.Contains("more objects than the file", e.Message);
+    }
+
     private static byte[] ClassicXref(params string[] objects)
     {
         var output = new System.Text.StringBuilder("%PDF-1.7\n");

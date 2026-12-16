@@ -64,6 +64,13 @@ class FiltersTest {
     }
 
     @Test
+    void flateWithAPresetDictionaryIsAnError() {
+        // The header's FDICT bit asks for a dictionary, which PDF does not define.
+        byte[] data = {0x78, 0x3f, 0x33, 0x50, 0x30, 0x50, 0x00};
+        assertThrows(PdfSyntaxException.class, () -> run(data, "FlateDecode"));
+    }
+
+    @Test
     void truncatedFlateGivesWhatDecoded() {
         byte[] original = b("0123456789".repeat(200));
         byte[] packed = zlib(original);
