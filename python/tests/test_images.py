@@ -64,10 +64,24 @@ def test_bad_images():
         Image.from_bytes(b"\xff\xd8\xff\xda")  # no frame header
     with pytest.raises(PdfUnsupportedError):
         Image.from_bytes(jpeg_header(3, precision=12))
-    with pytest.raises(PdfUnsupportedError):
-        load("interlaced.png")
+    with pytest.raises(ImageFormatError):
+        load("interlaced-bad.png")  # flagged as interlaced, but the data is not
     with pytest.raises(ImageFormatError):
         Image.from_bytes((TESTDATA / "rgb.png").read_bytes()[:40])
+
+
+@pytest.mark.parametrize("name", ["rgb", "gray2", "rgba16", "gray-alpha", "palette", "tiny"])
+def test_interlaced_png_gives_the_same_pixels(name):
+    # Each adam7-*.png has the pixels of adam7-*-plain.png, in seven passes.
+    interlaced, plain = load(f"adam7-{name}.png"), load(f"adam7-{name}-plain.png")
+    assert (interlaced.width, interlaced.height) == (plain.width, plain.height)
+    for key in ("ColorSpace", "BitsPerComponent", "Mask"):
+        assert interlaced.xobject.dictionary.get(key) == plain.xobject.dictionary.get(key)
+    assert "DecodeParms" not in interlaced.xobject.dictionary  # rows put together, then compressed
+    assert decoded(interlaced.xobject) == decoded(plain.xobject)
+    assert (interlaced.smask is None) == (plain.smask is None)
+    if plain.smask is not None:
+        assert decoded(interlaced.smask) == decoded(plain.smask)
 
 
 def test_png_alpha_inflation_is_bounded_by_its_size():

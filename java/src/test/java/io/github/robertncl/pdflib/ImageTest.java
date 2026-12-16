@@ -80,9 +80,31 @@ class ImageTest {
         assertThrows(ImageFormatException.class, () -> Image.fromBytes("GIF89a".getBytes(StandardCharsets.US_ASCII)));
         assertThrows(ImageFormatException.class, () -> Image.fromBytes(bytes(0xFF, 0xD8, 0xFF, 0xDA)));
         assertThrows(PdfUnsupportedException.class, () -> Image.fromBytes(jpegHeader(3, false, 12)));
-        assertThrows(PdfUnsupportedException.class, () -> load("interlaced.png"));
+        // Flagged as interlaced, but the data is not.
+        assertThrows(ImageFormatException.class, () -> load("interlaced-bad.png"));
         byte[] truncated = java.util.Arrays.copyOf(Files.readAllBytes(TESTDATA.resolve("rgb.png")), 40);
         assertThrows(ImageFormatException.class, () -> Image.fromBytes(truncated));
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"rgb", "gray2", "rgba16", "gray-alpha", "palette", "tiny"})
+    void interlacedPngGivesTheSamePixels(String name) throws Exception {
+        // Each adam7-*.png has the pixels of adam7-*-plain.png, in seven passes.
+        Image interlaced = load("adam7-" + name + ".png");
+        Image plain = load("adam7-" + name + "-plain.png");
+        assertEquals(plain.getWidth(), interlaced.getWidth());
+        assertEquals(plain.getHeight(), interlaced.getHeight());
+        PdfDictionary a = interlaced.getXObject().getDictionary();
+        PdfDictionary b = plain.getXObject().getDictionary();
+        for (String key : List.of("ColorSpace", "BitsPerComponent", "Mask")) {
+            assertEquals(b.get(key), a.get(key));
+        }
+        assertFalse(a.containsKey("DecodeParms")); // rows put together, then compressed
+        assertArrayEquals(decoded(plain.getXObject()), decoded(interlaced.getXObject()));
+        assertEquals(plain.getSMask() == null, interlaced.getSMask() == null);
+        if (plain.getSMask() != null) {
+            assertArrayEquals(decoded(plain.getSMask()), decoded(interlaced.getSMask()));
+        }
     }
 
     @Test

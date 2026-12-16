@@ -55,13 +55,40 @@ public class ImageTests
         Assert.False(Image.FromBytes(JpegHeader(4)).XObject.Dictionary.ContainsKey("Decode"));
     }
 
+    [Theory]
+    [InlineData("rgb")]
+    [InlineData("gray2")]
+    [InlineData("rgba16")]
+    [InlineData("gray-alpha")]
+    [InlineData("palette")]
+    [InlineData("tiny")]
+    public void InterlacedPngGivesTheSamePixels(string name)
+    {
+        // Each adam7-*.png has the pixels of adam7-*-plain.png, in seven passes.
+        Image interlaced = Load($"adam7-{name}.png");
+        Image plain = Load($"adam7-{name}-plain.png");
+        Assert.Equal((plain.Width, plain.Height), (interlaced.Width, interlaced.Height));
+        foreach (string key in new[] { "ColorSpace", "BitsPerComponent", "Mask" })
+        {
+            Assert.Equal(plain.XObject.Dictionary.Get(key), interlaced.XObject.Dictionary.Get(key));
+        }
+        Assert.False(interlaced.XObject.Dictionary.ContainsKey("DecodeParms")); // rows put together, then compressed
+        Assert.Equal(Decoded(plain.XObject), Decoded(interlaced.XObject));
+        Assert.Equal(plain.SMask is null, interlaced.SMask is null);
+        if (plain.SMask is not null)
+        {
+            Assert.Equal(Decoded(plain.SMask), Decoded(interlaced.SMask!));
+        }
+    }
+
     [Fact]
     public void BadImages()
     {
         Assert.Throws<ImageFormatException>(() => Image.FromBytes(Encoding.ASCII.GetBytes("GIF89a")));
         Assert.Throws<ImageFormatException>(() => Image.FromBytes(Bytes(0xFF, 0xD8, 0xFF, 0xDA)));
         Assert.Throws<PdfUnsupportedException>(() => Image.FromBytes(JpegHeader(3, precision: 12)));
-        Assert.Throws<PdfUnsupportedException>(() => Load("interlaced.png"));
+        // Flagged as interlaced, but the data is not.
+        Assert.Throws<ImageFormatException>(() => Load("interlaced-bad.png"));
         Assert.Throws<ImageFormatException>(() => Image.FromBytes(File.ReadAllBytes(TestData("rgb.png"))[..40]));
     }
 

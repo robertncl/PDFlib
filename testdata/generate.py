@@ -243,6 +243,51 @@ def png(width, height, depth, color_type, rows, extra=b"", interlace=0):
             + png_chunk(b"IDAT", zlib.compress(bytes(raw))) + png_chunk(b"IEND", b""))
 
 
+ADAM7 = ((0, 0, 8, 8), (4, 0, 8, 8), (0, 4, 4, 8), (2, 0, 4, 4), (0, 2, 2, 4), (1, 0, 2, 2), (0, 1, 1, 2))
+
+
+def pack_samples(samples, depth):
+    """Pack sample values into bytes: big-endian for 16 bits, most significant bits first below 8."""
+    if depth == 16:
+        return b"".join(v.to_bytes(2, "big") for v in samples)
+    if depth == 8:
+        return bytes(samples)
+    out = bytearray((len(samples) * depth + 7) // 8)
+    for i, v in enumerate(samples):
+        bit = i * depth
+        out[bit // 8] |= v << (8 - depth - bit % 8)
+    return bytes(out)
+
+
+def png_pair(width, height, depth, color_type, seed, extra=b""):
+    """The same pseudo-random pixels as a plain PNG and as an interlaced (Adam7) PNG.
+    Each pass of the interlaced one is filtered on its own, its row i with type i % 5."""
+    channels = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}[color_type]
+    state = seed
+    samples = []
+    for _ in range(height):
+        row = []
+        for _ in range(width * channels):
+            state = (state * 1103515245 + 12345) & 0x7FFFFFFF
+            row.append((state >> 8) % (1 << depth) if color_type != 3 else (state >> 8) % 3)
+        samples.append(row)
+    plain = png(width, height, depth, color_type, [pack_samples(r, depth) for r in samples], extra)
+    bpp = max(1, channels * depth // 8)
+    raw = bytearray()
+    for x0, y0, dx, dy in ADAM7:
+        rows = [pack_samples([samples[y][x * channels + c] for x in range(x0, width, dx) for c in range(channels)],
+                             depth) for y in range(y0, height, dy)]
+        rows = [r for r in rows if r]
+        previous = bytes(len(rows[0])) if rows else b""
+        for i, row in enumerate(rows):
+            raw += png_filter(i % 5, row, previous, bpp)
+            previous = row
+    ihdr = width.to_bytes(4, "big") + height.to_bytes(4, "big") + bytes([depth, color_type, 0, 0, 1])
+    interlaced = (b"\x89PNG\r\n\x1a\n" + png_chunk(b"IHDR", ihdr) + extra
+                  + png_chunk(b"IDAT", zlib.compress(bytes(raw))) + png_chunk(b"IEND", b""))
+    return plain, interlaced
+
+
 def png_files():
     """Small PNGs whose pixels the test suites check exactly."""
     rgb_rows = [bytes([255, 0, 0, 0, 255, 0, 0, 0, 255]),
@@ -269,8 +314,24 @@ def png_files():
                            + png_chunk(b"IHDR", (2).to_bytes(4, "big") * 2 + bytes([8, 6, 0, 0, 0]))
                            + png_chunk(b"IDAT", zlib.compress(bytes(8 << 20), 9)) + png_chunk(b"IEND", b"")),
         # Flagged as interlaced (the data is not): readers must reject it.
-        "interlaced.png": png(3, 5, 8, 2, rgb_rows, interlace=1),
+        "interlaced-bad.png": png(3, 5, 8, 2, rgb_rows, interlace=1),
+        **interlaced_files(),
     }
+
+
+def interlaced_files():
+    """Interlaced PNGs and plain ones with the same pixels: readers must give the same samples.
+    Sizes not multiples of 8 leave some passes short or empty."""
+    files = {}
+    palette = bytes([255, 0, 0, 0, 255, 0, 0, 0, 255])
+    for name, args in (("rgb", (13, 11, 8, 2, 1)), ("gray2", (13, 9, 2, 0, 2)),
+                       ("rgba16", (9, 10, 16, 6, 3)), ("gray-alpha", (3, 5, 8, 4, 4)),
+                       ("palette", (10, 7, 4, 3, 5, png_chunk(b"PLTE", palette) + png_chunk(b"tRNS", bytes([0, 128])))),
+                       ("tiny", (1, 1, 8, 2, 6))):
+        plain, interlaced = png_pair(*args)
+        files[f"adam7-{name}.png"] = interlaced
+        files[f"adam7-{name}-plain.png"] = plain
+    return files
 
 
 def text_pdf():

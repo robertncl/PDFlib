@@ -5,7 +5,9 @@ JPEG data is embedded unchanged with the DCTDecode filter. PNG data without
 an alpha channel is embedded unchanged too, as FlateDecode with the PNG
 predictor, which is the same compression PNG uses. PNGs with an alpha channel
 or a transparent palette are decoded so that the alpha can go in a separate
-soft mask; both parts are then compressed again.
+soft mask; both parts are then compressed again. So are interlaced PNGs
+(PNG specification, 8.2 "Interlace methods"), whose seven passes of Adam7
+are put back together into rows, because PDF images have no interlacing.
 """
 
 from __future__ import annotations
@@ -13,7 +15,7 @@ from __future__ import annotations
 import os
 import zlib
 
-from .errors import PdfUnsupportedError
+from .errors import PdfSyntaxError, PdfUnsupportedError
 from .filters import MAX_DECODED_SIZE, apply_predictor
 from .objects import PdfArray, PdfDictionary, PdfName, PdfStream, PdfString
 
@@ -157,8 +159,8 @@ def _png(data: bytes) -> Image:
     allowed = {0: (1, 2, 4, 8, 16), 2: (8, 16), 3: (1, 2, 4, 8), 4: (8, 16), 6: (8, 16)}
     if depth not in allowed[color_type]:
         raise ImageFormatError(f"bit depth {depth} is not valid for PNG color type {color_type}")
-    if interlace != 0:
-        raise PdfUnsupportedError("interlaced PNG is not supported")
+    if interlace not in (0, 1):
+        raise ImageFormatError(f"unknown PNG interlace method {interlace}")
     channels = _CHANNELS[color_type]
 
     if color_type == 3:
@@ -172,34 +174,45 @@ def _png(data: bytes) -> Image:
         color_space = PdfName("DeviceRGB")
 
     has_alpha = color_type in (4, 6) or (color_type == 3 and transparency is not None)
-    if not has_alpha:
+    mask = None
+    if transparency is not None and not has_alpha:  # color key masking (8.9.6.4)
+        samples = [int.from_bytes(transparency[i : i + 2], "big") for i in range(0, len(transparency) - 1, 2)]
+        if len(samples) != (1 if color_type == 0 else 3):
+            raise ImageFormatError("malformed PNG transparency chunk")
+        mask = PdfArray([v for s in samples for v in (s, s)])
+    if not has_alpha and not interlace:
         # Embed the PNG's own compressed data; the PNG predictor undoes its row filters.
         d = _image_dict(width, height, color_space, depth)
         d["Filter"] = PdfName("FlateDecode")
         d["DecodeParms"] = {"Predictor": 15, "Colors": channels, "BitsPerComponent": depth, "Columns": width}
-        if transparency is not None:  # color key masking (8.9.6.4)
-            samples = [int.from_bytes(transparency[i : i + 2], "big") for i in range(0, len(transparency) - 1, 2)]
-            if len(samples) != (1 if color_type == 0 else 3):
-                raise ImageFormatError("malformed PNG transparency chunk")
-            d["Mask"] = [v for s in samples for v in (s, s)]
+        if mask is not None:
+            d["Mask"] = mask
         return Image(width, height, PdfStream(bytes(idat), d))
 
-    # The alpha has to be split out, so the data is inflated here. Bound the
-    # work by what the declared size needs (one filter byte per row) so a
-    # small, highly compressed file cannot claim gigabytes.
+    # The alpha has to be split out, or the passes put together, so the data is
+    # inflated here. Bound the work by what the declared size needs (one filter
+    # byte per row) so a small, highly compressed file cannot claim gigabytes.
     row_length = (channels * depth * width + 7) // 8
-    expected = (row_length + 1) * height
-    if expected > MAX_DECODED_SIZE:
-        raise ImageFormatError(f"PNG image is too large to separate its alpha ({width}x{height})")
+    passes = _adam7(width, height) if interlace else [(0, 0, 1, 1, width, height)]
+    expected = sum(((channels * depth * pw + 7) // 8 + 1) * ph for _, _, _, _, pw, ph in passes)
+    if max(expected, row_length * height) > MAX_DECODED_SIZE:
+        raise ImageFormatError(f"PNG image is too large to decode ({width}x{height})")
     try:
         # Data past what the size needs is ignored, as libpng does, and never inflated.
         raw = zlib.decompressobj().decompress(bytes(idat), expected)
     except zlib.error as e:
         raise ImageFormatError(f"corrupt PNG image data: {e}") from None
-    parms = PdfDictionary({"Predictor": 15, "Colors": channels, "BitsPerComponent": depth, "Columns": width})
-    pixels = apply_predictor(raw, parms)
-    if len(pixels) < row_length * height:
-        raise ImageFormatError("PNG image data is too short")
+    try:
+        pixels = _unfilter(raw, passes, row_length, height, channels, depth)
+    except PdfSyntaxError as e:  # an unknown filter type
+        raise ImageFormatError(f"corrupt PNG image data: {e}") from None
+
+    if not has_alpha:
+        d = _image_dict(width, height, color_space, depth)
+        d["Filter"] = PdfName("FlateDecode")
+        if mask is not None:
+            d["Mask"] = mask
+        return Image(width, height, PdfStream(zlib.compress(pixels), d))
 
     if color_type == 3:
         assert transparency is not None
@@ -224,6 +237,60 @@ def _png(data: bytes) -> Image:
 
     d = _image_dict(width, height, color_space, color_bits)
     d["Filter"] = PdfName("FlateDecode")
-    mask = _image_dict(width, height, PdfName("DeviceGray"), alpha_bits)
-    mask["Filter"] = PdfName("FlateDecode")
-    return Image(width, height, PdfStream(zlib.compress(bytes(color)), d), PdfStream(zlib.compress(bytes(alpha)), mask))
+    soft = _image_dict(width, height, PdfName("DeviceGray"), alpha_bits)
+    soft["Filter"] = PdfName("FlateDecode")
+    return Image(width, height, PdfStream(zlib.compress(bytes(color)), d), PdfStream(zlib.compress(bytes(alpha)), soft))
+
+
+# The seven passes of Adam7: the first column and row of each, and the steps between them.
+_ADAM7 = ((0, 0, 8, 8), (4, 0, 8, 8), (0, 4, 4, 8), (2, 0, 4, 4), (0, 2, 2, 4), (1, 0, 2, 2), (0, 1, 1, 2))
+
+
+def _adam7(width: int, height: int) -> list[tuple[int, int, int, int, int, int]]:
+    """The passes that hold pixels, as (x0, y0, dx, dy, pass width, pass height)."""
+    passes = []
+    for x0, y0, dx, dy in _ADAM7:
+        pw = (width - x0 + dx - 1) // dx if width > x0 else 0
+        ph = (height - y0 + dy - 1) // dy if height > y0 else 0
+        if pw and ph:
+            passes.append((x0, y0, dx, dy, pw, ph))
+    return passes
+
+
+def _unfilter(raw: bytes, passes: list[tuple[int, int, int, int, int, int]], row_length: int, height: int,
+              channels: int, depth: int) -> bytes:
+    """Undo the row filters of each pass and put its pixels in place: the image's rows, packed."""
+    if len(passes) == 1 and passes[0][2] == 1:  # not interlaced: one pass of the whole image
+        parms = PdfDictionary({"Predictor": 15, "Colors": channels, "BitsPerComponent": depth,
+                               "Columns": passes[0][4]})
+        pixels = apply_predictor(raw, parms)
+        if len(pixels) < row_length * height:
+            raise ImageFormatError("PNG image data is too short")
+        return pixels[: row_length * height]
+    out = bytearray(row_length * height)
+    pos = 0
+    bpp = channels * depth // 8  # bytes per pixel, for 8 and 16 bits
+    for x0, y0, dx, dy, pw, ph in passes:
+        pass_row = (channels * depth * pw + 7) // 8
+        size = (pass_row + 1) * ph
+        parms = PdfDictionary({"Predictor": 15, "Colors": channels, "BitsPerComponent": depth, "Columns": pw})
+        rows = apply_predictor(raw[pos : pos + size], parms)
+        pos += size
+        if len(rows) < pass_row * ph:
+            raise ImageFormatError("PNG image data is too short")
+        for j in range(ph):
+            source = rows[j * pass_row : (j + 1) * pass_row]
+            base = (y0 + j * dy) * row_length
+            if depth >= 8:
+                step = dx * bpp
+                for k in range(bpp):  # each byte of a pixel, for every pixel of the row at once
+                    start = base + x0 * bpp + k
+                    out[start : start + (pw - 1) * step + 1 : step] = source[k::bpp]
+            else:  # one sample a pixel (gray or palette), several pixels a byte
+                ones = (1 << depth) - 1
+                for i in range(pw):
+                    bit = i * depth
+                    value = (source[bit >> 3] >> (8 - depth - (bit & 7))) & ones
+                    at = (x0 + i * dx) * depth
+                    out[base + (at >> 3)] |= value << (8 - depth - (at & 7))
+    return bytes(out)
