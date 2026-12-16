@@ -40,6 +40,7 @@ import os
 import re
 from typing import TYPE_CHECKING, Any, Mapping, Sequence
 
+from .errors import PdfError
 from .fonts import StandardFont, standard_font
 from .images import Image
 from .structure import _Element, begin, begin_part, end, tagging
@@ -1204,9 +1205,12 @@ class _Layout:
         path: str | None = None
         if _lower(src[:5]) != "data:" and self.base_dir is not None and src and "://" not in src \
                 and not src.startswith("/") and not src.startswith("\\"):
-            root = os.path.realpath(self.base_dir)
-            path = os.path.realpath(os.path.join(root, _unquote(src)))
-            key = path if path.startswith(root + os.sep) else ""
+            try:
+                root = os.path.realpath(self.base_dir)
+                path = os.path.realpath(os.path.join(root, _unquote(src)))
+                key = path if path.startswith(root + os.sep) else ""
+            except (OSError, ValueError):  # a null byte (%00), say
+                path, key = None, ""
         if key in self.images:
             return self.images[key]
         data: bytes | None = None
@@ -1223,13 +1227,13 @@ class _Layout:
             try:
                 with open(path, "rb") as f:
                     data = f.read()
-            except OSError:
+            except (OSError, ValueError):
                 data = None
         image = None
         if data is not None:
             try:
                 image = Image.from_bytes(data)
-            except ValueError:
+            except (ValueError, PdfError):  # not an image, or a kind not supported: the alt text shows
                 image = None
         self.images[key] = image
         return image

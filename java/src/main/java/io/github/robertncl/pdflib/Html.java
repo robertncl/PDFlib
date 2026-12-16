@@ -1676,7 +1676,8 @@ final class Html {
             if (bytes != null) {
                 try {
                     image = Image.fromBytes(bytes);
-                } catch (IllegalArgumentException e) {
+                } catch (IllegalArgumentException | PdfException e) {
+                    // not an image, or a kind not supported: the alt text shows
                     image = null;
                 }
             }

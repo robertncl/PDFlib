@@ -146,6 +146,34 @@ class HtmlTest {
     }
 
     @Test
+    void linksCannotLeadOutOfTheBaseDirectory(@TempDir Path dir) throws Exception {
+        Path inside = Files.createDirectory(dir.resolve("inside"));
+        Files.copy(TESTDATA.resolve("gray.jpg"), inside.resolve("a.jpg"));
+        Files.copy(TESTDATA.resolve("gray.jpg"), dir.resolve("secret.jpg"));
+        try {
+            Files.createSymbolicLink(inside.resolve("up"), dir);
+            Files.createSymbolicLink(inside.resolve("s.jpg"), dir.resolve("secret.jpg"));
+            Files.createSymbolicLink(inside.resolve("ok.jpg"), inside.resolve("a.jpg"));
+        } catch (java.io.IOException | UnsupportedOperationException e) {
+            org.junit.jupiter.api.Assumptions.abort("symbolic links cannot be made here");
+        }
+        String html = "<img src='up/secret.jpg' alt='L'><img src='s.jpg' alt='F'><img src='ok.jpg' alt='K'>";
+        byte[] data = render(html, new HtmlOptions().baseDirectory(inside));
+        assertEquals(1, new PdfReader(data).getImages(0).size());
+        assertEquals(List.of("LF"), text(data));
+    }
+
+    @Test
+    void badImageSourcesShowTheirAltText(@TempDir Path dir) throws Exception {
+        // A null byte in a path, and an image of a kind that cannot be embedded (interlaced PNG).
+        String interlaced = java.util.Base64.getEncoder().encodeToString(
+                Files.readAllBytes(TESTDATA.resolve("interlaced.png")));
+        String html = "<img src='%00' alt='N'><img src='a%00b.jpg' alt='M'><img src='data:image/png;base64,"
+                + interlaced + "' alt='I'>";
+        assertEquals(List.of("NMI"), text(render(html, new HtmlOptions().baseDirectory(dir))));
+    }
+
+    @Test
     void parserAndCss() {
         Html.Parser p = Html.parse("<p>one<p>two<ul><li>a<li>b</ul><table><tr><td>1<td>2<tr><td>3</table>");
         List<String> tags = new ArrayList<>();
