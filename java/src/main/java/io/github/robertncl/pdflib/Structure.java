@@ -89,6 +89,21 @@ final class Structure {
         return true;
     }
 
+    /**
+     * Opens marked content on {@code page} that is one more part of {@code element}, made earlier
+     * (a paragraph that goes on over lines and pages), if drawing on the page is tagged.
+     */
+    static boolean beginPart(Page page, Element element) {
+        if (!tagging(page)) {
+            return false;
+        }
+        page.marking = true;
+        int mcid = page.nextMcid++;
+        element.kids.add(new Content(page, mcid));
+        page.getContent().beginMarkedContent(element.tag, mcid);
+        return true;
+    }
+
     static void end(Page page, boolean opened) {
         if (opened) {
             page.marking = false;

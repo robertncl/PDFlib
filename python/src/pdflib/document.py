@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Callable, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Mapping, Sequence
 
 from .annotations import _Ink, _Line, _Markup, _New, _Note, _Shape, _Text, _box, _color, write_annotations
 from .content import ContentBuilder
@@ -668,6 +668,38 @@ class Document:
             if result.next_row == start:
                 raise ValueError(f"row {start} of the table, with the header rows, does not fit on a page")
         return result
+
+    def add_html(self, html: str, *, width: float = PageSize.A4[0], height: float = PageSize.A4[1],
+                 margin: float | Sequence[float] = 54, font: str = "Helvetica", size: float = 12,
+                 fonts: Mapping[str, TrueTypeFont | Sequence[TrueTypeFont | None]] | None = None,
+                 base_dir: str | None = None, bookmarks: bool = True) -> Page:
+        """Lay out an HTML document, with its CSS, on new pages of ``width``
+        by ``height`` points. Returns the last page. See :mod:`pdflib.html`
+        for the HTML and CSS it understands.
+
+        ``margin`` is the page margin in points: one number, or four (top,
+        right, bottom, left). ``font`` and ``size`` are the text's default
+        font family and size: ``Helvetica``, ``Times`` or ``Courier`` (or
+        ``sans-serif``, ``serif``, ``monospace``), or a family in ``fonts``.
+        ``fonts`` maps family names, as CSS ``font-family`` gives them, to a
+        :class:`TrueTypeFont` or to up to four: regular, bold, italic, bold
+        italic. Standard fonts show only the Windows-1252 characters; others
+        show as ``?``.
+
+        Images come from ``data:`` URIs, and from files under ``base_dir``
+        (paths relative to it, never outside it) if it is given. Nothing is
+        fetched over a network. With ``bookmarks``, headings are bookmarked.
+
+        Raises ValueError if a table row is taller than a page.
+        """
+        from .html import render
+
+        if isinstance(margin, (int, float)):
+            margins: Sequence[float] = [float(margin)] * 4
+        else:
+            margins = [float(m) for m in margin]
+        return render(self, html, width=float(width), height=float(height), margins=margins, font=font,
+                      size=float(size), fonts=fonts, base_dir=base_dir, bookmarks=bookmarks)
 
     def _check_page(self, page: Page) -> None:
         if not isinstance(page, Page) or page.document is not self:

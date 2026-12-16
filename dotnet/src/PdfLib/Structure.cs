@@ -80,6 +80,24 @@ internal static class Structure
         return true;
     }
 
+    /// <summary>
+    /// Opens marked content on <paramref name="page"/> that is one more part of
+    /// <paramref name="element"/>, made earlier (a paragraph that goes on over lines and pages), if
+    /// drawing on the page is tagged.
+    /// </summary>
+    internal static bool BeginPart(Page page, Element element)
+    {
+        if (!Tagging(page))
+        {
+            return false;
+        }
+        page.Marking = true;
+        int mcid = page.NextMcid++;
+        element.Kids.Add(new Content(page, mcid));
+        page.Content.BeginMarkedContent(element.Tag, mcid);
+        return true;
+    }
+
     internal static void End(Page page, bool opened)
     {
         if (opened)

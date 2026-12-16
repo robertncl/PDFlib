@@ -1,0 +1,145 @@
+using System.Security.Cryptography;
+using UglyToad.PdfPig;
+using UglyToad.PdfPig.Outline;
+using static PdfLib.Tests.TestUtil;
+
+namespace PdfLib.Tests;
+
+public class HtmlTests
+{
+    /// <summary>testdata/sample.html laid out the same way in the Python and Java suites.</summary>
+    private const string HtmlSha256 = "eac13f20b0f3de3d68906e83c3e22c90a9bcb7388d0c817649bd56143070eb55";
+    private const string HtmlTaggedSha256 = "31609e2f6fbde1bf934c148c510c39f969c99243d422c9107dd5218827d448e9";
+
+    private static byte[] Sample(bool tagged)
+    {
+        var doc = new Document { Tagged = tagged };
+        string html = File.ReadAllText(TestData("sample.html"));
+        doc.AddHtml(html, new HtmlOptions { BaseDirectory = Path.GetDirectoryName(TestData("sample.html")) }
+            .AddFont("PdfLib Test", TrueTypeFont.Open(TestData("font.ttf"))));
+        return doc.ToBytes();
+    }
+
+    private static byte[] Render(string html, HtmlOptions? options = null)
+    {
+        var doc = new Document();
+        doc.AddHtml(html, options);
+        return doc.ToBytes();
+    }
+
+    private static List<string> Text(byte[] data)
+    {
+        var reader = new PdfReader(data);
+        return Enumerable.Range(0, reader.Pages.Count).Select(reader.ExtractText).ToList();
+    }
+
+    private static string Sha256(byte[] data) => Convert.ToHexString(SHA256.HashData(data)).ToLowerInvariant();
+
+    [Fact]
+    public void IdenticalAcrossLanguages()
+    {
+        Assert.Equal(HtmlSha256, Sha256(Sample(false)));
+        Assert.Equal(HtmlTaggedSha256, Sha256(Sample(true)));
+    }
+
+    [Fact]
+    public void PdfPigReadsTheSample()
+    {
+        using var pdf = PdfDocument.Open(Sample(false));
+        Assert.Equal(5, pdf.NumberOfPages);
+        Assert.Equal("The HTML sample", pdf.Information.Title);
+        string first = string.Join(" ", pdf.GetPage(1).GetWords().Select(w => w.Text));
+        Assert.StartsWith("HTML & CSS sample", first);
+        // PdfPig orders the raised "2" of mc<sup>2</sup> before the line it is on
+        Assert.Contains("Text in bold, italic, both, underlined, struck, marked", first);
+        Assert.Contains("IV. Four", first);
+        Assert.DoesNotContain("not shown", first);
+        Assert.Equal("Last chapter The end. Back to the top or the tables.",
+            string.Join(" ", pdf.GetPage(5).GetWords().Select(w => w.Text)));
+        Assert.True(pdf.TryGetBookmarks(out Bookmarks? bookmarks));
+        var top = Assert.Single(bookmarks!.Roots);
+        Assert.Equal("HTML & CSS sample", top.Title);
+        Assert.Equal(new[] { "Third level", "Tables", "Last chapter" }, top.Children.Select(b => b.Title));
+        Assert.Equal("Sixth", top.Children[0].Children[0].Children[0].Children[0].Title);
+    }
+
+    [Fact]
+    public void SampleTextAndLinks()
+    {
+        var pages = Text(Sample(false));
+        Assert.Contains("• First item", pages[0]);
+        Assert.Contains("        with a tab, <tags> and   spaces", pages[0]);
+        Assert.StartsWith("Tables\nA table caption\nName Square Marks\nRow 1 1 x", pages[2]);
+        Assert.StartsWith("Name Square Marks\n", pages[3]);
+        var reader = new PdfReader(Sample(false));
+        Assert.Equal(new[] { (16, 8, "jpg"), (8, 8, "jpg") },
+            reader.GetImages(0).Select(i => (i.Width, i.Height, i.Format)));
+    }
+
+    [Fact]
+    public void PageBreaksAndMargins()
+    {
+        byte[] data = Render("<p>one</p><p style='page-break-before: always'>two</p><div style='break-after: page'>three</div>",
+            new HtmlOptions { PageSize = new PageSize(300, 200) }.SetMargins(10, 20, 30, 40));
+        Assert.Equal(new[] { "one", "two\nthree" }, Text(data));
+        Assert.Equal(40.0, new PdfReader(data).ExtractChunks(0)[0].X);
+    }
+
+    [Fact]
+    public void LongDocumentsFlowOverPages()
+    {
+        string html = string.Concat(Enumerable.Range(0, 100).Select(i => $"<p>Paragraph {i}</p>"));
+        var pages = Text(Render(html));
+        Assert.True(pages.Count > 2);
+        Assert.Equal(Enumerable.Range(0, 100).Select(i => $"Paragraph {i}"), string.Join("\n", pages).Split('\n'));
+    }
+
+    [Fact]
+    public void ImagesStayInTheBaseDirectory()
+    {
+        string dir = Directory.CreateTempSubdirectory().FullName;
+        try
+        {
+            string inside = Directory.CreateDirectory(Path.Combine(dir, "inside")).FullName;
+            File.Copy(TestData("gray.jpg"), Path.Combine(inside, "a.jpg"));
+            File.Copy(TestData("gray.jpg"), Path.Combine(dir, "secret.jpg"));
+            const string html = "<img src='a.jpg' alt='A'><img src='../secret.jpg' alt='S'><img src='%61.jpg' alt='P'>";
+            byte[] data = Render(html, new HtmlOptions { BaseDirectory = inside });
+            Assert.Single(new PdfReader(data).GetImages(0));
+            Assert.Equal(new[] { "S" }, Text(data));
+            Assert.Equal(new[] { "ASP" }, Text(Render(html)));
+        }
+        finally
+        {
+            Directory.Delete(dir, true);
+        }
+    }
+
+    [Fact]
+    public void ParserAndCss()
+    {
+        var p = Html.Parse("<p>one<p>two<ul><li>a<li>b</ul><table><tr><td>1<td>2<tr><td>3</table>");
+        Assert.Equal(new[] { "p", "p", "ul", "table" }, p.Root.Kids.Cast<Html.Node>().Select(n => n.Tag));
+        Assert.Equal("&<ABé &bogus;&amp��", Html.Decode("&amp;&lt;&#65;&#x42;&eacute;&nbsp;&bogus;&amp&#0;&#xD800;"));
+        var rules = new List<Html.Rule>();
+        Html.Stylesheet("/* c */ p, .a, #b, td.c.d, div p { color: red ! important; x } @media x { p { y: 1 } } "
+            + "@import 'x'; ul { margin: 1pt }", rules);
+        Assert.Equal(5, rules.Count);
+        Assert.Equal(new[] { new Html.Declaration("color", "red") }, rules[0].Declarations);
+        Assert.Equal(new[] { "c", "d" }, rules[3].Classes);
+        Assert.Equal(12.0, Html.Length("16px", 12, 12));
+        Assert.Equal(new[] { 1.0, 0.5, 0.0 }, Html.ParseColor("rgb(100%, 50%, 0%)"));
+    }
+
+    [Fact]
+    public void BadArgumentsAndHostileInput()
+    {
+        Assert.Throws<ArgumentException>(() => Render("<p>x", new HtmlOptions().SetMargins(500)));
+        Assert.Throws<ArgumentException>(() => Render("<p>x", new HtmlOptions { Size = 0 }));
+        Assert.Equal(new[] { "deep" }, Text(Render(string.Concat(Enumerable.Repeat("<div>", 5000)) + "deep"
+            + string.Concat(Enumerable.Repeat("</div>", 5000)))));
+        Assert.Equal(new[] { "bold" }, Text(Render(string.Concat(Enumerable.Repeat("<b>", 3000)) + "bold")));
+        Assert.Equal("?" + new string('<', 100),
+            Text(Render("<p>&#99999999999;<" + new string('<', 100) + "a"))[0].Replace("\n", ""));
+    }
+}

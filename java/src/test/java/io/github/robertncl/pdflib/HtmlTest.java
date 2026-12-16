@@ -1,0 +1,177 @@
+package io.github.robertncl.pdflib;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.security.MessageDigest;
+import java.util.ArrayList;
+import java.util.HexFormat;
+import java.util.List;
+import org.apache.pdfbox.Loader;
+import org.apache.pdfbox.pdmodel.PDDocument;
+import org.apache.pdfbox.pdmodel.interactive.action.PDActionURI;
+import org.apache.pdfbox.pdmodel.interactive.annotation.PDAnnotation;
+import org.apache.pdfbox.pdmodel.interactive.annotation.PDAnnotationLink;
+import org.apache.pdfbox.pdmodel.interactive.documentnavigation.destination.PDPageDestination;
+import org.apache.pdfbox.pdmodel.interactive.documentnavigation.outline.PDOutlineItem;
+import org.apache.pdfbox.pdmodel.interactive.documentnavigation.outline.PDOutlineNode;
+import org.apache.pdfbox.text.PDFTextStripper;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+class HtmlTest {
+
+    static final Path TESTDATA = Path.of("..", "testdata");
+
+    /** testdata/sample.html laid out the same way in the Python and .NET suites. */
+    static final String HTML_SHA256 = "eac13f20b0f3de3d68906e83c3e22c90a9bcb7388d0c817649bd56143070eb55";
+    static final String HTML_TAGGED_SHA256 = "31609e2f6fbde1bf934c148c510c39f969c99243d422c9107dd5218827d448e9";
+
+    static byte[] sample(boolean tagged) throws Exception {
+        Document doc = new Document();
+        doc.setTagged(tagged);
+        String html = Files.readString(TESTDATA.resolve("sample.html"), StandardCharsets.UTF_8);
+        doc.addHtml(html, new HtmlOptions().baseDirectory(TESTDATA)
+                .addFont("PdfLib Test", TrueTypeFont.open(TESTDATA.resolve("font.ttf"))));
+        return doc.toBytes();
+    }
+
+    static byte[] render(String html, HtmlOptions options) {
+        Document doc = new Document();
+        doc.addHtml(html, options);
+        return doc.toBytes();
+    }
+
+    static String sha256(byte[] data) throws Exception {
+        return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(data));
+    }
+
+    static List<String> text(byte[] data) {
+        PdfReader reader = new PdfReader(data);
+        List<String> out = new ArrayList<>();
+        for (int i = 0; i < reader.getPages().size(); i++) {
+            out.add(reader.extractText(i));
+        }
+        return out;
+    }
+
+    @Test
+    void identicalAcrossLanguages() throws Exception {
+        assertEquals(HTML_SHA256, sha256(sample(false)));
+        assertEquals(HTML_TAGGED_SHA256, sha256(sample(true)));
+    }
+
+    @Test
+    void pdfboxReadsTheSample() throws Exception {
+        try (PDDocument pdf = Loader.loadPDF(sample(false))) {
+            assertEquals(5, pdf.getNumberOfPages());
+            assertEquals("The HTML sample", pdf.getDocumentInformation().getTitle());
+            PDFTextStripper stripper = new PDFTextStripper();
+            stripper.setStartPage(1);
+            stripper.setEndPage(1);
+            String first = stripper.getText(pdf);
+            assertTrue(first.startsWith("HTML & CSS sample"), first);
+            assertTrue(first.contains("• First item"), first);
+            assertTrue(first.contains("IV. Four"), first);
+            assertTrue(!first.contains("not shown"), first);
+            stripper.setStartPage(5);
+            stripper.setEndPage(5);
+            assertEquals("Last chapter\nThe end. Back to the top or the tables.", stripper.getText(pdf).strip());
+
+            List<String> links = new ArrayList<>();
+            for (int p = 0; p < pdf.getNumberOfPages(); p++) {
+                for (PDAnnotation a : pdf.getPage(p).getAnnotations()) {
+                    PDAnnotationLink link = (PDAnnotationLink) a;
+                    if (link.getAction() instanceof PDActionURI uri) {
+                        links.add(p + " " + uri.getURI());
+                    } else {
+                        PDPageDestination d = (PDPageDestination) link.getDestination();
+                        links.add(p + " -> " + pdf.getPages().indexOf(d.getPage()));
+                    }
+                }
+            }
+            assertEquals(List.of("0 https://example.com/a%20path?q=%C3%BC", "0 -> 4", "4 -> 0", "4 -> 2"), links);
+            assertEquals("[HTML & CSS sample, [Third level, [Fourth, [Fifth, [Sixth]]], Tables, Last chapter]]",
+                    titles(pdf.getDocumentCatalog().getDocumentOutline()).toString());
+        }
+    }
+
+    static List<Object> titles(PDOutlineNode node) {
+        List<Object> out = new ArrayList<>();
+        for (PDOutlineItem item : node.children()) {
+            out.add(item.getTitle());
+            if (item.hasChildren()) {
+                out.add(titles(item));
+            }
+        }
+        return out;
+    }
+
+    @Test
+    void pageBreaksAndMargins() {
+        byte[] data = render("<p>one</p><p style='page-break-before: always'>two</p>"
+                + "<div style='break-after: page'>three</div>",
+                new HtmlOptions().margins(10, 20, 30, 40).pageSize(300, 200));
+        assertEquals(List.of("one", "two\nthree"), text(data));
+        assertEquals(40.0, new PdfReader(data).extractChunks(0).get(0).x());
+    }
+
+    @Test
+    void longDocumentsFlowOverPages() {
+        StringBuilder html = new StringBuilder();
+        List<String> expected = new ArrayList<>();
+        for (int i = 0; i < 100; i++) {
+            html.append("<p>Paragraph ").append(i).append("</p>");
+            expected.add("Paragraph " + i);
+        }
+        List<String> pages = text(render(html.toString(), null));
+        assertTrue(pages.size() > 2);
+        assertEquals(expected, List.of(String.join("\n", pages).split("\n")));
+    }
+
+    @Test
+    void imagesStayInTheBaseDirectory(@TempDir Path dir) throws Exception {
+        Files.createDirectory(dir.resolve("inside"));
+        Files.copy(TESTDATA.resolve("gray.jpg"), dir.resolve("inside").resolve("a.jpg"));
+        Files.copy(TESTDATA.resolve("gray.jpg"), dir.resolve("secret.jpg"));
+        String html = "<img src='a.jpg' alt='A'><img src='../secret.jpg' alt='S'><img src='%61.jpg' alt='P'>";
+        byte[] data = render(html, new HtmlOptions().baseDirectory(dir.resolve("inside")));
+        assertEquals(1, new PdfReader(data).getImages(0).size());
+        assertEquals(List.of("S"), text(data));
+        assertEquals(List.of("ASP"), text(render(html, null)));
+    }
+
+    @Test
+    void parserAndCss() {
+        Html.Parser p = Html.parse("<p>one<p>two<ul><li>a<li>b</ul><table><tr><td>1<td>2<tr><td>3</table>");
+        List<String> tags = new ArrayList<>();
+        for (Object kid : p.root.kids) {
+            tags.add(((Html.Node) kid).tag);
+        }
+        assertEquals(List.of("p", "p", "ul", "table"), tags);
+        assertEquals("&<ABé &bogus;&amp��", Html.decode("&amp;&lt;&#65;&#x42;&eacute;&nbsp;&bogus;&amp&#0;&#xD800;"));
+        List<Html.Rule> rules = new ArrayList<>();
+        Html.stylesheet("/* c */ p, .a, #b, td.c.d, div p { color: red ! important; x } @media x { p { y: 1 } } "
+                + "@import 'x'; ul { margin: 1pt }", rules);
+        assertEquals(5, rules.size());
+        assertEquals(List.of(new Html.Declaration("color", "red")), rules.get(0).declarations);
+        assertEquals(List.of("c", "d"), rules.get(3).classes);
+        assertEquals(12.0, Html.length("16px", 12, 12));
+        assertEquals(List.of(1.0, 0.5, 0.0), List.of(Html.color("rgb(100%, 50%, 0%)")[0],
+                Html.color("rgb(100%, 50%, 0%)")[1], Html.color("rgb(100%, 50%, 0%)")[2]));
+    }
+
+    @Test
+    void badArgumentsAndHostileInput() {
+        assertThrows(IllegalArgumentException.class, () -> render("<p>x", new HtmlOptions().margin(500)));
+        assertThrows(IllegalArgumentException.class, () -> render("<p>x", new HtmlOptions().size(0)));
+        assertEquals(List.of("deep"), text(render("<div>".repeat(5000) + "deep" + "</div>".repeat(5000), null)));
+        assertEquals(List.of("bold"), text(render("<b>".repeat(3000) + "bold", null)));
+        assertEquals("?" + "<".repeat(100),
+                text(render("<p>&#99999999999;<" + "<".repeat(100) + "a", null)).get(0).replace("\n", ""));
+    }
+}

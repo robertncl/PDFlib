@@ -1,0 +1,2742 @@
+using System.Globalization;
+using System.Text;
+using System.Text.RegularExpressions;
+
+namespace PdfLib;
+
+/// <summary>
+/// HTML and CSS to PDF, for <see cref="Document.AddHtml"/>: a small layout engine for documents,
+/// not a web browser. The same as the Python package's <c>pdflib.html</c>; see the README for the
+/// HTML and CSS it understands.
+/// </summary>
+internal static class Html
+{
+    private const int MaxDepth = 200; // deeper elements are folded into their parent
+
+    internal static bool Ws(int c) => c is ' ' or '\t' or '\n' or '\r' or '\f';
+
+    /// <summary>ASCII lower case: tag, attribute and property names.</summary>
+    internal static string Lower(string text)
+    {
+        var chars = text.ToCharArray();
+        for (int i = 0; i < chars.Length; i++)
+        {
+            if (chars[i] is >= 'A' and <= 'Z')
+            {
+                chars[i] = (char)(chars[i] + 32);
+            }
+        }
+        return new string(chars);
+    }
+
+    private static bool Letter(char c) => c is >= 'a' and <= 'z' or >= 'A' and <= 'Z';
+
+    private static bool Digit(char c) => c is >= '0' and <= '9';
+
+    private static bool Hex(char c) => Digit(c) || c is >= 'a' and <= 'f' or >= 'A' and <= 'F';
+
+    /// <summary><paramref name="text"/> without HTML whitespace (and <paramref name="extra"/>) at either end.</summary>
+    internal static string Strip(string text, string extra = "")
+    {
+        int start = 0;
+        int end = text.Length;
+        while (start < end && (Ws(text[start]) || extra.Contains(text[start])))
+        {
+            start++;
+        }
+        while (end > start && (Ws(text[end - 1]) || extra.Contains(text[end - 1])))
+        {
+            end--;
+        }
+        return text[start..end];
+    }
+
+    private static string RStrip(string text)
+    {
+        int end = text.Length;
+        while (end > 0 && Ws(text[end - 1]))
+        {
+            end--;
+        }
+        return text[..end];
+    }
+
+    /// <summary>Split at HTML whitespace.</summary>
+    internal static List<string> Split(string text)
+    {
+        var output = new List<string>();
+        int start = -1;
+        for (int i = 0; i <= text.Length; i++)
+        {
+            bool space = i == text.Length || Ws(text[i]);
+            if (space)
+            {
+                if (start >= 0)
+                {
+                    output.Add(text[start..i]);
+                }
+                start = -1;
+            }
+            else if (start < 0)
+            {
+                start = i;
+            }
+        }
+        return output;
+    }
+
+    private static string Chars(int codePoint) => char.ConvertFromUtf32(codePoint);
+
+    /// <summary>The code points of <paramref name="text"/>, each as a string; a lone surrogate as itself.</summary>
+    private static IEnumerable<(int CodePoint, string Text)> CodePoints(string text)
+    {
+        for (int i = 0; i < text.Length;)
+        {
+            if (char.IsHighSurrogate(text[i]) && i + 1 < text.Length && char.IsLowSurrogate(text[i + 1]))
+            {
+                yield return (char.ConvertToUtf32(text[i], text[i + 1]), text.Substring(i, 2));
+                i += 2;
+            }
+            else
+            {
+                yield return (text[i], text[i].ToString());
+                i++;
+            }
+        }
+    }
+
+    // -- entities
+
+    private const string Latin1 = "nbsp iexcl cent pound curren yen brvbar sect uml copy ordf laquo not shy "
+        + "reg macr deg plusmn sup2 sup3 acute micro para middot cedil sup1 ordm raquo frac14 frac12 frac34 iquest "
+        + "Agrave Aacute Acirc Atilde Auml Aring AElig Ccedil Egrave Eacute Ecirc Euml Igrave Iacute Icirc Iuml ETH "
+        + "Ntilde Ograve Oacute Ocirc Otilde Ouml times Oslash Ugrave Uacute Ucirc Uuml Yacute THORN szlig agrave "
+        + "aacute acirc atilde auml aring aelig ccedil egrave eacute ecirc euml igrave iacute icirc iuml eth ntilde "
+        + "ograve oacute ocirc otilde ouml divide oslash ugrave uacute ucirc uuml yacute thorn yuml";
+    private const string Other = "amp 38 lt 60 gt 62 quot 34 apos 39 OElig 338 oelig 339 Scaron 352 "
+        + "scaron 353 Yuml 376 fnof 402 circ 710 tilde 732 ensp 8194 emsp 8195 thinsp 8201 zwnj 8204 zwj 8205 "
+        + "lrm 8206 rlm 8207 ndash 8211 mdash 8212 lsquo 8216 rsquo 8217 sbquo 8218 ldquo 8220 rdquo 8221 "
+        + "bdquo 8222 dagger 8224 Dagger 8225 bull 8226 hellip 8230 permil 8240 prime 8242 Prime 8243 "
+        + "lsaquo 8249 rsaquo 8250 euro 8364 trade 8482 larr 8592 uarr 8593 rarr 8594 darr 8595 harr 8596 "
+        + "minus 8722 le 8804 ge 8805 ne 8800 infin 8734";
+    private static readonly Dictionary<string, string> Entities = MakeEntities();
+
+    private static Dictionary<string, string> MakeEntities()
+    {
+        var output = new Dictionary<string, string>();
+        string[] names = Latin1.Split(' ');
+        for (int i = 0; i < names.Length; i++)
+        {
+            output[names[i]] = Chars(0xA0 + i);
+        }
+        string[] other = Other.Split(' ');
+        for (int i = 0; i < other.Length; i += 2)
+        {
+            output[other[i]] = Chars(int.Parse(other[i + 1], CultureInfo.InvariantCulture));
+        }
+        return output;
+    }
+
+    /// <summary>Character references replaced; unknown ones kept as written.</summary>
+    internal static string Decode(string text)
+    {
+        if (!text.Contains('&'))
+        {
+            return text;
+        }
+        var output = new StringBuilder();
+        int i = 0;
+        int n = text.Length;
+        while (i < n)
+        {
+            int j = text.IndexOf('&', i);
+            if (j < 0)
+            {
+                output.Append(text, i, n - i);
+                break;
+            }
+            output.Append(text, i, j - i);
+            int k = j + 1;
+            if (k < n && text[k] == '#')
+            {
+                k++;
+                bool hexadecimal = k < n && text[k] is 'x' or 'X';
+                if (hexadecimal)
+                {
+                    k++;
+                }
+                int start = k;
+                while (k < n && (Digit(text[k]) || (hexadecimal && Hex(text[k]))))
+                {
+                    k++;
+                }
+                if (k > start)
+                {
+                    long value = k - start <= 8
+                        ? long.Parse(text[start..k], hexadecimal ? NumberStyles.HexNumber : NumberStyles.None,
+                            CultureInfo.InvariantCulture)
+                        : 0;
+                    if (value == 0 || value > 0x10FFFF || value is >= 0xD800 and <= 0xDFFF)
+                    {
+                        value = 0xFFFD;
+                    }
+                    output.Append(Chars((int)value));
+                    i = k < n && text[k] == ';' ? k + 1 : k;
+                    continue;
+                }
+            }
+            else
+            {
+                while (k < n && k - j <= 10 && (Letter(text[k]) || Digit(text[k])))
+                {
+                    k++;
+                }
+                if (k < n && text[k] == ';' && Entities.TryGetValue(text[(j + 1)..k], out string? named))
+                {
+                    output.Append(named);
+                    i = k + 1;
+                    continue;
+                }
+            }
+            output.Append('&');
+            i = j + 1;
+        }
+        return output.ToString();
+    }
+
+    // -- parsing
+
+    internal sealed class Node
+    {
+        internal Node(string tag, Dictionary<string, string> attrs)
+        {
+            Tag = tag;
+            Attrs = attrs;
+        }
+
+        internal string Tag { get; }
+
+        /// <summary>The attributes; their order does not matter.</summary>
+        internal Dictionary<string, string> Attrs { get; }
+
+        internal List<object> Kids { get; } = new(); // Node or string
+    }
+
+    private static readonly HashSet<string> Void = new()
+    {
+        "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr",
+    };
+    private static readonly HashSet<string> Raw = new() { "script", "style", "title", "textarea" };
+    private static readonly HashSet<string> ClosesP = new()
+    {
+        "address", "article", "aside", "blockquote", "div", "dl", "fieldset", "figcaption", "figure", "footer",
+        "form", "h1", "h2", "h3", "h4", "h5", "h6", "header", "hr", "main", "nav", "ol", "p", "pre", "section",
+        "table", "ul", "li", "dd", "dt", "center", "details", "summary",
+    };
+    private static readonly HashSet<string> Scope = new()
+    {
+        "#root", "html", "table", "td", "th", "caption", "button", "template",
+    };
+    private static readonly HashSet<string> Headings = new() { "h1", "h2", "h3", "h4", "h5", "h6" };
+    private static readonly HashSet<string> TableParts = new()
+    {
+        "table", "td", "th", "tr", "thead", "tbody", "tfoot", "caption",
+    };
+    private static readonly HashSet<string> LiScope = new(Scope) { "ul", "ol" };
+    private static readonly HashSet<string> DlScope = new(Scope) { "dl" };
+
+    internal sealed class Parser
+    {
+        internal Parser()
+        {
+            Stack = new List<Node> { Root };
+        }
+
+        internal Node Root { get; } = new("#root", new Dictionary<string, string>());
+
+        internal List<Node> Stack { get; }
+
+        internal List<string> Styles { get; } = new();
+
+        internal string? Title { get; set; }
+
+        private readonly StringBuilder _pending = new(); // text not yet added to the open element
+
+        internal void Text(string text) => _pending.Append(text);
+
+        /// <summary>Adds the text read since the last tag to the open element.</summary>
+        internal void Flush()
+        {
+            if (_pending.Length > 0)
+            {
+                Stack[^1].Kids.Add(_pending.ToString());
+                _pending.Clear();
+            }
+        }
+
+        /// <summary>Close the innermost open element among targets, unless a boundaries element is met first.</summary>
+        internal void Close(ICollection<string> targets, ICollection<string> boundaries)
+        {
+            for (int i = Stack.Count - 1; i > 0; i--)
+            {
+                string tag = Stack[i].Tag;
+                if (targets.Contains(tag))
+                {
+                    Stack.RemoveRange(i, Stack.Count - i);
+                    return;
+                }
+                if (boundaries.Contains(tag))
+                {
+                    return;
+                }
+            }
+        }
+
+        internal Node Start(string tag, Dictionary<string, string> attrs, bool selfClosing)
+        {
+            Flush();
+            if (ClosesP.Contains(tag))
+            {
+                Close(new[] { "p" }, Scope);
+            }
+            switch (tag)
+            {
+                case "li":
+                    Close(new[] { "li" }, LiScope);
+                    break;
+                case "dd" or "dt":
+                    Close(new[] { "dd", "dt" }, DlScope);
+                    break;
+                case "tr":
+                    Close(new[] { "tr" }, new[] { "table" });
+                    break;
+                case "td" or "th":
+                    Close(new[] { "td", "th" }, new[] { "tr", "table" });
+                    break;
+                case "thead" or "tbody" or "tfoot":
+                    Close(new[] { "thead", "tbody", "tfoot" }, new[] { "table" });
+                    break;
+            }
+            if (Headings.Contains(tag) && Headings.Contains(Stack[^1].Tag))
+            {
+                Stack.RemoveAt(Stack.Count - 1);
+            }
+            var node = new Node(tag, attrs);
+            Stack[^1].Kids.Add(node);
+            if (!Void.Contains(tag) && !selfClosing && Stack.Count < MaxDepth)
+            {
+                Stack.Add(node);
+            }
+            return node;
+        }
+
+        internal void End(string tag)
+        {
+            Flush();
+            if (tag == "br")
+            {
+                Start("br", new Dictionary<string, string>(), true);
+                return;
+            }
+            Close(new[] { tag }, TableParts.Contains(tag) ? Array.Empty<string>() : new[] { "td", "th", "table", "caption" });
+        }
+    }
+
+    private static bool NameEnd(char c) => Ws(c) || c is '/' or '>';
+
+    internal static Parser Parse(string source)
+    {
+        source = source.Replace("\r\n", "\n").Replace('\r', '\n');
+        string lowered = Lower(source);
+        var p = new Parser();
+        int n = source.Length;
+        int i = 0;
+        while (i < n)
+        {
+            int j = source.IndexOf('<', i);
+            if (j < 0)
+            {
+                p.Text(Decode(source[i..]));
+                break;
+            }
+            if (j > i)
+            {
+                p.Text(Decode(source[i..j]));
+            }
+            i = j;
+            if (string.CompareOrdinal(source, i, "<!--", 0, 4) == 0)
+            {
+                int k = source.IndexOf("-->", i + 4, StringComparison.Ordinal);
+                i = k < 0 ? n : k + 3;
+            }
+            else if (i + 1 < n && source[i + 1] is '!' or '?')
+            {
+                int k = source.IndexOf('>', i);
+                i = k < 0 ? n : k + 1;
+            }
+            else if (i + 2 < n && source[i + 1] == '/' && Letter(source[i + 2]))
+            {
+                int k = i + 2;
+                while (k < n && !NameEnd(source[k]))
+                {
+                    k++;
+                }
+                string name = lowered[(i + 2)..k];
+                k = source.IndexOf('>', k);
+                i = k < 0 ? n : k + 1;
+                p.End(name);
+            }
+            else if (i + 1 < n && Letter(source[i + 1]))
+            {
+                int k = i + 1;
+                while (k < n && !NameEnd(source[k]))
+                {
+                    k++;
+                }
+                string name = lowered[(i + 1)..k];
+                var attrs = new Dictionary<string, string>();
+                bool selfClosing = false;
+                while (k < n)
+                {
+                    while (k < n && Ws(source[k]))
+                    {
+                        k++;
+                    }
+                    if (k >= n)
+                    {
+                        break;
+                    }
+                    if (source[k] == '>')
+                    {
+                        k++;
+                        break;
+                    }
+                    if (k + 1 < n && source[k] == '/' && source[k + 1] == '>')
+                    {
+                        selfClosing = true;
+                        k += 2;
+                        break;
+                    }
+                    if (source[k] == '/')
+                    {
+                        k++;
+                        continue;
+                    }
+                    int start = k;
+                    k++;
+                    while (k < n && !Ws(source[k]) && source[k] is not ('=' or '/' or '>'))
+                    {
+                        k++;
+                    }
+                    string key = lowered[start..k];
+                    while (k < n && Ws(source[k]))
+                    {
+                        k++;
+                    }
+                    string value = "";
+                    if (k < n && source[k] == '=')
+                    {
+                        k++;
+                        while (k < n && Ws(source[k]))
+                        {
+                            k++;
+                        }
+                        if (k < n && source[k] is '"' or '\'')
+                        {
+                            int close = source.IndexOf(source[k], k + 1);
+                            if (close < 0)
+                            {
+                                close = n;
+                            }
+                            value = source[(k + 1)..close];
+                            k = close + 1;
+                        }
+                        else
+                        {
+                            start = k;
+                            while (k < n && !Ws(source[k]) && source[k] != '>')
+                            {
+                                k++;
+                            }
+                            value = source[start..k];
+                        }
+                    }
+                    attrs.TryAdd(key, Decode(value));
+                }
+                i = Math.Min(k, n);
+                Node node = p.Start(name, attrs, selfClosing);
+                if (Raw.Contains(name) && !selfClosing)
+                {
+                    int end = lowered.IndexOf("</" + name, i, StringComparison.Ordinal);
+                    if (end < 0)
+                    {
+                        end = n;
+                    }
+                    string raw = source[i..end];
+                    if (ReferenceEquals(p.Stack[^1], node))
+                    {
+                        p.Stack.RemoveAt(p.Stack.Count - 1);
+                    }
+                    switch (name)
+                    {
+                        case "style":
+                            p.Styles.Add(raw);
+                            break;
+                        case "title":
+                            p.Title ??= string.Join(" ", Split(Decode(raw)));
+                            break;
+                        case "textarea":
+                            node.Kids.Add(Decode(raw));
+                            break;
+                    }
+                    end = source.IndexOf('>', end);
+                    i = end < 0 ? n : end + 1;
+                }
+                else if (name == "pre" && i < n && source[i] == '\n')
+                {
+                    i++; // a newline just after <pre> is not part of its text
+                }
+            }
+            else
+            {
+                p.Text("<");
+                i++;
+            }
+        }
+        p.Flush();
+        return p;
+    }
+
+    // -- CSS
+
+    private static readonly Regex Selector =
+        new(@"^(\*|[a-zA-Z][a-zA-Z0-9-]*)?((?:[.#][a-zA-Z0-9_-]+)*)\z", RegexOptions.CultureInvariant);
+    private static readonly Regex PartPattern = new(@"[.#][a-zA-Z0-9_-]+", RegexOptions.CultureInvariant);
+    private static readonly Regex Number =
+        new(@"^([+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+))([a-z%]*)\z", RegexOptions.CultureInvariant);
+
+    private static double ParseNumber(string text) =>
+        double.Parse(text, NumberStyles.Float, CultureInfo.InvariantCulture);
+
+    internal readonly record struct Declaration(string Name, string Value);
+
+    internal sealed class Rule
+    {
+        internal Rule(string? tag, List<string> ids, List<string> classes, int order, List<Declaration> declarations)
+        {
+            Tag = tag;
+            Ids = ids;
+            Classes = classes;
+            Specificity = ids.Count * 10000 + classes.Count * 100 + (tag is not null ? 1 : 0);
+            Order = order;
+            Declarations = declarations;
+        }
+
+        internal string? Tag { get; }
+
+        internal List<string> Ids { get; }
+
+        internal List<string> Classes { get; }
+
+        internal int Specificity { get; }
+
+        internal int Order { get; }
+
+        internal List<Declaration> Declarations { get; }
+
+        internal bool Matches(Node node)
+        {
+            if (Tag is not null && Tag != node.Tag)
+            {
+                return false;
+            }
+            foreach (string id in Ids)
+            {
+                if (!node.Attrs.TryGetValue("id", out string? have) || have != id)
+                {
+                    return false;
+                }
+            }
+            if (Classes.Count > 0)
+            {
+                var have = Split(node.Attrs.GetValueOrDefault("class", ""));
+                return Classes.All(have.Contains);
+            }
+            return true;
+        }
+    }
+
+    internal static List<Declaration> Declarations(string text)
+    {
+        var output = new List<Declaration>();
+        foreach (string item in text.Split(';'))
+        {
+            int colon = item.IndexOf(':');
+            if (colon < 0)
+            {
+                continue;
+            }
+            string name = Lower(Strip(item[..colon]));
+            string value = Strip(item[(colon + 1)..]);
+            if (Lower(value).EndsWith("important", StringComparison.Ordinal))
+            {
+                // "!important", or "! important": no priority here
+                string head = RStrip(value[..^9]);
+                if (head.EndsWith('!'))
+                {
+                    value = Strip(head[..^1]);
+                }
+            }
+            if (name.Length > 0 && value.Length > 0)
+            {
+                output.Add(new Declaration(name, value));
+            }
+        }
+        return output;
+    }
+
+    /// <summary>Adds the rules of a style sheet, after those in <paramref name="rules"/>.</summary>
+    internal static void Stylesheet(string text, List<Rule> rules)
+    {
+        var uncommented = new StringBuilder(); // comments become spaces
+        int from = 0;
+        while (true)
+        {
+            int start = text.IndexOf("/*", from, StringComparison.Ordinal);
+            if (start < 0)
+            {
+                uncommented.Append(text, from, text.Length - from);
+                break;
+            }
+            uncommented.Append(text, from, start - from).Append(' ');
+            int close = text.IndexOf("*/", start + 2, StringComparison.Ordinal);
+            if (close < 0)
+            {
+                break;
+            }
+            from = close + 2;
+        }
+        text = uncommented.ToString();
+        int n = text.Length;
+        int i = 0;
+        while (i < n)
+        {
+            while (i < n && Ws(text[i]))
+            {
+                i++;
+            }
+            if (i >= n)
+            {
+                break;
+            }
+            if (text[i] == '@') // @media, @page, @import ...: skipped, with their blocks
+            {
+                int semicolon = text.IndexOf(';', i);
+                int open = text.IndexOf('{', i);
+                if (open < 0 || (semicolon >= 0 && semicolon < open))
+                {
+                    i = semicolon < 0 ? n : semicolon + 1;
+                    continue;
+                }
+                int depth = 0;
+                int k = open;
+                while (k < n)
+                {
+                    if (text[k] == '{')
+                    {
+                        depth++;
+                    }
+                    else if (text[k] == '}')
+                    {
+                        depth--;
+                        if (depth == 0)
+                        {
+                            break;
+                        }
+                    }
+                    k++;
+                }
+                i = k + 1;
+                continue;
+            }
+            int brace = text.IndexOf('{', i);
+            if (brace < 0)
+            {
+                break;
+            }
+            int end = text.IndexOf('}', brace);
+            if (end < 0)
+            {
+                end = n;
+            }
+            var declarations = Declarations(text[(brace + 1)..end]);
+            foreach (string raw in text[i..brace].Split(','))
+            {
+                string selector = Strip(raw);
+                Match m = Selector.Match(selector);
+                if (selector.Length == 0 || !m.Success)
+                {
+                    continue;
+                }
+                string? tag = m.Groups[1].Success && m.Groups[1].Value.Length > 0 && m.Groups[1].Value != "*"
+                    ? Lower(m.Groups[1].Value) : null;
+                var ids = new List<string>();
+                var classes = new List<string>();
+                foreach (Match part in PartPattern.Matches(m.Groups[2].Value))
+                {
+                    (part.Value[0] == '#' ? ids : classes).Add(part.Value[1..]);
+                }
+                rules.Add(new Rule(tag, ids, classes, rules.Count, declarations));
+            }
+            i = end + 1;
+        }
+    }
+
+    private const string Ua = """
+        html, body, div, p, h1, h2, h3, h4, h5, h6, ul, ol, dl, dt, dd, blockquote, pre, hr, address, article, aside,
+        footer, header, main, nav, section, figure, figcaption, center, form, fieldset, details, summary, caption
+        { display: block }
+        li { display: list-item }
+        table { display: table; margin-top: 0.5em; margin-bottom: 0.5em }
+        head, script, style, title, meta, link, template, base, area, map, col, colgroup { display: none }
+        p, ul, ol, dl, blockquote, figure, pre { margin-top: 1em; margin-bottom: 1em }
+        h1 { font-size: 2em; margin-top: 0.67em; margin-bottom: 0.67em }
+        h2 { font-size: 1.5em; margin-top: 0.83em; margin-bottom: 0.83em }
+        h3 { font-size: 1.17em; margin-top: 1em; margin-bottom: 1em }
+        h4 { margin-top: 1.33em; margin-bottom: 1.33em }
+        h5 { font-size: 0.83em; margin-top: 1.67em; margin-bottom: 1.67em }
+        h6 { font-size: 0.67em; margin-top: 2.33em; margin-bottom: 2.33em }
+        h1, h2, h3, h4, h5, h6, b, strong, th { font-weight: bold }
+        ul, ol { padding-left: 30pt }
+        blockquote, figure { margin-left: 30pt; margin-right: 30pt }
+        dd { margin-left: 30pt }
+        pre, code, kbd, samp, tt { font-family: monospace }
+        pre { white-space: pre }
+        hr { margin-top: 0.5em; margin-bottom: 0.5em }
+        i, em, cite, var, dfn, address { font-style: italic }
+        u, ins { text-decoration: underline }
+        s, strike, del { text-decoration: line-through }
+        small { font-size: smaller }
+        big { font-size: larger }
+        sub { vertical-align: sub; font-size: smaller }
+        sup { vertical-align: super; font-size: smaller }
+        mark { background-color: yellow }
+        center, th, caption { text-align: center }
+        """;
+    private static readonly Dictionary<string, List<Declaration>> UaRules = MakeUaRules();
+
+    private static Dictionary<string, List<Declaration>> MakeUaRules()
+    {
+        var rules = new List<Rule>();
+        Stylesheet(Ua, rules);
+        var output = new Dictionary<string, List<Declaration>>();
+        foreach (Rule rule in rules)
+        {
+            string key = rule.Tag ?? "";
+            if (!output.TryGetValue(key, out var list))
+            {
+                output[key] = list = new List<Declaration>();
+            }
+            list.AddRange(rule.Declarations);
+        }
+        return output;
+    }
+
+    private static readonly Dictionary<string, (int R, int G, int B)> Named = new()
+    {
+        ["black"] = (0, 0, 0), ["silver"] = (192, 192, 192), ["gray"] = (128, 128, 128), ["grey"] = (128, 128, 128),
+        ["white"] = (255, 255, 255), ["maroon"] = (128, 0, 0), ["red"] = (255, 0, 0), ["purple"] = (128, 0, 128),
+        ["fuchsia"] = (255, 0, 255), ["magenta"] = (255, 0, 255), ["green"] = (0, 128, 0), ["lime"] = (0, 255, 0),
+        ["olive"] = (128, 128, 0), ["yellow"] = (255, 255, 0), ["navy"] = (0, 0, 128), ["blue"] = (0, 0, 255),
+        ["teal"] = (0, 128, 128), ["aqua"] = (0, 255, 255), ["cyan"] = (0, 255, 255), ["orange"] = (255, 165, 0),
+        ["darkgray"] = (169, 169, 169), ["darkgrey"] = (169, 169, 169), ["lightgray"] = (211, 211, 211),
+        ["lightgrey"] = (211, 211, 211), ["brown"] = (165, 42, 42), ["pink"] = (255, 192, 203),
+        ["gold"] = (255, 215, 0), ["darkblue"] = (0, 0, 139), ["darkred"] = (139, 0, 0), ["darkgreen"] = (0, 100, 0),
+    };
+
+    internal static readonly double[] Transparent = { -1, -1, -1 }; // "no color"
+
+    /// <summary>A CSS color as RGB from 0 to 1, <see cref="Transparent"/>, or null if not one.</summary>
+    internal static double[]? ParseColor(string value)
+    {
+        string v = Lower(Strip(value));
+        if (v == "transparent")
+        {
+            return Transparent;
+        }
+        if (Named.TryGetValue(v, out var named))
+        {
+            return new[] { named.R / 255.0, named.G / 255.0, named.B / 255.0 };
+        }
+        if (v.StartsWith('#'))
+        {
+            string h = v[1..];
+            if (!h.All(c => "0123456789abcdef".Contains(c)))
+            {
+                return null;
+            }
+            static int Nibble(char c) => c <= '9' ? c - '0' : c - 'a' + 10;
+            if (h.Length is 3 or 4)
+            {
+                return new[] { Nibble(h[0]) * 17 / 255.0, Nibble(h[1]) * 17 / 255.0, Nibble(h[2]) * 17 / 255.0 };
+            }
+            if (h.Length is 6 or 8)
+            {
+                return new[]
+                {
+                    (Nibble(h[0]) * 16 + Nibble(h[1])) / 255.0, (Nibble(h[2]) * 16 + Nibble(h[3])) / 255.0,
+                    (Nibble(h[4]) * 16 + Nibble(h[5])) / 255.0,
+                };
+            }
+            return null;
+        }
+        if ((v.StartsWith("rgb(", StringComparison.Ordinal) || v.StartsWith("rgba(", StringComparison.Ordinal))
+            && v.EndsWith(')'))
+        {
+            string inner = v[(v.IndexOf('(') + 1)..^1].Replace(',', ' ').Replace('/', ' ');
+            var parts = Split(inner);
+            if (parts.Count < 3)
+            {
+                return null;
+            }
+            var output = new double[3];
+            for (int i = 0; i < 3; i++)
+            {
+                Match m = Number.Match(parts[i]);
+                if (!m.Success || m.Groups[2].Value is not ("" or "%"))
+                {
+                    return null;
+                }
+                double number = ParseNumber(m.Groups[1].Value);
+                if (m.Groups[2].Value == "%")
+                {
+                    number = number * 255 / 100;
+                }
+                output[i] = Math.Min(255.0, Math.Max(0.0, number)) / 255;
+            }
+            return output;
+        }
+        return null;
+    }
+
+    /// <summary>A CSS length in points; null if not one. Numbers without a unit are pixels.</summary>
+    internal static double? Length(string value, double em, double @base)
+    {
+        Match m = Number.Match(Lower(Strip(value)));
+        if (!m.Success)
+        {
+            return null;
+        }
+        double n = ParseNumber(m.Groups[1].Value);
+        return m.Groups[2].Value switch
+        {
+            "" or "px" => n * 0.75,
+            "pt" => n,
+            "pc" => n * 12,
+            "in" => n * 72,
+            "cm" => n * 72 / 2.54,
+            "mm" => n * 72 / 25.4,
+            "em" => n * em,
+            "rem" => n * @base,
+            "ex" => n * em / 2,
+            _ => null,
+        };
+    }
+
+    private static readonly Dictionary<string, double> Sizes = new()
+    {
+        ["xx-small"] = 0.5625, ["x-small"] = 0.625, ["small"] = 0.8125, ["medium"] = 1.0, ["large"] = 1.125,
+        ["x-large"] = 1.5, ["xx-large"] = 2.0, ["xxx-large"] = 3.0,
+    };
+    private static readonly string[] FontTagSizes = { "x-small", "small", "medium", "large", "x-large", "xx-large", "xxx-large" };
+    private static readonly HashSet<string> ListTypes = new()
+    {
+        "disc", "circle", "square", "decimal", "lower-alpha", "lower-latin", "upper-alpha", "upper-latin",
+        "lower-roman", "upper-roman", "none",
+    };
+    private static readonly Dictionary<string, string> TypeAttr = new()
+    {
+        ["1"] = "decimal", ["a"] = "lower-alpha", ["A"] = "upper-alpha", ["i"] = "lower-roman", ["I"] = "upper-roman",
+        ["disc"] = "disc", ["circle"] = "circle", ["square"] = "square",
+    };
+
+    internal sealed class Style
+    {
+        internal List<string> Family = new();
+        internal bool Bold;
+        internal bool Italic;
+        internal double Size = 12;
+        internal Color? Color;
+        internal bool Underline;
+        internal bool Strike;
+        internal string Align = "left";
+        internal double LineHeight = 1.2;
+        internal double? LhAbs;
+        internal bool Pre;
+        internal string? ListStyle;
+        internal double Rise;
+        internal string Display = "inline";
+        internal Color? Background;
+        internal double[] Margin = { 0, 0, 0, 0 }; // top, right, bottom, left
+        internal double[] Padding = { 0, 0, 0, 0 };
+        internal bool BreakBefore;
+        internal bool BreakAfter;
+        internal double? Width;
+        internal double? WidthPct;
+        internal double? Height;
+        internal bool Border;
+
+        /// <summary>A new style with this one's inherited properties.</summary>
+        internal Style Child() => new()
+        {
+            Family = Family, Bold = Bold, Italic = Italic, Size = Size, Color = Color, Underline = Underline,
+            Strike = Strike, Align = Align, LineHeight = LineHeight, LhAbs = LhAbs, Pre = Pre, ListStyle = ListStyle,
+            Rise = Rise,
+        };
+    }
+
+    private static void SetFontSize(Style s, string value, Style parent, double @base)
+    {
+        string v = Lower(Strip(value));
+        double? size;
+        if (Sizes.TryGetValue(v, out double factor))
+        {
+            size = @base * factor;
+        }
+        else if (v == "smaller")
+        {
+            size = parent.Size / 1.2;
+        }
+        else if (v == "larger")
+        {
+            size = parent.Size * 1.2;
+        }
+        else if (v.EndsWith('%'))
+        {
+            Match m = Number.Match(v);
+            size = m.Success && m.Groups[2].Value == "%" ? parent.Size * ParseNumber(m.Groups[1].Value) / 100 : null;
+        }
+        else
+        {
+            size = Length(v, parent.Size, @base);
+        }
+        if (size is double z && z > 0)
+        {
+            s.Size = Math.Min(z, 1000.0);
+        }
+    }
+
+    /// <summary>The four sides of a <c>margin</c> or <c>padding</c> shorthand.</summary>
+    private static double[]? Box(List<string> values, double em, double @base)
+    {
+        var sides = new List<double>();
+        foreach (string v in values.Take(4))
+        {
+            double? length = Lower(v) == "auto" ? 0.0 : Length(v, em, @base);
+            if (length is null)
+            {
+                return null;
+            }
+            sides.Add(Math.Max(0.0, length.Value));
+        }
+        return sides.Count switch
+        {
+            0 => null,
+            1 => new[] { sides[0], sides[0], sides[0], sides[0] },
+            2 => new[] { sides[0], sides[1], sides[0], sides[1] },
+            3 => new[] { sides[0], sides[1], sides[2], sides[1] },
+            _ => new[] { sides[0], sides[1], sides[2], sides[3] },
+        };
+    }
+
+    private static readonly Dictionary<string, int> Sides = new() { ["top"] = 0, ["right"] = 1, ["bottom"] = 2, ["left"] = 3 };
+
+    private static Color ToColor(double[] c) => new(c[0], c[1], c[2]);
+
+    private static bool Digits(string v) => v.Length > 0 && v.All(Digit);
+
+    private static void Apply(Style s, string name, string value, Style parent, double @base)
+    {
+        string v = Lower(value);
+        switch (name)
+        {
+            case "display":
+                switch (v)
+                {
+                    case "none" or "block" or "inline" or "list-item" or "table":
+                        s.Display = v;
+                        break;
+                    case "inline-block" or "inline-flex" or "inline-grid":
+                        s.Display = "inline";
+                        break;
+                    case "flex" or "grid" or "flow-root":
+                        s.Display = "block";
+                        break;
+                }
+                break;
+            case "color":
+            {
+                double[]? c = ParseColor(value);
+                if (c is not null && !ReferenceEquals(c, Transparent))
+                {
+                    s.Color = ToColor(c);
+                }
+                break;
+            }
+            case "background-color" or "background":
+                foreach (string word in name == "background" ? Split(value) : new List<string> { value })
+                {
+                    double[]? c = ParseColor(word);
+                    if (c is not null)
+                    {
+                        s.Background = ReferenceEquals(c, Transparent) ? null : ToColor(c);
+                        break;
+                    }
+                }
+                break;
+            case "font-family":
+                s.Family = value.Split(',').Select(f => Lower(Strip(f, "\"'"))).Where(f => f.Length > 0).ToList();
+                break;
+            case "font-weight":
+                if (v is "bold" or "bolder")
+                {
+                    s.Bold = true;
+                }
+                else if (v is "normal" or "lighter")
+                {
+                    s.Bold = false;
+                }
+                else if (Digits(v))
+                {
+                    s.Bold = v.Length > 9 || int.Parse(v, CultureInfo.InvariantCulture) >= 600;
+                }
+                break;
+            case "font-style":
+                if (v is "italic" or "oblique")
+                {
+                    s.Italic = true;
+                }
+                else if (v == "normal")
+                {
+                    s.Italic = false;
+                }
+                break;
+            case "text-align":
+                switch (v)
+                {
+                    case "left" or "start" or "justify":
+                        s.Align = "left";
+                        break;
+                    case "right" or "end":
+                        s.Align = "right";
+                        break;
+                    case "center":
+                        s.Align = "center";
+                        break;
+                }
+                break;
+            case "text-decoration" or "text-decoration-line":
+            {
+                var words = Split(v);
+                if (words.Contains("none"))
+                {
+                    s.Underline = false;
+                    s.Strike = false;
+                }
+                if (words.Contains("underline"))
+                {
+                    s.Underline = true;
+                }
+                if (words.Contains("line-through"))
+                {
+                    s.Strike = true;
+                }
+                break;
+            }
+            case "line-height":
+            {
+                Match m = Number.Match(v);
+                if (v == "normal")
+                {
+                    s.LineHeight = 1.2;
+                    s.LhAbs = null;
+                }
+                else if (m.Success && m.Groups[2].Value == "")
+                {
+                    s.LineHeight = Math.Max(0.0, ParseNumber(m.Groups[1].Value));
+                    s.LhAbs = null;
+                }
+                else if (m.Success && m.Groups[2].Value == "%")
+                {
+                    s.LhAbs = Math.Max(0.0, s.Size * ParseNumber(m.Groups[1].Value) / 100);
+                }
+                else if (Length(v, s.Size, @base) is double length)
+                {
+                    s.LhAbs = Math.Max(0.0, length);
+                }
+                break;
+            }
+            case "white-space":
+                if (v is "pre" or "pre-wrap" or "break-spaces")
+                {
+                    s.Pre = true;
+                }
+                else if (v is "normal" or "nowrap" or "pre-line")
+                {
+                    s.Pre = false;
+                }
+                break;
+            case "margin" or "padding":
+            {
+                double[]? sides = Box(Split(value), s.Size, @base);
+                if (sides is not null)
+                {
+                    if (name == "margin")
+                    {
+                        s.Margin = sides;
+                    }
+                    else
+                    {
+                        s.Padding = sides;
+                    }
+                }
+                break;
+            }
+            case "page-break-before" or "break-before":
+                s.BreakBefore = v is "always" or "page" or "left" or "right";
+                break;
+            case "page-break-after" or "break-after":
+                s.BreakAfter = v is "always" or "page" or "left" or "right";
+                break;
+            case "vertical-align":
+                if (v == "sub")
+                {
+                    s.Rise = parent.Rise - parent.Size * 0.2;
+                }
+                else if (v == "super")
+                {
+                    s.Rise = parent.Rise + parent.Size * 0.35;
+                }
+                else if (v == "baseline")
+                {
+                    s.Rise = parent.Rise;
+                }
+                break;
+            case "list-style-type" or "list-style":
+                foreach (string word in Split(v))
+                {
+                    if (ListTypes.Contains(word))
+                    {
+                        s.ListStyle = word;
+                        break;
+                    }
+                }
+                break;
+            case "width" or "height":
+            {
+                Match m = Number.Match(v);
+                if (name == "width" && m.Success && m.Groups[2].Value == "%")
+                {
+                    s.WidthPct = Math.Max(0.0, ParseNumber(m.Groups[1].Value));
+                    s.Width = null;
+                }
+                else if (Length(v, s.Size, @base) is double length && length > 0)
+                {
+                    if (name == "width")
+                    {
+                        s.Width = length;
+                        s.WidthPct = null;
+                    }
+                    else
+                    {
+                        s.Height = length;
+                    }
+                }
+                break;
+            }
+            case "border":
+            {
+                var words = Split(v);
+                bool zero = words.Any(w => Length(w, s.Size, @base) is double l && l == 0);
+                s.Border = words.Count > 0 && !words.Contains("none") && !words.Contains("hidden") && !zero;
+                break;
+            }
+            default:
+            {
+                int dash = name.IndexOf('-');
+                if ((name.StartsWith("margin-", StringComparison.Ordinal)
+                        || name.StartsWith("padding-", StringComparison.Ordinal))
+                    && Sides.TryGetValue(name[(dash + 1)..], out int side))
+                {
+                    double[]? sides = Box(new List<string> { value }, s.Size, @base);
+                    if (sides is not null)
+                    {
+                        (name[0] == 'm' ? s.Margin : s.Padding)[side] = sides[0];
+                    }
+                }
+                break;
+            }
+        }
+    }
+
+    // -- layout
+
+    private static readonly Dictionary<string, string[]> Standard = new()
+    {
+        ["helvetica"] = new[] { "Helvetica", "Helvetica-Bold", "Helvetica-Oblique", "Helvetica-BoldOblique" },
+        ["times"] = new[] { "Times-Roman", "Times-Bold", "Times-Italic", "Times-BoldItalic" },
+        ["courier"] = new[] { "Courier", "Courier-Bold", "Courier-Oblique", "Courier-BoldOblique" },
+    };
+    private static readonly Dictionary<string, string> Aliases = new()
+    {
+        ["sans-serif"] = "helvetica", ["arial"] = "helvetica", ["helvetica neue"] = "helvetica",
+        ["verdana"] = "helvetica", ["system-ui"] = "helvetica", ["tahoma"] = "helvetica", ["segoe ui"] = "helvetica",
+        ["serif"] = "times", ["times new roman"] = "times", ["times-roman"] = "times", ["georgia"] = "times",
+        ["cambria"] = "times", ["monospace"] = "courier", ["courier new"] = "courier", ["consolas"] = "courier",
+        ["menlo"] = "courier", ["monaco"] = "courier", ["ui-monospace"] = "courier",
+    };
+    private static readonly Color Gray = new(0.5, 0.5, 0.5);
+
+    /// <summary>Text in one style (a word, part of one, or a space), or an image.</summary>
+    internal sealed class Part
+    {
+        internal Part(Style style, string? link, string text, double width, Image? image = null, double height = 0,
+            string alt = "")
+        {
+            Style = style;
+            Link = link;
+            Text = text;
+            Width = width;
+            Image = image;
+            Height = height;
+            Alt = alt;
+        }
+
+        internal Style Style { get; }
+
+        internal string? Link { get; }
+
+        internal string Text { get; set; }
+
+        internal double Width { get; set; }
+
+        internal Image? Image { get; }
+
+        internal double Height { get; }
+
+        internal string Alt { get; }
+
+        internal StringBuilder? Buffer { get; set; } // while the text is being collected
+    }
+
+    /// <summary>What lines break between: a word (perhaps in several styles, with images).</summary>
+    private sealed record Atom(Part? Space, List<Part> Parts, List<string> Anchors, double Width);
+
+    private sealed class Line
+    {
+        internal List<Part> Parts = new();
+        internal readonly List<string> Anchors = new();
+        internal double Width;
+    }
+
+    private enum ItemKind { Text, Break, Image, Anchor }
+
+    /// <summary>Inline content: text, a line break, an image, or an anchor.</summary>
+    private sealed record Item(ItemKind Kind, string? Text, Style? Style, string? Link, Part? Part);
+
+    private sealed class ListState
+    {
+        internal ListState(bool ordered, int counter)
+        {
+            Ordered = ordered;
+            Counter = counter;
+        }
+
+        internal bool Ordered { get; }
+
+        internal int Counter { get; set; }
+    }
+
+    private sealed record Background(Color Color, double Left, double Right);
+
+    private sealed record Anchor(Page Page, double Top);
+
+    private sealed record PendingLink(Page Page, double X, double Y, double Width, double Height, string Href);
+
+    private sealed record Marker(string Text, Style Style, double Right);
+
+    private sealed record RowEntry(Node Row, Style Style);
+
+    private sealed record BuiltRow(List<Cell> Cells, Color? Background, bool Header);
+
+    private sealed class Layout
+    {
+        private readonly Document _doc;
+        private readonly double _pageWidth;
+        private readonly double _pageHeight;
+        private readonly double _top;
+        private readonly double _bottom;
+        private double _left;
+        private double _right;
+        private readonly double _base;
+        private readonly Dictionary<string, TrueTypeFont?[]> _fonts = new();
+        private readonly string _defaultFamily;
+        private readonly string? _baseDir;
+        private readonly bool _bookmarks;
+        private readonly Dictionary<string, Font> _fontCache = new();
+        private readonly Dictionary<string, Image?> _images = new();
+        private double _y;
+        private double _pending; // a vertical margin not yet applied: margins collapse
+        private bool _pageUsed;
+        private bool _forceBreak;
+        private readonly List<Background> _backgrounds = new();
+        private List<string> _pendingAnchors = new();
+        private List<(int Level, string Title)> _pendingHeadings = new();
+        private Marker? _marker;
+        private readonly Dictionary<string, Anchor> _anchors = new();
+        private readonly List<PendingLink> _links = new();
+        private readonly List<(int Level, Bookmark Bookmark)> _outline = new();
+        private readonly List<ListState> _lists = new();
+        private Structure.Element? _element; // the structure element of the paragraph being drawn
+
+        internal Layout(Document doc, HtmlOptions o)
+        {
+            _doc = doc;
+            _pageWidth = o.PageSize.Width;
+            _pageHeight = o.PageSize.Height;
+            _top = _pageHeight - o.MarginTop;
+            _bottom = o.MarginBottom;
+            _left = o.MarginLeft;
+            _right = _pageWidth - o.MarginRight;
+            _base = o.Size;
+            foreach (string family in o.FontOrder)
+            {
+                _fonts[Lower(family)] = o.Fonts[family];
+            }
+            _defaultFamily = Lower(o.Font);
+            _baseDir = o.BaseDirectory;
+            _bookmarks = o.Bookmarks;
+            Page = doc.AddPage(_pageWidth, _pageHeight);
+            _y = _top;
+        }
+
+        internal List<Rule> Rules { get; } = new();
+
+        internal Page Page { get; private set; }
+
+        // -- styles and fonts
+
+        private Style StyleOf(Node node, Style parent, string parentTag)
+        {
+            Style s = parent.Child();
+            var declarations = new List<Declaration>(UaRules.GetValueOrDefault(node.Tag) ?? new List<Declaration>());
+            if (node.Tag is "ul" or "ol" && parentTag is "li" or "ul" or "ol")
+            {
+                declarations.Add(new("margin-top", "0"));
+                declarations.Add(new("margin-bottom", "0"));
+            }
+            var a = node.Attrs;
+            if (node.Tag == "a" && a.ContainsKey("href"))
+            {
+                declarations.Add(new("color", "#0000ee"));
+                declarations.Add(new("text-decoration", "underline"));
+            }
+            if (a.ContainsKey("hidden"))
+            {
+                declarations.Add(new("display", "none"));
+            }
+            if (a.TryGetValue("align", out string? align)
+                && node.Tag is "p" or "div" or "h1" or "h2" or "h3" or "h4" or "h5" or "h6" or "td" or "th" or "tr" or "caption")
+            {
+                declarations.Add(new("text-align", align));
+            }
+            if (a.TryGetValue("bgcolor", out string? bgcolor))
+            {
+                declarations.Add(new("background-color", bgcolor));
+            }
+            if (node.Tag == "font")
+            {
+                if (a.TryGetValue("color", out string? color))
+                {
+                    declarations.Add(new("color", color));
+                }
+                if (a.TryGetValue("face", out string? face))
+                {
+                    declarations.Add(new("font-family", face));
+                }
+                string size = a.GetValueOrDefault("size", "");
+                if (size.Length == 1 && size[0] is >= '1' and <= '7')
+                {
+                    declarations.Add(new("font-size", FontTagSizes[size[0] - '1']));
+                }
+            }
+            if (node.Tag is "img" or "table")
+            {
+                foreach (string key in new[] { "width", "height" })
+                {
+                    if (a.TryGetValue(key, out string? dimension))
+                    {
+                        declarations.Add(new(key, dimension));
+                    }
+                }
+            }
+            if (node.Tag == "table" && a.TryGetValue("border", out string? border))
+            {
+                string b = Strip(border);
+                declarations.Add(new("border", b.Length == 0 || b == "0" ? "none" : "1px"));
+            }
+            if (node.Tag is "ol" or "ul" or "li" && TypeAttr.TryGetValue(a.GetValueOrDefault("type", ""), out string? type))
+            {
+                declarations.Add(new("list-style-type", type));
+            }
+            foreach (Rule rule in Rules.Where(r => r.Matches(node)).OrderBy(r => r.Specificity).ThenBy(r => r.Order))
+            {
+                declarations.AddRange(rule.Declarations);
+            }
+            if (a.TryGetValue("style", out string? style))
+            {
+                declarations.AddRange(Declarations(style));
+            }
+            foreach (Declaration d in declarations) // font sizes first: em lengths depend on them
+            {
+                if (d.Name == "font-size")
+                {
+                    SetFontSize(s, d.Value, parent, _base);
+                }
+            }
+            foreach (Declaration d in declarations)
+            {
+                if (d.Name != "font-size")
+                {
+                    Apply(s, d.Name, d.Value, parent, _base);
+                }
+            }
+            return s;
+        }
+
+        private Font FontOf(Style s)
+        {
+            string key = string.Join("\u0000", s.Family) + "\u0001" + s.Bold + s.Italic;
+            if (!_fontCache.TryGetValue(key, out Font? font))
+            {
+                _fontCache[key] = font = FindFont(s);
+            }
+            return font;
+        }
+
+        private Font FindFont(Style s)
+        {
+            int variant = (s.Bold ? 1 : 0) + (s.Italic ? 2 : 0); // regular, bold, italic, bold italic
+            var names = new List<string>(s.Family) { _defaultFamily, "helvetica" };
+            foreach (string candidate in names)
+            {
+                string name = candidate;
+                if (_fonts.TryGetValue(name, out var family))
+                {
+                    foreach (int v in new[] { variant, variant & 1, variant & 2, 0 })
+                    {
+                        if (v < family.Length && family[v] is { } f)
+                        {
+                            return f;
+                        }
+                    }
+                }
+                name = Aliases.GetValueOrDefault(name, name);
+                if (Standard.TryGetValue(name, out string[]? standard))
+                {
+                    return StandardFont.Of(standard[variant]);
+                }
+            }
+            throw new InvalidOperationException("helvetica is always found");
+        }
+
+        /// <summary><paramref name="text"/> with the characters <paramref name="font"/> cannot show replaced by <c>?</c>.</summary>
+        private static string Clean(Font font, string text)
+        {
+            if (font.CanEncode(text))
+            {
+                return text;
+            }
+            string question = font.CanEncode("?") ? "?" : "";
+            var output = new StringBuilder();
+            foreach (var (_, ch) in CodePoints(text))
+            {
+                output.Append(font.CanEncode(ch) ? ch : question);
+            }
+            return output.ToString();
+        }
+
+        private double WidthOf(Style s, string text)
+        {
+            Font font = FontOf(s);
+            return font.CodeWidth(font.Encode(Clean(font, text))) * s.Size / 1000;
+        }
+
+        /// <summary>Height above and below the baseline of a line box for <paramref name="s"/>, half-leading included.</summary>
+        private (double Above, double Below) Metrics(Style s)
+        {
+            Font font = FontOf(s);
+            double ascent = font.Ascent * s.Size / 1000;
+            double descent = -font.Descent * s.Size / 1000;
+            double leading = s.LhAbs ?? s.LineHeight * s.Size;
+            double half = (leading - (ascent + descent)) / 2;
+            return (ascent + half + s.Rise, descent + half - s.Rise);
+        }
+
+        // -- pages
+
+        private void NewPage()
+        {
+            Page = _doc.AddPage(_pageWidth, _pageHeight);
+            _y = _top;
+            _pending = 0.0;
+            _pageUsed = false;
+        }
+
+        /// <summary>Move down <paramref name="dy"/>, painting the backgrounds of the blocks we are in.</summary>
+        private void Advance(double dy)
+        {
+            if (dy <= 0)
+            {
+                return;
+            }
+            foreach (Background b in _backgrounds)
+            {
+                Page.DrawRect(b.Left, _y - dy, b.Right - b.Left, dy, fill: b.Color, noStroke: true);
+            }
+            _y -= dy;
+        }
+
+        /// <summary>Make room for <paramref name="height"/> points, on a new page if this one is full, and apply the pending margin.</summary>
+        private void Ensure(double height)
+        {
+            if (_pageUsed && (_forceBreak || _y - _pending - height < _bottom))
+            {
+                NewPage();
+            }
+            _forceBreak = false;
+            Advance(_pending);
+            _pending = 0.0;
+        }
+
+        /// <summary>Something is drawn from <paramref name="top"/> down: anchors and headings waiting for a place get it.</summary>
+        private void Placed(double top)
+        {
+            _pageUsed = true;
+            foreach (string name in _pendingAnchors)
+            {
+                _anchors.TryAdd(name, new Anchor(Page, top));
+            }
+            _pendingAnchors = new List<string>();
+            foreach (var (level, title) in _pendingHeadings)
+            {
+                while (_outline.Count > 0 && _outline[^1].Level >= level)
+                {
+                    _outline.RemoveAt(_outline.Count - 1);
+                }
+                Bookmark bookmark = _outline.Count == 0
+                    ? _doc.AddBookmark(title, Page, top, true)
+                    : _outline[^1].Bookmark.Add(title, Page, top, true);
+                _outline.Add((level, bookmark));
+            }
+            _pendingHeadings = new List<(int, string)>();
+        }
+
+        // -- blocks
+
+        /// <summary>Lay out the children of a block: runs of inline content as paragraphs, and blocks.</summary>
+        internal void Flow(Node node, Style s, string tag)
+        {
+            var items = new List<Item>();
+            foreach (object kid in node.Kids)
+            {
+                if (kid is string text)
+                {
+                    items.Add(new Item(ItemKind.Text, text, s, null, null));
+                    continue;
+                }
+                var k = (Node)kid;
+                Style ks = StyleOf(k, s, node.Tag);
+                if (ks.Display == "none")
+                {
+                    continue;
+                }
+                if (ks.Display is "block" or "list-item" or "table")
+                {
+                    Paragraph(items, s, tag);
+                    items = new List<Item>();
+                    Block(k, ks);
+                }
+                else
+                {
+                    Inline(k, ks, null, items);
+                }
+            }
+            Paragraph(items, s, tag);
+        }
+
+        private void Block(Node node, Style s)
+        {
+            if (s.BreakBefore)
+            {
+                _forceBreak = true;
+            }
+            _pending = Math.Max(_pending, s.Margin[0] + s.Padding[0]);
+            double savedLeft = _left;
+            double savedRight = _right;
+            _left += s.Margin[3];
+            _right -= s.Margin[1];
+            Color? background = s.Background;
+            if (background is { } bg)
+            {
+                Ensure(0);
+                _backgrounds.Add(new Background(bg, _left, _right));
+            }
+            _left += s.Padding[3];
+            _right -= s.Padding[1];
+            if (_right - _left < 1)
+            {
+                _right = _left + 1;
+            }
+            if (node.Attrs.TryGetValue("id", out string? id))
+            {
+                _pendingAnchors.Add(id);
+            }
+            string tag = node.Tag;
+            if (Headings.Contains(tag) && _bookmarks)
+            {
+                string title = string.Join(" ", Split(Plain(node)));
+                if (title.Length > 0)
+                {
+                    _pendingHeadings.Add((tag[1] - '0', title));
+                }
+            }
+            string? structure = tag switch
+            {
+                "ul" or "ol" => "L",
+                "li" => "LI",
+                "blockquote" => "BlockQuote",
+                _ => null,
+            };
+            StructureGroup? group = structure is not null && _doc.Tagged ? _doc.Group(structure) : null;
+            if (tag is "ul" or "ol")
+            {
+                bool ordered = tag == "ol";
+                int start = ordered ? Integer(node.Attrs.GetValueOrDefault("start", ""), 1) : 1;
+                _lists.Add(new ListState(ordered, start));
+                Flow(node, s, "P");
+                _lists.RemoveAt(_lists.Count - 1);
+            }
+            else if (s.Display == "list-item")
+            {
+                ListItem(node, s);
+            }
+            else if (s.Display == "table" || tag == "table")
+            {
+                TableOf(node, s);
+            }
+            else if (tag == "hr")
+            {
+                Ensure(1);
+                double lineTop = _y;
+                Placed(lineTop);
+                Advance(1);
+                Page.DrawLine(_left, lineTop - 0.5, _right, lineTop - 0.5, 1, Gray);
+            }
+            else if (tag == "img")
+            {
+                var items = new List<Item>();
+                Inline(node, s, null, items);
+                Paragraph(items, s, "P");
+            }
+            else
+            {
+                Flow(node, s, Headings.Contains(tag) ? "H" + tag[1] : "P");
+            }
+            group?.Dispose();
+            _left = savedLeft;
+            _right = savedRight;
+            _pending = Math.Max(_pending, s.Margin[2] + s.Padding[2]);
+            if (background is not null)
+            {
+                if (_y - _pending >= _bottom)
+                {
+                    Advance(_pending);
+                }
+                _pending = 0.0;
+                _backgrounds.RemoveAt(_backgrounds.Count - 1);
+            }
+            if (s.BreakAfter)
+            {
+                _forceBreak = true;
+            }
+        }
+
+        private void ListItem(Node node, Style s)
+        {
+            string text = "";
+            if (_lists.Count > 0)
+            {
+                ListState entry = _lists[^1];
+                if (node.Attrs.TryGetValue("value", out string? value) && entry.Ordered)
+                {
+                    entry.Counter = Integer(value, entry.Counter);
+                }
+                int unordered = _lists.Count(l => !l.Ordered);
+                string kind = s.ListStyle ?? (entry.Ordered ? "decimal" : new[] { "disc", "circle", "square" }[(unordered - 1) % 3]);
+                text = MarkerText(kind, entry.Counter, FontOf(s));
+                entry.Counter++;
+            }
+            else if (s.ListStyle is not null and not "none")
+            {
+                text = MarkerText(s.ListStyle, 1, FontOf(s));
+            }
+            _marker = text.Length == 0 ? null : new Marker(text, s, _left - s.Size / 2);
+            Flow(node, s, "LBody");
+            _marker = null;
+        }
+
+        private void Rows(Node parent, Style ps, List<RowEntry>? into, List<RowEntry> header, List<RowEntry> body,
+            List<RowEntry> foot, ref (Node Node, Style Style)? caption)
+        {
+            foreach (object kid in parent.Kids)
+            {
+                if (kid is not Node k)
+                {
+                    continue;
+                }
+                Style ks = StyleOf(k, ps, parent.Tag);
+                if (ks.Display == "none")
+                {
+                    continue;
+                }
+                switch (k.Tag)
+                {
+                    case "tr":
+                        (into ?? body).Add(new RowEntry(k, ks));
+                        break;
+                    case "thead":
+                        Rows(k, ks, header, header, body, foot, ref caption);
+                        break;
+                    case "tfoot":
+                        Rows(k, ks, foot, header, body, foot, ref caption);
+                        break;
+                    case "tbody":
+                        Rows(k, ks, body, header, body, foot, ref caption);
+                        break;
+                    case "caption":
+                        caption ??= (k, ks);
+                        break;
+                }
+            }
+        }
+
+        private void TableOf(Node node, Style s)
+        {
+            var header = new List<RowEntry>();
+            var body = new List<RowEntry>();
+            var foot = new List<RowEntry>();
+            (Node Node, Style Style)? caption = null;
+            Rows(node, s, null, header, body, foot, ref caption);
+            if (header.Count == 0) // leading rows of th cells only are header rows
+            {
+                while (body.Count > 0 && AllTh(body[0].Row))
+                {
+                    header.Add(body[0]);
+                    body.RemoveAt(0);
+                }
+            }
+            if (body.Count == 0 && foot.Count == 0) // nothing to repeat headers above
+            {
+                body = header;
+                header = new List<RowEntry>();
+            }
+            var all = new List<RowEntry>(header);
+            all.AddRange(body);
+            all.AddRange(foot);
+            var built = new List<BuiltRow>();
+            int columns = 0;
+            for (int r = 0; r < all.Count; r++)
+            {
+                RowEntry entry = all[r];
+                var cells = new List<Cell>();
+                int spans = 0;
+                foreach (object kid in entry.Row.Kids)
+                {
+                    if (kid is not Node k || k.Tag is not ("td" or "th"))
+                    {
+                        continue;
+                    }
+                    Style cs = StyleOf(k, entry.Style, "tr");
+                    if (cs.Display == "none")
+                    {
+                        continue;
+                    }
+                    Font font = FontOf(cs);
+                    int span = Math.Min(Math.Max(Integer(k.Attrs.GetValueOrDefault("colspan", ""), 1), 1), 1000);
+                    cells.Add(new Cell(Clean(font, CellText(k)))
+                    {
+                        Colspan = span, Font = font, Size = cs.Size, Color = cs.Color ?? Color.Black,
+                        Background = cs.Background, Align = AlignOf(cs.Align),
+                    });
+                    spans += span;
+                }
+                columns = Math.Max(columns, spans);
+                built.Add(new BuiltRow(cells, entry.Style.Background, r < header.Count));
+            }
+            if (caption is { } c)
+            {
+                Paragraph(new List<Item> { new(ItemKind.Text, CellText(c.Node), c.Style, null, null) }, c.Style, "Caption");
+            }
+            if (columns == 0)
+            {
+                return;
+            }
+            double available = _right - _left;
+            double width = available;
+            if (s.Width is double w)
+            {
+                width = Math.Min(w, available);
+            }
+            else if (s.WidthPct is double pct && pct > 0)
+            {
+                width = Math.Min(available * pct / 100, available);
+            }
+            double? padding = node.Attrs.TryGetValue("cellpadding", out string? cellpadding)
+                ? Length(cellpadding, s.Size, _base) : null;
+            var table = Table.Columns(columns);
+            table.Font = FontOf(s);
+            table.Size = s.Size;
+            table.Color = s.Color ?? Color.Black;
+            table.Padding = padding is null || padding < 0 ? 3.0 : padding.Value;
+            table.BorderWidth = s.Border ? 0.75 : 0.0;
+            table.BorderColor = Color.Black;
+            table.HeaderBackground = null;
+            foreach (BuiltRow row in built)
+            {
+                var cells = new List<object>(row.Cells);
+                int spans = row.Cells.Sum(cell => cell.Colspan);
+                for (int i = spans; i < columns; i++)
+                {
+                    cells.Add(new Cell(""));
+                }
+                if (row.Header)
+                {
+                    table.AddHeaderRow(cells, row.Background);
+                }
+                else
+                {
+                    table.AddRow(cells, row.Background);
+                }
+            }
+            Ensure(0);
+            Placed(_y);
+            TableResult result = _doc.AddTable(table, _left, _y, width, _bottom, Page, _top);
+            Page = result.Page;
+            _y = result.Bottom;
+            _pageUsed = true;
+        }
+
+        // -- inline content
+
+        /// <summary>Adds an inline element's content to <paramref name="items"/>.</summary>
+        private void Inline(Node node, Style s, string? link, List<Item> items)
+        {
+            if (node.Attrs.TryGetValue("id", out string? id))
+            {
+                items.Add(new Item(ItemKind.Anchor, id, null, null, null));
+            }
+            if (node.Tag == "a" && node.Attrs.TryGetValue("name", out string? name))
+            {
+                items.Add(new Item(ItemKind.Anchor, name, null, null, null));
+            }
+            if (node.Tag == "br")
+            {
+                items.Add(new Item(ItemKind.Break, null, s, null, null));
+                return;
+            }
+            if (node.Tag == "img")
+            {
+                ImageOf(node, s, link, items);
+                return;
+            }
+            if (node.Tag == "a" && node.Attrs.TryGetValue("href", out string? href))
+            {
+                link = Strip(href);
+            }
+            foreach (object kid in node.Kids)
+            {
+                if (kid is string text)
+                {
+                    items.Add(new Item(ItemKind.Text, text, s, link, null));
+                }
+                else
+                {
+                    var k = (Node)kid;
+                    Style ks = StyleOf(k, s, node.Tag);
+                    if (ks.Display != "none")
+                    {
+                        Inline(k, ks, link, items);
+                    }
+                }
+            }
+        }
+
+        private void ImageOf(Node node, Style s, string? link, List<Item> items)
+        {
+            Image? image = Load(Strip(node.Attrs.GetValueOrDefault("src", "")));
+            string alt = node.Attrs.GetValueOrDefault("alt", "");
+            if (image is null)
+            {
+                if (alt.Length > 0)
+                {
+                    items.Add(new Item(ItemKind.Text, alt, s, link, null));
+                }
+                return;
+            }
+            double available = _right - _left;
+            double? width = s.Width ?? (s.WidthPct is double pct && pct > 0 ? available * pct / 100 : null);
+            double? height = s.Height;
+            double w;
+            double h;
+            if (width is null && height is null)
+            {
+                w = image.Width * 0.75;
+                h = image.Height * 0.75;
+            }
+            else if (width is null)
+            {
+                h = height!.Value;
+                w = h * image.Width / image.Height;
+            }
+            else if (height is null)
+            {
+                w = width.Value;
+                h = w * image.Height / image.Width;
+            }
+            else
+            {
+                w = width.Value;
+                h = height.Value;
+            }
+            if (w > available)
+            {
+                h = h * available / w;
+                w = available;
+            }
+            double tallest = _top - _bottom;
+            if (h > tallest)
+            {
+                w = w * tallest / h;
+                h = tallest;
+            }
+            if (w > 0 && h > 0)
+            {
+                items.Add(new Item(ItemKind.Image, null, null, null, new Part(s, link, "", w, image, h, alt)));
+            }
+        }
+
+        /// <summary>The image at <paramref name="src"/>; one image for each data URI or file, however often it is used.</summary>
+        private Image? Load(string src)
+        {
+            string key = src;
+            string? path = null;
+            bool data = src.Length >= 5 && Lower(src[..5]) == "data:";
+            if (!data && _baseDir is not null && src.Length > 0 && !src.Contains("://", StringComparison.Ordinal)
+                && !src.StartsWith('/') && !src.StartsWith('\\'))
+            {
+                try
+                {
+                    string root = Path.GetFullPath(_baseDir);
+                    path = Path.GetFullPath(Path.Combine(root, Unquote(src)));
+                    string prefix = root.EndsWith(Path.DirectorySeparatorChar) ? root : root + Path.DirectorySeparatorChar;
+                    key = path.StartsWith(prefix, StringComparison.Ordinal) ? path : "";
+                }
+                catch (Exception e) when (e is ArgumentException or NotSupportedException or PathTooLongException)
+                {
+                    path = null;
+                    key = "";
+                }
+            }
+            if (_images.TryGetValue(key, out Image? cached))
+            {
+                return cached;
+            }
+            byte[]? bytes = null;
+            if (data)
+            {
+                int comma = src.IndexOf(',');
+                if (comma > 0 && Lower(src[5..comma]).EndsWith(";base64", StringComparison.Ordinal))
+                {
+                    var payload = new StringBuilder(string.Concat(Split(src[(comma + 1)..])));
+                    while (payload.Length % 4 != 0)
+                    {
+                        payload.Append('=');
+                    }
+                    try
+                    {
+                        bytes = Convert.FromBase64String(payload.ToString());
+                    }
+                    catch (FormatException)
+                    {
+                        bytes = null;
+                    }
+                }
+            }
+            else if (path is not null && key.Length > 0)
+            {
+                try
+                {
+                    bytes = File.ReadAllBytes(path);
+                }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+                {
+                    bytes = null;
+                }
+            }
+            Image? image = null;
+            if (bytes is not null)
+            {
+                try
+                {
+                    image = Image.FromBytes(bytes);
+                }
+                catch (ArgumentException)
+                {
+                    image = null;
+                }
+            }
+            _images[key] = image;
+            return image;
+        }
+
+        /// <summary>Lay out a run of inline content as lines.</summary>
+        private void Paragraph(List<Item> items, Style s, string tag)
+        {
+            if (items.Count == 0)
+            {
+                return;
+            }
+            var leftover = new List<string>();
+            List<object> atoms = Atoms(items, leftover);
+            List<Line> lines = Lines(atoms, _right - _left);
+            _element = null;
+            foreach (Line line in lines)
+            {
+                Place(line, s, tag);
+            }
+            _element = null;
+            _pendingAnchors.AddRange(leftover);
+        }
+
+        /// <summary>Break inline content into words; a style stands for a line break in that style.</summary>
+        private List<object> Atoms(List<Item> items, List<string> leftover)
+        {
+            var atoms = new List<object>();
+            var parts = new List<Part>();
+            Part? space = null;
+            var anchors = new List<string>();
+            int column = 0;
+
+            void Flush()
+            {
+                if (parts.Count > 0)
+                {
+                    double total = 0;
+                    foreach (Part part in parts)
+                    {
+                        if (part.Image is null)
+                        {
+                            part.Text = part.Buffer!.ToString();
+                            part.Buffer = null;
+                            part.Width = WidthOf(part.Style, part.Text);
+                        }
+                        total += part.Width;
+                    }
+                    atoms.Add(new Atom(space, parts, anchors, total));
+                    parts = new List<Part>();
+                    space = null;
+                    anchors = new List<string>();
+                }
+            }
+
+            void Add(string ch, Style s, string? link)
+            {
+                Part? last = parts.Count > 0 ? parts[^1] : null;
+                if (last is not null && last.Image is null && ReferenceEquals(last.Style, s) && last.Link == link)
+                {
+                    last.Buffer!.Append(ch);
+                }
+                else
+                {
+                    parts.Add(new Part(s, link, "", 0) { Buffer = new StringBuilder(ch) });
+                }
+            }
+
+            foreach (Item item in items)
+            {
+                switch (item.Kind)
+                {
+                    case ItemKind.Text:
+                    {
+                        Style s = item.Style!;
+                        foreach (var (cp, ch) in CodePoints(item.Text!))
+                        {
+                            if (cp is 0xAD or 0x200B or 0xFEFF)
+                            {
+                                continue;
+                            }
+                            if (s.Pre)
+                            {
+                                if (cp == '\n')
+                                {
+                                    Flush();
+                                    atoms.Add(s);
+                                    space = null;
+                                    column = 0;
+                                }
+                                else if (cp == '\t')
+                                {
+                                    int count = 8 - column % 8;
+                                    for (int c = 0; c < count; c++)
+                                    {
+                                        Add(" ", s, item.Link);
+                                    }
+                                    column += count;
+                                }
+                                else
+                                {
+                                    Add(cp == 0xA0 ? " " : ch, s, item.Link);
+                                    column++;
+                                }
+                            }
+                            else if (Ws(cp))
+                            {
+                                Flush();
+                                space ??= new Part(s, item.Link, " ", 0);
+                            }
+                            else
+                            {
+                                Add(cp == 0xA0 ? " " : ch, s, item.Link);
+                            }
+                        }
+                        break;
+                    }
+                    case ItemKind.Break:
+                        Flush();
+                        atoms.Add(item.Style!);
+                        space = null;
+                        column = 0;
+                        break;
+                    case ItemKind.Image:
+                        parts.Add(item.Part!);
+                        break;
+                    default:
+                        anchors.Add(item.Text!);
+                        break;
+                }
+            }
+            Flush();
+            leftover.AddRange(anchors);
+            return atoms;
+        }
+
+        private List<Line> Lines(List<object> atoms, double available)
+        {
+            var lines = new List<Line>();
+            var line = new Line();
+            foreach (object obj in atoms)
+            {
+                if (obj is Style)
+                {
+                    lines.Add(line);
+                    line = new Line();
+                    continue;
+                }
+                var atom = (Atom)obj;
+                Part? sp = null;
+                if (atom.Space is not null && line.Parts.Count > 0)
+                {
+                    sp = atom.Space;
+                    sp.Width = WidthOf(sp.Style, " ");
+                }
+                if (line.Parts.Count > 0 && line.Width + (sp?.Width ?? 0.0) + atom.Width > available)
+                {
+                    lines.Add(line);
+                    line = new Line();
+                    sp = null;
+                }
+                line.Anchors.AddRange(atom.Anchors);
+                if (line.Parts.Count == 0 && atom.Width > available)
+                {
+                    List<List<Part>> pieces = SplitWord(atom.Parts, available);
+                    for (int i = 0; i < pieces.Count - 1; i++)
+                    {
+                        line.Parts = pieces[i];
+                        line.Width = Sum(line.Parts);
+                        lines.Add(line);
+                        line = new Line();
+                    }
+                    line.Parts = new List<Part>(pieces[^1]);
+                    line.Width = Sum(line.Parts);
+                    continue;
+                }
+                if (sp is not null)
+                {
+                    line.Parts.Add(sp);
+                    line.Width += sp.Width;
+                }
+                line.Parts.AddRange(atom.Parts);
+                line.Width += atom.Width;
+            }
+            if (line.Parts.Count > 0)
+            {
+                lines.Add(line);
+            }
+            else
+            {
+                _pendingAnchors.AddRange(line.Anchors);
+            }
+            return lines;
+        }
+
+        private static double Sum(List<Part> parts)
+        {
+            double total = 0;
+            foreach (Part p in parts)
+            {
+                total += p.Width;
+            }
+            return total;
+        }
+
+        /// <summary>A word too wide for a line, broken between characters.</summary>
+        private List<List<Part>> SplitWord(List<Part> parts, double available)
+        {
+            var pieces = new List<List<Part>>();
+            var piece = new List<Part>();
+            double used = 0.0;
+            foreach (Part part in parts)
+            {
+                if (part.Image is not null)
+                {
+                    if (piece.Count > 0 && used + part.Width > available)
+                    {
+                        pieces.Add(piece);
+                        piece = new List<Part>();
+                        used = 0.0;
+                    }
+                    piece.Add(part);
+                    used += part.Width;
+                    continue;
+                }
+                var chunk = new StringBuilder();
+                double chunkWidth = 0.0;
+                foreach (var (_, ch) in CodePoints(part.Text))
+                {
+                    double w = WidthOf(part.Style, ch);
+                    if ((piece.Count > 0 || chunk.Length > 0) && used + chunkWidth + w > available)
+                    {
+                        if (chunk.Length > 0)
+                        {
+                            piece.Add(new Part(part.Style, part.Link, chunk.ToString(), chunkWidth));
+                        }
+                        pieces.Add(piece);
+                        piece = new List<Part>();
+                        used = 0.0;
+                        chunk.Clear();
+                        chunkWidth = 0.0;
+                    }
+                    chunk.Append(ch);
+                    chunkWidth += w;
+                }
+                if (chunk.Length > 0)
+                {
+                    piece.Add(new Part(part.Style, part.Link, chunk.ToString(), chunkWidth));
+                    used += chunkWidth;
+                }
+            }
+            pieces.Add(piece);
+            return pieces;
+        }
+
+        private void Place(Line line, Style s, string tag)
+        {
+            var (above, below) = Metrics(s); // every line holds the block's own text height
+            foreach (Part part in line.Parts)
+            {
+                double a;
+                double b;
+                if (part.Image is null)
+                {
+                    (a, b) = Metrics(part.Style);
+                }
+                else
+                {
+                    a = part.Height + part.Style.Rise;
+                    b = -part.Style.Rise;
+                }
+                above = Math.Max(above, a);
+                below = Math.Max(below, b);
+            }
+            Ensure(above + below);
+            double lineTop = _y;
+            foreach (string name in line.Anchors)
+            {
+                _anchors.TryAdd(name, new Anchor(Page, lineTop));
+            }
+            Placed(lineTop);
+            Advance(above + below);
+            double baseline = lineTop - above;
+            Page pg = Page;
+            ContentBuilder c = pg.Content;
+
+            var runs = new List<Part>();
+            foreach (Part part in line.Parts)
+            {
+                Part? last = runs.Count > 0 ? runs[^1] : null;
+                if (part.Image is null && last is not null && last.Image is null && ReferenceEquals(last.Style, part.Style)
+                    && last.Link == part.Link)
+                {
+                    last.Text += part.Text;
+                }
+                else
+                {
+                    runs.Add(new Part(part.Style, part.Link, part.Text, part.Width, part.Image, part.Height, part.Alt));
+                }
+            }
+            var codes = new List<byte[]>();
+            foreach (Part run in runs)
+            {
+                if (run.Image is null)
+                {
+                    Font font = FontOf(run.Style);
+                    run.Text = Clean(font, run.Text);
+                    byte[] encoded = font.Encode(run.Text);
+                    codes.Add(encoded);
+                    run.Width = font.CodeWidth(encoded) * run.Style.Size / 1000;
+                }
+                else
+                {
+                    codes.Add(Array.Empty<byte>());
+                }
+            }
+            double total = 0;
+            foreach (Part run in runs)
+            {
+                total += run.Width;
+            }
+            double available = _right - _left;
+            double x = _left;
+            if (total < available)
+            {
+                if (s.Align == "center")
+                {
+                    x += (available - total) / 2;
+                }
+                else if (s.Align == "right")
+                {
+                    x += available - total;
+                }
+            }
+            var xs = new double[runs.Count];
+            for (int i = 0; i < runs.Count; i++)
+            {
+                xs[i] = x;
+                x += runs[i].Width;
+            }
+
+            for (int i = 0; i < runs.Count; i++) // backgrounds of inline elements
+            {
+                Part run = runs[i];
+                if (run.Image is null && run.Style.Background is { } bg && run.Width > 0)
+                {
+                    var (a, b) = Metrics(run.Style);
+                    pg.DrawRect(xs[i], baseline - b, run.Width, a + b, fill: bg, noStroke: true);
+                }
+            }
+
+            if (_marker is { } mk)
+            {
+                _marker = null;
+                Font font = FontOf(mk.Style);
+                string text = Clean(font, mk.Text);
+                byte[] encoded = font.Encode(text);
+                double mx = mk.Right - font.CodeWidth(encoded) * mk.Style.Size / 1000;
+                bool opened = Structure.Begin(pg, "Lbl");
+                string resource = pg.FontResource(font, text);
+                c.SaveState();
+                if (mk.Style.Color is { } mc)
+                {
+                    c.SetFillRgb(mc.Red, mc.Green, mc.Blue);
+                }
+                c.BeginText().SetFont(resource, mk.Style.Size).SetTextMatrix(1, 0, 0, 1, mx, baseline);
+                c.ShowKerned(font.Kerned(encoded)).EndText().RestoreState();
+                Structure.End(pg, opened);
+            }
+
+            if (runs.Any(r => r.Image is null))
+            {
+                bool opened = false;
+                if (Structure.Tagging(pg))
+                {
+                    _element ??= new Structure.Element(tag, _doc.CurrentGroup);
+                    opened = Structure.BeginPart(pg, _element);
+                }
+                c.SaveState().BeginText();
+                string? currentResource = null;
+                double currentSize = 0;
+                Color color = Color.Black;
+                for (int i = 0; i < runs.Count; i++)
+                {
+                    Part run = runs[i];
+                    if (run.Image is not null)
+                    {
+                        continue;
+                    }
+                    Font font = FontOf(run.Style);
+                    string resource = pg.FontResource(font, run.Text);
+                    if (resource != currentResource || currentSize != run.Style.Size)
+                    {
+                        c.SetFont(resource, run.Style.Size);
+                        currentResource = resource;
+                        currentSize = run.Style.Size;
+                    }
+                    Color runColor = run.Style.Color ?? Color.Black;
+                    if (runColor != color)
+                    {
+                        c.SetFillRgb(runColor.Red, runColor.Green, runColor.Blue);
+                        color = runColor;
+                    }
+                    c.SetTextMatrix(1, 0, 0, 1, xs[i], baseline + run.Style.Rise);
+                    c.ShowKerned(font.Kerned(codes[i]));
+                }
+                c.EndText().RestoreState();
+                Structure.End(pg, opened);
+            }
+
+            for (int i = 0; i < runs.Count; i++)
+            {
+                Part run = runs[i];
+                if (run.Image is not null)
+                {
+                    string resource = pg.UseImage(run.Image);
+                    bool opened = Structure.Begin(pg, "Figure", run.Alt.Length == 0 ? null : run.Alt);
+                    c.SaveState().Transform(run.Width, 0, 0, run.Height, xs[i], baseline + run.Style.Rise);
+                    c.DrawXObject(resource).RestoreState();
+                    Structure.End(pg, opened);
+                }
+            }
+
+            for (int i = 0; i < runs.Count; i++) // underline and line-through
+            {
+                Part run = runs[i];
+                Style st = run.Style;
+                if (run.Image is null && run.Width > 0 && (st.Underline || st.Strike))
+                {
+                    Color color = st.Color ?? Color.Black;
+                    if (st.Underline)
+                    {
+                        double ly = baseline + st.Rise - st.Size / 10;
+                        pg.DrawLine(xs[i], ly, xs[i] + run.Width, ly, st.Size / 20, color);
+                    }
+                    if (st.Strike)
+                    {
+                        double ly = baseline + st.Rise + st.Size * 3 / 10;
+                        pg.DrawLine(xs[i], ly, xs[i] + run.Width, ly, st.Size / 20, color);
+                    }
+                }
+            }
+
+            for (int i = 0; i < runs.Count; i++)
+            {
+                Part run = runs[i];
+                if (run.Link is null || run.Width <= 0)
+                {
+                    continue;
+                }
+                double y0;
+                double h;
+                if (run.Image is null)
+                {
+                    var (a, b) = Metrics(run.Style);
+                    y0 = baseline - b;
+                    h = a + b;
+                }
+                else
+                {
+                    y0 = baseline + run.Style.Rise;
+                    h = run.Height;
+                }
+                if (_links.Count > 0)
+                {
+                    PendingLink last = _links[^1];
+                    if (ReferenceEquals(last.Page, pg) && last.Href == run.Link && last.Y == y0 && last.Height == h
+                        && Math.Abs(last.X + last.Width - xs[i]) < 1e-6)
+                    {
+                        _links[^1] = last with { Width = last.Width + run.Width };
+                        continue;
+                    }
+                }
+                _links.Add(new PendingLink(pg, xs[i], y0, run.Width, h, run.Link));
+            }
+        }
+
+        internal void Finish()
+        {
+            foreach (PendingLink link in _links)
+            {
+                if (link.Href.StartsWith('#'))
+                {
+                    if (_anchors.TryGetValue(link.Href[1..], out Anchor? target))
+                    {
+                        link.Page.AddPageLink(link.X, link.Y, link.Width, link.Height, target.Page, target.Top);
+                    }
+                }
+                else if (Uri(link.Href) is { } uri)
+                {
+                    link.Page.AddLink(link.X, link.Y, link.Width, link.Height, uri);
+                }
+            }
+        }
+    }
+
+    private static Align AlignOf(string align) => align switch
+    {
+        "center" => PdfLib.Align.Center,
+        "right" => PdfLib.Align.Right,
+        _ => PdfLib.Align.Left,
+    };
+
+    internal static int Integer(string text, int defaultValue)
+    {
+        text = Strip(text);
+        string digits = text.StartsWith('-') || text.StartsWith('+') ? text[1..] : text;
+        if (!Digits(digits) || digits.Length > 9)
+        {
+            return defaultValue;
+        }
+        return int.Parse(text, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture);
+    }
+
+    internal static string MarkerText(string kind, int n, Font font)
+    {
+        if (kind == "none")
+        {
+            return "";
+        }
+        string[]? candidates = kind switch
+        {
+            "disc" => new[] { "•", "*" },
+            "circle" => new[] { "◦", "–", "-" },
+            "square" => new[] { "▪", "■", "·", "-" },
+            _ => null,
+        };
+        if (candidates is not null)
+        {
+            foreach (string c in candidates)
+            {
+                if (font.CanEncode(c))
+                {
+                    return c;
+                }
+            }
+            return "";
+        }
+        if (kind is "lower-alpha" or "lower-latin" or "upper-alpha" or "upper-latin" && n > 0)
+        {
+            string letters = "";
+            while (n > 0)
+            {
+                n--;
+                letters = (char)('a' + n % 26) + letters;
+                n /= 26;
+            }
+            return (kind.StartsWith("upper", StringComparison.Ordinal) ? letters.ToUpperInvariant() : letters) + ".";
+        }
+        if (kind is "lower-roman" or "upper-roman" && n is > 0 and < 4000)
+        {
+            int[] values = { 1000, 900, 500, 400, 100, 90, 50, 40, 10, 9, 5, 4, 1 };
+            string[] letters = { "m", "cm", "d", "cd", "c", "xc", "l", "xl", "x", "ix", "v", "iv", "i" };
+            var numerals = new StringBuilder();
+            for (int i = 0; i < values.Length; i++)
+            {
+                while (n >= values[i])
+                {
+                    numerals.Append(letters[i]);
+                    n -= values[i];
+                }
+            }
+            string output = numerals.ToString();
+            return (kind == "upper-roman" ? output.ToUpperInvariant() : output) + ".";
+        }
+        return n.ToString(CultureInfo.InvariantCulture) + ".";
+    }
+
+    internal static string Plain(Node node)
+    {
+        var output = new StringBuilder();
+        foreach (object kid in node.Kids)
+        {
+            if (kid is string text)
+            {
+                output.Append(text);
+            }
+            else if (((Node)kid).Tag is not ("script" or "style"))
+            {
+                output.Append(Plain((Node)kid));
+            }
+        }
+        return output.ToString();
+    }
+
+    private static readonly HashSet<string> CellBlocks = new()
+    {
+        "p", "div", "li", "h1", "h2", "h3", "h4", "h5", "h6", "pre", "ul", "ol",
+    };
+
+    private static void CellWalk(Node n, List<StringBuilder> lines)
+    {
+        foreach (object kid in n.Kids)
+        {
+            if (kid is string text)
+            {
+                lines[^1].Append(text);
+                continue;
+            }
+            var k = (Node)kid;
+            if (k.Tag == "br")
+            {
+                lines.Add(new StringBuilder());
+            }
+            else if (k.Tag is not ("script" or "style"))
+            {
+                bool block = CellBlocks.Contains(k.Tag);
+                if (block)
+                {
+                    lines.Add(new StringBuilder());
+                }
+                CellWalk(k, lines);
+                if (block)
+                {
+                    lines.Add(new StringBuilder());
+                }
+            }
+        }
+    }
+
+    /// <summary>A table cell's text: whitespace collapsed, lines at <c>br</c> and between blocks.</summary>
+    internal static string CellText(Node node)
+    {
+        var lines = new List<StringBuilder> { new() };
+        CellWalk(node, lines);
+        var cleaned = lines.Select(l => string.Join(" ", Split(l.ToString().Replace(' ', ' ')))).ToList();
+        while (cleaned.Count > 0 && cleaned[0].Length == 0)
+        {
+            cleaned.RemoveAt(0);
+        }
+        while (cleaned.Count > 0 && cleaned[^1].Length == 0)
+        {
+            cleaned.RemoveAt(cleaned.Count - 1);
+        }
+        return string.Join("\n", cleaned);
+    }
+
+    internal static bool AllTh(Node row)
+    {
+        bool any = false;
+        foreach (object kid in row.Kids)
+        {
+            if (kid is Node { Tag: "td" or "th" } k)
+            {
+                if (k.Tag != "th")
+                {
+                    return false;
+                }
+                any = true;
+            }
+        }
+        return any;
+    }
+
+    /// <summary>Percent-decoding of a relative URL path.</summary>
+    internal static string Unquote(string path)
+    {
+        byte[] raw = Encoding.UTF8.GetBytes(path);
+        var output = new List<byte>();
+        int i = 0;
+        while (i < raw.Length)
+        {
+            if (raw[i] == '%' && i + 2 < raw.Length && Hex((char)raw[i + 1]) && Hex((char)raw[i + 2]))
+            {
+                output.Add(byte.Parse(Encoding.ASCII.GetString(raw, i + 1, 2), NumberStyles.HexNumber,
+                    CultureInfo.InvariantCulture));
+                i += 3;
+            }
+            else
+            {
+                output.Add(raw[i]);
+                i++;
+            }
+        }
+        return Encoding.UTF8.GetString(output.ToArray());
+    }
+
+    /// <summary>A link's address as printable ASCII, other characters percent-encoded; null for script links.</summary>
+    internal static string? Uri(string href)
+    {
+        if (href.Length == 0 || Lower(href).StartsWith("javascript:", StringComparison.Ordinal))
+        {
+            return null;
+        }
+        var output = new StringBuilder();
+        foreach (var (cp, ch) in CodePoints(href))
+        {
+            if (cp is >= 0x21 and <= 0x7E)
+            {
+                output.Append((char)cp);
+            }
+            else
+            {
+                foreach (byte b in Encoding.UTF8.GetBytes(ch))
+                {
+                    output.Append('%').Append(b.ToString("X2", CultureInfo.InvariantCulture));
+                }
+            }
+        }
+        return output.ToString();
+    }
+
+    internal static Page Render(Document document, string html, HtmlOptions? options)
+    {
+        ArgumentNullException.ThrowIfNull(html);
+        HtmlOptions o = options ?? new HtmlOptions();
+        double[] margins = { o.MarginTop, o.MarginRight, o.MarginBottom, o.MarginLeft };
+        if (margins.Any(m => !(m >= 0)))
+        {
+            throw new ArgumentException("margins are four numbers of at least 0: top, right, bottom, left");
+        }
+        if (o.MarginTop + o.MarginBottom >= o.PageSize.Height || o.MarginRight + o.MarginLeft >= o.PageSize.Width)
+        {
+            throw new ArgumentException("the margins leave no room on the page");
+        }
+        if (!(o.Size > 0 && o.Size <= 1000))
+        {
+            throw new ArgumentException("size must be a positive number of points, up to 1000");
+        }
+        Parser parsed = Parse(html);
+        var layout = new Layout(document, o);
+        foreach (string sheet in parsed.Styles)
+        {
+            Stylesheet(sheet, layout.Rules);
+        }
+        var root = new Style { Size = o.Size, Family = new List<string> { Lower(o.Font) }, Display = "block" };
+        layout.Flow(parsed.Root, root, "P");
+        layout.Finish();
+        if (!string.IsNullOrEmpty(parsed.Title) && document.Info.Title is null)
+        {
+            document.Info.Title = parsed.Title;
+        }
+        return layout.Page;
+    }
+}
