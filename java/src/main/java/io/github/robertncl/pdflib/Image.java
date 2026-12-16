@@ -3,7 +3,9 @@ package io.github.robertncl.pdflib;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.List;
 import java.util.zip.Deflater;
 
 /**
@@ -227,8 +229,9 @@ public final class Image {
         if (!validDepth(colorType, depth)) {
             throw new ImageFormatException("bit depth " + depth + " is not valid for PNG color type " + colorType);
         }
-        if (header[12] != 0) {
-            throw new PdfUnsupportedException("interlaced PNG is not supported");
+        int interlace = header[12] & 0xFF;
+        if (interlace > 1) {
+            throw new ImageFormatException("unknown PNG interlace method " + interlace);
         }
         int w = (int) width;
         int h = (int) height;
@@ -246,46 +249,57 @@ public final class Image {
             colorSpace = new PdfName("DeviceRGB");
         }
 
-        PdfDictionary parms = new PdfDictionary().put("Predictor", 15).put("Colors", channels)
-                .put("BitsPerComponent", depth).put("Columns", w);
         boolean hasAlpha = colorType == 4 || colorType == 6 || (colorType == 3 && transparency != null);
-        if (!hasAlpha) {
+        PdfArray colorKey = null;
+        if (transparency != null && !hasAlpha) { // color key masking (8.9.6.4)
+            int samples = transparency.length / 2;
+            if (samples != (colorType == 0 ? 1 : 3)) {
+                throw new ImageFormatException("malformed PNG transparency chunk");
+            }
+            colorKey = new PdfArray();
+            for (int i = 0; i < samples; i++) {
+                int v = u16(transparency, i * 2);
+                colorKey.add(v).add(v);
+            }
+        }
+        if (!hasAlpha && interlace == 0) {
             // Embed the PNG's own compressed data; the PNG predictor undoes its row filters.
             PdfDictionary d = imageDict(w, h, colorSpace, depth);
             d.put("Filter", new PdfName("FlateDecode"));
-            d.put("DecodeParms", parms);
-            if (transparency != null) { // color key masking (8.9.6.4)
-                int samples = transparency.length / 2;
-                if (samples != (colorType == 0 ? 1 : 3)) {
-                    throw new ImageFormatException("malformed PNG transparency chunk");
-                }
-                PdfArray mask = new PdfArray();
-                for (int i = 0; i < samples; i++) {
-                    int v = u16(transparency, i * 2);
-                    mask.add(v).add(v);
-                }
-                d.put("Mask", mask);
+            d.put("DecodeParms", predictor(channels, depth, w));
+            if (colorKey != null) {
+                d.put("Mask", colorKey);
             }
             return new Image(w, h, new PdfStream(idat.toArray(), d), null);
         }
 
-        // The alpha has to be split out, so the data is inflated here. Bound the work by
-        // what the declared size needs (one filter byte per row) so a small, highly
-        // compressed file cannot claim gigabytes.
+        // The alpha has to be split out, or the passes put together, so the data is inflated
+        // here. Bound the work by what the declared size needs (one filter byte per row) so a
+        // small, highly compressed file cannot claim gigabytes.
         long rowLength = ((long) channels * depth * w + 7) / 8;
-        long expected = (rowLength + 1) * h;
-        if (expected > Filters.MAX_DECODED_SIZE) {
-            throw new ImageFormatException("PNG image is too large to separate its alpha (" + w + "x" + h + ")");
+        List<int[]> passes = interlace == 1 ? adam7(w, h) : List.of(new int[] {0, 0, 1, 1, w, h});
+        long expected = 0;
+        for (int[] p : passes) {
+            expected += (((long) channels * depth * p[4] + 7) / 8 + 1) * p[5];
+        }
+        if (Math.max(expected, rowLength * h) > Filters.MAX_DECODED_SIZE) {
+            throw new ImageFormatException("PNG image is too large to decode (" + w + "x" + h + ")");
         }
         byte[] pixels;
         try {
             // Data past what the size needs is ignored, as libpng does, and never inflated.
-            pixels = Filters.applyPredictor(Filters.inflatePrefix(idat.toArray(), (int) expected), parms);
+            byte[] raw = Filters.inflatePrefix(idat.toArray(), (int) expected);
+            pixels = unfilter(raw, passes, (int) rowLength, h, channels, depth);
         } catch (PdfSyntaxException e) {
             throw new ImageFormatException("corrupt PNG image data: " + e.getMessage());
         }
-        if (pixels.length < rowLength * h) {
-            throw new ImageFormatException("PNG image data is too short");
+        if (!hasAlpha) {
+            PdfDictionary d = imageDict(w, h, colorSpace, depth);
+            d.put("Filter", new PdfName("FlateDecode"));
+            if (colorKey != null) {
+                d.put("Mask", colorKey);
+            }
+            return new Image(w, h, new PdfStream(deflate(pixels), d), null);
         }
 
         Parser.ByteBuilder color = new Parser.ByteBuilder();
@@ -320,6 +334,72 @@ public final class Image {
         PdfDictionary mask = imageDict(w, h, new PdfName("DeviceGray"), alphaBits);
         mask.put("Filter", new PdfName("FlateDecode"));
         return new Image(w, h, new PdfStream(deflate(color.toArray()), d), new PdfStream(deflate(alpha.toArray()), mask));
+    }
+
+    private static PdfDictionary predictor(int channels, int depth, int columns) {
+        return new PdfDictionary().put("Predictor", 15).put("Colors", channels).put("BitsPerComponent", depth)
+                .put("Columns", columns);
+    }
+
+    // The seven passes of Adam7: the first column and row of each, and the steps between them.
+    private static final int[][] ADAM7 = {
+        {0, 0, 8, 8}, {4, 0, 8, 8}, {0, 4, 4, 8}, {2, 0, 4, 4}, {0, 2, 2, 4}, {1, 0, 2, 2}, {0, 1, 1, 2}};
+
+    /** The passes that hold pixels, as {x0, y0, dx, dy, pass width, pass height}. */
+    private static List<int[]> adam7(int width, int height) {
+        List<int[]> passes = new ArrayList<>();
+        for (int[] p : ADAM7) {
+            int pw = width > p[0] ? (width - p[0] + p[2] - 1) / p[2] : 0;
+            int ph = height > p[1] ? (height - p[1] + p[3] - 1) / p[3] : 0;
+            if (pw > 0 && ph > 0) {
+                passes.add(new int[] {p[0], p[1], p[2], p[3], pw, ph});
+            }
+        }
+        return passes;
+    }
+
+    /** Undoes the row filters of each pass and puts its pixels in place: the image's rows, packed. */
+    private static byte[] unfilter(byte[] raw, List<int[]> passes, int rowLength, int height, int channels,
+            int depth) {
+        if (passes.size() == 1 && passes.get(0)[2] == 1) { // not interlaced: one pass of the whole image
+            byte[] pixels = Filters.applyPredictor(raw, predictor(channels, depth, passes.get(0)[4]));
+            if (pixels.length < (long) rowLength * height) {
+                throw new ImageFormatException("PNG image data is too short");
+            }
+            return pixels.length == rowLength * height ? pixels : Arrays.copyOf(pixels, rowLength * height);
+        }
+        byte[] out = new byte[rowLength * height];
+        int pos = 0;
+        int bpp = channels * depth / 8; // bytes per pixel, for 8 and 16 bits
+        for (int[] p : passes) {
+            int x0 = p[0], y0 = p[1], dx = p[2], dy = p[3], pw = p[4], ph = p[5];
+            int passRow = (channels * depth * pw + 7) / 8;
+            int size = (passRow + 1) * ph;
+            byte[] slice = Arrays.copyOfRange(raw, Math.min(pos, raw.length), Math.min(pos + size, raw.length));
+            byte[] rows = Filters.applyPredictor(slice, predictor(channels, depth, pw));
+            pos += size;
+            if (rows.length < passRow * ph) {
+                throw new ImageFormatException("PNG image data is too short");
+            }
+            for (int j = 0; j < ph; j++) {
+                int source = j * passRow;
+                int base = (y0 + j * dy) * rowLength;
+                if (depth >= 8) {
+                    for (int i = 0; i < pw; i++) {
+                        System.arraycopy(rows, source + i * bpp, out, base + (x0 + i * dx) * bpp, bpp);
+                    }
+                } else { // one sample a pixel (gray or palette), several pixels a byte
+                    int ones = (1 << depth) - 1;
+                    for (int i = 0; i < pw; i++) {
+                        int bit = i * depth;
+                        int value = ((rows[source + (bit >> 3)] & 0xFF) >> (8 - depth - (bit & 7))) & ones;
+                        int at = (x0 + i * dx) * depth;
+                        out[base + (at >> 3)] |= (byte) (value << (8 - depth - (at & 7)));
+                    }
+                }
+            }
+        }
+        return out;
     }
 
     static byte[] deflate(byte[] data) {

@@ -165,12 +165,12 @@ class HtmlTest {
 
     @Test
     void badImageSourcesShowTheirAltText(@TempDir Path dir) throws Exception {
-        // A null byte in a path, and an image of a kind that cannot be embedded (interlaced PNG).
-        String interlaced = java.util.Base64.getEncoder().encodeToString(
-                Files.readAllBytes(TESTDATA.resolve("interlaced.png")));
-        String html = "<img src='%00' alt='N'><img src='a%00b.jpg' alt='M'><img src='data:image/png;base64,"
-                + interlaced + "' alt='I'>";
-        assertEquals(List.of("NMI"), text(render(html, new HtmlOptions().baseDirectory(dir))));
+        // A null byte in a path, and an image of a kind that cannot be embedded (a 12-bit JPEG).
+        String jpeg12 = java.util.Base64.getEncoder().encodeToString(
+                HexFormat.of().parseHex("ffd8ffc0000b0c0002000301000000ffda"));
+        String html = "<img src='%00' alt='N'><img src='a%00b.jpg' alt='M'><img src='data:image/jpeg;base64,"
+                + jpeg12 + "' alt='J'>";
+        assertEquals(List.of("NMJ"), text(render(html, new HtmlOptions().baseDirectory(dir))));
     }
 
     @Test

@@ -148,14 +148,14 @@ public class HtmlTests
     [Fact]
     public void BadImageSourcesShowTheirAltText()
     {
-        // A null byte in a path, and an image of a kind that cannot be embedded (interlaced PNG).
+        // A null byte in a path, and an image of a kind that cannot be embedded (a 12-bit JPEG).
         string dir = Directory.CreateTempSubdirectory().FullName;
         try
         {
-            string interlaced = Convert.ToBase64String(File.ReadAllBytes(TestData("interlaced.png")));
-            string html = "<img src='%00' alt='N'><img src='a%00b.jpg' alt='M'><img src='data:image/png;base64,"
-                + interlaced + "' alt='I'>";
-            Assert.Equal(new[] { "NMI" }, Text(Render(html, new HtmlOptions { BaseDirectory = dir })));
+            string jpeg12 = Convert.ToBase64String(Convert.FromHexString("ffd8ffc0000b0c0002000301000000ffda"));
+            string html = "<img src='%00' alt='N'><img src='a%00b.jpg' alt='M'><img src='data:image/jpeg;base64,"
+                + jpeg12 + "' alt='J'>";
+            Assert.Equal(new[] { "NMJ" }, Text(Render(html, new HtmlOptions { BaseDirectory = dir })));
         }
         finally
         {

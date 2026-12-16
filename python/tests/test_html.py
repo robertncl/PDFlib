@@ -215,10 +215,10 @@ def test_links_cannot_lead_out_of_base_dir(tmp_path):
 
 
 def test_bad_image_sources_show_their_alt_text(tmp_path):
-    # A null byte in a path, and an image of a kind that cannot be embedded (interlaced PNG).
-    interlaced = base64.b64encode((DATA / "interlaced.png").read_bytes()).decode()
-    html = f"<img src='%00' alt='N'><img src='a%00b.jpg' alt='M'><img src='data:image/png;base64,{interlaced}' alt='I'>"
-    assert text(render(html, base_dir=str(tmp_path))) == ["NMI"]
+    # A null byte in a path, and an image of a kind that cannot be embedded (a 12-bit JPEG).
+    jpeg12 = base64.b64encode(bytes.fromhex("ffd8ffc0000b0c0002000301000000ffda")).decode()
+    html = f"<img src='%00' alt='N'><img src='a%00b.jpg' alt='M'><img src='data:image/jpeg;base64,{jpeg12}' alt='J'>"
+    assert text(render(html, base_dir=str(tmp_path))) == ["NMJ"]
 
 
 def test_bad_arguments():

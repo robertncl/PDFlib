@@ -204,12 +204,14 @@ page.draw_image(logo, 72, 700, width=120)   # height follows the aspect ratio
 ```
 
 JPEGs (gray, RGB, CMYK) are embedded unchanged. PNGs (every color type and bit
-depth, but not interlaced) keep their own compressed data unless they have an
-alpha channel or a transparent palette; then the alpha goes into a soft mask.
-An image drawn on several pages is stored once.
+depth) keep their own compressed data unless they have an alpha channel or a
+transparent palette; then the alpha goes into a soft mask. Interlaced PNGs
+(Adam7) are decoded and their seven passes put back together, since PDF images
+are not interlaced. An image drawn on several pages is stored once.
 
 Files are byte-identical across the three languages except where an image is
-recompressed (PNGs with alpha): each platform's zlib may compress differently.
+recompressed (PNGs with alpha, and interlaced PNGs): each platform's zlib may
+compress differently.
 
 Font widths come from Adobe's AFM files: see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
