@@ -46,6 +46,14 @@ public sealed class PdfReader
     private readonly HashSet<int> _resolving = new();
     // Objects being read at once; a few suffice for any real file.
     private const int MaxNestedLoads = 32;
+    // Cross-reference streams and object streams are compressed, so a few hundred bytes can claim
+    // millions of objects. A file cannot hold more objects than it has bytes, so no more are listed
+    // than that (and never fewer than this many, for small files with sparse numbering).
+    private const int MinObjectLimit = 1 << 18;
+    // Decoded object streams are kept to read more objects from them, up to this many bytes in all.
+    private const long ObjectStreamCache = 64L * 1024 * 1024;
+    private long _objectStreamBytes;
+    private long _xrefRows;
     private SecurityHandler? _security;
     private int _encryptNumber;
     // Sorted offsets where objects (or cross-reference sections) start. An object is parsed only
@@ -122,9 +130,17 @@ public sealed class PdfReader
         _security = SecurityHandler.Open(encrypt, fileId, password);
         // Objects read so far (to find the catalog or the encryption dictionary) were not decrypted.
         _cache.Clear();
-        _objectStreams.Clear();
+        ClearObjectStreams();
         _pages = null;
     }
+
+    private void ClearObjectStreams()
+    {
+        _objectStreams.Clear();
+        _objectStreamBytes = 0;
+    }
+
+    private long MaxObjects => Math.Max(_data.Length, MinObjectLimit);
 
     private static byte[] ReadAll(Stream input)
     {
@@ -441,12 +457,16 @@ public sealed class PdfReader
         {
             throw new PdfSyntaxException($"object {number} is not an object stream");
         }
-        byte[] decoded = Decode(stream);
         if (Resolve(stream.Dictionary.Get("N")) is not PdfInteger count
             || Resolve(stream.Dictionary.Get("First")) is not PdfInteger first)
         {
             throw new PdfSyntaxException($"object stream {number} lacks N or First");
         }
+        if (count.Value > MaxObjects)
+        {
+            throw new PdfSyntaxException($"object stream {number} holds more objects than the file can");
+        }
+        byte[] decoded = Decode(stream);
         var parser = new Parser(decoded);
         var offsets = new List<(long, long)>();
         for (long i = 0; i < count.Value; i++)
@@ -457,7 +477,14 @@ public sealed class PdfReader
         }
         // Each object ends where the next one starts.
         var result = new ObjectStream(decoded, offsets, SortedBounds(offsets.Select(o => o.Item2), decoded.Length));
+        // Keep decoded streams for the objects still to be read from them, but not without limit:
+        // each can be hundreds of megabytes, and a hostile file can have many.
+        if (_objectStreamBytes + decoded.Length > ObjectStreamCache)
+        {
+            ClearObjectStreams();
+        }
         _objectStreams[number] = result;
+        _objectStreamBytes += decoded.Length;
         return result;
     }
 
@@ -485,6 +512,7 @@ public sealed class PdfReader
     {
         var seen = new HashSet<long>();
         _xrefStreamBytes = 0;
+        _xrefRows = 0;
         bool first = true;
         long? next = offset;
         while (next is long current)
@@ -598,7 +626,10 @@ public sealed class PdfReader
         {
             throw new PdfSyntaxException("cross-reference streams overlap");
         }
-        byte[] decoded = Filters.Decode(stream.Data, d.Get("Filter"), d.Get("DecodeParms"));
+        // No more rows than the file can have objects, so nothing more needs decoding.
+        long room = Math.Max(0, MaxObjects - _xrefRows) * row;
+        byte[] decoded = Filters.Decode(stream.Data, d.Get("Filter"), d.Get("DecodeParms"),
+            (int)Math.Min(Filters.MaxDecodedSize, room));
         int pos = 0;
         for (int r = 0; r + 1 < ranges.Count; r += 2)
         {
@@ -610,6 +641,7 @@ public sealed class PdfReader
                 {
                     return d;
                 }
+                _xrefRows++;
                 var fields = new ulong[3];
                 for (int f = 0; f < 3; f++)
                 {
@@ -651,7 +683,7 @@ public sealed class PdfReader
         StartXref = null; // the file's own sections are wrong: nothing to update
         _entries.Clear();
         _cache.Clear();
-        _objectStreams.Clear();
+        ClearObjectStreams();
         _pages = null;
         string text = Encoding.Latin1.GetString(_data);
         // Keep first-seen order, so later scans see objects in file order.
@@ -733,7 +765,7 @@ public sealed class PdfReader
             {
                 continue;
             }
-            for (int index = 0; index < objectStream.Offsets.Count; index++)
+            for (int index = 0; index < objectStream.Offsets.Count && _entries.Count < MaxObjects; index++)
             {
                 long number = objectStream.Offsets[index].Number;
                 if (number is >= 1 and <= int.MaxValue)

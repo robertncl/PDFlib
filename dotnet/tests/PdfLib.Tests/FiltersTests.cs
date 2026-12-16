@@ -31,6 +31,15 @@ public class FiltersTests
     }
 
     [Fact]
+    public void FlateWithAPresetDictionaryIsAnError()
+    {
+        // The header's FDICT bit asks for a dictionary, which PDF does not define. .NET's zlib
+        // reports it with a ZLibException, an IOException, not InvalidDataException.
+        byte[] data = { 0x78, 0x3f, 0x33, 0x50, 0x30, 0x50, 0x00 };
+        Assert.Throws<PdfSyntaxException>(() => Run(data, "FlateDecode"));
+    }
+
+    [Fact]
     public void Flate()
     {
         Assert.Equal(B("hello hello hello"), Run(Zlib(B("hello hello hello")), "FlateDecode"));

@@ -66,7 +66,10 @@ Limits for untrusted files: no filter may produce more than 256 MiB
 and .NET, to change it), so a small, highly compressed stream cannot exhaust
 memory. A chain of indirect `/Length` or object-stream references more than 32
 objects deep stops being followed, so a hostile file cannot overflow the stack;
-the stream is then read up to its `endstream`. Each object is parsed only up
+the stream is then read up to its `endstream`. Cross-reference streams and object
+streams may list no more objects than the file has bytes (or 262,144, if that is more),
+since a few hundred compressed bytes could otherwise claim millions of them; and decoded
+object streams are kept for reuse only up to 64 MiB in all. Each object is parsed only up
 to the start of the next one (by the cross-reference offsets, or by the object
 headers found when the file is repaired), so a damaged object such as an
 unterminated string cannot make every object scan the rest of the file; reading

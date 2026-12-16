@@ -48,6 +48,12 @@ _OBJECT_HEADER = re.compile(rb"(?<![0-9])([0-9]{1,10})[\x00\t\n\x0c\r ]+([0-9]{1
 _TAIL_SEARCH = 4096
 _MAX_OBJECT_NUMBER = 2**31 - 1  # object numbers are 32-bit in Java and .NET too
 _MAX_NESTED_LOADS = 32  # objects being read at once; a few suffice for any real file
+# Cross-reference streams and object streams are compressed, so a few hundred bytes can claim
+# millions of objects. A file cannot hold more objects than it has bytes, so no more are
+# listed than that (and never fewer than this many, for small files with sparse numbering).
+_MIN_OBJECT_LIMIT = 1 << 18
+#: Decoded object streams are kept to read more objects from them, up to this many bytes in all.
+_OBJECT_STREAM_CACHE = 64 * 1024 * 1024
 
 
 class PdfReader:
@@ -78,6 +84,8 @@ class PdfReader:
         self._entries: dict[int, _Entry] = {}
         self._cache: dict[int, PdfObject] = {}
         self._object_streams: dict[int, tuple[bytes, list[tuple[int, int]], list[int]]] = {}
+        self._object_stream_bytes = 0
+        self._max_objects = max(len(self.data), _MIN_OBJECT_LIMIT)
         self._resolving: set[int] = set()
         # Sorted offsets where objects (or cross-reference sections) start. An
         # object is parsed only up to the next one, so a damaged object cannot
@@ -120,8 +128,12 @@ class PdfReader:
         self._security = SecurityHandler.open(encrypt, first_id.value if first_id else b"", password)
         # Objects read so far (to find the catalog or the encryption dictionary) were not decrypted.
         self._cache.clear()
-        self._object_streams.clear()
+        self._clear_object_streams()
         self._pages = None
+
+    def _clear_object_streams(self) -> None:
+        self._object_streams.clear()
+        self._object_stream_bytes = 0
 
     @classmethod
     def open(cls, path: str | os.PathLike[str]) -> "PdfReader":
@@ -354,18 +366,25 @@ class PdfReader:
         stream = self.get(number)
         if not isinstance(stream, PdfStream):
             raise PdfSyntaxError(f"object {number} is not an object stream")
-        data = self._decode(stream)
         count = self.resolve(stream.dictionary.get("N"))
         first = self.resolve(stream.dictionary.get("First"))
         if not isinstance(count, PdfInteger) or not isinstance(first, PdfInteger):
             raise PdfSyntaxError(f"object stream {number} lacks N or First")
+        if count.value > self._max_objects:
+            raise PdfSyntaxError(f"object stream {number} holds more objects than the file can")
+        data = self._decode(stream)
         parser = Parser(data)
         offsets = []
         for _ in range(count.value):
             offsets.append((parser.read_int(), first.value + parser.read_int()))
         # Each object ends where the next one starts.
         bounds = sorted({pos for _, pos in offsets} | {len(data)})
+        # Keep decoded streams for the objects still to be read from them, but not without limit:
+        # each can be hundreds of megabytes, and a hostile file can have many.
+        if self._object_stream_bytes + len(data) > _OBJECT_STREAM_CACHE:
+            self._clear_object_streams()
         self._object_streams[number] = (data, offsets, bounds)
+        self._object_stream_bytes += len(data)
         return data, offsets, bounds
 
     def _decode(self, stream: PdfStream) -> bytes:
@@ -386,6 +405,7 @@ class PdfReader:
         """Read every section, newest first; return the offsets of the sections read."""
         seen: set[int] = set()
         self._xref_stream_bytes = 0
+        self._xref_rows = 0
         first = True
         next_offset: int | None = offset
         while next_offset is not None:
@@ -465,15 +485,19 @@ class PdfReader:
         self._xref_stream_bytes += len(stream.data)
         if self._xref_stream_bytes > len(self.data):
             raise PdfSyntaxError("cross-reference streams overlap")
-        data = filters.decode(stream.data, d.get("Filter"), d.get("DecodeParms"))
         row = sum(w)
         if row == 0:
             raise PdfSyntaxError("cross-reference stream has bad W")
+        # No more rows than the file can have objects, so nothing more needs decoding.
+        room = max(0, self._max_objects - self._xref_rows) * row
+        data = filters.decode(stream.data, d.get("Filter"), d.get("DecodeParms"),
+                              max_size=min(filters.MAX_DECODED_SIZE, room))
         pos = 0
         for start, count in zip(ranges[0::2], ranges[1::2]):
             for number in range(start, start + count):
                 if pos + row > len(data):
                     return d
+                self._xref_rows += 1
                 fields = []
                 for width in w:
                     fields.append(int.from_bytes(data[pos : pos + width], "big"))
@@ -497,7 +521,7 @@ class PdfReader:
         self._startxref = None  # the file's own sections are wrong: nothing to update
         self._entries.clear()
         self._cache.clear()
-        self._object_streams.clear()
+        self._clear_object_streams()
         self._pages = None
         starts = []
         for match in _OBJECT_HEADER.finditer(self.data):
@@ -539,6 +563,8 @@ class PdfReader:
             except PdfError:
                 continue
             for index, (number, _) in enumerate(offsets):
+                if len(self._entries) >= self._max_objects:
+                    break
                 self._entries.setdefault(number, ("c", stream_number, index))
 
         if trailer is None:

@@ -195,6 +195,29 @@ class PdfReaderTest {
         }
     }
 
+    @Test
+    void xrefStreamCannotClaimMoreObjectsThanTheFileHolds() throws Exception {
+        // A cross-reference stream of about a hundred bytes claims 50 million objects.
+        PdfReader reader = fixture("xref-stream-bomb.pdf");
+        assertTrue(reader.isRepaired());
+        assertEquals(1, reader.getPages().size());
+        assertTrue(reader.getObjectNumbers().size() < 10);
+    }
+
+    @Test
+    void decodedObjectStreamsAreKeptWithinABudget() throws Exception {
+        // Three object streams decode to 30 MB each; object 13 is in the first one again.
+        PdfReader reader = fixture("object-stream-cache.pdf");
+        assertFalse(reader.isRepaired());
+        assertEquals(str("s1"), reader.get(10));
+        assertEquals(str("s2"), reader.get(11));
+        assertEquals(str("s3"), reader.get(12));
+        assertEquals(str("s4"), reader.get(13));
+        // Its stream claims a billion objects.
+        PdfSyntaxException e = assertThrows(PdfSyntaxException.class, () -> reader.get(14));
+        assertTrue(e.getMessage().contains("more objects than the file"));
+    }
+
     static byte[] classicXref(String... objects) {
         StringBuilder out = new StringBuilder("%PDF-1.7\n");
         List<Integer> offsets = new java.util.ArrayList<>();

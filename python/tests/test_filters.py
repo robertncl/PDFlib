@@ -23,6 +23,12 @@ def test_flate():
         run(b"not zlib data", "FlateDecode")
 
 
+def test_flate_with_a_preset_dictionary_is_an_error():
+    # The header's FDICT bit asks for a dictionary, which PDF does not define.
+    with pytest.raises(PdfSyntaxError):
+        run(bytes.fromhex("783f3350305000"), "FlateDecode")
+
+
 def test_truncated_flate_gives_what_decoded():
     original = b"0123456789" * 200
     result = run(zlib.compress(original)[:-20], "FlateDecode")
