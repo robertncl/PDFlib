@@ -53,6 +53,24 @@ class ContentBuilder:
     def set_line_width(self, width: float) -> "ContentBuilder":
         return self._op(b"w", width)
 
+    def set_line_cap(self, cap: int) -> "ContentBuilder":
+        """0 butt, 1 round, 2 projecting square (Table 54)."""
+        return self._op(b"J", cap)
+
+    def set_line_join(self, join: int) -> "ContentBuilder":
+        """0 miter, 1 round, 2 bevel (Table 55)."""
+        return self._op(b"j", join)
+
+    def set_dash(self, lengths: "list[float]", phase: float = 0) -> "ContentBuilder":
+        """Dashes and gaps, in turn, ``lengths`` long, starting ``phase`` into the pattern (8.4.3.6)."""
+        self._out += b"[" + b" ".join(_num(v) for v in lengths) + b"] "
+        return self._op(b"d", phase)
+
+    def set_graphics_state(self, resource_name: str) -> "ContentBuilder":
+        """Apply an ExtGState resource (8.4.5)."""
+        self._out += PdfName(resource_name).to_bytes() + b" "
+        return self._op(b"gs")
+
     # Colour (8.6.8): components from 0 to 1
     def set_fill_rgb(self, r: float, g: float, b: float) -> "ContentBuilder":
         return self._op(b"rg", r, g, b)
@@ -65,6 +83,12 @@ class ContentBuilder:
 
     def set_stroke_gray(self, gray: float) -> "ContentBuilder":
         return self._op(b"G", gray)
+
+    def set_fill_cmyk(self, c: float, m: float, y: float, k: float) -> "ContentBuilder":
+        return self._op(b"k", c, m, y, k)
+
+    def set_stroke_cmyk(self, c: float, m: float, y: float, k: float) -> "ContentBuilder":
+        return self._op(b"K", c, m, y, k)
 
     # Path construction and painting (8.5)
     def move_to(self, x: float, y: float) -> "ContentBuilder":
@@ -90,6 +114,20 @@ class ContentBuilder:
 
     def fill_and_stroke(self) -> "ContentBuilder":
         return self._op(b"B")
+
+    def fill_even_odd(self) -> "ContentBuilder":
+        return self._op(b"f*")
+
+    def fill_and_stroke_even_odd(self) -> "ContentBuilder":
+        return self._op(b"B*")
+
+    def end_path(self) -> "ContentBuilder":
+        """End the path without painting it (after a clip)."""
+        return self._op(b"n")
+
+    def clip(self, even_odd: bool = False) -> "ContentBuilder":
+        """Intersect the clipping path with the current path (8.5.4); it takes effect after painting."""
+        return self._op(b"W*" if even_odd else b"W")
 
     # Text (9.4)
     def begin_text(self) -> "ContentBuilder":

@@ -1,0 +1,220 @@
+"""Shapes, colors and graphics state for drawing on pages (ISO 32000-1:2008,
+8.4 "Graphics State", 8.5 "Path Construction and Painting" and 8.6.4
+"Device Colour Spaces"; 11.3.7 "Constant Opacity").
+
+A :class:`Shape` is a path made of lines, Bézier curves, rectangles and
+ellipses: :meth:`Page.draw_shape` strokes or fills it, and :meth:`Page.clip`
+limits later drawing to it. Colors are gray (one number), RGB (three) or CMYK
+(four), each component from 0 to 1. Ellipses are drawn as four Bézier curves,
+with control points at 4(√2 − 1)/3 of each radius from the ends, which is off
+by less than 0.03% of the radius.
+
+:meth:`Page.opacity`, :meth:`Page.transform`, :meth:`Page.rotated` and
+:meth:`Page.clip` return a :class:`GraphicsScope`: what is drawn on the page
+until it is closed is transparent, moved or clipped. Use it in a ``with``
+statement.
+"""
+
+from __future__ import annotations
+
+import math
+from typing import TYPE_CHECKING, Sequence, Union
+
+from .content import ContentBuilder
+from .objects import PdfDictionary, PdfName
+
+if TYPE_CHECKING:
+    from .document import Page
+
+__all__ = ["Shape", "GraphicsScope", "Paint"]
+
+#: A color: gray as a number or a 1-tuple, RGB as a 3-tuple, CMYK as a 4-tuple; components from 0 to 1.
+Paint = Union[float, Sequence[float]]
+
+# Control points of a quarter ellipse as Bézier curves: this fraction of the radius from each end.
+_KAPPA = 4 * (math.sqrt(2) - 1) / 3
+
+_CAPS = {"butt": 0, "round": 1, "square": 2}
+_JOINS = {"miter": 0, "round": 1, "bevel": 2}
+
+
+def check_paint(color: Paint) -> tuple[float, ...]:
+    """A color's components, checked: one (gray), three (RGB) or four (CMYK) numbers from 0 to 1."""
+    if isinstance(color, (int, float)):
+        color = (color,)
+    values = tuple(float(c) for c in color)
+    if len(values) not in (1, 3, 4) or not all(0 <= c <= 1 for c in values):
+        raise ValueError(f"a color is one (gray), three (RGB) or four (CMYK) numbers from 0 to 1, got {color!r}")
+    return values
+
+
+def set_paint(c: ContentBuilder, color: tuple[float, ...], stroke: bool) -> None:
+    """Set the stroking or nonstroking color in its device color space (8.6.8)."""
+    if len(color) == 1:
+        (c.set_stroke_gray if stroke else c.set_fill_gray)(color[0])
+    elif len(color) == 3:
+        (c.set_stroke_rgb if stroke else c.set_fill_rgb)(*color)
+    else:
+        (c.set_stroke_cmyk if stroke else c.set_fill_cmyk)(*color)
+
+
+def _finite(*values: float) -> None:
+    if not all(math.isfinite(v) for v in values):
+        raise ValueError("coordinates must be finite numbers")
+
+
+class Shape:
+    """A path to draw or to clip with: subpaths of lines and Bézier curves.
+
+    Each method returns the shape, so calls can be chained::
+
+        arrow = Shape().move_to(0, 0).line_to(40, 0).line_to(40, 10).close()
+    """
+
+    def __init__(self) -> None:
+        self._ops: list[tuple[bytes, tuple[float, ...]]] = []
+        self._open = False  # whether a subpath has a current point
+
+    @property
+    def empty(self) -> bool:
+        return not self._ops
+
+    def _add(self, operator: bytes, *operands: float) -> "Shape":
+        _finite(*operands)
+        self._ops.append((operator, tuple(float(v) for v in operands)))
+        return self
+
+    def move_to(self, x: float, y: float) -> "Shape":
+        """Start a new subpath at (x, y)."""
+        self._open = True
+        return self._add(b"m", x, y)
+
+    def line_to(self, x: float, y: float) -> "Shape":
+        """A straight line from the current point to (x, y)."""
+        self._need_point()
+        return self._add(b"l", x, y)
+
+    def curve_to(self, x1: float, y1: float, x2: float, y2: float, x3: float, y3: float) -> "Shape":
+        """A cubic Bézier curve to (x3, y3), with control points (x1, y1) and (x2, y2)."""
+        self._need_point()
+        return self._add(b"c", x1, y1, x2, y2, x3, y3)
+
+    def close(self) -> "Shape":
+        """Close the current subpath with a line back to its start."""
+        self._need_point()
+        self._open = False
+        return self._add(b"h")
+
+    def _need_point(self) -> None:
+        if not self._open:
+            raise ValueError("start the subpath with move_to first")
+
+    def rect(self, x: float, y: float, width: float, height: float, radius: float = 0) -> "Shape":
+        """A rectangle with its lower-left corner at (x, y), as a closed subpath;
+        with ``radius``, its corners are rounded (at most half the shorter side)."""
+        _finite(x, y, width, height, radius)
+        if radius < 0:
+            raise ValueError("a corner radius cannot be negative")
+        r = min(radius, abs(width) / 2, abs(height) / 2)
+        if r == 0:
+            self._open = False
+            return self._add(b"re", x, y, width, height)
+        x1, y1 = min(x, x + width), min(y, y + height)
+        x2, y2 = max(x, x + width), max(y, y + height)
+        k = r * _KAPPA
+        self.move_to(x1 + r, y1)
+        self.line_to(x2 - r, y1).curve_to(x2 - r + k, y1, x2, y1 + r - k, x2, y1 + r)
+        self.line_to(x2, y2 - r).curve_to(x2, y2 - r + k, x2 - r + k, y2, x2 - r, y2)
+        self.line_to(x1 + r, y2).curve_to(x1 + r - k, y2, x1, y2 - r + k, x1, y2 - r)
+        self.line_to(x1, y1 + r).curve_to(x1, y1 + r - k, x1 + r - k, y1, x1 + r, y1)
+        return self.close()
+
+    def ellipse(self, x: float, y: float, width: float, height: float) -> "Shape":
+        """The ellipse that fits the rectangle with its lower-left corner at (x, y), as a closed subpath."""
+        _finite(x, y, width, height)
+        rx, ry = width / 2, height / 2
+        cx, cy = x + rx, y + ry
+        kx, ky = rx * _KAPPA, ry * _KAPPA
+        self.move_to(cx + rx, cy)
+        self.curve_to(cx + rx, cy + ky, cx + kx, cy + ry, cx, cy + ry)
+        self.curve_to(cx - kx, cy + ry, cx - rx, cy + ky, cx - rx, cy)
+        self.curve_to(cx - rx, cy - ky, cx - kx, cy - ry, cx, cy - ry)
+        self.curve_to(cx + kx, cy - ry, cx + rx, cy - ky, cx + rx, cy)
+        return self.close()
+
+    def circle(self, x: float, y: float, radius: float) -> "Shape":
+        """A circle centered at (x, y), as a closed subpath."""
+        if radius < 0:
+            raise ValueError("a radius cannot be negative")
+        return self.ellipse(x - radius, y - radius, 2 * radius, 2 * radius)
+
+    def polygon(self, points: Sequence[tuple[float, float]], close: bool = True) -> "Shape":
+        """Straight lines through ``points``, (x, y) pairs; closed unless ``close`` is False."""
+        points = list(points)
+        if len(points) < 2:
+            raise ValueError("a polygon or polyline needs at least two points")
+        self.move_to(*points[0])
+        for point in points[1:]:
+            self.line_to(*point)
+        return self.close() if close else self
+
+    def write(self, c: ContentBuilder) -> None:
+        """Append the path construction operators to ``c``."""
+        for operator, operands in self._ops:
+            c._op(operator, *operands)
+
+
+class GraphicsScope:
+    """Drawing on a page with a changed graphics state (opacity, transformation
+    or clipping) until :meth:`close`, which restores the state before it. Use
+    it in a ``with`` statement. Scopes on one page close in the reverse order
+    they were opened."""
+
+    def __init__(self, page: "Page") -> None:
+        self._page = page
+        self._open = True
+        page._scopes.append(self)
+
+    def close(self) -> None:
+        if not self._open:
+            return
+        if self._page._scopes[-1] is not self:
+            raise ValueError("close the graphics scopes opened after this one first")
+        self._open = False
+        self._page._scopes.pop()
+        self._page.content.restore_state()
+
+    def __enter__(self) -> "GraphicsScope":
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+
+
+def ext_gstates(states: dict[str, float]) -> PdfDictionary:
+    """The ExtGState resources for opacities: stroking (CA) and nonstroking (ca) alike."""
+    return PdfDictionary({name: PdfDictionary({"Type": PdfName("ExtGState"), "CA": alpha, "ca": alpha})
+                          for name, alpha in states.items()})
+
+
+def stroke_style(c: ContentBuilder, line_width: float, dash: Sequence[float] | None, dash_phase: float,
+                 cap: str | None, join: str | None) -> None:
+    """Set the line width, dash pattern, line cap and line join (8.4.3)."""
+    if not (math.isfinite(line_width) and line_width >= 0):
+        raise ValueError("line width must be a finite number, at least 0")
+    c.set_line_width(line_width)
+    if dash is not None:
+        values = [float(v) for v in dash]
+        if not all(math.isfinite(v) and v >= 0 for v in values) or (values and sum(values) == 0):
+            raise ValueError("a dash pattern is lengths of at least 0, not all 0")
+        if not math.isfinite(dash_phase):
+            raise ValueError("the dash phase must be a finite number")
+        c.set_dash(values, dash_phase)
+    if cap is not None:
+        if cap not in _CAPS:
+            raise ValueError(f"cap is butt, round or square, got {cap!r}")
+        c.set_line_cap(_CAPS[cap])
+    if join is not None:
+        if join not in _JOINS:
+            raise ValueError(f"join is miter, round or bevel, got {join!r}")
+        c.set_line_join(_JOINS[join])

@@ -16,7 +16,7 @@ public final class ContentBuilder {
         return out.toByteArray();
     }
 
-    private ContentBuilder op(String operator, double... operands) {
+    ContentBuilder op(String operator, double... operands) {
         for (double operand : operands) {
             PdfObject.writeAscii(out, PdfReal.format(operand));
             out.write(' ');
@@ -59,6 +59,56 @@ public final class ContentBuilder {
         return op("RG", r, g, b);
     }
 
+    /** 0 butt, 1 round, 2 projecting square (Table 54). */
+    public ContentBuilder setLineCap(int cap) {
+        return op("J", cap);
+    }
+
+    /** 0 miter, 1 round, 2 bevel (Table 55). */
+    public ContentBuilder setLineJoin(int join) {
+        return op("j", join);
+    }
+
+    /** Dashes and gaps, in turn, {@code lengths} long, starting {@code phase} into the pattern (8.4.3.6). */
+    public ContentBuilder setDash(double[] lengths, double phase) {
+        out.write('[');
+        for (int i = 0; i < lengths.length; i++) {
+            if (i > 0) {
+                out.write(' ');
+            }
+            PdfObject.writeAscii(out, PdfReal.format(lengths[i]));
+        }
+        PdfObject.writeAscii(out, "] ");
+        return op("d", phase);
+    }
+
+    /** Applies an ExtGState resource (8.4.5). */
+    public ContentBuilder setGraphicsState(String resourceName) {
+        new PdfName(resourceName).writeTo(out);
+        out.write(' ');
+        return op("gs");
+    }
+
+    public ContentBuilder setFillCmyk(double c, double m, double y, double k) {
+        return op("k", c, m, y, k);
+    }
+
+    public ContentBuilder setStrokeCmyk(double c, double m, double y, double k) {
+        return op("K", c, m, y, k);
+    }
+
+    /** Sets the fill or stroke color in its device color space (8.6.8). */
+    public ContentBuilder setPaint(Paint paint, boolean stroke) {
+        double[] v = paint.components();
+        if (v.length == 1) {
+            return stroke ? setStrokeGray(v[0]) : setFillGray(v[0]);
+        }
+        if (v.length == 3) {
+            return stroke ? setStrokeRgb(v[0], v[1], v[2]) : setFillRgb(v[0], v[1], v[2]);
+        }
+        return stroke ? setStrokeCmyk(v[0], v[1], v[2], v[3]) : setFillCmyk(v[0], v[1], v[2], v[3]);
+    }
+
     public ContentBuilder setFillGray(double gray) {
         return op("g", gray);
     }
@@ -93,6 +143,24 @@ public final class ContentBuilder {
 
     public ContentBuilder fill() {
         return op("f");
+    }
+
+    public ContentBuilder fillEvenOdd() {
+        return op("f*");
+    }
+
+    public ContentBuilder fillAndStrokeEvenOdd() {
+        return op("B*");
+    }
+
+    /** Ends the path without painting it (after a clip). */
+    public ContentBuilder endPath() {
+        return op("n");
+    }
+
+    /** Intersects the clipping path with the current path (8.5.4); it takes effect after painting. */
+    public ContentBuilder clip(boolean evenOdd) {
+        return op(evenOdd ? "W*" : "W");
     }
 
     public ContentBuilder fillAndStroke() {

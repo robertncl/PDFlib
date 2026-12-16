@@ -45,6 +45,7 @@ from .forms import (
     write_fields,
 )
 from .document import DocumentInfo, Page, _destination, _use_font, _write_font
+from .graphics import ext_gstates
 from .errors import PdfPermissionError, PdfSyntaxError, PdfUnsupportedError
 from .fonts import StandardFont
 from .truetype import TrueTypeFont
@@ -397,6 +398,8 @@ class Editor:
                         own["Font"] = PdfDictionary({r: font_refs[n] for r, n in layer.fonts.items()})
                     if layer.images:
                         own["XObject"] = PdfDictionary({r: image_refs[id(i)] for r, i in layer.images.items()})
+                    if layer.ext_gstates:
+                        own["ExtGState"] = ext_gstates(layer.ext_gstates)
                     form = add(PdfStream(layer.content.data, PdfDictionary({
                         "Type": PdfName("XObject"), "Subtype": PdfName("Form"),
                         "BBox": list(page.box), "Resources": own})))
@@ -563,6 +566,9 @@ class Editor:
         which keeps earlier versions and signatures intact; otherwise the
         document is written anew, with only the objects it still uses."""
         self._check_permissions()
+        for page in self._pages.values():
+            if page._scopes or page.under._scopes:
+                raise ValueError("a graphics scope (opacity, transform or clip) is still open on a page; close it first")
         start = self._first_new_number()
         replaced, new, info, signature = self._changes(start)
         write = self._incremental if incremental else self._whole

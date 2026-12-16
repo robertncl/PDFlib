@@ -28,6 +28,10 @@ public class Page {
     private final List<Forms.NewField> fields = new java.util.ArrayList<>(); // form fields made here, in order
     int nextMcid; // the next marked-content identifier, in a tagged document (14.7.4.4)
     boolean marking; // whether marked content is open
+    // Graphics state parameter dictionaries (8.4.5) this page uses: resource name -> opacity.
+    private final Map<String, Double> extGStates = new LinkedHashMap<>();
+    final List<GraphicsScope> scopes = new java.util.ArrayList<>(); // opacity, transformation, clipping
+    boolean cmyk; // whether a CMYK color was used, which PDF/A with an sRGB intent forbids
 
     /** A link annotation (12.5.6.5): a URI, or a page of the document and the top of the view. */
     record Link(double[] rect, String uri, Page target, Double top) {
@@ -418,7 +422,7 @@ public class Page {
      * @param color the fill color, or null for the current color (black)
      * @return the text's width in points
      */
-    public double drawText(String text, double x, double y, String font, double size, Color color) {
+    public double drawText(String text, double x, double y, String font, double size, Paint color) {
         return drawText(text, x, y, StandardFont.of(font), size, color);
     }
 
@@ -433,7 +437,7 @@ public class Page {
      * @param color the fill color, or null for the current color (black)
      * @return the text's width in points
      */
-    public double drawText(String text, double x, double y, Font font, double size, Color color) {
+    public double drawText(String text, double x, double y, Font font, double size, Paint color) {
         checkSize(size);
         Font f = java.util.Objects.requireNonNull(font, "font");
         byte[] codes = f.encode(text);
@@ -441,7 +445,7 @@ public class Page {
         boolean marked = Structure.begin(this, "P");
         content.saveState();
         if (color != null) {
-            content.setFillRgb(color.red(), color.green(), color.blue());
+            paint(color, false);
         }
         content.beginText().setFont(resource, size).moveText(x, y).showKerned(f.kerned(codes)).endText();
         content.restoreState();
@@ -468,7 +472,7 @@ public class Page {
      * @return the y coordinate of the bottom of the last line
      */
     public double drawTextBox(String text, double x, double y, double width, String font, double size,
-            Double leading, Align align, Color color) {
+            Double leading, Align align, Paint color) {
         return drawTextBox(text, x, y, width, StandardFont.of(font), size, leading, align, color);
     }
 
@@ -476,9 +480,9 @@ public class Page {
         return drawTextBox(text, x, y, width, font, size, null, Align.LEFT, null);
     }
 
-    /** As {@link #drawTextBox(String, double, double, double, String, double, Double, Align, Color)}, in any font. */
+    /** As {@link #drawTextBox(String, double, double, double, String, double, Double, Align, Paint)}, in any font. */
     public double drawTextBox(String text, double x, double y, double width, Font font, double size,
-            Double leading, Align align, Color color) {
+            Double leading, Align align, Paint color) {
         if (!(width > 0)) {
             throw new IllegalArgumentException("width must be positive");
         }
@@ -490,7 +494,7 @@ public class Page {
         boolean marked = Structure.begin(this, "P");
         content.saveState();
         if (color != null) {
-            content.setFillRgb(color.red(), color.green(), color.blue());
+            paint(color, false);
         }
         content.beginText().setFont(resource, size);
         double baseline = y - f.getAscent() * size / 1000;
@@ -566,11 +570,34 @@ public class Page {
     }
 
     /** Draws a straight line. {@code color} may be null for the current color (black). */
-    public void drawLine(double x1, double y1, double x2, double y2, double lineWidth, Color color) {
+    public void drawLine(double x1, double y1, double x2, double y2, double lineWidth, Paint color) {
+        drawLine(x1, y1, x2, y2, lineWidth, color, null);
+    }
+
+    /**
+     * Draws a straight line in the style's stroke color, width, dash pattern and cap; nothing if
+     * the style has no stroke color.
+     */
+    public void drawLine(double x1, double y1, double x2, double y2, ShapeStyle style) {
+        if (style.getStroke() != null) {
+            drawLine(x1, y1, x2, y2, style.getLineWidth(), style.getStroke(), style);
+        }
+    }
+
+    private void drawLine(double x1, double y1, double x2, double y2, double lineWidth, Paint color,
+            ShapeStyle style) {
+        if (!(Double.isFinite(lineWidth) && lineWidth >= 0)) {
+            throw new IllegalArgumentException("line width must be a finite number, at least 0");
+        }
         boolean marked = Structure.begin(this, "Artifact");
-        content.saveState().setLineWidth(lineWidth);
+        content.saveState();
+        if (style == null) {
+            content.setLineWidth(lineWidth);
+        } else {
+            style.applyStroke(content);
+        }
         if (color != null) {
-            content.setStrokeRgb(color.red(), color.green(), color.blue());
+            paint(color, true);
         }
         content.moveTo(x1, y1).lineTo(x2, y2).stroke().restoreState();
         Structure.end(this, marked);
@@ -580,17 +607,36 @@ public class Page {
      * Draws a rectangle with its lower-left corner at (x, y). Pass a null
      * {@code stroke} for no outline and a {@code fill} color to fill it.
      */
-    public void drawRect(double x, double y, double width, double height, Color stroke, Color fill, double lineWidth) {
+    public void drawRect(double x, double y, double width, double height, Paint stroke, Paint fill, double lineWidth) {
+        drawRect(x, y, width, height, 0, new ShapeStyle().stroke(stroke).fill(fill).lineWidth(lineWidth));
+    }
+
+    /**
+     * Draws a rectangle with its lower-left corner at (x, y), its corners rounded with
+     * {@code radius} (0 for square corners), in {@code style}.
+     */
+    public void drawRect(double x, double y, double width, double height, double radius, ShapeStyle style) {
+        if (radius != 0) {
+            drawShape(new Shape().rect(x, y, width, height, radius), style);
+            return;
+        }
+        Paint stroke = style.getStroke();
+        Paint fill = style.getFill();
         if (stroke == null && fill == null) {
             return;
         }
         boolean marked = Structure.begin(this, "Artifact");
         content.saveState();
         if (stroke != null) {
-            content.setLineWidth(lineWidth).setStrokeRgb(stroke.red(), stroke.green(), stroke.blue());
+            if (style.hasStrokeOptions()) {
+                style.applyStroke(content);
+            } else {
+                content.setLineWidth(style.getLineWidth());
+            }
+            paint(stroke, true);
         }
         if (fill != null) {
-            content.setFillRgb(fill.red(), fill.green(), fill.blue());
+            paint(fill, false);
         }
         content.rectangle(x, y, width, height);
         if (stroke != null && fill != null) {
@@ -602,5 +648,172 @@ public class Page {
         }
         content.restoreState();
         Structure.end(this, marked);
+    }
+
+    /**
+     * Strokes {@code shape} with the style's outline (black by default) and fills it with its
+     * fill (none by default): see {@link ShapeStyle}.
+     */
+    public void drawShape(Shape shape, ShapeStyle style) {
+        if (shape == null || shape.isEmpty()) {
+            throw new IllegalArgumentException("drawShape needs a Shape with at least one subpath");
+        }
+        Paint stroke = style.getStroke();
+        Paint fill = style.getFill();
+        if (stroke == null && fill == null) {
+            return;
+        }
+        boolean marked = Structure.begin(this, "Artifact");
+        content.saveState();
+        if (stroke != null) {
+            style.applyStroke(content);
+            paint(stroke, true);
+        }
+        if (fill != null) {
+            paint(fill, false);
+        }
+        shape.writeTo(content);
+        if (stroke != null && fill != null) {
+            if (style.isEvenOdd()) {
+                content.fillAndStrokeEvenOdd();
+            } else {
+                content.fillAndStroke();
+            }
+        } else if (fill != null) {
+            if (style.isEvenOdd()) {
+                content.fillEvenOdd();
+            } else {
+                content.fill();
+            }
+        } else {
+            content.stroke();
+        }
+        content.restoreState();
+        Structure.end(this, marked);
+    }
+
+    /** Draws a circle centered at (x, y) in {@code style}. */
+    public void drawCircle(double x, double y, double radius, ShapeStyle style) {
+        drawShape(new Shape().circle(x, y, radius), style);
+    }
+
+    /** Draws the ellipse that fits the rectangle with its lower-left corner at (x, y), in {@code style}. */
+    public void drawEllipse(double x, double y, double width, double height, ShapeStyle style) {
+        drawShape(new Shape().ellipse(x, y, width, height), style);
+    }
+
+    /** Draws the closed polygon through the points {@code x0, y0, x1, y1, ...} in {@code style}. */
+    public void drawPolygon(ShapeStyle style, double... xy) {
+        drawShape(new Shape().polygon(xy), style);
+    }
+
+    /** Draws straight lines through the points {@code x0, y0, x1, y1, ...}, not closed, in {@code style}. */
+    public void drawPolyline(ShapeStyle style, double... xy) {
+        drawShape(new Shape().polyline(xy), style);
+    }
+
+    /**
+     * Makes what is drawn on this page until the returned scope is closed partly transparent:
+     * {@code alpha} from 0 (invisible) to 1 (opaque), for strokes and fills, text and images
+     * (11.3.7.2).
+     *
+     * <pre>{@code
+     * try (var faint = page.opacity(0.3); var turned = page.rotated(45, 300, 400)) {
+     *     page.drawText("DRAFT", 200, 400, "Helvetica", 80);
+     * }
+     * }</pre>
+     */
+    public GraphicsScope opacity(double alpha) {
+        if (!(alpha >= 0 && alpha <= 1)) {
+            throw new IllegalArgumentException("opacity is a number from 0 to 1");
+        }
+        String resource = null;
+        for (Map.Entry<String, Double> e : extGStates.entrySet()) {
+            if (e.getValue() == alpha) {
+                resource = e.getKey();
+                break;
+            }
+        }
+        if (resource == null) {
+            resource = "GS" + (extGStates.size() + 1);
+            extGStates.put(resource, alpha);
+        }
+        content.saveState().setGraphicsState(resource);
+        return new GraphicsScope(this);
+    }
+
+    /**
+     * Transforms what is drawn on this page until the returned scope is closed by the matrix
+     * [a b c d e f] (8.3.4): a point (x, y) is drawn at (a·x + c·y + e, b·x + d·y + f).
+     */
+    public GraphicsScope transform(double a, double b, double c, double d, double e, double f) {
+        for (double v : new double[] {a, b, c, d, e, f}) {
+            if (!Double.isFinite(v)) {
+                throw new IllegalArgumentException("the numbers must be finite");
+            }
+        }
+        if (a * d - b * c == 0) {
+            throw new IllegalArgumentException("the matrix cannot be inverted");
+        }
+        content.saveState().transform(a, b, c, d, e, f);
+        return new GraphicsScope(this);
+    }
+
+    /** Rotates what is drawn on this page until the returned scope is closed by {@code degrees} counterclockwise about (x, y). */
+    public GraphicsScope rotated(double degrees, double x, double y) {
+        if (!(Double.isFinite(degrees) && Double.isFinite(x) && Double.isFinite(y))) {
+            throw new IllegalArgumentException("the numbers must be finite");
+        }
+        double cos;
+        double sin;
+        if (degrees % 90 == 0) { // exact, rather than nearly 0 or 1
+            int quarter = (int) (((degrees % 360) + 360) % 360) / 90;
+            cos = new double[] {1, 0, -1, 0}[quarter];
+            sin = new double[] {0, 1, 0, -1}[quarter];
+        } else {
+            double radians = degrees * (Math.PI / 180);
+            cos = Math.cos(radians);
+            sin = Math.sin(radians);
+        }
+        return transform(cos, sin, -sin, cos, x - cos * x + sin * y, y - sin * x - cos * y);
+    }
+
+    /** Draws only inside {@code shape} on this page until the returned scope is closed (8.5.4). */
+    public GraphicsScope clip(Shape shape) {
+        return clip(shape, false);
+    }
+
+    /**
+     * Draws only inside {@code shape} on this page until the returned scope is closed (8.5.4). With
+     * {@code evenOdd}, areas where subpaths overlap an even number of times are outside.
+     */
+    public GraphicsScope clip(Shape shape, boolean evenOdd) {
+        if (shape == null || shape.isEmpty()) {
+            throw new IllegalArgumentException("clip needs a Shape with at least one subpath");
+        }
+        content.saveState();
+        shape.writeTo(content);
+        content.clip(evenOdd).endPath();
+        return new GraphicsScope(this);
+    }
+
+    /** Resource names of the opacities this page uses (ExtGState), in order of first use. */
+    public Map<String, Double> getOpacities() {
+        return Collections.unmodifiableMap(extGStates);
+    }
+
+    /** The ExtGState resources for this page's opacities: stroking (CA) and nonstroking (ca) alike. */
+    PdfDictionary extGStateResources() {
+        PdfDictionary states = new PdfDictionary();
+        extGStates.forEach((name, alpha) -> states.put(name, new PdfDictionary()
+                .put("Type", new PdfName("ExtGState")).put("CA", new PdfReal(alpha)).put("ca", new PdfReal(alpha))));
+        return states;
+    }
+
+    private void paint(Paint color, boolean stroke) {
+        if (color instanceof Paint.Cmyk) {
+            cmyk = true;
+        }
+        content.setPaint(color, stroke);
     }
 }

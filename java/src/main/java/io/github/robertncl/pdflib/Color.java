@@ -1,7 +1,7 @@
 package io.github.robertncl.pdflib;
 
-/** An RGB color, each component from 0 to 1. */
-public record Color(double red, double green, double blue) {
+/** An RGB color, each component from 0 to 1. See {@link Paint} for gray and CMYK. */
+public record Color(double red, double green, double blue) implements Paint {
 
     public static final Color BLACK = new Color(0, 0, 0);
     public static final Color WHITE = new Color(1, 1, 1);
@@ -15,5 +15,10 @@ public record Color(double red, double green, double blue) {
 
     public static Color rgb(double red, double green, double blue) {
         return new Color(red, green, blue);
+    }
+
+    @Override
+    public double[] components() {
+        return new double[] {red, green, blue};
     }
 }

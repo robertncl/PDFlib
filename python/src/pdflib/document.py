@@ -22,6 +22,7 @@ from .forms import (
     _Checkbox, _Choice, _FieldFonts, _NewField, _Objects, _RadioGroup, _TextField, form_dictionary, write_fields,
 )
 from .fonts import StandardFont, standard_font
+from .graphics import GraphicsScope, Paint, Shape, check_paint, ext_gstates, set_paint, stroke_style
 from .truetype import TrueTypeFont
 from .images import Image
 from .security import Permission
@@ -70,10 +71,9 @@ class DocumentInfo:
         return d if len(d) else None
 
 
-def _check_color(color: Color) -> tuple[float, float, float]:
-    if len(color) != 3 or not all(0 <= c <= 1 for c in color):
-        raise ValueError(f"a color is three numbers from 0 to 1, got {color!r}")
-    return float(color[0]), float(color[1]), float(color[2])
+def _check_color(color: Paint) -> tuple[float, ...]:
+    """A color for drawing: gray, RGB or CMYK (see :mod:`pdflib.graphics`)."""
+    return check_paint(color)
 
 
 class Page:
@@ -98,6 +98,10 @@ class Page:
         self.fields: list[_NewField] = []
         self._next_mcid = 0  # the next marked-content identifier, in a tagged document (14.7.4.4)
         self._marking = False  # whether marked content is open
+        #: Graphics state parameter dictionaries (8.4.5) this page uses: resource name -> opacity.
+        self.ext_gstates: dict[str, float] = {}
+        self._scopes: list[GraphicsScope] = []  # opacity, transformation and clipping, innermost last
+        self._cmyk = False  # whether a CMYK color was used, which PDF/A with an sRGB intent forbids
 
     def mark(self, tag: str, alt: str | None = None) -> MarkedContent:
         """In a tagged document, make what is drawn on this page until the
@@ -277,7 +281,7 @@ class Page:
                                 border, background, read_only, required))
 
     def draw_text(self, text: str, x: float, y: float, font: str | TrueTypeFont = "Helvetica", size: float = 12,
-                  color: Color | None = None) -> float:
+                  color: Paint | None = None) -> float:
         """Draw one line of text with its baseline starting at (x, y).
 
         ``font`` is the name of a standard font or a :class:`TrueTypeFont`.
@@ -291,14 +295,14 @@ class Page:
         with marked(self, "P"):
             c.save_state()
             if color is not None:
-                c.set_fill_rgb(*_check_color(color))
+                self._paint(color, stroke=False)
             c.begin_text().set_font(resource, size).move_text(x, y).show_kerned(f.kerned(codes)).end_text()
             c.restore_state()
         return f.code_width(codes) * size / 1000
 
     def draw_text_box(self, text: str, x: float, y: float, width: float, font: str | TrueTypeFont = "Helvetica",
                       size: float = 12, leading: float | None = None, align: str = "left",
-                      color: Color | None = None) -> float:
+                      color: Paint | None = None) -> float:
         """Draw text wrapped to ``width`` points.
 
         ``y`` is the top of the box; the first baseline sits one font ascent
@@ -323,7 +327,7 @@ class Page:
         with marked(self, "P"):
             c.save_state()
             if color is not None:
-                c.set_fill_rgb(*_check_color(color))
+                self._paint(color, stroke=False)
             c.begin_text().set_font(resource, size)
             baseline = y - f.ascent * size / 1000
             for codes in lines:
@@ -375,37 +379,171 @@ class Page:
             self.content.save_state().transform(width, 0, 0, height, x, y).draw_xobject(resource).restore_state()
 
     def draw_line(self, x1: float, y1: float, x2: float, y2: float, width: float = 1,
-                  color: Color | None = None) -> None:
+                  color: Paint | None = None, *, dash: Sequence[float] | None = None, dash_phase: float = 0,
+                  cap: str | None = None) -> None:
+        """Draw a straight line, ``width`` points wide, in ``color`` (black by
+        default). ``dash`` and ``cap`` are as for :meth:`draw_shape`."""
         c = self.content
+        stroke = _check_color(color) if color is not None else None
         with marked(self, "Artifact"):
-            c.save_state().set_line_width(width)
-            if color is not None:
-                c.set_stroke_rgb(*_check_color(color))
+            c.save_state()
+            stroke_style(c, width, dash, dash_phase, cap, None)
+            if stroke is not None:
+                self._paint(stroke, stroke=True)
             c.move_to(x1, y1).line_to(x2, y2).stroke().restore_state()
 
-    def draw_rect(self, x: float, y: float, width: float, height: float, stroke: Color | None = (0, 0, 0),
-                  fill: Color | None = None, line_width: float = 1) -> None:
+    def draw_rect(self, x: float, y: float, width: float, height: float, stroke: Paint | None = (0, 0, 0),
+                  fill: Paint | None = None, line_width: float = 1, *, radius: float = 0,
+                  dash: Sequence[float] | None = None, dash_phase: float = 0, cap: str | None = None,
+                  join: str | None = None) -> None:
         """Draw a rectangle with its lower-left corner at (x, y). Pass
-        ``stroke=None`` for no outline and a ``fill`` color to fill it."""
+        ``stroke=None`` for no outline and a ``fill`` color to fill it. With
+        ``radius``, the corners are rounded. ``dash``, ``cap`` and ``join`` are
+        as for :meth:`draw_shape`."""
+        if radius:
+            self.draw_shape(Shape().rect(x, y, width, height, radius), stroke, fill, line_width, dash=dash,
+                            dash_phase=dash_phase, cap=cap, join=join)
+            return
         if stroke is None and fill is None:
             return
-        stroke_rgb = _check_color(stroke) if stroke is not None else None
-        fill_rgb = _check_color(fill) if fill is not None else None
+        stroke_color = _check_color(stroke) if stroke is not None else None
+        fill_color = _check_color(fill) if fill is not None else None
         c = self.content
         with marked(self, "Artifact"):
             c.save_state()
-            if stroke_rgb is not None:
-                c.set_line_width(line_width).set_stroke_rgb(*stroke_rgb)
-            if fill_rgb is not None:
-                c.set_fill_rgb(*fill_rgb)
+            if stroke_color is not None:
+                if dash is None and cap is None and join is None:
+                    c.set_line_width(line_width)
+                else:
+                    stroke_style(c, line_width, dash, dash_phase, cap, join)
+                self._paint(stroke_color, stroke=True)
+            if fill_color is not None:
+                self._paint(fill_color, stroke=False)
             c.rectangle(x, y, width, height)
-            if stroke_rgb is not None and fill_rgb is not None:
+            if stroke_color is not None and fill_color is not None:
                 c.fill_and_stroke()
-            elif fill_rgb is not None:
+            elif fill_color is not None:
                 c.fill()
             else:
                 c.stroke()
             c.restore_state()
+
+    def draw_shape(self, shape: Shape, stroke: Paint | None = (0, 0, 0), fill: Paint | None = None,
+                   line_width: float = 1, *, even_odd: bool = False, dash: Sequence[float] | None = None,
+                   dash_phase: float = 0, cap: str | None = None, join: str | None = None) -> None:
+        """Stroke ``shape`` with ``stroke`` (black by default; None for no
+        outline) and fill it with ``fill`` (None by default).
+
+        ``line_width`` is the outline's width in points. ``dash`` is a dash
+        pattern: lengths of dashes and gaps, in turn, such as ``[3, 2]``,
+        starting ``dash_phase`` points into it. ``cap`` is how open ends look
+        (``"butt"``, ``"round"`` or ``"square"``) and ``join`` how corners look
+        (``"miter"``, ``"round"`` or ``"bevel"``). With ``even_odd``, areas
+        where subpaths overlap an even number of times are not filled
+        (8.5.3.3.3); otherwise the nonzero winding rule decides.
+        """
+        if not isinstance(shape, Shape) or shape.empty:
+            raise ValueError("draw_shape needs a Shape with at least one subpath")
+        if stroke is None and fill is None:
+            return
+        stroke_color = _check_color(stroke) if stroke is not None else None
+        fill_color = _check_color(fill) if fill is not None else None
+        c = self.content
+        with marked(self, "Artifact"):
+            c.save_state()
+            if stroke_color is not None:
+                stroke_style(c, line_width, dash, dash_phase, cap, join)
+                self._paint(stroke_color, stroke=True)
+            if fill_color is not None:
+                self._paint(fill_color, stroke=False)
+            shape.write(c)
+            if stroke_color is not None and fill_color is not None:
+                c.fill_and_stroke_even_odd() if even_odd else c.fill_and_stroke()
+            elif fill_color is not None:
+                c.fill_even_odd() if even_odd else c.fill()
+            else:
+                c.stroke()
+            c.restore_state()
+
+    def draw_circle(self, x: float, y: float, radius: float, stroke: Paint | None = (0, 0, 0),
+                    fill: Paint | None = None, line_width: float = 1, **style: Any) -> None:
+        """Draw a circle centered at (x, y). Colors and ``style`` are as for :meth:`draw_shape`."""
+        self.draw_shape(Shape().circle(x, y, radius), stroke, fill, line_width, **style)
+
+    def draw_ellipse(self, x: float, y: float, width: float, height: float, stroke: Paint | None = (0, 0, 0),
+                     fill: Paint | None = None, line_width: float = 1, **style: Any) -> None:
+        """Draw the ellipse that fits the rectangle with its lower-left corner at
+        (x, y). Colors and ``style`` are as for :meth:`draw_shape`."""
+        self.draw_shape(Shape().ellipse(x, y, width, height), stroke, fill, line_width, **style)
+
+    def draw_polygon(self, points: Sequence[tuple[float, float]], stroke: Paint | None = (0, 0, 0),
+                     fill: Paint | None = None, line_width: float = 1, **style: Any) -> None:
+        """Draw the closed polygon through ``points``, (x, y) pairs. Colors and
+        ``style`` are as for :meth:`draw_shape`."""
+        self.draw_shape(Shape().polygon(points), stroke, fill, line_width, **style)
+
+    def draw_polyline(self, points: Sequence[tuple[float, float]], color: Paint = (0, 0, 0),
+                      line_width: float = 1, **style: Any) -> None:
+        """Draw straight lines through ``points``, (x, y) pairs, without closing
+        them. ``style`` is as for :meth:`draw_shape`."""
+        self.draw_shape(Shape().polygon(points, close=False), color, None, line_width, **style)
+
+    def opacity(self, alpha: float) -> GraphicsScope:
+        """Make what is drawn on this page until the returned scope is closed
+        partly transparent: ``alpha`` from 0 (invisible) to 1 (opaque), for
+        strokes and fills, text and images (11.3.7.2)::
+
+            with page.opacity(0.3), page.rotated(45, 300, 400):
+                page.draw_text("DRAFT", 200, 400, size=80)
+        """
+        alpha = float(alpha)
+        if not 0 <= alpha <= 1:
+            raise ValueError("opacity is a number from 0 to 1")
+        resource = next((name for name, value in self.ext_gstates.items() if value == alpha), None)
+        if resource is None:
+            resource = f"GS{len(self.ext_gstates) + 1}"
+            self.ext_gstates[resource] = alpha
+        self.content.save_state().set_graphics_state(resource)
+        return GraphicsScope(self)
+
+    def transform(self, a: float, b: float, c: float, d: float, e: float, f: float) -> GraphicsScope:
+        """Transform what is drawn on this page until the returned scope is
+        closed by the matrix [a b c d e f] (8.3.4): a point (x, y) is drawn at
+        (a·x + c·y + e, b·x + d·y + f)."""
+        _check_finite(a, b, c, d, e, f)
+        if a * d - b * c == 0:
+            raise ValueError("the matrix cannot be inverted")
+        self.content.save_state().transform(a, b, c, d, e, f)
+        return GraphicsScope(self)
+
+    def rotated(self, degrees: float, x: float = 0, y: float = 0) -> GraphicsScope:
+        """Rotate what is drawn on this page until the returned scope is closed
+        by ``degrees`` counterclockwise about (x, y)."""
+        _check_finite(degrees, x, y)
+        if degrees % 90 == 0:  # exact, rather than nearly 0 or 1
+            cos, sin = ((1.0, 0.0), (0.0, 1.0), (-1.0, 0.0), (0.0, -1.0))[int(degrees % 360) // 90]
+        else:
+            radians = degrees * (math.pi / 180)
+            cos, sin = math.cos(radians), math.sin(radians)
+        return self.transform(cos, sin, -sin, cos, x - cos * x + sin * y, y - sin * x - cos * y)
+
+    def clip(self, shape: Shape, even_odd: bool = False) -> GraphicsScope:
+        """Draw only inside ``shape`` on this page until the returned scope is
+        closed (8.5.4). With ``even_odd``, areas where subpaths overlap an even
+        number of times are outside."""
+        if not isinstance(shape, Shape) or shape.empty:
+            raise ValueError("clip needs a Shape with at least one subpath")
+        c = self.content
+        c.save_state()
+        shape.write(c)
+        c.clip(even_odd).end_path()
+        return GraphicsScope(self)
+
+    def _paint(self, color: Paint, stroke: bool) -> None:
+        values = _check_color(color)
+        if len(values) == 4:
+            self._cmyk = True
+        set_paint(self.content, values, stroke)
 
 
 def _link_rect(x: float, y: float, width: float, height: float) -> tuple[float, float, float, float]:
@@ -413,6 +551,11 @@ def _link_rect(x: float, y: float, width: float, height: float) -> tuple[float, 
     if not all(math.isfinite(v) for v in values) or values[2] <= 0 or values[3] <= 0:
         raise ValueError("a link needs a finite position and a positive width and height")
     return values[0], values[1], values[0] + values[2], values[1] + values[3]
+
+
+def _check_finite(*values: float) -> None:
+    if not all(math.isfinite(v) for v in values):
+        raise ValueError("the numbers must be finite")
 
 
 def _check_top(top: float | None) -> float | None:
@@ -772,6 +915,8 @@ class Document:
                 resources["Font"] = PdfDictionary({r: font_refs[n] for r, n in page.fonts.items()})
             if page.images:
                 resources["XObject"] = PdfDictionary({r: image_refs[id(i)] for r, i in page.images.items()})
+            if page.ext_gstates:
+                resources["ExtGState"] = ext_gstates(page.ext_gstates)
             page_dict = {
                 "Type": PdfName("Page"),
                 "Parent": pages_ref,
@@ -830,6 +975,8 @@ class Document:
             raise ValueError("a structure group is still open; close it first")
         if any(page._marking for page in self.pages):
             raise ValueError("marked content is still open on a page; close it first")
+        if any(page._scopes for page in self.pages):
+            raise ValueError("a graphics scope (opacity, transform or clip) is still open on a page; close it first")
         if self._pdfa:
             from .pdfa import check
 
