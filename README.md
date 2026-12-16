@@ -747,12 +747,16 @@ the user password even if that file forbids copying or assembly.
 
 Notes:
 - Python has no AES in its standard library, so the Python package includes its
-  own (FIPS-197, checked against the standard's test vectors). Opening or writing
-  an AES-256 file takes about half a second in Python, because the password
-  hashing is deliberately slow. Java and .NET use their platforms' AES. The
-  Python AES is table-based and not constant-time, so it can leak key bits
+  own (FIPS-197, checked against the standard's test vectors). It runs at about
+  1 MB a second, and opening or writing an AES-256 file takes about half a second,
+  because the password hashing is deliberately slow. With the optional
+  `cryptography` package installed (`pip install 'pdflib[fast]'`), the Python
+  package uses its AES instead: the same bytes, hundreds of times faster
+  (2 ms to open an AES-256 file). Java and .NET use their platforms' AES. The
+  pure-Python AES is table-based and not constant-time, so it can leak key bits
   through cache timing to code running on the same machine. That rarely matters
-  for files at rest; avoid it where an attacker shares the CPU.
+  for files at rest; avoid it where an attacker shares the CPU, or install
+  `cryptography`.
 - Passwords are UTF-8 for AES-256. The SASLprep normalization in the spec is not
   applied, so use the same Unicode form to open a file as to create it.
 - Signature `Contents`, cross-reference streams and Identity crypt filters are

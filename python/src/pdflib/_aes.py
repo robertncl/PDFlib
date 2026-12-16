@@ -4,11 +4,26 @@ Python's standard library has no AES. This is the table-driven form of the
 cipher: four 256-entry tables combine SubBytes, ShiftRows and MixColumns, and
 decryption uses the "equivalent inverse cipher" (FIPS-197, 5.3.5). The tables
 are computed at import from the field arithmetic rather than typed in.
+
+It runs at about 1 MB a second, so when the optional ``cryptography`` package
+is installed (``pip install pdflib[fast]``), CBC encryption and decryption use
+it instead: a hundred times faster or more, and with the same results. Set
+:data:`use_backend` to False to always use the code here.
 """
 
 from __future__ import annotations
 
-__all__ = ["AES", "cbc_encrypt", "cbc_decrypt"]
+try:  # optional: a compiled AES
+    from cryptography.hazmat.primitives.ciphers import Cipher as _Cipher
+    from cryptography.hazmat.primitives.ciphers import algorithms as _algorithms
+    from cryptography.hazmat.primitives.ciphers import modes as _modes
+except ImportError:  # pragma: no cover - depends on the environment
+    _Cipher = None
+
+__all__ = ["AES", "cbc_encrypt", "cbc_decrypt", "use_backend"]
+
+#: Whether CBC uses the ``cryptography`` package when it is installed.
+use_backend: bool = _Cipher is not None
 
 
 def _xtime(a: int) -> int:
@@ -139,10 +154,22 @@ class AES:
         ))
 
 
+def _backend(key: bytes, iv: bytes):
+    if not use_backend or _Cipher is None:
+        return None
+    if len(key) not in (16, 24, 32):
+        raise ValueError("an AES key is 16, 24 or 32 bytes")
+    return _Cipher(_algorithms.AES(key), _modes.CBC(iv))
+
+
 def cbc_encrypt(key: bytes, iv: bytes, data: bytes) -> bytes:
     """CBC mode without padding; ``data`` must be a multiple of 16 bytes."""
     if len(data) % 16:
         raise ValueError("CBC data must be a multiple of 16 bytes")
+    backend = _backend(key, iv)
+    if backend is not None:
+        encryptor = backend.encryptor()
+        return encryptor.update(data) + encryptor.finalize()
     cipher = AES(key)
     out = bytearray()
     previous = int.from_bytes(iv, "big")
@@ -158,6 +185,10 @@ def cbc_decrypt(key: bytes, iv: bytes, data: bytes) -> bytes:
     """CBC mode without padding; ``data`` must be a multiple of 16 bytes."""
     if len(data) % 16:
         raise ValueError("CBC data must be a multiple of 16 bytes")
+    backend = _backend(key, iv)
+    if backend is not None:
+        decryptor = backend.decryptor()
+        return decryptor.update(data) + decryptor.finalize()
     cipher = AES(key)
     out = bytearray()
     previous = int.from_bytes(iv, "big")
