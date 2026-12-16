@@ -19,6 +19,7 @@ from pdflib import (
     Permission,
     security,
 )
+from pdflib import _aes
 from pdflib._aes import AES, cbc_decrypt, cbc_encrypt
 
 TESTDATA = Path(__file__).resolve().parents[2] / "testdata"
@@ -34,6 +35,17 @@ FIXTURES = [
     ("rc4-40-r2.pdf", "user", Permission.ALL),
     ("aes-256-r5.pdf", "user", Permission.ALL),
 ]
+
+
+@pytest.fixture(params=["backend", "pure"])
+def aes_mode(request, monkeypatch):
+    """Runs a test with AES from the cryptography package and with the pure-Python AES."""
+    if request.param == "backend":
+        pytest.importorskip("cryptography")
+        monkeypatch.setattr(_aes, "use_backend", True)
+    else:
+        monkeypatch.setattr(_aes, "use_backend", False)
+    return request.param
 
 
 def content(reader, page=0):
@@ -56,6 +68,31 @@ def test_fips_197_vectors():
         assert aes.decrypt_block(bytes.fromhex(cipher)) == plain
     data = bytes(range(64))
     assert cbc_decrypt(bytes(16), bytes(range(16)), cbc_encrypt(bytes(16), bytes(range(16)), data)) == data
+
+
+@pytest.mark.parametrize("size", [16, 24, 32])
+def test_aes_backend_gives_the_same_bytes(size, monkeypatch):
+    pytest.importorskip("cryptography")
+    key, iv = bytes(range(size)), bytes(range(100, 116))
+    data = hashlib.sha512(b"data").digest() * 40
+    results = []
+    for use in (True, False):
+        monkeypatch.setattr(_aes, "use_backend", use)
+        encrypted = cbc_encrypt(key, iv, data)
+        assert cbc_decrypt(key, iv, encrypted) == data
+        results.append(encrypted)
+    assert results[0] == results[1]
+    with pytest.raises(ValueError):
+        cbc_encrypt(key, iv, data[:15])
+    with pytest.raises(ValueError):
+        cbc_decrypt(bytes(15), iv, data)
+
+
+@pytest.mark.parametrize("name,password,permissions", [f for f in FIXTURES if "aes" in f[0]])
+def test_aes_files_open_with_either_aes(aes_mode, name, password, permissions):
+    reader = PdfReader(TESTDATA / name, password=password)
+    assert reader.permissions == permissions
+    assert expected_content(name) in content(reader)
 
 
 def test_rc4_vector():

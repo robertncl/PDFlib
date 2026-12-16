@@ -15,6 +15,7 @@ classifiers = [
 ]
 
 [project.optional-dependencies]
+fast = ["cryptography>=41"]  # compiled AES for encrypted files; not needed otherwise
 test = ["pytest>=7", "pypdf>=4", "cryptography>=41", "fonttools>=4"]
 
 [tool.setuptools.packages.find]
