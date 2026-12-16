@@ -1947,12 +1947,15 @@ internal static class Html
             {
                 try
                 {
-                    string root = Path.GetFullPath(_baseDir);
-                    path = Path.GetFullPath(Path.Combine(root, Unquote(src)));
+                    // Links are followed first (as Java's toRealPath and Python's realpath do), so
+                    // that a link under the base directory cannot lead outside it.
+                    string root = RealPath(_baseDir);
+                    path = RealPath(Path.Combine(root, Unquote(src)));
                     string prefix = root.EndsWith(Path.DirectorySeparatorChar) ? root : root + Path.DirectorySeparatorChar;
                     key = path.StartsWith(prefix, StringComparison.Ordinal) ? path : "";
                 }
-                catch (Exception e) when (e is ArgumentException or NotSupportedException or PathTooLongException)
+                catch (Exception e) when (e is ArgumentException or NotSupportedException or IOException
+                                              or UnauthorizedAccessException)
                 {
                     path = null;
                     key = "";
@@ -2001,13 +2004,43 @@ internal static class Html
                 {
                     image = Image.FromBytes(bytes);
                 }
-                catch (ArgumentException)
+                catch (Exception e) when (e is ArgumentException or PdfException)
                 {
+                    // not an image, or a kind not supported: the alt text shows
                     image = null;
                 }
             }
             _images[key] = image;
             return image;
+        }
+
+        /// <summary>
+        /// The absolute form of <paramref name="path"/> with every symbolic link (or junction) in
+        /// it followed. Parts that do not exist are kept as they are.
+        /// </summary>
+        private static string RealPath(string path, int links = 0)
+        {
+            string full = Path.GetFullPath(path);
+            string current = Path.GetPathRoot(full) ?? "";
+            string[] parts = full[current.Length..].Split(
+                new[] { Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar }, StringSplitOptions.RemoveEmptyEntries);
+            for (int i = 0; i < parts.Length; i++)
+            {
+                string next = Path.Combine(current, parts[i]);
+                FileSystemInfo info = Directory.Exists(next) ? new DirectoryInfo(next) : new FileInfo(next);
+                if (info.LinkTarget is string target)
+                {
+                    if (links >= 40)
+                    {
+                        throw new IOException("too many symbolic links");
+                    }
+                    string resolved = Path.GetFullPath(target, current);
+                    string rest = string.Join(Path.DirectorySeparatorChar, parts[(i + 1)..]);
+                    return RealPath(rest.Length == 0 ? resolved : Path.Combine(resolved, rest), links + 1);
+                }
+                current = next;
+            }
+            return current;
         }
 
         /// <summary>Lay out a run of inline content as lines.</summary>

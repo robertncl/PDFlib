@@ -116,6 +116,54 @@ public class HtmlTests
     }
 
     [Fact]
+    public void LinksCannotLeadOutOfTheBaseDirectory()
+    {
+        string dir = Directory.CreateTempSubdirectory().FullName;
+        try
+        {
+            string inside = Directory.CreateDirectory(Path.Combine(dir, "inside")).FullName;
+            File.Copy(TestData("gray.jpg"), Path.Combine(inside, "a.jpg"));
+            File.Copy(TestData("gray.jpg"), Path.Combine(dir, "secret.jpg"));
+            try
+            {
+                Directory.CreateSymbolicLink(Path.Combine(inside, "up"), dir);
+                File.CreateSymbolicLink(Path.Combine(inside, "s.jpg"), Path.Combine(dir, "secret.jpg"));
+                File.CreateSymbolicLink(Path.Combine(inside, "ok.jpg"), Path.Combine(inside, "a.jpg"));
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            {
+                return; // symbolic links cannot be made here
+            }
+            const string html = "<img src='up/secret.jpg' alt='L'><img src='s.jpg' alt='F'><img src='ok.jpg' alt='K'>";
+            byte[] data = Render(html, new HtmlOptions { BaseDirectory = inside });
+            Assert.Single(new PdfReader(data).GetImages(0));
+            Assert.Equal(new[] { "LF" }, Text(data));
+        }
+        finally
+        {
+            Directory.Delete(dir, true);
+        }
+    }
+
+    [Fact]
+    public void BadImageSourcesShowTheirAltText()
+    {
+        // A null byte in a path, and an image of a kind that cannot be embedded (interlaced PNG).
+        string dir = Directory.CreateTempSubdirectory().FullName;
+        try
+        {
+            string interlaced = Convert.ToBase64String(File.ReadAllBytes(TestData("interlaced.png")));
+            string html = "<img src='%00' alt='N'><img src='a%00b.jpg' alt='M'><img src='data:image/png;base64,"
+                + interlaced + "' alt='I'>";
+            Assert.Equal(new[] { "NMI" }, Text(Render(html, new HtmlOptions { BaseDirectory = dir })));
+        }
+        finally
+        {
+            Directory.Delete(dir, true);
+        }
+    }
+
+    [Fact]
     public void ParserAndCss()
     {
         var p = Html.Parse("<p>one<p>two<ul><li>a<li>b</ul><table><tr><td>1<td>2<tr><td>3</table>");

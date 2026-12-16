@@ -1,3 +1,4 @@
+import base64
 import hashlib
 import io
 from pathlib import Path
@@ -194,6 +195,30 @@ def test_images_stay_in_base_dir(tmp_path):
     assert len(PdfReader(data).images(0)) == 1  # a.jpg (stored once, drawn twice)
     assert PdfReader(data).extract_text(0) == "S"
     assert text(render(html)) == ["ASP"]  # no base directory: no files
+
+
+def test_links_cannot_lead_out_of_base_dir(tmp_path):
+    inside = tmp_path / "inside"
+    inside.mkdir()
+    (inside / "a.jpg").write_bytes((DATA / "gray.jpg").read_bytes())
+    (tmp_path / "secret.jpg").write_bytes((DATA / "gray.jpg").read_bytes())
+    try:
+        (inside / "up").symlink_to(tmp_path, target_is_directory=True)
+        (inside / "s.jpg").symlink_to(tmp_path / "secret.jpg")
+        (inside / "ok.jpg").symlink_to(inside / "a.jpg")
+    except OSError:
+        pytest.skip("symbolic links cannot be made here")
+    html = "<img src='up/secret.jpg' alt='L'><img src='s.jpg' alt='F'><img src='ok.jpg' alt='K'>"
+    data = render(html, base_dir=str(inside))
+    assert len(PdfReader(data).images(0)) == 1
+    assert text(data) == ["LF"]
+
+
+def test_bad_image_sources_show_their_alt_text(tmp_path):
+    # A null byte in a path, and an image of a kind that cannot be embedded (interlaced PNG).
+    interlaced = base64.b64encode((DATA / "interlaced.png").read_bytes()).decode()
+    html = f"<img src='%00' alt='N'><img src='a%00b.jpg' alt='M'><img src='data:image/png;base64,{interlaced}' alt='I'>"
+    assert text(render(html, base_dir=str(tmp_path))) == ["NMI"]
 
 
 def test_bad_arguments():
