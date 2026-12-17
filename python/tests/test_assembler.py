@@ -297,6 +297,48 @@ def test_split_keeps_bookmarks():
     ]
 
 
+def tangled(pages, seed):
+    """A document whose bookmarks, nested at random, open pages in no order, some none at all."""
+    import random
+
+    rng = random.Random(seed)
+    doc = Document()
+    kept = [doc.add_page(200, 200) for _ in range(pages)]
+    items = []
+    for i in range(pages * 3):
+        parent = rng.choice(items) if items and rng.random() < 0.7 else doc
+        page = rng.choice(kept)
+        top = rng.choice([None, 150.0])
+        items.append(parent.add(f"B{i}", page, top, rng.random() < 0.5) if parent is not doc
+                     else doc.add_bookmark(f"B{i}", page, top, rng.random() < 0.5))
+    return PdfReader(doc.to_bytes())
+
+
+@pytest.mark.parametrize("size", [1, 2, 3, 7])
+def test_split_bookmarks_match_adding_the_pages(size):
+    # split() works out every part's bookmarks in one walk; they must be the ones that
+    # adding the part's pages gives.
+    for seed in range(5):
+        source = tangled(10, seed)
+        parts = split(source, size)
+        assert len(parts) == -(-10 // size)
+        for i, part in enumerate(parts):
+            out = Assembler()
+            out.add_pages(source, range(i * size, min(i * size + size, 10)))
+            assert part == out.to_bytes()
+
+
+def test_split_with_many_bookmarks_is_quick():
+    doc = Document()
+    for i in range(3000):
+        doc.add_bookmark(str(i), doc.add_page(100, 100))
+    source = PdfReader(doc.to_bytes())
+    start = time.perf_counter()
+    parts = split(source)
+    assert time.perf_counter() - start < 10
+    assert [item.title for item in PdfReader(parts[-1]).outline()] == ["2999"]
+
+
 def test_no_bookmarks():
     out = Assembler()
     out.add_pages(bookmarked(), bookmarks=False)

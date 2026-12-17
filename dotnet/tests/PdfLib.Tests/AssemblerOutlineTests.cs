@@ -105,6 +105,67 @@ public class AssemblerOutlineTests
             Flat(new PdfReader(parts[2]).GetOutline()));
     }
 
+    /// <summary>A document whose bookmarks, nested at random, open pages in no order.</summary>
+    private static PdfReader Tangled(int pageCount, int seed)
+    {
+        var random = new Random(seed);
+        var doc = new Document();
+        var pages = new List<Page>();
+        for (int i = 0; i < pageCount; i++)
+        {
+            pages.Add(doc.AddPage(200, 200));
+        }
+        var items = new List<Bookmark>();
+        for (int i = 0; i < pageCount * 3; i++)
+        {
+            Page page = pages[random.Next(pageCount)];
+            double? top = random.Next(2) == 0 ? null : 150.0;
+            bool open = random.Next(2) == 0;
+            items.Add(items.Count > 0 && random.NextDouble() < 0.7
+                ? items[random.Next(items.Count)].Add("B" + i, page, top, open)
+                : doc.AddBookmark("B" + i, page, top, open));
+        }
+        return new PdfReader(doc.ToBytes());
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(3)]
+    [InlineData(7)]
+    public void SplitBookmarksMatchAddingThePages(int size)
+    {
+        // Split works out every part's bookmarks in one walk; they must be the ones that adding
+        // the part's pages gives.
+        for (int seed = 0; seed < 5; seed++)
+        {
+            PdfReader source = Tangled(10, seed);
+            List<byte[]> parts = Assembler.Split(source, size);
+            Assert.Equal((10 + size - 1) / size, parts.Count);
+            for (int i = 0; i < parts.Count; i++)
+            {
+                var output = new Assembler();
+                output.AddPages(source, Enumerable.Range(i * size, Math.Min(size, 10 - i * size)).ToArray());
+                Assert.Equal(output.ToBytes(), parts[i]);
+            }
+        }
+    }
+
+    [Fact]
+    public void SplitWithManyBookmarksIsQuick()
+    {
+        var doc = new Document();
+        for (int i = 0; i < 3000; i++)
+        {
+            doc.AddBookmark(i.ToString(System.Globalization.CultureInfo.InvariantCulture), doc.AddPage(100, 100));
+        }
+        var source = new PdfReader(doc.ToBytes());
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        List<byte[]> parts = Assembler.Split(source);
+        Assert.True(watch.Elapsed.TotalSeconds < 10);
+        Assert.Equal("2999", new PdfReader(parts[^1]).GetOutline()[0].Title);
+    }
+
     [Fact]
     public void NoBookmarks()
     {
