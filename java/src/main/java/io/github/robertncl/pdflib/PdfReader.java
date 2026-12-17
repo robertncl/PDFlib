@@ -714,7 +714,7 @@ public final class PdfReader {
         entries.clear();
         cache.clear();
         clearObjectStreams();
-        pages = null;
+        // Pages already found stay as they are: page numbers given out must not change.
         String text = new String(data, StandardCharsets.ISO_8859_1);
         // Keep file order (as Python's dict does), so later scans see objects in that order.
         Map<Integer, Entry> found = new LinkedHashMap<>();

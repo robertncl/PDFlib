@@ -673,7 +673,7 @@ def _apply(s: _Style, name: str, value: str, parent: _Style, base: float) -> Non
         elif v in ("normal", "lighter"):
             s.bold = False
         elif v.isdigit() and v.isascii():
-            s.bold = int(v) >= 600
+            s.bold = len(v) > 9 or int(v) >= 600  # as in Java and .NET; int() limits its digits
     elif name == "font-style":
         if v in ("italic", "oblique"):
             s.italic = True

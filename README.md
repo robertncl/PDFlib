@@ -661,8 +661,13 @@ byte and appends the changed objects after it. That keeps earlier revisions
 and signatures intact. The update uses a cross-reference stream if the file
 does, and a table otherwise. A file whose cross-reference information had to be
 repaired cannot be updated in place: save it whole instead. A whole save writes
-only the objects the document still uses, under their original numbers. All
-three languages write the same bytes for the same edits.
+only the objects the document still uses, numbered 1, 2, 3... in their original
+order, so a file with sparse object numbers or a hostile `Size` cannot make the
+cross-reference table grow. New objects are numbered above every object the
+file has and every number it refers to, so a reference to an object that does
+not exist stays null (7.3.10) instead of coming to mean a new object. An update
+needs object numbers below 2³¹ − 1; when a file leaves no room, the editor raises
+`PdfSyntaxError`. All three languages write the same bytes for the same edits.
 
 An encrypted document stays encrypted when it is edited, whole or
 incrementally. The editor keeps its encryption dictionary, file identifier and

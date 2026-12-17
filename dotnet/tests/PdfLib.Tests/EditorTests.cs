@@ -28,7 +28,7 @@ public class EditorTests
 
     // The same edits must produce these exact bytes in every language.
     [Theory]
-    [InlineData("classic.pdf", false, "bdb13fab12a2214b445cdf37824e1734148d812e2e03ff6e71566bf175ee3c40")]
+    [InlineData("classic.pdf", false, "cc119bc06008a922a5001551fa5c9f10784b49904be05d54d7d60c6cebade683")]
     [InlineData("classic.pdf", true, "9835a8416b228bf60964cc01879970968b5ca6f5346e8e13ab981199dea97a5c")]
     [InlineData("xref-stream.pdf", true, "154c0352883b1fa1d137cac232bc5e5fe343415b88dc328cbe3aabad3e5fd238")]
     public void EditsAreIdenticalAcrossLanguages(string name, bool incremental, string sha256)
@@ -136,9 +136,73 @@ public class EditorTests
         Assert.Equal(before.ExtractText(0), reader.ExtractText(0));
         Assert.False(before.Pages[1].ContainsKey("Resources"));
         Assert.True(reader.Pages[1].ContainsKey("Resources"));
-        var pagesNode = (PdfDictionary)reader.Resolve(reader.Catalog.Get("Pages"));
-        var pagesBefore = (PdfDictionary)before.Resolve(before.Catalog.Get("Pages"));
-        Assert.Equal(pagesBefore.Get("Resources"), pagesNode.Get("Resources"));
+        // The page tree keeps its resources (the file is numbered anew, so compare what they hold).
+        PdfDictionary fonts = Fonts(reader);
+        PdfDictionary fontsBefore = Fonts(before);
+        Assert.Equal(fontsBefore.Select(e => e.Key), fonts.Select(e => e.Key));
+        foreach (var (name, value) in fonts)
+        {
+            Assert.Equal(before.Resolve(fontsBefore.Get(name)), reader.Resolve(value));
+        }
+    }
+
+    private static PdfDictionary Fonts(PdfReader reader)
+    {
+        var pages = (PdfDictionary)reader.Resolve(reader.Catalog.Get("Pages"));
+        return (PdfDictionary)reader.Resolve(((PdfDictionary)reader.Resolve(pages.Get("Resources"))).Get("Font"));
+    }
+
+    [Fact]
+    public void WholeFileIsNumberedAnew()
+    {
+        // A hostile Size (or sparse numbers) must not inflate the cross-reference table.
+        var doc = new Document();
+        doc.AddPage();
+        byte[] data = Replace(doc.ToBytes(), "/Size 5", "/Size 2000000000");
+        var editor = new Editor(new PdfReader(data));
+        editor.Page(0).DrawText("Hi", 10, 10);
+        byte[] output = editor.ToBytes();
+        Assert.True(output.Length < 4000);
+        var reader = new PdfReader(output);
+        Assert.False(reader.IsRepaired);
+        Assert.Equal(reader.ObjectNumbers.Count, reader.ObjectNumbers[^1]);
+        Assert.Equal("Hi", reader.ExtractText(0));
+        // An update must stay above Size, and there is no room above this one.
+        var full = new Editor(new PdfReader(Replace(doc.ToBytes(), "/Size 5", "/Size 2147483647")));
+        full.Page(0).DrawText("Hi", 10, 10);
+        Assert.Throws<PdfSyntaxException>(() => full.ToBytes(incremental: true));
+        Assert.Equal("Hi", new PdfReader(full.ToBytes()).ExtractText(0));
+    }
+
+    [Fact]
+    public void ReferenceToAMissingObjectStaysNull()
+    {
+        // The page's resources refer to object 6, which does not exist: a null (7.3.10) that new
+        // objects must not take the place of, and whose number saving whole must not trip over.
+        var writer = new PdfWriter();
+        PdfReference pages = writer.Reserve();
+        PdfReference contents = writer.Add(new PdfStream(Array.Empty<byte>()));
+        PdfReference page = writer.Add(new PdfDictionary().Set("Type", new PdfName("Page")).Set("Parent", pages)
+            .Set("MediaBox", PdfArray.Of(0, 0, 200, 200)).Set("Contents", contents)
+            .Set("Resources", new PdfDictionary().Set("Extra", new PdfReference(6))));
+        writer.Set(pages, new PdfDictionary().Set("Type", new PdfName("Pages")).Set("Kids", PdfArray.Of(page)).Set("Count", 1));
+        byte[] data = writer.ToBytes(writer.Add(new PdfDictionary().Set("Type", new PdfName("Catalog")).Set("Pages", pages)));
+        foreach (bool incremental in new[] { false, true })
+        {
+            var editor = new Editor(new PdfReader(data));
+            editor.Page(0).DrawText("Hi", 10, 10);
+            var reader = new PdfReader(editor.ToBytes(incremental));
+            var resources = (PdfDictionary)reader.Resolve(reader.Pages[0].Get("Resources"));
+            Assert.IsType<PdfNull>(reader.Resolve(resources.Get("Extra")));
+        }
+    }
+
+    private static byte[] Replace(byte[] data, string from, string to)
+    {
+        string text = System.Text.Encoding.Latin1.GetString(data);
+        int at = text.IndexOf(from, StringComparison.Ordinal);
+        Assert.True(at >= 0);
+        return System.Text.Encoding.Latin1.GetBytes(text[..at] + to + text[(at + from.Length)..]);
     }
 
     [Fact]

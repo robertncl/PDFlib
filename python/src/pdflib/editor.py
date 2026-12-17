@@ -35,6 +35,7 @@ or "fill forms". Otherwise :class:`PdfPermissionError` is raised.
 from __future__ import annotations
 
 import os
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
@@ -54,7 +55,7 @@ from .objects import (
     NULL, PdfArray, PdfDictionary, PdfInteger, PdfName, PdfObject, PdfReal, PdfReference, PdfStream, PdfString, to_pdf,
 )
 from .content import _num
-from .reader import PdfReader
+from .reader import _MAX_OBJECT_NUMBER, PdfReader
 from .security import Permission
 from .signatures import Signer, appearance, appearance_lines, finish, signature_dictionary
 
@@ -172,6 +173,7 @@ class Editor:
         self._flatten = False
         self._field_names: set[str] | None = None
         self._signing: _Signing | None = None
+        self._highest_reference: int | None = None  # found when first needed
 
     @classmethod
     def open(cls, path: str | os.PathLike[str], password: str = "") -> "Editor":
@@ -548,15 +550,29 @@ class Editor:
     def _seal(self, number: int, generation: int, obj: PdfObject) -> PdfObject:
         """An object as it is written: encrypted with the document's keys, if it is
         encrypted, except for the encryption dictionary itself (7.6.1)."""
-        security = self.reader._security
-        if security is None or (number == self.reader._encrypt_number and number != 0):
+        if number == self.reader._encrypt_number and number != 0:
             return obj
-        return security.encrypt_object(obj, number, generation)
+        return self._encrypt(number, generation, obj)
 
-    def _first_new_number(self) -> int:
-        size = self.reader.trailer.get("Size")
+    def _encrypt(self, number: int, generation: int, obj: PdfObject) -> PdfObject:
+        """An object encrypted as object ``number``, if the document is encrypted."""
+        security = self.reader._security
+        return obj if security is None else security.encrypt_object(obj, number, generation)
+
+    def _first_new_number(self, incremental: bool) -> int:
+        """The number of the first new object: above every object of the file and
+        every number its objects refer to, so that a reference to an object that
+        does not exist (which means null, 7.3.10) cannot come to mean a new one.
+        An update must also stay above the file's Size; a whole file is numbered
+        anew, so a hostile Size does not matter to it."""
+        if self._highest_reference is None:
+            self._highest_reference = _highest_reference(self.reader)
         numbers = self.reader.object_numbers
-        return max(size.value if isinstance(size, PdfInteger) else 1, (numbers[-1] + 1) if numbers else 1)
+        start = max((numbers[-1] + 1) if numbers else 1, self._highest_reference + 1)
+        size = self.reader.trailer.get("Size")
+        if incremental and isinstance(size, PdfInteger):
+            start = max(start, size.value)
+        return start
 
     # -- writing --------------------------------------------------------------
 
@@ -569,8 +585,10 @@ class Editor:
         for page in self._pages.values():
             if page._scopes or page.under._scopes:
                 raise ValueError("a graphics scope (opacity, transform or clip) is still open on a page; close it first")
-        start = self._first_new_number()
+        start = self._first_new_number(incremental)
         replaced, new, info, signature = self._changes(start)
+        if start + len(new) >= _MAX_OBJECT_NUMBER:  # with room for an update's cross-reference stream
+            raise PdfSyntaxError("the file's object numbers leave no room for new objects")
         write = self._incremental if incremental else self._whole
         out, offsets = write(start, replaced, new, info)
         if signature is not None:
@@ -582,13 +600,14 @@ class Editor:
         with open(path, "wb") as f:
             f.write(self.to_bytes(incremental))
 
-    def _trailer(self, size: int, info: PdfObject | None) -> PdfDictionary:
-        trailer = PdfDictionary({"Size": size, "Root": self.reader.trailer["Root"]})
+    def _trailer(self, size: int, info: PdfObject | None,
+                 renumber: Callable[[PdfObject], PdfObject] = lambda obj: obj) -> PdfDictionary:
+        trailer = PdfDictionary({"Size": size, "Root": renumber(self.reader.trailer["Root"])})
         if info is not None:
-            trailer["Info"] = info
+            trailer["Info"] = renumber(info)
         encrypt = self.reader.trailer.get("Encrypt")
         if encrypt is not None:
-            trailer["Encrypt"] = encrypt
+            trailer["Encrypt"] = renumber(encrypt)
         file_id = self.reader.trailer.get("ID")
         if file_id is not None:
             trailer["ID"] = file_id
@@ -596,8 +615,12 @@ class Editor:
 
     def _whole(self, start: int, replaced: dict[int, tuple[PdfReference, PdfObject]], new: list[PdfObject],
                info: PdfObject | None) -> tuple[bytearray, dict[int, int]]:
+        """The document written anew, with only the objects it still uses. They are
+        numbered 1, 2, 3... in the order of their numbers in the edit, so the
+        cross-reference table has no gaps however sparse the file's numbers were.
+        The offsets returned are by those numbers in the edit."""
         reader = self.reader
-        objects: dict[int, tuple[int, PdfObject]] = {}  # number -> (generation, object)
+        objects: dict[int, tuple[bool, PdfObject]] = {}  # number in the edit -> (the encryption dictionary?, object)
         stack: list[PdfObject] = [reader.trailer["Root"]]
         if info is not None:
             stack.append(info)
@@ -609,14 +632,17 @@ class Editor:
                 if obj.number in objects:
                     continue
                 if obj.number >= start:
-                    target, generation = new[obj.number - start], 0
+                    if obj.number - start >= len(new):
+                        continue  # no such object: the reference means null
+                    target = new[obj.number - start]
                 elif obj.number in replaced:
-                    target, generation = replaced[obj.number][1], replaced[obj.number][0].generation
+                    target = replaced[obj.number][1]
                 else:
-                    target, generation = reader.get(obj), obj.generation
+                    target = reader.get(obj)
                 if target is NULL:
                     continue  # a reference to nothing means null (7.3.10)
-                objects[obj.number] = (generation, target)
+                encryption = obj.number == reader._encrypt_number and obj.number != 0 and obj.number < start
+                objects[obj.number] = (encryption, target)
                 stack.append(target)
             elif isinstance(obj, PdfDictionary):
                 stack.extend(obj.values())
@@ -625,25 +651,35 @@ class Editor:
             elif isinstance(obj, PdfStream):
                 stack.extend(obj.dictionary.values())
 
+        numbers = {old: i + 1 for i, old in enumerate(sorted(objects))}
+
+        def renumber(obj: PdfObject) -> PdfObject:
+            if isinstance(obj, PdfReference):
+                number = numbers.get(obj.number)
+                return PdfReference(number) if number is not None else NULL
+            if isinstance(obj, PdfDictionary):
+                return PdfDictionary({key: renumber(value) for key, value in obj.items()})
+            if isinstance(obj, PdfArray):
+                return PdfArray([renumber(item) for item in obj])
+            if isinstance(obj, PdfStream):
+                return PdfStream(obj.data, renumber(obj.dictionary))
+            return obj
+
         out = bytearray(b"%PDF-" + reader.header_version.encode("latin-1") + b"\n%\xe2\xe3\xcf\xd3\n")
-        size = max(objects) + 1 if objects else 1
+        size = len(objects) + 1
         offsets: dict[int, int] = {}
-        for number in sorted(objects):
-            generation, obj = objects[number]
-            offsets[number] = len(out)
-            _write_object(out, number, generation, self._seal(number, generation, obj))
+        positions = [0] * size
+        for old, number in numbers.items():
+            encryption, obj = objects[old]
+            obj = renumber(obj)
+            offsets[old] = positions[number] = len(out)
+            _write_object(out, number, 0, obj if encryption else self._encrypt(number, 0, obj))
         xref = len(out)
-        out += b"xref\n0 %d\n" % size
-        free = [n for n in range(1, size) if n not in offsets]
-        # The free entries form a list: entry 0 starts it, each points to the next (7.5.4).
-        next_free = dict(zip([0] + free, free + [0]))
-        for number in range(size):
-            if number in offsets:
-                out += b"%010d %05d n\r\n" % (offsets[number], objects[number][0])
-            else:
-                out += b"%010d %05d f\r\n" % (next_free[number], 65535 if number == 0 else 0)
+        out += b"xref\n0 %d\n0000000000 65535 f\r\n" % size
+        for number in range(1, size):
+            out += b"%010d 00000 n\r\n" % positions[number]
         out += b"trailer\n"
-        self._trailer(size, info).write_to(out)
+        self._trailer(size, info, renumber).write_to(out)
         out += b"\nstartxref\n%d\n%%%%EOF\n" % xref
         return out, offsets
 
@@ -700,6 +736,28 @@ class Editor:
             trailer.write_to(out)
         out += b"\nstartxref\n%d\n%%%%EOF\n" % xref
         return out, {number: offset for number, _, offset in entries}
+
+
+def _highest_reference(reader: PdfReader) -> int:
+    """The highest object number that the objects in use refer to, whether or not
+    that object exists (0 if none)."""
+    highest = 0
+    seen: set[int] = set()
+    stack: list[PdfObject] = [reader.trailer]
+    while stack:
+        obj = stack.pop()
+        if isinstance(obj, PdfReference):
+            if 1 <= obj.number <= _MAX_OBJECT_NUMBER and obj.number not in seen:
+                seen.add(obj.number)
+                highest = max(highest, obj.number)
+                stack.append(reader.get(obj))
+        elif isinstance(obj, PdfDictionary):
+            stack.extend(obj.values())
+        elif isinstance(obj, PdfArray):
+            stack.extend(obj)
+        elif isinstance(obj, PdfStream):
+            stack.extend(obj.dictionary.values())
+    return highest
 
 
 def _runs(entries: list[tuple[int, int, int]]) -> list[tuple[int, int]]:

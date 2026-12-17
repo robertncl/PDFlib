@@ -232,6 +232,8 @@ public class ParserTests
     {
         Assert.Equal(new PdfReal(1e30), Parse("1" + new string('0', 30)));
         Assert.Equal(new PdfInteger(7), Parse(new string('0', 40) + "7")); // leading zeros do not count
+        Assert.Equal(new PdfInteger(7), Parse(new string('0', 5000) + "7"));
+        Assert.Equal(new PdfInteger(-7), Parse("-" + new string('0', 5000) + "7"));
     }
 
     [Fact]

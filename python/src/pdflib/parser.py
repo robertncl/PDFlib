@@ -109,9 +109,12 @@ class Parser:
         digits = token[1:] if token[:1] in (b"+", b"-") else token
         if not digits.isdigit():
             raise self.error(f"expected an integer, found {token[:20]!r}", start)
-        if len(digits.lstrip(b"0")) > 19:  # too long for 64 bits; int() of a huge token is slow
+        digits = digits.lstrip(b"0")
+        if len(digits) > 19:  # too long for 64 bits; int() of a huge token is slow
             raise self.error(f"integer out of range: {token[:20]!r}", start)
-        value = int(token)
+        value = int(digits or b"0")
+        if token[:1] == b"-":
+            value = -value
         if not _INT_MIN <= value <= _INT_MAX:
             raise self.error(f"integer out of range: {token[:20]!r}", start)
         return value
@@ -384,8 +387,11 @@ def _parse_number(token: bytes):  # -> PdfInteger | PdfReal | None | _OUT_OF_RAN
     whole, dot, fraction = body.partition(b".")
     if not (whole or fraction) or (whole and not whole.isdigit()) or (fraction and not fraction.isdigit()):
         return None
-    if not dot and len(whole.lstrip(b"0")) <= 19:  # int() of a long token is slow, and limited
-        value = int(token)
+    digits = whole.lstrip(b"0")
+    if not dot and len(digits) <= 19:  # int() of a long token is slow, and limited
+        value = int(digits or b"0")
+        if token[:1] == b"-":
+            value = -value
         if _INT_MIN <= value <= _INT_MAX:
             return PdfInteger(value)
     # A real, or an integer too large for 64 bits (read as a real, as in Java and .NET).

@@ -522,7 +522,7 @@ class PdfReader:
         self._entries.clear()
         self._cache.clear()
         self._clear_object_streams()
-        self._pages = None
+        # Pages already found stay as they are: page numbers given out must not change.
         starts = []
         for match in _OBJECT_HEADER.finditer(self.data):
             starts.append(match.start())

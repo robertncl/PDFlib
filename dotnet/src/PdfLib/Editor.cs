@@ -109,6 +109,7 @@ public sealed class Editor : IPageOwner
     private Dictionary<string, Forms.Node>? _nodes; // the form's fields by full name, read when first needed
     private readonly List<(string Name, Forms.Fill Fill)> _fills = new(); // values set, in the order first set
     private bool _flatten;
+    private int? _highestReference; // found when first needed
     private HashSet<string>? _fieldNames;
 
     /// <summary>Edits the document <paramref name="reader"/> has read.</summary>
@@ -392,6 +393,10 @@ public sealed class Editor : IPageOwner
 
         internal PdfReference Add(PdfObject obj)
         {
+            if ((long)Start + Added.Count + 1 >= int.MaxValue)
+            {
+                throw NoRoom();
+            }
             Added.Add(obj);
             return new PdfReference(Start + Added.Count - 1);
         }
@@ -742,11 +747,69 @@ public sealed class Editor : IPageOwner
             new PdfDictionary().Set("Font", new PdfDictionary().Set("Helv", font))));
     }
 
-    private int FirstNewNumber()
+    /// <summary>
+    /// The number of the first new object: above every object of the file and every number its
+    /// objects refer to, so that a reference to an object that does not exist (which means null,
+    /// 7.3.10) cannot come to mean a new one. An update must also stay above the file's Size; a
+    /// whole file is numbered anew, so a hostile Size does not matter to it.
+    /// </summary>
+    private long FirstNewNumber(bool incremental)
     {
-        int size = Reader.Trailer.Get("Size") is PdfInteger s ? (int)s.Value : 1;
+        _highestReference ??= HighestReference(Reader);
         IReadOnlyList<int> numbers = Reader.ObjectNumbers;
-        return Math.Max(size, numbers.Count == 0 ? 1 : numbers[^1] + 1);
+        long start = Math.Max(numbers.Count == 0 ? 1 : numbers[^1] + 1L, _highestReference.Value + 1L);
+        if (incremental && Reader.Trailer.Get("Size") is PdfInteger size)
+        {
+            start = Math.Max(start, size.Value);
+        }
+        return start;
+    }
+
+    private static PdfSyntaxException NoRoom() =>
+        new("the file's object numbers leave no room for new objects");
+
+    /// <summary>
+    /// The highest object number that the objects in use refer to, whether or not that object
+    /// exists (0 if none).
+    /// </summary>
+    private static int HighestReference(PdfReader reader)
+    {
+        int highest = 0;
+        var seen = new HashSet<int>();
+        var stack = new Stack<PdfObject?>();
+        stack.Push(reader.Trailer);
+        while (stack.Count > 0)
+        {
+            switch (stack.Pop())
+            {
+                case PdfReference reference:
+                    if (reference.Number >= 1 && seen.Add(reference.Number))
+                    {
+                        highest = Math.Max(highest, reference.Number);
+                        stack.Push(reader.Get(reference));
+                    }
+                    break;
+                case PdfDictionary d:
+                    foreach (var (_, value) in d)
+                    {
+                        stack.Push(value);
+                    }
+                    break;
+                case PdfArray a:
+                    foreach (PdfObject item in a)
+                    {
+                        stack.Push(item);
+                    }
+                    break;
+                case PdfStream s:
+                    foreach (var (_, value) in s.Dictionary)
+                    {
+                        stack.Push(value);
+                    }
+                    break;
+            }
+        }
+        return highest;
     }
 
     // -- writing --------------------------------------------------------------
@@ -765,7 +828,12 @@ public sealed class Editor : IPageOwner
             throw new InvalidOperationException(
                 "a graphics scope (opacity, transform or clip) is still open on a page; close it first");
         }
-        Changes c = GetChanges(FirstNewNumber());
+        long start = FirstNewNumber(incremental);
+        Changes c = GetChanges((int)Math.Min(start, int.MaxValue));
+        if (start + c.Added.Count >= int.MaxValue) // with room for an update's cross-reference stream
+        {
+            throw NoRoom();
+        }
         var offsets = new Dictionary<int, long>();
         byte[] output = incremental ? Incremental(c, offsets) : Whole(c, offsets);
         if (c.Signature is PdfReference signature)
@@ -826,26 +894,24 @@ public sealed class Editor : IPageOwner
     /// An object as it is written: encrypted with the document's keys, if it is encrypted, except
     /// for the encryption dictionary itself (7.6.1).
     /// </summary>
-    private PdfObject Seal(int number, int generation, PdfObject obj)
-    {
-        SecurityHandler? security = Reader.Security;
-        if (security is null || (number == Reader.EncryptNumber && number != 0))
-        {
-            return obj;
-        }
-        return security.EncryptObject(obj, number, generation);
-    }
+    private PdfObject Seal(int number, int generation, PdfObject obj) =>
+        number == Reader.EncryptNumber && number != 0 ? obj : Encrypt(number, generation, obj);
 
-    private PdfDictionary Trailer(int size, PdfObject? info)
+    /// <summary>An object encrypted as object <paramref name="number"/>, if the document is encrypted.</summary>
+    private PdfObject Encrypt(int number, int generation, PdfObject obj) =>
+        Reader.Security is SecurityHandler security ? security.EncryptObject(obj, number, generation) : obj;
+
+    private PdfDictionary Trailer(int size, PdfObject? info, Func<PdfObject?, PdfObject?>? renumber = null)
     {
-        var trailer = new PdfDictionary().Set("Size", size).Set("Root", Reader.Trailer.Get("Root"));
+        renumber ??= obj => obj;
+        var trailer = new PdfDictionary().Set("Size", size).Set("Root", renumber(Reader.Trailer.Get("Root")));
         if (info is not null)
         {
-            trailer.Set("Info", info);
+            trailer.Set("Info", renumber(info));
         }
         if (Reader.Trailer.Get("Encrypt") is PdfObject encrypt)
         {
-            trailer.Set("Encrypt", encrypt);
+            trailer.Set("Encrypt", renumber(encrypt));
         }
         if (Reader.Trailer.Get("ID") is PdfObject fileId)
         {
@@ -854,9 +920,14 @@ public sealed class Editor : IPageOwner
         return trailer;
     }
 
+    /// <summary>
+    /// The document written anew, with only the objects it still uses. They are numbered 1, 2, 3...
+    /// in the order of their numbers in the edit, so the cross-reference table has no gaps however
+    /// sparse the file's numbers were. <paramref name="offsets"/> is filled by those numbers in the edit.
+    /// </summary>
     private byte[] Whole(Changes c, Dictionary<int, long> offsets)
     {
-        var objects = new SortedDictionary<int, (int Generation, PdfObject Object)>();
+        var objects = new SortedDictionary<int, (bool Encryption, PdfObject Object)>();
         var stack = new Stack<PdfObject?>();
         stack.Push(Reader.Trailer.Get("Root"));
         if (c.Info is not null)
@@ -880,24 +951,28 @@ public sealed class Editor : IPageOwner
                         continue;
                     }
                     PdfObject target;
-                    int generation;
                     if (number >= c.Start)
                     {
-                        (target, generation) = (c.Added[number - c.Start], 0);
+                        if (number - c.Start >= c.Added.Count)
+                        {
+                            continue; // no such object: the reference means null
+                        }
+                        target = c.Added[number - c.Start];
                     }
                     else if (c.Replaced.TryGetValue(number, out var replaced))
                     {
-                        (target, generation) = (replaced.Object, replaced.Reference.Generation);
+                        target = replaced.Object;
                     }
                     else
                     {
-                        (target, generation) = (Reader.Get(reference), reference.Generation);
+                        target = Reader.Get(reference);
                     }
                     if (target is PdfNull)
                     {
                         continue; // a reference to nothing means null (7.3.10)
                     }
-                    objects[number] = (generation, target);
+                    bool encryption = number == Reader.EncryptNumber && number != 0 && number < c.Start;
+                    objects[number] = (encryption, target);
                     stack.Push(target);
                     break;
                 }
@@ -922,42 +997,63 @@ public sealed class Editor : IPageOwner
             }
         }
 
+        var numbers = new Dictionary<int, int>();
+        foreach (int old in objects.Keys)
+        {
+            numbers[old] = numbers.Count + 1;
+        }
+        PdfObject? Renumber(PdfObject? obj)
+        {
+            switch (obj)
+            {
+                case PdfReference reference:
+                    return numbers.TryGetValue(reference.Number, out int number)
+                        ? new PdfReference(number) : PdfNull.Instance;
+                case PdfDictionary d:
+                {
+                    var copy = new PdfDictionary();
+                    foreach (var (key, value) in d)
+                    {
+                        copy.Set(key, Renumber(value)!);
+                    }
+                    return copy;
+                }
+                case PdfArray a:
+                {
+                    var copy = new PdfArray();
+                    foreach (PdfObject item in a)
+                    {
+                        copy.Add(Renumber(item)!);
+                    }
+                    return copy;
+                }
+                case PdfStream s:
+                    return new PdfStream(s.Data, (PdfDictionary)Renumber(s.Dictionary)!);
+                default:
+                    return obj;
+            }
+        }
+
         using var output = new MemoryStream();
         PdfObject.WriteAscii(output, "%PDF-" + Reader.HeaderVersion + "\n");
         output.Write(new byte[] { (byte)'%', 0xE2, 0xE3, 0xCF, 0xD3, (byte)'\n' });
-        int size = objects.Count == 0 ? 1 : objects.Keys.Last() + 1;
-        foreach (var (number, (generation, obj)) in objects)
+        int size = objects.Count + 1;
+        var positions = new long[size];
+        foreach (var (old, (encryption, original)) in objects)
         {
-            offsets[number] = output.Position;
-            WriteObject(output, number, generation, Seal(number, generation, obj));
+            int number = numbers[old];
+            PdfObject obj = Renumber(original)!;
+            offsets[old] = positions[number] = output.Position;
+            WriteObject(output, number, 0, encryption ? obj : Encrypt(number, 0, obj));
         }
         long xref = output.Position;
-        PdfObject.WriteAscii(output, $"xref\n0 {size}\n");
-        // The free entries form a list: entry 0 starts it, each points to the next (7.5.4).
-        var nextFree = new Dictionary<int, int>();
-        int previous = 0;
+        PdfObject.WriteAscii(output, $"xref\n0 {size}\n0000000000 65535 f\r\n");
         for (int number = 1; number < size; number++)
         {
-            if (!offsets.ContainsKey(number))
-            {
-                nextFree[previous] = number;
-                previous = number;
-            }
-        }
-        nextFree[previous] = 0;
-        for (int number = 0; number < size; number++)
-        {
-            if (offsets.TryGetValue(number, out long offset))
-            {
-                PdfObject.WriteAscii(output, $"{offset:D10} {objects[number].Generation:D5} n\r\n");
-            }
-            else
-            {
-                PdfObject.WriteAscii(output, $"{nextFree[number]:D10} {(number == 0 ? 65535 : 0):D5} f\r\n");
-            }
+            PdfObject.WriteAscii(output, $"{positions[number]:D10} 00000 n\r\n");
         }
         PdfObject.WriteAscii(output, "trailer\n");
-        Trailer(size, c.Info).WriteTo(output);
+        Trailer(size, c.Info, Renumber).WriteTo(output);
         PdfObject.WriteAscii(output, $"\nstartxref\n{xref}\n%%EOF\n");
         return output.ToArray();
     }
@@ -987,6 +1083,7 @@ public sealed class Editor : IPageOwner
             entries.Add((c.Start + i, 0, output.Position));
             WriteObject(output, c.Start + i, 0, Seal(c.Start + i, 0, c.Added[i]));
         }
+        // Below int.MaxValue: ToBytes checked that the update has room.
         int oldSize = Reader.Trailer.Get("Size") is PdfInteger s ? (int)s.Value : 0;
         int size = Math.Max(c.Start + c.Added.Count, oldSize);
         long xref = output.Position;

@@ -684,7 +684,7 @@ public sealed class PdfReader
         _entries.Clear();
         _cache.Clear();
         ClearObjectStreams();
-        _pages = null;
+        // Pages already found stay as they are: page numbers given out must not change.
         string text = Encoding.Latin1.GetString(_data);
         // Keep first-seen order, so later scans see objects in file order.
         var order = new List<int>();

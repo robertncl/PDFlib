@@ -210,6 +210,10 @@ def test_numbers_too_large_for_a_double(text):
 def test_long_integer_is_read_as_a_real():
     assert parse(b"1" + b"0" * 30) == PdfReal(1e30)
     assert parse(b"0" * 40 + b"7") == PdfInteger(7)  # leading zeros do not count
+    assert parse(b"0" * 5000 + b"7") == PdfInteger(7)  # more digits than Python's int() takes
+    assert parse(b"-" + b"0" * 5000 + b"7") == PdfInteger(-7)
+    assert Parser(b"0" * 5000 + b"12 ").read_int() == 12
+    assert Parser(b"-" + b"0" * 5000 + b"12 ").read_int() == -12
 
 
 def test_limit_ends_the_data():

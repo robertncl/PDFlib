@@ -44,7 +44,7 @@ class EditorTest {
 
     // The same edits must produce these exact bytes in every language.
     static final Object[][] EDITED_SHA256 = {
-        {"classic.pdf", false, "bdb13fab12a2214b445cdf37824e1734148d812e2e03ff6e71566bf175ee3c40"},
+        {"classic.pdf", false, "cc119bc06008a922a5001551fa5c9f10784b49904be05d54d7d60c6cebade683"},
         {"classic.pdf", true, "9835a8416b228bf60964cc01879970968b5ca6f5346e8e13ab981199dea97a5c"},
         {"xref-stream.pdf", true, "154c0352883b1fa1d137cac232bc5e5fe343415b88dc328cbe3aabad3e5fd238"},
     };
@@ -135,9 +135,69 @@ class EditorTest {
         assertEquals(before.extractText(0), reader.extractText(0));
         assertFalse(before.getPages().get(1).containsKey("Resources"));
         assertTrue(reader.getPages().get(1).containsKey("Resources"));
-        PdfDictionary pagesNode = (PdfDictionary) reader.resolve(reader.getCatalog().get("Pages"));
-        PdfDictionary pagesBefore = (PdfDictionary) before.resolve(before.getCatalog().get("Pages"));
-        assertEquals(pagesBefore.get("Resources"), pagesNode.get("Resources"));
+        // The page tree keeps its resources (the file is numbered anew, so compare what they hold).
+        PdfDictionary fonts = fonts(reader);
+        PdfDictionary fontsBefore = fonts(before);
+        assertEquals(fontsBefore.entries().keySet(), fonts.entries().keySet());
+        for (String name : fonts.entries().keySet()) {
+            assertEquals(before.resolve(fontsBefore.get(name)), reader.resolve(fonts.get(name)));
+        }
+    }
+
+    private static PdfDictionary fonts(PdfReader reader) {
+        PdfDictionary pages = (PdfDictionary) reader.resolve(reader.getCatalog().get("Pages"));
+        return (PdfDictionary) reader.resolve(((PdfDictionary) reader.resolve(pages.get("Resources"))).get("Font"));
+    }
+
+    @Test
+    void wholeFileIsNumberedAnew() {
+        // A hostile Size (or sparse numbers) must not inflate the cross-reference table.
+        Document doc = new Document();
+        doc.addPage();
+        byte[] data = replace(doc.toBytes(), "/Size 5", "/Size 2000000000");
+        Editor editor = new Editor(new PdfReader(data));
+        editor.page(0).drawText("Hi", 10, 10);
+        byte[] out = editor.toBytes();
+        assertTrue(out.length < 4000);
+        PdfReader reader = new PdfReader(out);
+        assertFalse(reader.isRepaired());
+        List<Integer> numbers = reader.getObjectNumbers();
+        assertEquals(numbers.size(), numbers.get(numbers.size() - 1));
+        assertEquals("Hi", reader.extractText(0));
+        // An update must stay above Size, and there is no room above this one.
+        Editor full = new Editor(new PdfReader(replace(doc.toBytes(), "/Size 5", "/Size 2147483647")));
+        full.page(0).drawText("Hi", 10, 10);
+        assertThrows(PdfSyntaxException.class, () -> full.toBytes(true));
+        assertEquals("Hi", new PdfReader(full.toBytes()).extractText(0));
+    }
+
+    @Test
+    void referenceToAMissingObjectStaysNull() {
+        // The page's resources refer to object 6, which does not exist: a null (7.3.10) that new
+        // objects must not take the place of, and whose number saving whole must not trip over.
+        PdfWriter writer = new PdfWriter();
+        PdfReference pages = writer.reserve();
+        PdfReference contents = writer.add(new PdfStream(new byte[0]));
+        PdfReference page = writer.add(new PdfDictionary().put("Type", new PdfName("Page")).put("Parent", pages)
+                .put("MediaBox", PdfArray.of(0, 0, 200, 200)).put("Contents", contents)
+                .put("Resources", new PdfDictionary().put("Extra", new PdfReference(6, 0))));
+        writer.set(pages, new PdfDictionary().put("Type", new PdfName("Pages")).put("Kids", PdfArray.of(page))
+                .put("Count", 1));
+        byte[] data = writer.toBytes(writer.add(new PdfDictionary().put("Type", new PdfName("Catalog"))
+                .put("Pages", pages)), null);
+        for (boolean incremental : new boolean[] {false, true}) {
+            Editor editor = new Editor(new PdfReader(data));
+            editor.page(0).drawText("Hi", 10, 10);
+            PdfReader reader = new PdfReader(editor.toBytes(incremental));
+            PdfDictionary resources = (PdfDictionary) reader.resolve(reader.getPages().get(0).get("Resources"));
+            assertEquals(PdfNull.INSTANCE, reader.resolve(resources.get("Extra")));
+        }
+    }
+
+    private static byte[] replace(byte[] data, String from, String to) {
+        String text = new String(data, java.nio.charset.StandardCharsets.ISO_8859_1);
+        assertTrue(text.contains(from));
+        return text.replaceFirst(java.util.regex.Pattern.quote(from), to).getBytes(java.nio.charset.StandardCharsets.ISO_8859_1);
     }
 
     @Test
