@@ -32,6 +32,7 @@ from .security import Permission, SecurityHandler
 
 if TYPE_CHECKING:
     from .page_images import PageImage
+    from .navigation import Attachment
     from .annotations import Annotation
     from .forms import FormField
     from .signatures import SignatureInfo
@@ -248,6 +249,19 @@ class PdfReader:
         from .page_images import page_images
         from .text import _inherited
         return page_images(self, _inherited(self, self.pages[page], "Resources"))
+
+    def page_labels(self) -> list[str]:
+        """Each page's label (12.4.2), as a viewer shows it: ``"iv"``, ``"A-3"``...
+        Pages the document does not label are numbered 1, 2, 3."""
+        from .navigation import read_page_labels
+
+        return read_page_labels(self)
+
+    def attachments(self) -> list["Attachment"]:
+        """The files embedded in the document (7.11.4), in name order."""
+        from .navigation import read_attachments
+
+        return read_attachments(self)
 
     def extract_text(self, page: int) -> str:
         """The text on a page (zero-based index), in reading order, a line of text per line.

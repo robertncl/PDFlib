@@ -43,6 +43,56 @@ public class Page
     /// <summary>Whether a CMYK color was used, which PDF/A with an sRGB output intent forbids.</summary>
     internal bool UsesCmyk { get; private set; }
 
+    private int _rotation;
+
+    internal SortedDictionary<PageBox, double[]> Boxes { get; } = new(); // x, y, width, height, in the spec's order
+
+    /// <summary>
+    /// How far a viewer turns the page clockwise when it shows it: 0, 90, 180 or 270 degrees
+    /// (Rotate, 7.7.3.3). Set it to any multiple of 90.
+    /// </summary>
+    public virtual int Rotation
+    {
+        get => _rotation;
+        set
+        {
+            if (value % 90 != 0)
+            {
+                throw new ArgumentException("a page turns by a multiple of 90 degrees", nameof(value));
+            }
+            _rotation = ((value % 360) + 360) % 360;
+        }
+    }
+
+    /// <summary>A page box (14.11.2) as x, y, width and height, or null if the page does not set it.</summary>
+    public double[]? GetBox(PageBox box) => Boxes.TryGetValue(box, out double[]? value) ? (double[])value.Clone() : null;
+
+    /// <summary>Sets a page box (14.11.2): the crop box is the region shown and printed, for example.</summary>
+    public void SetBox(PageBox box, double x, double y, double width, double height)
+    {
+        if (!(double.IsFinite(x) && double.IsFinite(y) && double.IsFinite(width) && double.IsFinite(height)))
+        {
+            throw new ArgumentException("coordinates must be finite numbers");
+        }
+        if (!(width > 0 && height > 0))
+        {
+            throw new ArgumentException("a page box needs a positive width and height");
+        }
+        Boxes[box] = new[] { x, y, width, height };
+    }
+
+    /// <summary>Removes a page box, so the page uses its default.</summary>
+    public void RemoveBox(PageBox box) => Boxes.Remove(box);
+
+    /// <summary>The page boxes set, as PDF arrays (lower left and upper right corners), in the spec's order.</summary>
+    internal void PutBoxes(PdfDictionary pageDict)
+    {
+        foreach (var (box, v) in Boxes)
+        {
+            pageDict.Set(Navigation.Key(box), PdfArray.Of(v[0], v[1], v[0] + v[2], v[1] + v[3]));
+        }
+    }
+
     /// <summary>A link annotation (12.5.6.5): a URI, or a page of the document and the top of the view.</summary>
     internal sealed record Link(double[] Rect, string? Uri, Page? Target, double? Top);
 
@@ -803,6 +853,61 @@ public sealed class Document : IPageOwner
     /// <summary>The natural language of the text, such as "en-US" (BCP 47; the catalog's Lang, 14.9.2), or null.</summary>
     public string? Language { get; set; }
 
+    private readonly SortedDictionary<int, Navigation.Label> _labels = new(); // by first page
+    private readonly List<Navigation.NewFile> _files = new();
+    private string? _pageLayout;
+    private string? _pageMode;
+
+    /// <summary>
+    /// Labels the pages from <paramref name="page"/> (a zero-based index) up to the next label's page
+    /// (12.4.2): <paramref name="prefix"/>, then a number from <paramref name="start"/> in
+    /// <paramref name="style"/>, or the prefix alone if <paramref name="style"/> is null. Pages before
+    /// the first label are numbered 1, 2, 3.
+    /// </summary>
+    public void AddPageLabel(int page, PageLabelStyle? style = PageLabelStyle.Decimal, string prefix = "", int start = 1) =>
+        _labels[page] = Navigation.NewLabel(page, style, prefix, start);
+
+    /// <summary>
+    /// Embeds a file in the document (7.11.4), listed by <paramref name="name"/> in the viewer's
+    /// attachments. <paramref name="relationship"/> ("Source", "Data", "Alternative", "Supplement" or
+    /// "Unspecified", or null) says how it relates to the document, as PDF/A-3 needs (it is
+    /// "Unspecified" there by default); <paramref name="modified"/>, if given, is recorded as its
+    /// modification date.
+    /// </summary>
+    public void AttachFile(string name, byte[] data, string? mimeType = null, string? description = null,
+        string? relationship = null, DateTimeOffset? modified = null)
+    {
+        if (_files.Any(f => f.Name == name))
+        {
+            throw new ArgumentException($"the document already has an attachment named '{name}'");
+        }
+        _files.Add(Navigation.NewAttachment(name, data, mimeType, description, relationship, modified));
+    }
+
+    /// <summary>
+    /// How a viewer lays out the pages (PageLayout, 7.7.2): "SinglePage", "OneColumn",
+    /// "TwoColumnLeft", "TwoColumnRight", "TwoPageLeft" or "TwoPageRight", or null.
+    /// </summary>
+    public string? PageLayout
+    {
+        get => _pageLayout;
+        set => _pageLayout = ViewerPreferences.Check(nameof(PageLayout), value, Navigation.PageLayouts);
+    }
+
+    /// <summary>
+    /// What a viewer shows when it opens the document (PageMode): "UseNone", "UseOutlines",
+    /// "UseThumbs", "FullScreen", "UseOC" or "UseAttachments"; null (the default) shows the
+    /// bookmarks if there are any.
+    /// </summary>
+    public string? PageMode
+    {
+        get => _pageMode;
+        set => _pageMode = ViewerPreferences.Check(nameof(PageMode), value, Navigation.PageModes);
+    }
+
+    /// <summary>How a viewer should show the document (12.2), or null for its defaults.</summary>
+    public ViewerPreferences? ViewerPreferences { get; set; }
+
     /// <summary>
     /// Whether the document is tagged (14.8): each drawing call becomes a structure element, in the
     /// order of the calls; see <see cref="Page.Mark"/> and <see cref="Group"/>.
@@ -1018,6 +1123,16 @@ public sealed class Document : IPageOwner
         if (_pdfa is not null)
         {
             Pdfa.Check(_pdfa, Version, _encryption is not null, _fonts, _pages, _images);
+            if (_files.Count > 0 && _pdfa.StartsWith('2'))
+            {
+                throw new InvalidOperationException(
+                    "PDF/A-2 allows only PDF/A files as attachments, which this library cannot check; use PDF/A-3");
+            }
+            foreach (Navigation.NewFile f in _files.Where(f => f.Modified is null))
+            {
+                throw new InvalidOperationException(
+                    $"PDF/A-3 needs each attachment's modification date; give one for '{f.Name}'");
+            }
         }
         var writer = new PdfWriter(Version, Compress, ObjectStreams);
         PdfReference pagesRef = writer.Reserve();
@@ -1132,6 +1247,11 @@ public sealed class Document : IPageOwner
                 .Set("MediaBox", PdfArray.Of(0, 0, page.Width, page.Height))
                 .Set("Resources", resources)
                 .Set("Contents", content);
+            page.PutBoxes(pageDict);
+            if (page.Rotation != 0)
+            {
+                pageDict.Set("Rotate", page.Rotation);
+            }
             if (annots.Count > 0)
             {
                 pageDict.Set("Annots", annots);
@@ -1157,12 +1277,43 @@ public sealed class Document : IPageOwner
             metadata = writer.Add(Pdfa.MetadataStream(Info, _pdfa));
             writer.Identify = true;
         }
+        (PdfDictionary Tree, List<PdfReference> Specs)? embedded = _files.Count == 0 ? null
+            : Navigation.WriteFiles(o => writer.Add(o), _files, _pdfa is not null && _pdfa.StartsWith('3'));
         var catalog = new PdfDictionary().Set("Type", new PdfName("Catalog")).Set("Pages", pagesRef);
         if (_bookmarks.Count > 0)
         {
             catalog.Set("Outlines", WriteOutline<Bookmark>(writer, _bookmarks, b => b.Title, b => b.Open, b => b.Children,
                 b => Destination(pageRefs[b.Page], b.Top)));
             catalog.Set("PageMode", new PdfName("UseOutlines"));
+        }
+        if (_labels.Count > 0)
+        {
+            int last = _labels.Keys.Last();
+            if (last >= _pages.Count)
+            {
+                throw new InvalidOperationException($"a page label starts at page {last}, past the last page");
+            }
+            catalog.Set("PageLabels", Navigation.PageLabelsTree(_labels.Values));
+        }
+        if (_pageLayout is not null)
+        {
+            catalog.Set("PageLayout", new PdfName(_pageLayout));
+        }
+        if (_pageMode is not null)
+        {
+            catalog.Set("PageMode", new PdfName(_pageMode));
+        }
+        if (ViewerPreferences?.ToDictionary() is PdfDictionary preferences)
+        {
+            catalog.Set("ViewerPreferences", preferences);
+        }
+        if (embedded is var (filesTree, specs))
+        {
+            catalog.Set("Names", new PdfDictionary().Set("EmbeddedFiles", filesTree));
+            if (_pdfa is not null)
+            {
+                catalog.Set("AF", new PdfArray(specs)); // associated files (ISO 19005-3 6.8)
+            }
         }
         if (formFields.Count > 0)
         {

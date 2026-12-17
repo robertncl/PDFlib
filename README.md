@@ -39,6 +39,8 @@ same calls produce byte-identical files in every language.
 | Object streams and cross-reference streams on output | ✅ | ✅ | ✅ |
 | Image extraction (JPEG and JPEG 2000 as they are, others as PNG); CCITT fax decoding | ✅ | ✅ | ✅ |
 | HTML and CSS to PDF (basic: blocks, inline styles, lists, tables, images, links) | ✅ | ✅ | ✅ |
+| Page labels, page boxes and rotation, page layout and mode, viewer preferences | ✅ | ✅ | ✅ |
+| File attachments (embedded files; PDF/A-3 associated files) | ✅ | ✅ | ✅ |
 | Vector graphics: paths, circles, ellipses, polygons, rounded rectangles, dashes, caps, joins; gray, RGB and CMYK; opacity; transforms; clipping | ✅ | ✅ | ✅ |
 
 ## Reading
@@ -536,6 +538,57 @@ name tree end the walk, and the outline is read at most 64 levels deep and
 
 Merging and splitting keep links between the pages that are copied, and the
 bookmarks that point at them: see "Merging and splitting".
+
+## Page labels, viewer settings, page boxes and attachments
+
+```python
+from datetime import datetime, timezone
+from pdflib import Document, PdfReader, ViewerPreferences
+
+doc = Document()
+for _ in range(6):
+    doc.add_page()
+doc.add_page_label(0, "roman")                    # i, ii, iii
+doc.add_page_label(3, "decimal", prefix="A-")     # A-1, A-2, A-3
+doc.pages[0].rotation = 90                        # shown turned clockwise
+doc.pages[1].crop_box = (36, 36, 523, 770)        # x, y, width, height; also bleed_box, trim_box, art_box
+doc.page_layout = "TwoColumnLeft"
+doc.page_mode = "UseAttachments"
+doc.viewer_preferences = ViewerPreferences(display_doc_title=True, print_scaling="None")
+doc.attach_file("totals.csv", b"item,total\nA,1\n", mime_type="text/csv", description="Totals",
+                relationship="Data", modified=datetime.now(timezone.utc))
+
+reader = PdfReader(doc.to_bytes())
+reader.page_labels()   # ['i', 'ii', 'iii', 'A-1', 'A-2', 'A-3']
+reader.attachments()   # [Attachment(name='totals.csv', data=b'item,total...', mime_type='text/csv', ...)]
+```
+
+Java: `doc.addPageLabel(3, PageLabelStyle.DECIMAL, "A-", 1)`, `page.setRotation(90)`,
+`page.setBox(PageBox.CROP, 36, 36, 523, 770)`, `doc.setPageLayout("TwoColumnLeft")`,
+`doc.setViewerPreferences(new ViewerPreferences().setDisplayDocTitle(true))`,
+`doc.attachFile(name, data, mimeType, description, relationship, modified)`,
+`reader.getPageLabels()`, `reader.getAttachments()`. .NET: `doc.AddPageLabel(3, PageLabelStyle.Decimal, "A-")`,
+`page.Rotation = 90`, `page.SetBox(PageBox.Crop, ...)`, `doc.PageLayout`, `doc.ViewerPreferences`,
+`doc.AttachFile(...)`, `reader.GetPageLabels()`, `reader.GetAttachments()`.
+
+Page labels (ISO 32000-1, 12.4.2) are the page numbers a viewer shows: a range
+starts at a page and gives a prefix and a numbering style (`decimal`, `roman`,
+`ROMAN`, `letters` for a to z then aa to zz, `LETTERS`, or none), from a first
+number. Pages before the first range are numbered 1, 2, 3, and so is a document
+without labels. Page boxes (14.11.2) and rotation also work on the pages of the
+`Editor`. The page layout, page mode and viewer preferences (12.2) are hints to
+the viewer. When `page_mode` is not set, a document with bookmarks opens with
+them showing.
+
+Attachments are embedded files (7.11.4), listed in the catalog's `EmbeddedFiles`
+name tree in name order. PDF/A-2 allows only PDF/A files as attachments, which
+the library cannot check, so it refuses them. Under PDF/A-3 every attachment is
+an associated file (the catalog's `AF`) with an `AFRelationship`,
+`Unspecified` unless you give one, and needs its modification date. That is how
+hybrid invoices such as Factur-X and ZUGFeRD carry their XML. Reading follows
+the name tree's `Kids` at most 32 levels deep, each node once, and reads at most
+100,000 entries. Page label trees are read the same way. Letters and Roman
+numerals give way to decimal for numbers too large to write that way.
 
 ## Annotations
 

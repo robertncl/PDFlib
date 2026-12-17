@@ -131,6 +131,13 @@ class EditPage(Page):
         """How far the page is turned clockwise when shown: 0, 90, 180 or 270."""
         return self._rotation
 
+    @rotation.setter
+    def rotation(self, degrees: int) -> None:
+        if not isinstance(degrees, int) or degrees % 90:
+            raise ValueError("a page turns by a multiple of 90 degrees")
+        self._rotation = degrees % 360
+        self._rotated = True
+
     def rotate(self, degrees: int) -> None:
         """Turn the page clockwise by a multiple of 90 degrees (negative turns it back)."""
         if not isinstance(degrees, int) or degrees % 90:
@@ -139,7 +146,7 @@ class EditPage(Page):
         self._rotated = True
 
     def _changed(self) -> bool:
-        return bool(self._rotated or self.links or self.annotations or self.fields or self._flatten
+        return bool(self._rotated or self._boxes or self.links or self.annotations or self.fields or self._flatten
                     or self._signature or self.content.data or self.under.content.data)
 
 
@@ -433,6 +440,7 @@ class Editor:
                 d["Contents"] = [add(PdfStream(before)), *items, add(PdfStream(after))]
             if page._rotated:
                 d["Rotate"] = page.rotation
+            page._put_boxes(d)
             if page.links or page.annotations or page.fields or page._flatten or page._signature:
                 for rect, uri, target, top in page.links:
                     annot: dict = {"Type": PdfName("Annot"), "Subtype": PdfName("Link"), "Rect": list(rect),
@@ -527,7 +535,7 @@ class Editor:
         pages = list(self._pages.values())
         needs = []
         if (self._flatten or self.info.to_dictionary() is not None
-                or any(p._rotated or p.content.data or p.under.content.data for p in pages)):
+                or any(p._rotated or p._boxes or p.content.data or p.under.content.data for p in pages)):
             needs.append((Permission.MODIFY, "change its content", Permission.MODIFY))
         if any(p.links or p.annotations for p in pages):
             needs.append((Permission.ANNOTATE, "add annotations", Permission.ANNOTATE))

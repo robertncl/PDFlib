@@ -32,6 +32,8 @@ public class Page {
     private final Map<String, Double> extGStates = new LinkedHashMap<>();
     final List<GraphicsScope> scopes = new java.util.ArrayList<>(); // opacity, transformation, clipping
     boolean cmyk; // whether a CMYK color was used, which PDF/A with an sRGB intent forbids
+    private int rotation;
+    final java.util.EnumMap<PageBox, double[]> boxes = new java.util.EnumMap<>(PageBox.class); // x, y, width, height
 
     /** A link annotation (12.5.6.5): a URI, or a page of the document and the top of the view. */
     record Link(double[] rect, String uri, Page target, Double top) {
@@ -86,6 +88,46 @@ public class Page {
 
     PageOwner owner() {
         return document;
+    }
+
+    /** How far a viewer turns the page clockwise when it shows it: 0, 90, 180 or 270 degrees. */
+    public int getRotation() {
+        return rotation;
+    }
+
+    /** Sets how far a viewer turns the page clockwise when it shows it, a multiple of 90 degrees (Rotate, 7.7.3.3). */
+    public void setRotation(int degrees) {
+        if (degrees % 90 != 0) {
+            throw new IllegalArgumentException("a page turns by a multiple of 90 degrees");
+        }
+        rotation = Math.floorMod(degrees, 360);
+    }
+
+    /** A page box (14.11.2) as x, y, width and height, or null if the page does not set it. */
+    public double[] getBox(PageBox box) {
+        double[] value = boxes.get(box);
+        return value == null ? null : value.clone();
+    }
+
+    /** Sets a page box (14.11.2): the crop box is the region shown and printed, for example. */
+    public void setBox(PageBox box, double x, double y, double width, double height) {
+        if (!(Double.isFinite(x) && Double.isFinite(y) && Double.isFinite(width) && Double.isFinite(height))) {
+            throw new IllegalArgumentException("coordinates must be finite numbers");
+        }
+        if (!(width > 0 && height > 0)) {
+            throw new IllegalArgumentException("a page box needs a positive width and height");
+        }
+        boxes.put(box, new double[] {x, y, width, height});
+    }
+
+    /** Removes a page box, so the page uses its default. */
+    public void removeBox(PageBox box) {
+        boxes.remove(box);
+    }
+
+    /** The page boxes set, as PDF arrays (lower left and upper right corners), in the spec's order. */
+    void putBoxes(PdfDictionary pageDict) {
+        boxes.forEach((box, v) -> pageDict.put(box.key, PdfArray.of(v[0], v[1], v[0] + v[2], v[1] + v[3])));
     }
 
     public double getWidth() {
