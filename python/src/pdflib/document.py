@@ -23,7 +23,7 @@ from .forms import (
     _Checkbox, _Choice, _FieldFonts, _NewField, _Objects, _RadioGroup, _TextField, form_dictionary, write_fields,
 )
 from .fonts import StandardFont, standard_font
-from .graphics import GraphicsScope, Paint, Shape, check_paint, ext_gstates, set_paint, stroke_style
+from .graphics import Gradient, GraphicsScope, Paint, Shape, check_paint, ext_gstates, set_paint, shadings, stroke_style
 from .truetype import TrueTypeFont
 from .images import Image
 from .security import Permission
@@ -111,6 +111,8 @@ class Page:
         self._marking = False  # whether marked content is open
         #: Graphics state parameter dictionaries (8.4.5) this page uses: resource name -> opacity.
         self.ext_gstates: dict[str, float] = {}
+        #: Shading resources (8.7.4.3) this page uses: resource name -> gradient, in order of first use.
+        self.shadings: dict[str, Gradient] = {}
         self._scopes: list[GraphicsScope] = []  # opacity, transformation and clipping, innermost last
         self._cmyk = False  # whether a CMYK color was used, which PDF/A with an sRGB intent forbids
         self._rotation = 0
@@ -516,6 +518,29 @@ class Page:
                 c.fill_even_odd() if even_odd else c.fill()
             else:
                 c.stroke()
+            c.restore_state()
+
+    def fill_gradient(self, shape: Shape, gradient: Gradient, even_odd: bool = False) -> None:
+        """Fill ``shape`` with ``gradient`` (a :class:`LinearGradient` or
+        :class:`RadialGradient`), whose coordinates are on the page, like the
+        shape's. With ``even_odd``, areas where subpaths overlap an even number of
+        times are not filled."""
+        if not isinstance(shape, Shape) or shape.empty:
+            raise ValueError("fill_gradient needs a Shape with at least one subpath")
+        if not isinstance(gradient, Gradient):
+            raise TypeError("gradient must be a LinearGradient or a RadialGradient")
+        resource = next((name for name, g in self.shadings.items() if g is gradient), None)
+        if resource is None:
+            resource = f"Sh{len(self.shadings) + 1}"
+            self.shadings[resource] = gradient
+        if gradient.cmyk:
+            self._cmyk = True
+        c = self.content
+        with marked(self, "Artifact"):
+            c.save_state()
+            shape.write(c)
+            c.clip(even_odd).end_path()
+            c.paint_shading(resource)
             c.restore_state()
 
     def draw_circle(self, x: float, y: float, radius: float, stroke: Paint | None = (0, 0, 0),
@@ -997,6 +1022,8 @@ class Document:
                 resources["XObject"] = PdfDictionary({r: image_refs[id(i)] for r, i in page.images.items()})
             if page.ext_gstates:
                 resources["ExtGState"] = ext_gstates(page.ext_gstates)
+            if page.shadings:
+                resources["Shading"] = shadings(page.shadings)
             page_dict = {
                 "Type": PdfName("Page"),
                 "Parent": pages_ref,

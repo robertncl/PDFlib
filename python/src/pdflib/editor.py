@@ -46,7 +46,7 @@ from .forms import (
     write_fields,
 )
 from .document import DocumentInfo, Page, _destination, _use_font, _write_font
-from .graphics import ext_gstates
+from .graphics import ext_gstates, shadings
 from .errors import PdfPermissionError, PdfSyntaxError, PdfUnsupportedError
 from .fonts import StandardFont
 from .truetype import TrueTypeFont
@@ -409,6 +409,8 @@ class Editor:
                         own["XObject"] = PdfDictionary({r: image_refs[id(i)] for r, i in layer.images.items()})
                     if layer.ext_gstates:
                         own["ExtGState"] = ext_gstates(layer.ext_gstates)
+                    if layer.shadings:
+                        own["Shading"] = shadings(layer.shadings)
                     form = add(PdfStream(layer.content.data, PdfDictionary({
                         "Type": PdfName("XObject"), "Subtype": PdfName("Form"),
                         "BBox": list(page.box), "Resources": own})))

@@ -26,7 +26,7 @@ from .objects import PdfDictionary, PdfName
 if TYPE_CHECKING:
     from .document import Page
 
-__all__ = ["Shape", "GraphicsScope", "Paint"]
+__all__ = ["Shape", "GraphicsScope", "Paint", "Gradient", "LinearGradient", "RadialGradient"]
 
 #: A color: gray as a number or a 1-tuple, RGB as a 3-tuple, CMYK as a 4-tuple; components from 0 to 1.
 Paint = Union[float, Sequence[float]]
@@ -189,6 +189,99 @@ class GraphicsScope:
 
     def __exit__(self, *exc: object) -> None:
         self.close()
+
+
+class Gradient:
+    """A smooth blend of colors (a shading, 8.7.4.5): see :class:`LinearGradient`
+    and :class:`RadialGradient`, and :meth:`Page.fill_gradient`.
+
+    ``stops`` are (offset, color) pairs: offsets from 0 to 1 in increasing
+    order, and colors all gray, all RGB or all CMYK. Before the first stop the
+    first color holds, after the last the last color. With ``extend`` (the
+    default) the colors at the ends carry on beyond them; otherwise nothing is
+    painted there."""
+
+    def __init__(self, stops: Sequence[tuple[float, Paint]], extend: bool) -> None:
+        stops = list(stops)
+        if len(stops) < 2:
+            raise ValueError("a gradient needs at least two stops")
+        offsets = [float(offset) for offset, _ in stops]
+        colors = [check_paint(color) for _, color in stops]
+        if not all(math.isfinite(o) and 0 <= o <= 1 for o in offsets) or any(
+                b <= a for a, b in zip(offsets, offsets[1:])):
+            raise ValueError("gradient stops have offsets from 0 to 1, in increasing order")
+        if len({len(c) for c in colors}) != 1:
+            raise ValueError("a gradient's colors must all be gray, all RGB or all CMYK")
+        if offsets[0] > 0:
+            offsets.insert(0, 0.0)
+            colors.insert(0, colors[0])
+        if offsets[-1] < 1:
+            offsets.append(1.0)
+            colors.append(colors[-1])
+        self.offsets = offsets
+        self.colors = colors
+        self.extend = bool(extend)
+
+    def _coords(self) -> list[float]:
+        raise NotImplementedError
+
+    @property
+    def cmyk(self) -> bool:
+        return len(self.colors[0]) == 4
+
+    def to_dictionary(self) -> PdfDictionary:
+        """The shading dictionary (Table 78, 80, 81), its colors blended by
+        exponential interpolation (Type 2 functions), joined by a stitching
+        function (Type 3) when there are more than two stops (7.10)."""
+        segments = [PdfDictionary({"FunctionType": 2, "Domain": [0, 1], "C0": list(a), "C1": list(b), "N": 1})
+                    for a, b in zip(self.colors, self.colors[1:])]
+        if len(segments) == 1:
+            function = segments[0]
+        else:
+            function = PdfDictionary({"FunctionType": 3, "Domain": [0, 1], "Functions": segments,
+                                      "Bounds": self.offsets[1:-1], "Encode": [0, 1] * len(segments)})
+        space = {1: "DeviceGray", 3: "DeviceRGB", 4: "DeviceCMYK"}[len(self.colors[0])]
+        return PdfDictionary({"ShadingType": 2 if isinstance(self, LinearGradient) else 3,
+                              "ColorSpace": PdfName(space), "Coords": self._coords(), "Function": function,
+                              "Extend": [self.extend, self.extend]})
+
+
+class LinearGradient(Gradient):
+    """Colors that change along the line from (x0, y0) to (x1, y1) and stay the
+    same across it (an axial shading, 8.7.4.5.3)."""
+
+    def __init__(self, x0: float, y0: float, x1: float, y1: float, stops: Sequence[tuple[float, Paint]],
+                 extend: bool = True) -> None:
+        self.points = tuple(float(v) for v in (x0, y0, x1, y1))
+        _finite(*self.points)
+        if self.points[:2] == self.points[2:]:
+            raise ValueError("a linear gradient needs two different points")
+        super().__init__(stops, extend)
+
+    def _coords(self) -> list[float]:
+        return list(self.points)
+
+
+class RadialGradient(Gradient):
+    """Colors that change from the circle at (x0, y0) with radius r0 to the circle
+    at (x1, y1) with radius r1 (a radial shading, 8.7.4.5.4). With the same
+    center and r0 = 0, color spreads out evenly from the center."""
+
+    def __init__(self, x0: float, y0: float, r0: float, x1: float, y1: float, r1: float,
+                 stops: Sequence[tuple[float, Paint]], extend: bool = True) -> None:
+        self.circles = tuple(float(v) for v in (x0, y0, r0, x1, y1, r1))
+        _finite(*self.circles)
+        if r0 < 0 or r1 < 0 or (r0 == 0 and r1 == 0):
+            raise ValueError("a radial gradient's radii are at least 0, and not both 0")
+        super().__init__(stops, extend)
+
+    def _coords(self) -> list[float]:
+        return list(self.circles)
+
+
+def shadings(gradients: dict[str, Gradient]) -> PdfDictionary:
+    """The Shading resources for gradients."""
+    return PdfDictionary({name: gradient.to_dictionary() for name, gradient in gradients.items()})
 
 
 def ext_gstates(states: dict[str, float]) -> PdfDictionary:

@@ -779,6 +779,52 @@ public class Page
         return new GraphicsScope(this);
     }
 
+    private readonly List<KeyValuePair<string, Gradient>> _shadings = new(); // Shading resources, in order of first use
+
+    /// <summary>
+    /// Fills <paramref name="shape"/> with <paramref name="gradient"/> (a <see cref="LinearGradient"/>
+    /// or <see cref="RadialGradient"/>), whose coordinates are on the page, like the shape's. With
+    /// <paramref name="evenOdd"/>, areas where subpaths overlap an even number of times are not filled.
+    /// </summary>
+    public void FillGradient(Shape shape, Gradient gradient, bool evenOdd = false)
+    {
+        if (shape is null || shape.IsEmpty)
+        {
+            throw new ArgumentException("FillGradient needs a Shape with at least one subpath", nameof(shape));
+        }
+        ArgumentNullException.ThrowIfNull(gradient);
+        string? resource = _shadings.FirstOrDefault(e => ReferenceEquals(e.Value, gradient)).Key;
+        if (resource is null)
+        {
+            resource = $"Sh{_shadings.Count + 1}";
+            _shadings.Add(new(resource, gradient));
+        }
+        if (gradient.IsCmyk)
+        {
+            UsesCmyk = true;
+        }
+        bool marked = Structure.Begin(this, "Artifact");
+        Content.SaveState();
+        shape.WriteTo(Content);
+        Content.Clip(evenOdd).EndPath();
+        Content.PaintShading(resource);
+        Content.RestoreState();
+        Structure.End(this, marked);
+    }
+
+    internal bool HasShadings => _shadings.Count > 0;
+
+    /// <summary>The Shading resources for this page's gradients, in order of first use.</summary>
+    internal PdfDictionary ShadingResources()
+    {
+        var resources = new PdfDictionary();
+        foreach (var (name, gradient) in _shadings)
+        {
+            resources.Set(name, gradient.ToDictionary());
+        }
+        return resources;
+    }
+
     /// <summary>Resource names of the opacities this page uses (ExtGState), in order of first use.</summary>
     public IReadOnlyList<KeyValuePair<string, double>> Opacities => _opacities;
 
@@ -1240,6 +1286,10 @@ public sealed class Document : IPageOwner
             if (page.Opacities.Count > 0)
             {
                 resources.Set("ExtGState", page.ExtGStateResources());
+            }
+            if (page.HasShadings)
+            {
+                resources.Set("Shading", page.ShadingResources());
             }
             var pageDict = new PdfDictionary()
                 .Set("Type", new PdfName("Page"))

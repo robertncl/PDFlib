@@ -7,7 +7,7 @@ from .structure import MarkedContent, StructureGroup
 from .tables import Cell, Table, TableResult
 from .assembler import Assembler, merge, split
 from .content import ContentBuilder
-from .graphics import GraphicsScope, Shape
+from .graphics import GraphicsScope, LinearGradient, RadialGradient, Shape
 from .document import Bookmark, Document, DocumentInfo, Page, PageSize
 from .editor import EditPage, Editor
 from .errors import PdfError, PdfPasswordError, PdfPermissionError, PdfSyntaxError, PdfUnsupportedError
@@ -58,6 +58,8 @@ __all__ = [
     "ImageFormatError",
     "ContentBuilder",
     "GraphicsScope",
+    "LinearGradient",
+    "RadialGradient",
     "Shape",
     "Bookmark",
     "Document",
