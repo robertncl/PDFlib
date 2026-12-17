@@ -109,9 +109,12 @@ class Parser:
         digits = token[1:] if token[:1] in (b"+", b"-") else token
         if not digits.isdigit():
             raise self.error(f"expected an integer, found {token[:20]!r}", start)
-        if len(digits.lstrip(b"0")) > 19:  # too long for 64 bits; int() of a huge token is slow
+        digits = digits.lstrip(b"0")
+        if len(digits) > 19:  # too long for 64 bits; int() of a huge token is slow
             raise self.error(f"integer out of range: {token[:20]!r}", start)
-        value = int(token)
+        value = int(digits or b"0")
+        if token[:1] == b"-":
+            value = -value
         if not _INT_MIN <= value <= _INT_MAX:
             raise self.error(f"integer out of range: {token[:20]!r}", start)
         return value

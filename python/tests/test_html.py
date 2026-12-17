@@ -240,3 +240,5 @@ def test_hostile_input_is_bounded():
     assert text(render("<b>" * 3000 + "bold")) == ["bold"]
     # an unfinished tag at the end is dropped, as browsers do
     assert [t.replace("\n", "") for t in text(render("<p>&#99999999999;<" + "<" * 100 + "a"))] == ["?" + "<" * 100]
+    # a weight with more digits than Python's int() takes
+    assert text(render('<p style="font-weight: ' + "0" * 5000 + '700">heavy</p>')) == ["heavy"]
