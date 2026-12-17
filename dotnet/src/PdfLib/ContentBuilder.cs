@@ -236,6 +236,14 @@ public sealed class ContentBuilder
     /// <summary>Ends a marked-content sequence: <c>EMC</c>.</summary>
     public ContentBuilder EndMarkedContent() => Op("EMC");
 
+    /// <summary>Paints a Shading resource across the clipping region (8.7.4.2): <c>sh</c>.</summary>
+    public ContentBuilder PaintShading(string resourceName)
+    {
+        new PdfName(resourceName).WriteTo(_output);
+        _output.WriteByte((byte)' ');
+        return Op("sh");
+    }
+
     /// <summary>Do</summary>
     public ContentBuilder DrawXObject(string resourceName)
     {

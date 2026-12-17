@@ -252,6 +252,13 @@ public final class ContentBuilder {
         return op("EMC");
     }
 
+    /** Paints a Shading resource across the clipping region (8.7.4.2). */
+    public ContentBuilder paintShading(String resourceName) {
+        new PdfName(resourceName).writeTo(out);
+        out.write(' ');
+        return op("sh");
+    }
+
     public ContentBuilder drawXObject(String resourceName) {
         new PdfName(resourceName).writeTo(out);
         out.write(' ');

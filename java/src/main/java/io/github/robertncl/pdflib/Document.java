@@ -501,6 +501,9 @@ public final class Document implements PageOwner {
             if (!page.getOpacities().isEmpty()) {
                 resources.put("ExtGState", page.extGStateResources());
             }
+            if (page.hasShadings()) {
+                resources.put("Shading", page.shadingResources());
+            }
             PdfDictionary pageDict = new PdfDictionary()
                     .put("Type", new PdfName("Page"))
                     .put("Parent", pagesRef)

@@ -30,6 +30,7 @@ public class Page {
     boolean marking; // whether marked content is open
     // Graphics state parameter dictionaries (8.4.5) this page uses: resource name -> opacity.
     private final Map<String, Double> extGStates = new LinkedHashMap<>();
+    private final Map<String, Gradient> shadings = new LinkedHashMap<>(); // Shading resources, in order of first use
     final List<GraphicsScope> scopes = new java.util.ArrayList<>(); // opacity, transformation, clipping
     boolean cmyk; // whether a CMYK color was used, which PDF/A with an sRGB intent forbids
     private int rotation;
@@ -837,6 +838,56 @@ public class Page {
         shape.writeTo(content);
         content.clip(evenOdd).endPath();
         return new GraphicsScope(this);
+    }
+
+    /** Fills {@code shape} with {@code gradient}, whose coordinates are on the page, like the shape's. */
+    public void fillGradient(Shape shape, Gradient gradient) {
+        fillGradient(shape, gradient, false);
+    }
+
+    /**
+     * Fills {@code shape} with {@code gradient} (a {@link LinearGradient} or {@link RadialGradient}),
+     * whose coordinates are on the page, like the shape's. With {@code evenOdd}, areas where
+     * subpaths overlap an even number of times are not filled.
+     */
+    public void fillGradient(Shape shape, Gradient gradient, boolean evenOdd) {
+        if (shape == null || shape.isEmpty()) {
+            throw new IllegalArgumentException("fillGradient needs a Shape with at least one subpath");
+        }
+        if (gradient == null) {
+            throw new IllegalArgumentException("gradient must be a LinearGradient or a RadialGradient");
+        }
+        String resource = null;
+        for (Map.Entry<String, Gradient> entry : shadings.entrySet()) {
+            if (entry.getValue() == gradient) {
+                resource = entry.getKey();
+            }
+        }
+        if (resource == null) {
+            resource = "Sh" + (shadings.size() + 1);
+            shadings.put(resource, gradient);
+        }
+        if (gradient.isCmyk()) {
+            cmyk = true;
+        }
+        boolean marked = Structure.begin(this, "Artifact");
+        content.saveState();
+        shape.writeTo(content);
+        content.clip(evenOdd).endPath();
+        content.paintShading(resource);
+        content.restoreState();
+        Structure.end(this, marked);
+    }
+
+    /** The Shading resources for this page's gradients, in order of first use. */
+    PdfDictionary shadingResources() {
+        PdfDictionary resources = new PdfDictionary();
+        shadings.forEach((name, gradient) -> resources.put(name, gradient.toDictionary()));
+        return resources;
+    }
+
+    boolean hasShadings() {
+        return !shadings.isEmpty();
     }
 
     /** Resource names of the opacities this page uses (ExtGState), in order of first use. */

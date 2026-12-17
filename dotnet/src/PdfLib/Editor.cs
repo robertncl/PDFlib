@@ -564,6 +564,10 @@ public sealed class Editor : IPageOwner
                     {
                         own.Set("ExtGState", layer.ExtGStateResources());
                     }
+                    if (layer.HasShadings)
+                    {
+                        own.Set("Shading", layer.ShadingResources());
+                    }
                     IReadOnlyList<double> box = page.Box;
                     PdfReference form = c.Add(new PdfStream(layer.Content.Data, new PdfDictionary()
                         .Set("Type", new PdfName("XObject")).Set("Subtype", new PdfName("Form"))

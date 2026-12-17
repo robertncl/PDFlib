@@ -41,7 +41,7 @@ same calls produce byte-identical files in every language.
 | HTML and CSS to PDF (basic: blocks, inline styles, lists, tables, images, links) | ✅ | ✅ | ✅ |
 | Page labels, page boxes and rotation, page layout and mode, viewer preferences | ✅ | ✅ | ✅ |
 | File attachments (embedded files; PDF/A-3 associated files) | ✅ | ✅ | ✅ |
-| Vector graphics: paths, circles, ellipses, polygons, rounded rectangles, dashes, caps, joins; gray, RGB and CMYK; opacity; transforms; clipping | ✅ | ✅ | ✅ |
+| Vector graphics: paths, circles, ellipses, polygons, rounded rectangles, dashes, caps, joins; gray, RGB and CMYK; opacity; transforms; clipping; linear and radial gradients | ✅ | ✅ | ✅ |
 
 ## Reading
 
@@ -270,7 +270,27 @@ using (page.Rotated(45, 300, 420))
 
 `Paint` is gray, RGB or CMYK; a `Color` is an RGB `Paint`, so it works wherever a `Paint` does.
 
-Not yet: shadings and gradients, patterns, blend modes, soft masks, and ICC-based or spot colors.
+Gradients fill a shape with colors that blend into each other:
+
+```python
+from pdflib import LinearGradient, RadialGradient
+
+rainbow = LinearGradient(72, 0, 522, 0, [(0, (1, 0, 0)), (0.5, (0, 1, 0)), (1, (0, 0, 1))])
+page.fill_gradient(Shape().rect(72, 700, 450, 40, radius=8), rainbow)
+glow = RadialGradient(300, 400, 0, 300, 400, 80, [(0, 1), (1, 0.2)], extend=False)
+page.fill_gradient(Shape().circle(300, 400, 80), glow)
+```
+
+A `LinearGradient` changes color along a line and a `RadialGradient` from one circle to another,
+both in page coordinates. Stops are offsets from 0 to 1 in increasing order with colors all gray,
+all RGB or all CMYK. With `extend` (the default) the end colors carry on past the ends. Java:
+`page.fillGradient(shape, new LinearGradient(x0, y0, x1, y1, List.of(new Gradient.Stop(0, Paint.rgb(1, 0, 0)), …)))`;
+.NET: `page.FillGradient(shape, new LinearGradient(x0, y0, x1, y1, new Gradient.Stop[] { new(0, Paint.Rgb(1, 0, 0)), … }))`.
+Each gradient is an axial or radial shading (ISO 32000-1, 8.7.4.5) with exponential interpolation
+functions, stitched together when there are more than two stops. A gradient used twice on a page is
+one resource.
+
+Not yet: patterns, blend modes, soft masks, and ICC-based or spot colors.
 
 TrueType and OpenType fonts:
 

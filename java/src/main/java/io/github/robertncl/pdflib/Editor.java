@@ -480,6 +480,9 @@ public final class Editor implements PageOwner {
                     if (!layer.getOpacities().isEmpty()) {
                         own.put("ExtGState", layer.extGStateResources());
                     }
+                    if (layer.hasShadings()) {
+                        own.put("Shading", layer.shadingResources());
+                    }
                     double[] box = page.getBox();
                     PdfReference form = c.add(new PdfStream(layer.getContent().getData(), new PdfDictionary()
                             .put("Type", new PdfName("XObject")).put("Subtype", new PdfName("Form"))

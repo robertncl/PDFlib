@@ -182,6 +182,11 @@ class ContentBuilder:
         return self._op(b"EMC")
 
     # External objects (8.8)
+    def paint_shading(self, resource_name: str) -> "ContentBuilder":
+        """Paint a Shading resource across the clipping region (8.7.4.2)."""
+        self._out += PdfName(resource_name).to_bytes() + b" "
+        return self._op(b"sh")
+
     def draw_xobject(self, resource_name: str) -> "ContentBuilder":
         self._out += PdfName(resource_name).to_bytes() + b" "
         return self._op(b"Do")
