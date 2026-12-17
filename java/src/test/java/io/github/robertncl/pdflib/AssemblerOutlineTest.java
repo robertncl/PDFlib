@@ -107,6 +107,61 @@ class AssemblerOutlineTest {
                 flat(new PdfReader(parts.get(2)).getOutline()));
     }
 
+    /** A document whose bookmarks, nested at random, open pages in no order. */
+    private static PdfReader tangled(int pageCount, long seed) {
+        java.util.Random random = new java.util.Random(seed);
+        Document doc = new Document();
+        List<Page> pages = new ArrayList<>();
+        for (int i = 0; i < pageCount; i++) {
+            pages.add(doc.addPage(200, 200));
+        }
+        List<Bookmark> items = new ArrayList<>();
+        for (int i = 0; i < pageCount * 3; i++) {
+            Page page = pages.get(random.nextInt(pageCount));
+            Double top = random.nextBoolean() ? null : 150.0;
+            boolean open = random.nextBoolean();
+            if (!items.isEmpty() && random.nextDouble() < 0.7) {
+                items.add(items.get(random.nextInt(items.size())).add("B" + i, page, top, open));
+            } else {
+                items.add(doc.addBookmark("B" + i, page, top, open));
+            }
+        }
+        return new PdfReader(doc.toBytes());
+    }
+
+    @Test
+    void splitBookmarksMatchAddingThePages() {
+        // split() works out every part's bookmarks in one walk; they must be the ones that adding
+        // the part's pages gives.
+        for (int size : new int[] {1, 2, 3, 7}) {
+            for (long seed = 0; seed < 5; seed++) {
+                PdfReader source = tangled(10, seed);
+                List<byte[]> parts = Assembler.split(source, size);
+                assertEquals((10 + size - 1) / size, parts.size());
+                for (int i = 0; i < parts.size(); i++) {
+                    Assembler out = new Assembler();
+                    int end = Math.min(i * size + size, 10);
+                    int[] indexes = java.util.stream.IntStream.range(i * size, end).toArray();
+                    out.addPages(source, indexes);
+                    org.junit.jupiter.api.Assertions.assertArrayEquals(out.toBytes(), parts.get(i));
+                }
+            }
+        }
+    }
+
+    @Test
+    void splitWithManyBookmarksIsQuick() {
+        Document doc = new Document();
+        for (int i = 0; i < 3000; i++) {
+            doc.addBookmark(String.valueOf(i), doc.addPage(100, 100));
+        }
+        PdfReader source = new PdfReader(doc.toBytes());
+        long start = System.nanoTime();
+        List<byte[]> parts = Assembler.split(source, 1);
+        assertTrue(System.nanoTime() - start < 10_000_000_000L);
+        assertEquals("2999", new PdfReader(parts.get(parts.size() - 1)).getOutline().get(0).title());
+    }
+
     @Test
     void noBookmarks() {
         PdfReader source = bookmarked();

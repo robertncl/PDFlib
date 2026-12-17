@@ -42,6 +42,7 @@ public final class Assembler {
     private boolean objectStreams;
     private final List<Selected> pages = new ArrayList<>();
     private Object[] encryption; // user password, owner password, permissions
+    private List<OutlineItem> splitOutline = List.of(); // bookmarks that split() worked out for this part
 
     public Assembler() {
         this("1.7");
@@ -125,7 +126,7 @@ public final class Assembler {
     /** The result's bookmarks: for each addPages call, its reader's bookmarks renumbered to positions in the result. */
     private List<OutlineItem> outline() {
         Map<PdfReader, List<OutlineItem>> read = new IdentityHashMap<>();
-        List<OutlineItem> out = new ArrayList<>();
+        List<OutlineItem> out = new ArrayList<>(splitOutline);
         for (OutlineSource source : outlines) {
             List<OutlineItem> items = read.computeIfAbsent(source.reader(), PdfReader::getOutline);
             Map<Integer, Integer> position = new java.util.HashMap<>();
@@ -292,6 +293,7 @@ public final class Assembler {
             throw new IllegalArgumentException("size must be at least 1");
         }
         int count = reader.getPages().size();
+        List<List<OutlineItem>> outlines = splitOutline(reader.getOutline(), count, size);
         List<byte[]> parts = new ArrayList<>();
         for (int start = 0; start < count; start += size) {
             Assembler out = new Assembler();
@@ -302,8 +304,59 @@ public final class Assembler {
             for (int i = 0; i < indexes.length; i++) {
                 indexes[i] = start + i;
             }
-            out.addPages(reader, indexes);
+            out.addPages(reader, indexes, false);
+            out.splitOutline = outlines.get(start / size);
             parts.add(out.toBytes());
+        }
+        return parts;
+    }
+
+    /**
+     * The bookmarks of each part of {@link #split}, as {@code renumber} gives them for the part's
+     * pages, found in one walk of the tree: renumbering the whole tree for every part would take
+     * time proportional to parts times bookmarks.
+     */
+    private static List<List<OutlineItem>> splitOutline(List<OutlineItem> items, int count, int size) {
+        // In post-order: for each item, its copy in each part that keeps it, by part.
+        Map<OutlineItem, Map<Integer, OutlineItem>> kept = new IdentityHashMap<>();
+        java.util.ArrayDeque<Object[]> stack = new java.util.ArrayDeque<>();
+        for (int i = items.size() - 1; i >= 0; i--) {
+            stack.push(new Object[] {items.get(i), false});
+        }
+        while (!stack.isEmpty()) {
+            Object[] next = stack.pop();
+            OutlineItem item = (OutlineItem) next[0];
+            if (!(Boolean) next[1]) {
+                stack.push(new Object[] {item, true});
+                for (int i = item.children().size() - 1; i >= 0; i--) {
+                    stack.push(new Object[] {item.children().get(i), false});
+                }
+                continue;
+            }
+            Map<Integer, List<OutlineItem>> children = new java.util.LinkedHashMap<>();
+            for (OutlineItem child : item.children()) {
+                kept.get(child).forEach((part, copy) -> children.computeIfAbsent(part, k -> new ArrayList<>()).add(copy));
+            }
+            Integer own = item.page() != null && item.page() >= 0 && item.page() < count ? item.page() / size : null;
+            Map<Integer, OutlineItem> copies = new java.util.LinkedHashMap<>();
+            if (own != null) {
+                copies.put(own, new OutlineItem(item.title(), item.page() - own * size, item.top(), item.open(),
+                        children.getOrDefault(own, List.of())));
+            }
+            children.forEach((part, below) -> {
+                if (!part.equals(own)) {
+                    // Its own page is in another part: here it opens its first entry's page (whole page).
+                    copies.put(part, new OutlineItem(item.title(), below.get(0).page(), null, item.open(), below));
+                }
+            });
+            kept.put(item, copies);
+        }
+        List<List<OutlineItem>> parts = new ArrayList<>();
+        for (int start = 0; start < count; start += size) {
+            parts.add(new ArrayList<>());
+        }
+        for (OutlineItem item : items) {
+            kept.get(item).forEach((part, copy) -> parts.get(part).add(copy));
         }
         return parts;
     }

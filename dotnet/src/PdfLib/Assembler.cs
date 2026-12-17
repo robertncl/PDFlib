@@ -25,6 +25,7 @@ public sealed class Assembler
     // Each AddPages call that keeps bookmarks: its reader, its first page's position, its pages.
     private readonly List<(PdfReader Reader, int First, int[] Indexes)> _outlines = new();
     private (string User, string? Owner, Permission Permissions)? _encryption;
+    private List<OutlineItem> _splitOutline = new(); // bookmarks that Split worked out for this part
 
     /// <summary>Makes an empty assembler that writes the given PDF version.</summary>
     public Assembler(string version = "1.7")
@@ -98,7 +99,7 @@ public sealed class Assembler
     private List<OutlineItem> Outline()
     {
         var read = new Dictionary<PdfReader, List<OutlineItem>>(ReferenceEqualityComparer.Instance);
-        var output = new List<OutlineItem>();
+        var output = new List<OutlineItem>(_splitOutline);
         foreach (var (reader, first, indexes) in _outlines)
         {
             if (!read.TryGetValue(reader, out var items))
@@ -247,12 +248,84 @@ public sealed class Assembler
             throw new ArgumentOutOfRangeException(nameof(size), "size must be at least 1");
         }
         int count = reader.Pages.Count;
+        List<List<OutlineItem>> outlines = SplitOutline(reader.GetOutline(), count, size);
         var parts = new List<byte[]>();
         for (int start = 0; start < count; start += size)
         {
             var output = new Assembler { Compress = compress, ObjectStreams = objectStreams };
-            output.AddPages(reader, Enumerable.Range(start, Math.Min(size, count - start)).ToArray());
+            output.AddPages(reader, Enumerable.Range(start, Math.Min(size, count - start)).ToArray(), false);
+            output._splitOutline = outlines[start / size];
             parts.Add(output.ToBytes());
+        }
+        return parts;
+    }
+
+    /// <summary>
+    /// The bookmarks of each part of <see cref="Split"/>, as <c>Renumber</c> gives them for the
+    /// part's pages, found in one walk of the tree: renumbering the whole tree for every part
+    /// would take time proportional to parts times bookmarks.
+    /// </summary>
+    private static List<List<OutlineItem>> SplitOutline(List<OutlineItem> items, int count, int size)
+    {
+        // In post-order: for each item, its copy in each part that keeps it, by part.
+        var kept = new Dictionary<OutlineItem, Dictionary<int, OutlineItem>>(ReferenceEqualityComparer.Instance);
+        var stack = new Stack<(OutlineItem Item, bool Done)>();
+        for (int i = items.Count - 1; i >= 0; i--)
+        {
+            stack.Push((items[i], false));
+        }
+        while (stack.Count > 0)
+        {
+            var (item, done) = stack.Pop();
+            if (!done)
+            {
+                stack.Push((item, true));
+                for (int i = item.Children.Count - 1; i >= 0; i--)
+                {
+                    stack.Push((item.Children[i], false));
+                }
+                continue;
+            }
+            var children = new Dictionary<int, List<OutlineItem>>();
+            foreach (OutlineItem child in item.Children)
+            {
+                foreach (var (part, copy) in kept[child])
+                {
+                    if (!children.TryGetValue(part, out var list))
+                    {
+                        children[part] = list = new List<OutlineItem>();
+                    }
+                    list.Add(copy);
+                }
+            }
+            int? own = item.Page is int page && page >= 0 && page < count ? page / size : null;
+            var copies = new Dictionary<int, OutlineItem>();
+            if (own is int ownPart)
+            {
+                copies[ownPart] = new OutlineItem(item.Title, item.Page - ownPart * size, item.Top, item.Open,
+                    children.TryGetValue(ownPart, out var below) ? below : new List<OutlineItem>());
+            }
+            foreach (var (part, below) in children)
+            {
+                if (part != own)
+                {
+                    // Its own page is in another part: here it opens its first entry's page (whole page).
+                    copies[part] = new OutlineItem(item.Title, below[0].Page, null, item.Open, below);
+                }
+            }
+            kept[item] = copies;
+        }
+        var parts = new List<List<OutlineItem>>();
+        for (int start = 0; start < count; start += size)
+        {
+            parts.Add(new List<OutlineItem>());
+        }
+        foreach (OutlineItem item in items)
+        {
+            foreach (var (part, copy) in kept[item])
+            {
+                parts[part].Add(copy);
+            }
         }
         return parts;
     }

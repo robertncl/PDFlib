@@ -50,6 +50,7 @@ class Assembler:
         # Each add_pages call that keeps bookmarks: (reader, its first page's position, page indexes).
         self._outlines: list[tuple[PdfReader, int, list[int]]] = []
         self._encryption: tuple[str, str | None, int] | None = None
+        self._split_outline: list[OutlineItem] = []  # bookmarks that split() worked out for this part
 
     @property
     def page_count(self) -> int:
@@ -118,7 +119,7 @@ class Assembler:
         """The result's bookmarks: for each add_pages call, its reader's
         bookmarks with their pages renumbered to positions in the result."""
         read: dict[int, list[OutlineItem]] = {}
-        out: list[OutlineItem] = []
+        out: list[OutlineItem] = list(self._split_outline)
         for reader, first, indexes in self._outlines:
             if id(reader) not in read:
                 read[id(reader)] = reader.outline()
@@ -173,9 +174,45 @@ def split(reader: PdfReader, size: int = 1, compress: bool = False, object_strea
     if size < 1:
         raise ValueError("size must be at least 1")
     count = len(reader.pages)
+    outlines = _split_outline(reader.outline(), count, size)
     parts = []
     for start in range(0, count, size):
         out = Assembler(compress=compress, object_streams=object_streams)
-        out.add_pages(reader, range(start, min(start + size, count)))
+        out.add_pages(reader, range(start, min(start + size, count)), bookmarks=False)
+        out._split_outline = outlines[start // size]
         parts.append(out.to_bytes())
+    return parts
+
+
+def _split_outline(items: list[OutlineItem], count: int, size: int) -> list[list[OutlineItem]]:
+    """The bookmarks of each part of :func:`split`, as :func:`_renumber` gives them for
+    the part's pages, found in one walk of the tree: renumbering the whole tree for
+    every part would take time proportional to parts times bookmarks."""
+    # In post-order: for each item, its copy in each part that keeps it.
+    kept: dict[int, dict[int, OutlineItem]] = {}
+    stack: list[tuple[OutlineItem, bool]] = [(item, False) for item in reversed(items)]
+    while stack:
+        item, done = stack.pop()
+        if not done:
+            stack.append((item, True))
+            stack.extend((child, False) for child in reversed(item.children))
+            continue
+        children: dict[int, list[OutlineItem]] = {}
+        for child in item.children:
+            for part, copy in kept[id(child)].items():
+                children.setdefault(part, []).append(copy)
+        own = item.page // size if item.page is not None and 0 <= item.page < count else None
+        copies: dict[int, OutlineItem] = {}
+        if own is not None:
+            copies[own] = OutlineItem(item.title, item.page - own * size, item.top, item.open,  # type: ignore[operator]
+                                      children.get(own, []))
+        for part, below in children.items():
+            if part != own:
+                # Its own page is in another part: here it opens its first entry's page (whole page).
+                copies[part] = OutlineItem(item.title, below[0].page, None, item.open, below)
+        kept[id(item)] = copies
+    parts: list[list[OutlineItem]] = [[] for _ in range(0, count, size)]
+    for item in items:
+        for part, copy in kept[id(item)].items():
+            parts[part].append(copy)
     return parts
