@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from datetime import datetime
 from typing import TYPE_CHECKING, Any, Callable, Mapping, Sequence
 
 from .annotations import _Ink, _Line, _Markup, _New, _Note, _Shape, _Text, _box, _color, write_annotations
@@ -28,6 +29,16 @@ from .images import Image
 from .security import Permission
 from .objects import PdfDictionary, PdfName, PdfObject, PdfReference, PdfStream, PdfString
 from .structure import MarkedContent, StructureGroup, _Element, begin, check_tag, marked, write_structure
+from .navigation import (
+    PAGE_LAYOUTS,
+    PAGE_MODES,
+    ViewerPreferences,
+    _File,
+    _Label,
+    check_choice,
+    page_labels_tree,
+    write_files,
+)
 from .writer import PdfWriter
 
 if TYPE_CHECKING:
@@ -102,6 +113,48 @@ class Page:
         self.ext_gstates: dict[str, float] = {}
         self._scopes: list[GraphicsScope] = []  # opacity, transformation and clipping, innermost last
         self._cmyk = False  # whether a CMYK color was used, which PDF/A with an sRGB intent forbids
+        self._rotation = 0
+        self._boxes: dict[str, tuple[float, float, float, float]] = {}  # CropBox... -> (x, y, width, height)
+
+    @property
+    def rotation(self) -> int:
+        """How far a viewer turns the page clockwise when it shows it: 0, 90, 180 or 270 degrees (Rotate, 7.7.3.3)."""
+        return self._rotation
+
+    @rotation.setter
+    def rotation(self, degrees: int) -> None:
+        if not isinstance(degrees, int) or degrees % 90:
+            raise ValueError("a page turns by a multiple of 90 degrees")
+        self._rotation = degrees % 360
+
+    def _box(self, key: str) -> tuple[float, float, float, float] | None:
+        return self._boxes.get(key)
+
+    def _set_box(self, key: str, box: tuple[float, float, float, float] | None) -> None:
+        if box is None:
+            self._boxes.pop(key, None)
+            return
+        x, y, width, height = (float(v) for v in box)
+        _check_finite(x, y, width, height)
+        if width <= 0 or height <= 0:
+            raise ValueError("a page box needs a positive width and height")
+        self._boxes[key] = (x, y, width, height)
+
+    def _put_boxes(self, page_dict: dict) -> None:
+        """The page boxes set, as PDF arrays (lower left and upper right corners), in the spec's order."""
+        for key in ("CropBox", "BleedBox", "TrimBox", "ArtBox"):
+            box = self._boxes.get(key)
+            if box is not None:
+                page_dict[key] = [box[0], box[1], box[0] + box[2], box[1] + box[3]]
+
+    #: The region shown and printed (CropBox, 14.11.2), as (x, y, width, height), or None for the whole page.
+    crop_box = property(lambda self: self._box("CropBox"), lambda self, box: self._set_box("CropBox", box))
+    #: The region to clip to in production, with bleed (BleedBox), or None.
+    bleed_box = property(lambda self: self._box("BleedBox"), lambda self, box: self._set_box("BleedBox", box))
+    #: The finished page after trimming (TrimBox), or None.
+    trim_box = property(lambda self: self._box("TrimBox"), lambda self, box: self._set_box("TrimBox", box))
+    #: The page's meaningful content (ArtBox), or None.
+    art_box = property(lambda self: self._box("ArtBox"), lambda self, box: self._set_box("ArtBox", box))
 
     def mark(self, tag: str, alt: str | None = None) -> MarkedContent:
         """In a tagged document, make what is drawn on this page until the
@@ -735,6 +788,14 @@ class Document:
         self._pdfa: str | None = None
         self._structure = _Element("Document", None)
         self._groups: list[_Element] = []
+        self._labels: dict[int, _Label] = {}  # page labels by their first page
+        self._files: list[_File] = []
+        #: How a viewer lays out the pages (PageLayout, 7.7.2): one of :data:`pdflib.navigation.PAGE_LAYOUTS`.
+        self.page_layout: str | None = None
+        #: What a viewer shows when it opens the document (PageMode): one of
+        #: :data:`pdflib.navigation.PAGE_MODES`; by default the bookmarks, if there are any.
+        self.page_mode: str | None = None
+        self.viewer_preferences: ViewerPreferences | None = None
 
     @property
     def tagged(self) -> bool:
@@ -791,6 +852,25 @@ class Document:
         bookmark = Bookmark(self, title, page, top, open)
         self.bookmarks.append(bookmark)
         return bookmark
+
+    def add_page_label(self, page: int, style: str | None = "decimal", prefix: str = "", start: int = 1) -> None:
+        """Label the pages from ``page`` (a zero-based index) up to the next label's
+        page (12.4.2): ``prefix``, then a number from ``start`` in ``style``:
+        ``"decimal"`` (1, 2, 3), ``"roman"`` (i, ii), ``"ROMAN"`` (I, II),
+        ``"letters"`` (a to z, then aa to zz...), ``"LETTERS"``, or None for the
+        prefix alone. Pages before the first label are numbered 1, 2, 3."""
+        self._labels[page] = _Label(page, style, prefix, start)
+
+    def attach_file(self, name: str, data: bytes, mime_type: str | None = None, description: str | None = None,
+                    relationship: str | None = None, modified: datetime | None = None) -> None:
+        """Embed a file in the document (7.11.4), listed by ``name`` in the viewer's
+        attachments. ``relationship`` (``"Source"``, ``"Data"``, ``"Alternative"``,
+        ``"Supplement"`` or ``"Unspecified"``) says how it relates to the
+        document, as PDF/A-3 needs (it is ``"Unspecified"`` there by default);
+        ``modified`` is recorded as its modification date."""
+        if any(f.name == name for f in self._files):
+            raise ValueError(f"the document already has an attachment named {name!r}")
+        self._files.append(_File(name, data, mime_type, description, relationship, modified))
 
     def add_table(self, table: "Table", x: float, top: float, width: float, bottom: float = 36,
                   page: Page | None = None, next_top: float | None = None) -> "TableResult":
@@ -924,6 +1004,9 @@ class Document:
                 "Resources": resources,
                 "Contents": content,
             }
+            page._put_boxes(page_dict)
+            if page._rotation:
+                page_dict["Rotate"] = page._rotation
             if annots:
                 page_dict["Annots"] = annots
             if id(page) in parent_keys:
@@ -944,11 +1027,29 @@ class Document:
             pdfa_entries = {"Metadata": writer.add(pdfa.metadata_stream(self.info, self._pdfa)),
                             "OutputIntents": [pdfa.output_intent(profile)]}
             writer.identify = True
+        files = None
+        if self._files:
+            files = write_files(writer.add, self._files, bool(self._pdfa and self._pdfa.startswith("3")))
         catalog = {"Type": PdfName("Catalog"), "Pages": pages_ref}
         if self.bookmarks:
             catalog["Outlines"] = _write_outline(
                 writer, self.bookmarks, lambda b: _destination(page_refs[id(b.page)], b.top))
             catalog["PageMode"] = PdfName("UseOutlines")
+        if self._labels:
+            if max(self._labels) >= len(self.pages):
+                raise ValueError(f"a page label starts at page {max(self._labels)}, past the last page")
+            catalog["PageLabels"] = page_labels_tree(list(self._labels.values()))
+        if check_choice("page_layout", self.page_layout, PAGE_LAYOUTS) is not None:
+            catalog["PageLayout"] = PdfName(self.page_layout)
+        if check_choice("page_mode", self.page_mode, PAGE_MODES) is not None:
+            catalog["PageMode"] = PdfName(self.page_mode)
+        preferences = self.viewer_preferences.to_dictionary() if self.viewer_preferences is not None else None
+        if preferences is not None:
+            catalog["ViewerPreferences"] = preferences
+        if files is not None:
+            catalog["Names"] = {"EmbeddedFiles": files[0]}
+            if self._pdfa:
+                catalog["AF"] = files[1]  # associated files (ISO 19005-3 6.8)
         if form_fields:
             catalog["AcroForm"] = form_dictionary(form_fields, field_fonts)
         if self.language:

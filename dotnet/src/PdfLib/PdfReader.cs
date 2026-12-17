@@ -265,6 +265,15 @@ public sealed class PdfReader
     }
 
     /// <summary>
+    /// Each page's label (12.4.2), as a viewer shows it: "iv", "A-3"... Pages the document does not
+    /// label are numbered 1, 2, 3.
+    /// </summary>
+    public List<string> GetPageLabels() => Navigation.ReadPageLabels(this);
+
+    /// <summary>The files embedded in the document (7.11.4), in name order.</summary>
+    public List<Attachment> GetAttachments() => Navigation.ReadAttachments(this);
+
+    /// <summary>
     /// The text on a page (zero-based index), in reading order, a line of text per line. See
     /// <see cref="TextExtractor"/> for how the text is found and ordered.
     /// </summary>

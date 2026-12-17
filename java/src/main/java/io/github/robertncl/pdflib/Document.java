@@ -41,6 +41,11 @@ public final class Document implements PageOwner {
     private String pdfa;
     private final Structure.Element structure = new Structure.Element("Document", null, null, null);
     private final java.util.ArrayDeque<Structure.Element> groups = new java.util.ArrayDeque<>();
+    private final java.util.TreeMap<Integer, Navigation.Label> labels = new java.util.TreeMap<>(); // by first page
+    private final List<Navigation.NewFile> files = new ArrayList<>();
+    private String pageLayout;
+    private String pageMode;
+    private ViewerPreferences viewerPreferences;
 
     public Document() {
         this("1.7");
@@ -202,6 +207,74 @@ public final class Document implements PageOwner {
         this.language = language;
     }
 
+    /**
+     * Labels the pages from {@code page} (a zero-based index) up to the next label's page (12.4.2):
+     * {@code prefix}, then a number from {@code start} in {@code style}, or the prefix alone if
+     * {@code style} is null. Pages before the first label are numbered 1, 2, 3.
+     */
+    public void addPageLabel(int page, PageLabelStyle style, String prefix, int start) {
+        labels.put(page, new Navigation.Label(page, style, prefix, start));
+    }
+
+    /** Labels the pages from {@code page} 1, 2, 3... in {@code style}. */
+    public void addPageLabel(int page, PageLabelStyle style) {
+        addPageLabel(page, style, "", 1);
+    }
+
+    /**
+     * Embeds a file in the document (7.11.4), listed by {@code name} in the viewer's attachments.
+     * {@code relationship} ("Source", "Data", "Alternative", "Supplement" or "Unspecified", or
+     * null) says how it relates to the document, as PDF/A-3 needs (it is "Unspecified" there by
+     * default); {@code modified}, if not null, is recorded as its modification date.
+     */
+    public void attachFile(String name, byte[] data, String mimeType, String description, String relationship,
+            java.time.OffsetDateTime modified) {
+        if (files.stream().anyMatch(f -> f.name().equals(name))) {
+            throw new IllegalArgumentException("the document already has an attachment named '" + name + "'");
+        }
+        files.add(new Navigation.NewFile(name, data, mimeType, description, relationship, modified));
+    }
+
+    /** Embeds a file in the document; see {@link #attachFile(String, byte[], String, String, String, java.time.OffsetDateTime)}. */
+    public void attachFile(String name, byte[] data, String mimeType) {
+        attachFile(name, data, mimeType, null, null, null);
+    }
+
+    /** How a viewer lays out the pages (PageLayout, 7.7.2), or null. */
+    public String getPageLayout() {
+        return pageLayout;
+    }
+
+    /**
+     * Sets how a viewer lays out the pages: "SinglePage", "OneColumn", "TwoColumnLeft",
+     * "TwoColumnRight", "TwoPageLeft" or "TwoPageRight", or null.
+     */
+    public void setPageLayout(String pageLayout) {
+        this.pageLayout = ViewerPreferences.check("pageLayout", pageLayout, Navigation.PAGE_LAYOUTS);
+    }
+
+    /** What a viewer shows when it opens the document (PageMode), or null. */
+    public String getPageMode() {
+        return pageMode;
+    }
+
+    /**
+     * Sets what a viewer shows when it opens the document: "UseNone", "UseOutlines", "UseThumbs",
+     * "FullScreen", "UseOC" or "UseAttachments"; null (the default) shows the bookmarks if there are any.
+     */
+    public void setPageMode(String pageMode) {
+        this.pageMode = ViewerPreferences.check("pageMode", pageMode, Navigation.PAGE_MODES);
+    }
+
+    public ViewerPreferences getViewerPreferences() {
+        return viewerPreferences;
+    }
+
+    /** Sets how a viewer should show the document (12.2), or null for its defaults. */
+    public void setViewerPreferences(ViewerPreferences viewerPreferences) {
+        this.viewerPreferences = viewerPreferences;
+    }
+
     /** Whether the document is tagged (14.8). */
     public boolean isTagged() {
         return tagged;
@@ -326,6 +399,16 @@ public final class Document implements PageOwner {
         }
         if (pdfa != null) {
             Pdfa.check(pdfa, version, encryption != null, fonts.keySet(), pages, imageOrder);
+            if (!files.isEmpty() && pdfa.startsWith("2")) {
+                throw new IllegalStateException(
+                        "PDF/A-2 allows only PDF/A files as attachments, which this library cannot check; use PDF/A-3");
+            }
+            for (Navigation.NewFile f : files) {
+                if (f.modified() == null) {
+                    throw new IllegalStateException(
+                            "PDF/A-3 needs each attachment's modification date; give one for '" + f.name() + "'");
+                }
+            }
         }
         PdfWriter writer = new PdfWriter(version, compress);
         writer.setObjectStreams(objectStreams);
@@ -424,6 +507,10 @@ public final class Document implements PageOwner {
                     .put("MediaBox", PdfArray.of(0, 0, page.getWidth(), page.getHeight()))
                     .put("Resources", resources)
                     .put("Contents", content);
+            page.putBoxes(pageDict);
+            if (page.getRotation() != 0) {
+                pageDict.put("Rotate", page.getRotation());
+            }
             if (annots.size() > 0) {
                 pageDict.put("Annots", annots);
             }
@@ -446,11 +533,35 @@ public final class Document implements PageOwner {
             metadata = writer.add(Pdfa.metadataStream(info, pdfa));
             writer.setIdentify(true);
         }
+        Navigation.Files embedded = files.isEmpty() ? null
+                : Navigation.writeFiles(writer::add, files, pdfa != null && pdfa.startsWith("3"));
         PdfDictionary catalog = new PdfDictionary().put("Type", new PdfName("Catalog")).put("Pages", pagesRef);
         if (!bookmarks.isEmpty()) {
             catalog.put("Outlines", writeOutline(writer, bookmarks, Bookmark::getTitle, Bookmark::isOpen,
                     Bookmark::getChildren, b -> destination(pageRefs.get(b.getPage()), b.getTop())));
             catalog.put("PageMode", new PdfName("UseOutlines"));
+        }
+        if (!labels.isEmpty()) {
+            if (labels.lastKey() >= pages.size()) {
+                throw new IllegalStateException("a page label starts at page " + labels.lastKey() + ", past the last page");
+            }
+            catalog.put("PageLabels", Navigation.pageLabelsTree(labels.values()));
+        }
+        if (pageLayout != null) {
+            catalog.put("PageLayout", new PdfName(pageLayout));
+        }
+        if (pageMode != null) {
+            catalog.put("PageMode", new PdfName(pageMode));
+        }
+        PdfDictionary preferences = viewerPreferences == null ? null : viewerPreferences.toDictionary();
+        if (preferences != null) {
+            catalog.put("ViewerPreferences", preferences);
+        }
+        if (embedded != null) {
+            catalog.put("Names", new PdfDictionary().put("EmbeddedFiles", embedded.tree()));
+            if (pdfa != null) {
+                catalog.put("AF", new PdfArray(embedded.specs())); // associated files (ISO 19005-3 6.8)
+            }
         }
         if (!formFields.isEmpty()) {
             catalog.put("AcroForm", Forms.formDictionary(formFields, fieldFonts, null, o -> o));

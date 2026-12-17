@@ -72,8 +72,19 @@ public final class EditPage extends Page {
     }
 
     /** How far the page is turned clockwise when shown: 0, 90, 180 or 270. */
+    @Override
     public int getRotation() {
         return rotation;
+    }
+
+    /** Turns the page to a multiple of 90 degrees clockwise. */
+    @Override
+    public void setRotation(int degrees) {
+        if (degrees % 90 != 0) {
+            throw new IllegalArgumentException("a page turns by a multiple of 90 degrees");
+        }
+        rotation = Math.floorMod(degrees, 360);
+        rotated = true;
     }
 
     /** Turns the page clockwise by a multiple of 90 degrees (negative turns it back). */
@@ -98,7 +109,7 @@ public final class EditPage extends Page {
     }
 
     boolean changed() {
-        return rotated || !getLinks().isEmpty() || !getAnnotations().isEmpty() || !getFields().isEmpty() || flatten
+        return rotated || !boxes.isEmpty() || !getLinks().isEmpty() || !getAnnotations().isEmpty() || !getFields().isEmpty() || flatten
                 || signature || getContent().getData().length > 0
                 || under.getContent().getData().length > 0;
     }

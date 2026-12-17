@@ -530,6 +530,7 @@ public final class Editor implements PageOwner {
             if (page.rotated()) {
                 d.put("Rotate", page.getRotation());
             }
+            page.putBoxes(d);
             if (!page.getLinks().isEmpty() || !page.getAnnotations().isEmpty() || !page.getFields().isEmpty()
                     || page.flatten || page.signature) {
                 for (Page.Link link : page.getLinks()) {
@@ -744,7 +745,7 @@ public final class Editor implements PageOwner {
         boolean annotate = false;
         boolean newFields = false;
         for (EditPage page : pages.values()) {
-            modify |= page.rotated() || page.getContent().getData().length > 0
+            modify |= page.rotated() || !page.boxes.isEmpty() || page.getContent().getData().length > 0
                     || page.getUnder().getContent().getData().length > 0;
             annotate |= !page.getLinks().isEmpty() || !page.getAnnotations().isEmpty();
             newFields |= !page.getFields().isEmpty();

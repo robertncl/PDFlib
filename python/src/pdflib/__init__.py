@@ -34,6 +34,7 @@ from .objects import (
     to_pdf,
 )
 from .outline import OutlineItem
+from .navigation import Attachment, ViewerPreferences
 from .page_images import PageImage
 from .parser import Parser
 from .reader import PdfReader
@@ -44,6 +45,8 @@ from .writer import SUPPORTED_VERSIONS, PdfWriter
 __version__ = "0.1.0"
 
 __all__ = [
+    "Attachment",
+    "ViewerPreferences",
     "PdfPasswordError",
     "PdfPermissionError",
     "Permission",

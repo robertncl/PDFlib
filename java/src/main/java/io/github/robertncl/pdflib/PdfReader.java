@@ -319,6 +319,19 @@ public final class PdfReader {
     }
 
     /**
+     * Each page's label (12.4.2), as a viewer shows it: "iv", "A-3"... Pages the document does not
+     * label are numbered 1, 2, 3.
+     */
+    public List<String> getPageLabels() {
+        return Navigation.readPageLabels(this);
+    }
+
+    /** The files embedded in the document (7.11.4), in name order. */
+    public List<Attachment> getAttachments() {
+        return Navigation.readAttachments(this);
+    }
+
+    /**
      * The text on a page (zero-based index), in reading order, a line of text per line. See
      * {@link TextExtractor} for how the text is found and ordered.
      */

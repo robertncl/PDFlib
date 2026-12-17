@@ -41,7 +41,7 @@ public sealed class EditPage : Page
         Reference = reference;
         Dictionary = dictionary;
         _box = box;
-        Rotation = rotation;
+        _rotation = rotation;
         _under = new UnderLayer(this);
     }
 
@@ -54,8 +54,25 @@ public sealed class EditPage : Page
     /// <summary>Draws under the page's content.</summary>
     public Page Under => _under;
 
-    /// <summary>How far the page is turned clockwise when shown: 0, 90, 180 or 270.</summary>
-    public int Rotation { get; private set; }
+    private int _rotation;
+
+    /// <summary>
+    /// How far the page is turned clockwise when shown: 0, 90, 180 or 270. Setting it turns the page
+    /// to a multiple of 90 degrees.
+    /// </summary>
+    public override int Rotation
+    {
+        get => _rotation;
+        set
+        {
+            if (value % 90 != 0)
+            {
+                throw new ArgumentException("a page turns by a multiple of 90 degrees", nameof(value));
+            }
+            _rotation = ((value % 360) + 360) % 360;
+            RotationChanged = true;
+        }
+    }
 
     internal PdfReference Reference { get; }
 
@@ -70,7 +87,7 @@ public sealed class EditPage : Page
         {
             throw new ArgumentException("pages turn by multiples of 90 degrees", nameof(degrees));
         }
-        Rotation = (((Rotation + degrees) % 360) + 360) % 360;
+        _rotation = (((_rotation + degrees) % 360) + 360) % 360;
         RotationChanged = true;
     }
 
@@ -78,7 +95,7 @@ public sealed class EditPage : Page
 
     internal bool Signature { get; set; } // set by the editor when a new signature field goes on the page
 
-    internal bool Changed => RotationChanged || Links.Count > 0 || Annotations.Count > 0 || Fields.Count > 0 || Flatten
+    internal bool Changed => RotationChanged || Boxes.Count > 0 || Links.Count > 0 || Annotations.Count > 0 || Fields.Count > 0 || Flatten
         || Signature || Content.Data.Length > 0 || _under.Content.Data.Length > 0;
 }
 
@@ -605,6 +622,7 @@ public sealed class Editor : IPageOwner
             {
                 d.Set("Rotate", page.Rotation);
             }
+            page.PutBoxes(d);
             if (page.Links.Count > 0 || page.Annotations.Count > 0 || page.Fields.Count > 0 || page.Flatten
                 || page.Signature)
             {
@@ -854,7 +872,7 @@ public sealed class Editor : IPageOwner
     {
         Permission allowed = Reader.Permissions;
         bool modify = _flatten || Info.ToDictionary() is not null || _pages.Values.Any(p =>
-            p.RotationChanged || p.Content.Data.Length > 0 || p.Under.Content.Data.Length > 0);
+            p.RotationChanged || p.Boxes.Count > 0 || p.Content.Data.Length > 0 || p.Under.Content.Data.Length > 0);
         bool annotate = _pages.Values.Any(p => p.Links.Count > 0 || p.Annotations.Count > 0);
         bool newFields = _pages.Values.Any(p => p.Fields.Count > 0);
         string? refused = null;
