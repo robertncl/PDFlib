@@ -70,6 +70,7 @@ public final class Editor implements PageOwner {
     private boolean flatten;
     private Set<String> fieldNames;
     private Signing signing;
+    private int highestReference = -1; // found when first needed
 
     /** A signature to make: see {@link #sign(Signer, SignatureOptions)}. */
     private record Signing(Signer signer, String name, Forms.Node node, int page, double[] rect, String reason,
@@ -318,6 +319,9 @@ public final class Editor implements PageOwner {
         }
 
         PdfReference add(PdfObject obj) {
+            if ((long) start + added.size() + 1 >= Integer.MAX_VALUE) {
+                throw noRoom();
+            }
             added.add(obj);
             return new PdfReference(start + added.size() - 1, 0);
         }
@@ -642,10 +646,53 @@ public final class Editor implements PageOwner {
                 new PdfDictionary().put("Font", new PdfDictionary().put("Helv", font)), null));
     }
 
-    private int firstNewNumber() {
-        int size = reader.getTrailer().get("Size") instanceof PdfInteger s ? (int) s.getValue() : 1;
+    /**
+     * The number of the first new object: above every object of the file and every number its
+     * objects refer to, so that a reference to an object that does not exist (which means null,
+     * 7.3.10) cannot come to mean a new one. An update must also stay above the file's Size; a
+     * whole file is numbered anew, so a hostile Size does not matter to it.
+     */
+    private long firstNewNumber(boolean incremental) {
+        if (highestReference < 0) {
+            highestReference = highestReference(reader);
+        }
         List<Integer> numbers = reader.getObjectNumbers();
-        return Math.max(size, numbers.isEmpty() ? 1 : numbers.get(numbers.size() - 1) + 1);
+        long start = Math.max(numbers.isEmpty() ? 1 : numbers.get(numbers.size() - 1) + 1L, highestReference + 1L);
+        if (incremental && reader.getTrailer().get("Size") instanceof PdfInteger size) {
+            start = Math.max(start, size.getValue());
+        }
+        return start;
+    }
+
+    private static PdfSyntaxException noRoom() {
+        return new PdfSyntaxException("the file's object numbers leave no room for new objects");
+    }
+
+    /**
+     * The highest object number that the objects in use refer to, whether or not that object
+     * exists (0 if none).
+     */
+    private static int highestReference(PdfReader reader) {
+        int highest = 0;
+        Set<Integer> seen = new HashSet<>();
+        Deque<PdfObject> stack = new ArrayDeque<>();
+        stack.push(reader.getTrailer());
+        while (!stack.isEmpty()) {
+            PdfObject obj = stack.pop();
+            if (obj instanceof PdfReference ref) {
+                if (ref.getNumber() >= 1 && seen.add(ref.getNumber())) {
+                    highest = Math.max(highest, ref.getNumber());
+                    stack.push(reader.get(ref));
+                }
+            } else if (obj instanceof PdfDictionary d) {
+                d.entries().values().forEach(stack::push);
+            } else if (obj instanceof PdfArray a) {
+                a.forEach(stack::push);
+            } else if (obj instanceof PdfStream s) {
+                s.getDictionary().entries().values().forEach(stack::push);
+            }
+        }
+        return highest;
     }
 
     // -- writing --------------------------------------------------------------
@@ -669,7 +716,12 @@ public final class Editor implements PageOwner {
                         "a graphics scope (opacity, transform or clip) is still open on a page; close it first");
             }
         }
-        Changes c = changes(firstNewNumber());
+        long start = firstNewNumber(incremental);
+        Changes c = changes((int) Math.min(start, Integer.MAX_VALUE));
+        // With room for an update's cross-reference stream.
+        if (start + c.added.size() >= Integer.MAX_VALUE) {
+            throw noRoom();
+        }
         Map<Integer, Integer> offsets = new HashMap<>();
         byte[] out = incremental ? incremental(c, offsets) : whole(c, offsets);
         if (c.signature != null) {
@@ -725,21 +777,31 @@ public final class Editor implements PageOwner {
      * for the encryption dictionary itself (7.6.1).
      */
     private PdfObject seal(int number, int generation, PdfObject obj) {
-        SecurityHandler security = reader.security();
-        if (security == null || (number == reader.encryptNumber() && number != 0)) {
+        if (number == reader.encryptNumber() && number != 0) {
             return obj;
         }
-        return security.encryptObject(obj, number, generation);
+        return encrypt(number, generation, obj);
+    }
+
+    /** An object encrypted as object {@code number}, if the document is encrypted. */
+    private PdfObject encrypt(int number, int generation, PdfObject obj) {
+        SecurityHandler security = reader.security();
+        return security == null ? obj : security.encryptObject(obj, number, generation);
     }
 
     private PdfDictionary trailer(int size, PdfObject infoRef) {
-        PdfDictionary trailer = new PdfDictionary().put("Size", size).put("Root", reader.getTrailer().get("Root"));
+        return trailer(size, infoRef, Function.identity());
+    }
+
+    private PdfDictionary trailer(int size, PdfObject infoRef, Function<PdfObject, PdfObject> renumber) {
+        PdfDictionary trailer = new PdfDictionary().put("Size", size)
+                .put("Root", renumber.apply(reader.getTrailer().get("Root")));
         if (infoRef != null) {
-            trailer.put("Info", infoRef);
+            trailer.put("Info", renumber.apply(infoRef));
         }
         PdfObject encrypt = reader.getTrailer().get("Encrypt");
         if (encrypt != null) {
-            trailer.put("Encrypt", encrypt);
+            trailer.put("Encrypt", renumber.apply(encrypt));
         }
         PdfObject fileId = reader.getTrailer().get("ID");
         if (fileId != null) {
@@ -748,11 +810,16 @@ public final class Editor implements PageOwner {
         return trailer;
     }
 
-    private record Numbered(int generation, PdfObject obj) {
+    private record Kept(boolean encryption, PdfObject obj) {
     }
 
+    /**
+     * The document written anew, with only the objects it still uses. They are numbered 1, 2, 3...
+     * in the order of their numbers in the edit, so the cross-reference table has no gaps however
+     * sparse the file's numbers were. {@code offsets} is filled by those numbers in the edit.
+     */
     private byte[] whole(Changes c, Map<Integer, Integer> offsets) {
-        TreeMap<Integer, Numbered> objects = new TreeMap<>();
+        TreeMap<Integer, Kept> objects = new TreeMap<>();
         Deque<PdfObject> stack = new ArrayDeque<>();
         stack.push(reader.getTrailer().get("Root"));
         if (c.info != null) {
@@ -769,21 +836,21 @@ public final class Editor implements PageOwner {
                     continue;
                 }
                 PdfObject target;
-                int generation;
                 if (number >= c.start) {
+                    if (number - c.start >= c.added.size()) {
+                        continue; // no such object: the reference means null
+                    }
                     target = c.added.get(number - c.start);
-                    generation = 0;
                 } else if (c.replaced.containsKey(number)) {
                     target = c.replaced.get(number).obj();
-                    generation = c.replaced.get(number).ref().getGeneration();
                 } else {
                     target = reader.get(ref);
-                    generation = ref.getGeneration();
                 }
                 if (target == PdfNull.INSTANCE) {
                     continue; // a reference to nothing means null (7.3.10)
                 }
-                objects.put(number, new Numbered(generation, target));
+                boolean encryption = number == reader.encryptNumber() && number != 0 && number < c.start;
+                objects.put(number, new Kept(encryption, target));
                 stack.push(target);
             } else if (obj instanceof PdfDictionary d) {
                 d.entries().values().forEach(stack::push);
@@ -794,38 +861,53 @@ public final class Editor implements PageOwner {
             }
         }
 
+        Map<Integer, Integer> numbers = new HashMap<>();
+        for (int old : objects.keySet()) {
+            numbers.put(old, numbers.size() + 1);
+        }
+        Function<PdfObject, PdfObject> renumber = new Function<>() {
+            @Override
+            public PdfObject apply(PdfObject obj) {
+                if (obj instanceof PdfReference ref) {
+                    Integer number = numbers.get(ref.getNumber());
+                    return number != null ? new PdfReference(number, 0) : PdfNull.INSTANCE;
+                }
+                if (obj instanceof PdfDictionary d) {
+                    PdfDictionary copy = new PdfDictionary();
+                    d.entries().forEach((key, value) -> copy.put(key, apply(value)));
+                    return copy;
+                }
+                if (obj instanceof PdfArray a) {
+                    PdfArray copy = new PdfArray();
+                    a.forEach(item -> copy.add(apply(item)));
+                    return copy;
+                }
+                if (obj instanceof PdfStream s) {
+                    return new PdfStream(s.getData(), (PdfDictionary) apply(s.getDictionary()));
+                }
+                return obj;
+            }
+        };
+
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         PdfObject.writeAscii(out, "%PDF-" + reader.getHeaderVersion() + "\n");
         out.writeBytes(new byte[] {'%', (byte) 0xE2, (byte) 0xE3, (byte) 0xCF, (byte) 0xD3, '\n'});
-        int size = objects.isEmpty() ? 1 : objects.lastKey() + 1;
-        for (Map.Entry<Integer, Numbered> entry : objects.entrySet()) {
+        int size = objects.size() + 1;
+        int[] positions = new int[size];
+        for (Map.Entry<Integer, Kept> entry : objects.entrySet()) {
+            int number = numbers.get(entry.getKey());
+            PdfObject obj = renumber.apply(entry.getValue().obj());
+            positions[number] = out.size();
             offsets.put(entry.getKey(), out.size());
-            writeObject(out, entry.getKey(), entry.getValue().generation(),
-                    seal(entry.getKey(), entry.getValue().generation(), entry.getValue().obj()));
+            writeObject(out, number, 0, entry.getValue().encryption() ? obj : encrypt(number, 0, obj));
         }
         int xref = out.size();
-        PdfObject.writeAscii(out, "xref\n0 " + size + "\n");
-        // The free entries form a list: entry 0 starts it, each points to the next (7.5.4).
-        Map<Integer, Integer> nextFree = new HashMap<>();
-        int previous = 0;
+        PdfObject.writeAscii(out, "xref\n0 " + size + "\n0000000000 65535 f\r\n");
         for (int number = 1; number < size; number++) {
-            if (!offsets.containsKey(number)) {
-                nextFree.put(previous, number);
-                previous = number;
-            }
-        }
-        nextFree.put(previous, 0);
-        for (int number = 0; number < size; number++) {
-            if (offsets.containsKey(number)) {
-                PdfObject.writeAscii(out, String.format("%010d %05d n\r\n", offsets.get(number),
-                        objects.get(number).generation()));
-            } else {
-                PdfObject.writeAscii(out, String.format("%010d %05d f\r\n", nextFree.get(number),
-                        number == 0 ? 65535 : 0));
-            }
+            PdfObject.writeAscii(out, String.format("%010d 00000 n\r\n", positions[number]));
         }
         PdfObject.writeAscii(out, "trailer\n");
-        trailer(size, c.info).writeTo(out);
+        trailer(size, c.info, renumber).writeTo(out);
         PdfObject.writeAscii(out, "\nstartxref\n" + xref + "\n%%EOF\n");
         return out.toByteArray();
     }
@@ -854,6 +936,7 @@ public final class Editor implements PageOwner {
             entries.add(new XrefEntry(c.start + i, 0, out.size()));
             writeObject(out, c.start + i, 0, seal(c.start + i, 0, c.added.get(i)));
         }
+        // Below Integer.MAX_VALUE: toBytes checked that the update has room.
         int oldSize = reader.getTrailer().get("Size") instanceof PdfInteger s ? (int) s.getValue() : 0;
         int size = Math.max(c.start + c.added.size(), oldSize);
         int xref = out.size();

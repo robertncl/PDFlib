@@ -224,3 +224,34 @@ def test_pages_are_found_once():
     assert reader.pages == first and reader.pages is not first  # a fresh list each time
     first.clear()
     assert len(reader.pages) == 2
+
+
+def test_pages_stay_the_same_when_a_later_read_repairs_the_file():
+    # The cross-reference table points object 2 (the page tree, two pages) at its first
+    # definition and object 5 (a content stream) at the wrong place. Reading object 5 rebuilds
+    # the table, where the later definition of object 2, with one page, wins. Page numbers given
+    # out before that must still work.
+    parts = [b"%PDF-1.7\n"]
+    offsets = {}
+
+    def obj(number, body):
+        offsets.setdefault(number, sum(map(len, parts)))
+        parts.append(b"%d 0 obj\n%s\nendobj\n" % (number, body))
+
+    obj(1, b"<< /Type /Catalog /Pages 2 0 R >>")
+    obj(2, b"<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>")
+    obj(3, b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 5 0 R >>")
+    obj(4, b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] >>")
+    obj(5, b"<< /Length 0 >>\nstream\n\nendstream")
+    obj(2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>")
+    offsets[5] = offsets[1]
+    xref = sum(map(len, parts))
+    parts.append(b"xref\n0 6\n0000000000 65535 f\r\n")
+    parts += [b"%010d 00000 n\r\n" % offsets[n] for n in range(1, 6)]
+    parts.append(b"trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n" % xref)
+    reader = PdfReader(b"".join(parts))
+    assert len(reader.pages) == 2 and not reader.repaired
+    assert reader.extract_text(0) == ""
+    assert reader.repaired
+    assert len(reader.pages) == 2
+    assert reader.extract_text(1) == ""

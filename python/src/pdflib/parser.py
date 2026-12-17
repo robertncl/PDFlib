@@ -384,8 +384,11 @@ def _parse_number(token: bytes):  # -> PdfInteger | PdfReal | None | _OUT_OF_RAN
     whole, dot, fraction = body.partition(b".")
     if not (whole or fraction) or (whole and not whole.isdigit()) or (fraction and not fraction.isdigit()):
         return None
-    if not dot and len(whole.lstrip(b"0")) <= 19:  # int() of a long token is slow, and limited
-        value = int(token)
+    digits = whole.lstrip(b"0")
+    if not dot and len(digits) <= 19:  # int() of a long token is slow, and limited
+        value = int(digits or b"0")
+        if token[:1] == b"-":
+            value = -value
         if _INT_MIN <= value <= _INT_MAX:
             return PdfInteger(value)
     # A real, or an integer too large for 64 bits (read as a real, as in Java and .NET).

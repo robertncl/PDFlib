@@ -5,7 +5,7 @@ import time
 
 import pytest
 
-from pdflib import Document, Editor, PdfName, PdfReader, PdfStream, PdfSyntaxError, PdfWriter
+from pdflib import NULL, Document, Editor, PdfName, PdfReference, PdfReader, PdfStream, PdfSyntaxError, PdfWriter
 
 TESTDATA = os.path.join(os.path.dirname(__file__), "..", "..", "testdata")
 
@@ -31,7 +31,7 @@ def edited(name):
 
 # The same edits must produce these exact bytes in every language.
 EDITED_SHA256 = {
-    ("classic.pdf", False): "bdb13fab12a2214b445cdf37824e1734148d812e2e03ff6e71566bf175ee3c40",
+    ("classic.pdf", False): "cc119bc06008a922a5001551fa5c9f10784b49904be05d54d7d60c6cebade683",
     ("classic.pdf", True): "9835a8416b228bf60964cc01879970968b5ca6f5346e8e13ab981199dea97a5c",
     ("xref-stream.pdf", True): "154c0352883b1fa1d137cac232bc5e5fe343415b88dc328cbe3aabad3e5fd238",
 }
@@ -109,8 +109,12 @@ def test_inherited_and_shared_resources():
     assert reader.extract_text(1) == "Second page\nStamped"
     assert reader.extract_text(0) == before.extract_text(0)
     assert "Resources" not in before.pages[1] and "Resources" in reader.pages[1]
-    pages_node = reader.resolve(reader.catalog["Pages"])
-    assert pages_node["Resources"] == before.resolve(before.catalog["Pages"])["Resources"]
+    # The page tree keeps its resources (the file is numbered anew, so compare what they hold).
+    fonts = reader.resolve(reader.resolve(reader.catalog["Pages"])["Resources"])["Font"]
+    old_fonts = before.resolve(before.resolve(before.catalog["Pages"])["Resources"])["Font"]
+    assert fonts.keys() == old_fonts.keys()
+    for name in fonts:
+        assert reader.resolve(fonts[name]) == before.resolve(old_fonts[name])
 
 
 def _one_page(content, resources):
@@ -192,3 +196,35 @@ def test_large_document_is_quick():
     assert time.perf_counter() - start < 5
     for data in (whole, update):
         assert PdfReader(data).extract_text(1999) == "Page 2000\nLast"
+
+
+def test_whole_file_is_numbered_anew():
+    # A hostile Size (or sparse numbers) must not inflate the cross-reference table.
+    doc = Document()
+    doc.add_page()
+    data = doc.to_bytes().replace(b"/Size 5", b"/Size 2000000000", 1)
+    editor = Editor(PdfReader(data))
+    editor.page(0).draw_text("Hi", 10, 10)
+    out = editor.to_bytes()
+    assert len(out) < 4000
+    reader = PdfReader(out)
+    assert not reader.repaired and reader.object_numbers == list(range(1, len(reader.object_numbers) + 1))
+    assert reader.extract_text(0) == "Hi"
+    # An update must stay above Size, and there is no room above this one.
+    editor = Editor(PdfReader(doc.to_bytes().replace(b"/Size 5", b"/Size 2147483647", 1)))
+    editor.page(0).draw_text("Hi", 10, 10)
+    with pytest.raises(PdfSyntaxError):
+        editor.to_bytes(incremental=True)
+    assert PdfReader(editor.to_bytes()).extract_text(0) == "Hi"
+
+
+def test_reference_to_a_missing_object_stays_null():
+    # The page's resources refer to object 6, which does not exist: a null (7.3.10) that new
+    # objects must not take the place of, and whose number saving whole must not trip over.
+    data = _one_page(b"", lambda writer: {"Extra": PdfReference(6)})
+    assert b"/Extra 6 0 R" in data and b"/Size 5" in data
+    for incremental in (False, True):
+        editor = Editor(PdfReader(data))
+        editor.page(0).draw_text("Hi", 10, 10)
+        reader = PdfReader(editor.to_bytes(incremental))
+        assert reader.resolve(reader.resolve(reader.pages[0]["Resources"]).get("Extra")) is NULL

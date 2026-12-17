@@ -35,7 +35,7 @@ class FormsTest {
 
     static final String FORM_SHA256 = "3c7354d7426db9781c2e422019dd95fe3c884bb55e00f0903fa2a850fca38bca";
     static final String FILLED_SHA256 = "670680a83967bd3215a380a5938a8535fbbc9cd734acb17b2ec03dacbc7d6cb3";
-    static final String FLAT_SHA256 = "88544725db552db5b92e230e6ca4d8737e623e66720bc2060af52a35f05adb6d";
+    static final String FLAT_SHA256 = "fb7d938d1cb9f32025f96413b640acbfa3abb5d906825c6e6c2f22d28a689362";
 
     /** Built the same way in the Python and .NET suites; see FORM_SHA256. */
     static Document sample() {

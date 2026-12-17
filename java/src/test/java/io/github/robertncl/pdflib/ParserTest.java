@@ -224,6 +224,8 @@ class ParserTest {
     void longIntegerIsReadAsAReal() {
         assertEquals(new PdfReal(1e30), parse("1" + "0".repeat(30)));
         assertEquals(new PdfInteger(7), parse("0".repeat(40) + "7")); // leading zeros do not count
+        assertEquals(new PdfInteger(7), parse("0".repeat(5000) + "7"));
+        assertEquals(new PdfInteger(-7), parse("-" + "0".repeat(5000) + "7"));
     }
 
     @Test

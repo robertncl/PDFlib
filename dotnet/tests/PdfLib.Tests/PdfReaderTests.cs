@@ -253,4 +253,47 @@ public class PdfReaderTests
         Assert.NotSame(first, reader.Pages);
         Assert.Equal(2, reader.Pages.Count);
     }
+
+    [Fact]
+    public void PagesStayTheSameWhenALaterReadRepairsTheFile()
+    {
+        // The cross-reference table points object 2 (the page tree, two pages) at its first
+        // definition and object 5 (a content stream) at the wrong place. Reading object 5 rebuilds
+        // the table, where the later definition of object 2, with one page, wins. Page numbers
+        // given out before that must still work.
+        var file = new System.Text.StringBuilder("%PDF-1.7\n");
+        var offsets = new int[6];
+        (int Number, string Body)[] objects =
+        {
+            (1, "<< /Type /Catalog /Pages 2 0 R >>"),
+            (2, "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>"),
+            (3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 5 0 R >>"),
+            (4, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] >>"),
+            (5, "<< /Length 0 >>\nstream\n\nendstream"),
+            (2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"),
+        };
+        foreach (var (number, body) in objects)
+        {
+            if (offsets[number] == 0)
+            {
+                offsets[number] = file.Length;
+            }
+            file.Append($"{number} 0 obj\n{body}\nendobj\n");
+        }
+        offsets[5] = offsets[1];
+        int xref = file.Length;
+        file.Append("xref\n0 6\n0000000000 65535 f\r\n");
+        for (int number = 1; number < 6; number++)
+        {
+            file.Append($"{offsets[number]:D10} 00000 n\r\n");
+        }
+        file.Append($"trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n");
+        var reader = new PdfReader(B(file.ToString()));
+        Assert.Equal(2, reader.Pages.Count);
+        Assert.False(reader.IsRepaired);
+        Assert.Equal("", reader.ExtractText(0));
+        Assert.True(reader.IsRepaired);
+        Assert.Equal(2, reader.Pages.Count);
+        Assert.Equal("", reader.ExtractText(1));
+    }
 }
