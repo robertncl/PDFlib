@@ -172,3 +172,52 @@ def test_type3_font_matrix_scales_widths():
     chunk = reader.extract_chunks(0)[0]
     assert chunk.text == "AB"
     assert chunk.end_x == pytest.approx(20.0)  # two glyphs, each 100 * 0.01 * 10 points wide
+
+
+def _page_with(writer: PdfWriter, contents, resources=None) -> PdfReader:
+    pages = writer.reserve()
+    page = writer.add({"Type": PdfName("Page"), "Parent": pages, "MediaBox": [0, 0, 1, 1],
+                       "Contents": contents, "Resources": resources or {}})
+    writer.set(pages, {"Type": PdfName("Pages"), "Kids": [page], "Count": 1})
+    return PdfReader(writer.to_bytes(writer.add({"Type": PdfName("Catalog"), "Pages": pages})))
+
+
+def test_content_bytes_are_capped(monkeypatch):
+    # A form of nothing but white space has no operators to count; drawing it
+    # again and again, or listing one content stream many times, must still end.
+    monkeypatch.setattr(text_module, "MAX_CONTENT_BYTES", 100_000)
+    writer = PdfWriter()
+    form = writer.add(PdfStream(b" " * 10_000, {"Type": PdfName("XObject"), "Subtype": PdfName("Form"),
+                                                "BBox": [0, 0, 1, 1]}))
+    few = _page_with(writer, writer.add(PdfStream(b"/X Do " * 5)), {"XObject": {"X": form}})
+    assert few.extract_text(0) == ""
+    many = _page_with(writer, writer.add(PdfStream(b"/X Do " * 50)), {"XObject": {"X": form}})
+    with pytest.raises(PdfSyntaxError, match="bytes"):
+        many.extract_text(0)
+
+    writer = PdfWriter()
+    spaces = writer.add(PdfStream(b" " * 10_000))
+    assert _page_with(writer, [spaces] * 5).extract_text(0) == ""
+    writer = PdfWriter()
+    spaces = writer.add(PdfStream(b" " * 10_000))
+    with pytest.raises(PdfSyntaxError, match="bytes"):
+        _page_with(writer, [spaces] * 50).extract_text(0)
+
+
+def test_shared_streams_are_decoded_once(monkeypatch):
+    # Fonts that share a ToUnicode CMap, and a form drawn many times.
+    cmap = (b"begincmap 1 begincodespacerange <00> <FF> endcodespacerange "
+            b"1 beginbfchar <41> <0042> endbfchar endcmap")
+    writer = PdfWriter()
+    to_unicode = writer.add(PdfStream(cmap))
+    fonts = {f"F{i}": {"Type": PdfName("Font"), "Subtype": PdfName("Type1"), "BaseFont": PdfName("Helvetica"),
+                       "ToUnicode": to_unicode} for i in range(20)}
+    form = writer.add(PdfStream(b"BT /F0 1 Tf (A) Tj ET", {"Type": PdfName("XObject"), "Subtype": PdfName("Form"),
+                                                          "BBox": [0, 0, 1, 1]}))
+    content = b"".join(b"BT /F%d 1 Tf %d 0 Td (A) Tj ET " % (i, 10 * i) for i in range(20)) + b"/X Do " * 20
+    reader = _page_with(writer, writer.add(PdfStream(content)), {"Font": fonts, "XObject": {"X": form}})
+    calls = []
+    decode = reader.decode_stream
+    monkeypatch.setattr(reader, "decode_stream", lambda stream: calls.append(stream) or decode(stream))
+    assert reader.extract_text(0).replace(" ", "").startswith("B" * 20)
+    assert len(calls) == 3  # the page, the CMap and the form

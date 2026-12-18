@@ -202,4 +202,76 @@ public sealed class TextExtractorTests : IDisposable
         Assert.Equal("AB", chunk.Text);
         Assert.Equal(20.0, chunk.EndX, 9); // two glyphs, each 100 * 0.01 * 10 points wide
     }
+
+    private static PdfReader PageWith(PdfWriter writer, PdfObject contents, PdfDictionary resources)
+    {
+        PdfReference pages = writer.Reserve();
+        PdfReference page = writer.Add(new PdfDictionary().Set("Type", new PdfName("Page")).Set("Parent", pages)
+            .Set("MediaBox", PdfArray.Of(0, 0, 1, 1)).Set("Contents", contents).Set("Resources", resources));
+        writer.Set(pages, new PdfDictionary().Set("Type", new PdfName("Pages")).Set("Kids", PdfArray.Of(page)).Set("Count", 1));
+        return new PdfReader(writer.ToBytes(writer.Add(new PdfDictionary().Set("Type", new PdfName("Catalog")).Set("Pages", pages))));
+    }
+
+    [Fact]
+    public void ContentBytesAreCapped()
+    {
+        // A form of nothing but white space has no operators to count; drawing it again and again,
+        // or listing one content stream many times, must still end.
+        TextExtractor.ContentByteLimit = 100_000;
+        try
+        {
+            foreach (int draws in new[] { 5, 50 })
+            {
+                var writer = new PdfWriter();
+                PdfReference form = writer.Add(new PdfStream(B(new string(' ', 10_000)), Form(null)));
+                var reader = PageWith(writer, writer.Add(new PdfStream(B(string.Concat(Enumerable.Repeat("/X Do ", draws))))),
+                    new PdfDictionary().Set("XObject", new PdfDictionary().Set("X", form)));
+                if (draws == 5)
+                {
+                    Assert.Equal("", reader.ExtractText(0));
+                }
+                else
+                {
+                    Assert.Contains("bytes", Assert.Throws<PdfSyntaxException>(() => reader.ExtractText(0)).Message);
+                }
+            }
+            foreach (int copies in new[] { 5, 50 })
+            {
+                var writer = new PdfWriter();
+                PdfReference spaces = writer.Add(new PdfStream(B(new string(' ', 10_000))));
+                var reader = PageWith(writer, new PdfArray(Enumerable.Repeat<object?>(spaces, copies)), new PdfDictionary());
+                if (copies == 5)
+                {
+                    Assert.Equal("", reader.ExtractText(0));
+                }
+                else
+                {
+                    Assert.Contains("bytes", Assert.Throws<PdfSyntaxException>(() => reader.ExtractText(0)).Message);
+                }
+            }
+        }
+        finally
+        {
+            TextExtractor.ContentByteLimit = TextExtractor.MaxContentBytes;
+        }
+    }
+
+    [Fact]
+    public void FontsShareACMap()
+    {
+        const string cmap = "begincmap 1 begincodespacerange <00> <FF> endcodespacerange "
+            + "1 beginbfchar <41> <0042> endbfchar endcmap";
+        var writer = new PdfWriter();
+        PdfReference toUnicode = writer.Add(new PdfStream(B(cmap)));
+        var fonts = new PdfDictionary();
+        var content = new System.Text.StringBuilder();
+        for (int i = 0; i < 20; i++)
+        {
+            fonts.Set("F" + i, new PdfDictionary().Set("Type", new PdfName("Font")).Set("Subtype", new PdfName("Type1"))
+                .Set("BaseFont", new PdfName("Helvetica")).Set("ToUnicode", toUnicode));
+            content.Append($"BT /F{i} 1 Tf {10 * i} 0 Td (A) Tj ET ");
+        }
+        var reader = PageWith(writer, writer.Add(new PdfStream(B(content.ToString()))), new PdfDictionary().Set("Font", fonts));
+        Assert.Equal(new string('B', 20), reader.ExtractText(0).Replace(" ", ""));
+    }
 }

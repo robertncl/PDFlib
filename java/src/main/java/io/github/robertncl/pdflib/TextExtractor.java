@@ -22,14 +22,23 @@ import java.util.Set;
  * where a gap is wider than about half a space. Form XObjects are followed.
  *
  * <p>Untrusted files: the work for one page is capped at {@link #MAX_OPERATIONS} content
- * operators, counting those in forms each time a form is drawn, so a file of forms that draw each
- * other many times over cannot run for hours. Past the cap, {@link PdfSyntaxException} is thrown.
+ * operators and {@link #MAX_CONTENT_BYTES} bytes of content, counting those in forms each time a
+ * form is drawn, so a file of forms that draw each other many times over cannot run for hours, and
+ * neither can a small form of nothing but white space drawn again and again. Past either cap,
+ * {@link PdfSyntaxException} is thrown. Each stream (contents, form or CMap) is decoded once per
+ * page, however often it is used.
  */
 public final class TextExtractor {
 
     /** The most content operators run to extract one page's text. */
     public static final int MAX_OPERATIONS = 2_000_000;
     static int maxOperations = MAX_OPERATIONS; // tests lower it
+    /**
+     * The most bytes of content read to extract one page's text: the page's content streams, and
+     * each form's content every time the form is drawn.
+     */
+    public static final long MAX_CONTENT_BYTES = 256L * 1024 * 1024;
+    static long maxContentBytes = MAX_CONTENT_BYTES; // tests lower it
     private static final int MAX_FORM_DEPTH = 16;
     private static final int MAX_STATE_DEPTH = 256;
     private static final double[] IDENTITY = {1, 0, 0, 1, 0, 0};
@@ -392,14 +401,10 @@ public final class TextExtractor {
         final Map<Long, Double> cidWidths = new HashMap<>();
         final List<double[]> cidWidthRanges = new ArrayList<>(); // {low, high, width}
 
-        FontInfo(PdfReader reader, PdfDictionary font) {
+        FontInfo(PdfReader reader, PdfDictionary font, java.util.function.Function<PdfStream, CMap> cmaps) {
             composite = new PdfName("Type0").equals(font.get("Subtype"));
             if (reader.resolve(font.get("ToUnicode")) instanceof PdfStream stream) {
-                try {
-                    toUnicode = CMap.parse(reader.decodeStream(stream));
-                } catch (PdfException e) {
-                    toUnicode = null;
-                }
+                toUnicode = cmaps.apply(stream);
             }
             if (new PdfName("Type3").equals(font.get("Subtype"))
                     && reader.resolve(font.get("FontMatrix")) instanceof PdfArray matrix && matrix.size() == 6) {
@@ -409,7 +414,7 @@ public final class TextExtractor {
                 }
             }
             if (composite) {
-                initComposite(reader, font);
+                initComposite(reader, font, cmaps);
             } else {
                 initSimple(reader, font);
             }
@@ -489,15 +494,12 @@ public final class TextExtractor {
             };
         }
 
-        private void initComposite(PdfReader reader, PdfDictionary font) {
+        private void initComposite(PdfReader reader, PdfDictionary font,
+                java.util.function.Function<PdfStream, CMap> cmaps) {
             PdfObject enc = reader.resolve(font.get("Encoding"));
             if (enc instanceof PdfStream stream) {
-                try {
-                    encoding = CMap.parse(reader.decodeStream(stream));
-                    identity = false;
-                } catch (PdfException e) {
-                    encoding = null;
-                }
+                encoding = cmaps.apply(stream);
+                identity = encoding == null;
             } else if (enc instanceof PdfName name) {
                 String value = name.getValue();
                 identity = value.equals("Identity-H") || value.equals("Identity-V");
@@ -689,6 +691,15 @@ public final class TextExtractor {
         return new double[] {1, 0, 0, 1, tx, ty};
     }
 
+    /** An embedded CMap; null if it cannot be read. */
+    static CMap parseCMap(PdfReader reader, PdfStream stream) {
+        try {
+            return CMap.parse(reader.decodeStream(stream));
+        } catch (PdfException e) {
+            return null;
+        }
+    }
+
     private static final class Extractor {
         final PdfReader reader;
         final List<TextChunk> chunks = new ArrayList<>();
@@ -696,9 +707,40 @@ public final class TextExtractor {
         final Map<PdfDictionary, FontInfo> fonts = new IdentityHashMap<>();
         final Set<PdfDictionary> badFonts = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
         final Deque<Integer> formStack = new ArrayDeque<>();
+        long contentBytes;
+        // Decoded forms and parsed CMaps, by their stream; null values for those that cannot be read.
+        final Map<PdfStream, byte[]> decoded = new IdentityHashMap<>();
+        final Map<PdfStream, CMap> cmaps = new IdentityHashMap<>();
 
         Extractor(PdfReader reader) {
             this.reader = reader;
+        }
+
+        void countBytes(long size) {
+            contentBytes += size;
+            if (contentBytes > maxContentBytes) {
+                throw new PdfSyntaxException("page content runs more than " + maxContentBytes + " bytes");
+            }
+        }
+
+        byte[] decoded(PdfStream stream) {
+            if (!decoded.containsKey(stream)) {
+                byte[] data;
+                try {
+                    data = reader.decodeStream(stream);
+                } catch (PdfException e) {
+                    data = null;
+                }
+                decoded.put(stream, data);
+            }
+            return decoded.get(stream);
+        }
+
+        CMap cmap(PdfStream stream) {
+            if (!cmaps.containsKey(stream)) {
+                cmaps.put(stream, parseCMap(reader, stream));
+            }
+            return cmaps.get(stream);
         }
 
         void run(byte[] data, PdfDictionary resources, double[] ctm) {
@@ -706,6 +748,7 @@ public final class TextExtractor {
             TextState ts = new TextState();
             double[] tm = IDENTITY;
             double[] tlm = IDENTITY;
+            countBytes(data.length);
             for (Operation operation : parseContent(data)) {
                 if (++operations > maxOperations) {
                     throw new PdfSyntaxException("page content runs more than " + maxOperations + " operators");
@@ -870,7 +913,7 @@ public final class TextExtractor {
             FontInfo info = fonts.get(font);
             if (info == null) {
                 try {
-                    info = new FontInfo(reader, font);
+                    info = new FontInfo(reader, font, this::cmap);
                     fonts.put(font, info);
                 } catch (PdfException e) {
                     badFonts.add(font);
@@ -903,10 +946,8 @@ public final class TextExtractor {
                 matrix = IDENTITY;
             }
             PdfObject own = reader.resolve(form.getDictionary().get("Resources"));
-            byte[] data;
-            try {
-                data = reader.decodeStream(form);
-            } catch (PdfException e) {
+            byte[] data = decoded(form);
+            if (data == null) {
                 return;
             }
             formStack.push(key);
@@ -1038,10 +1079,20 @@ public final class TextExtractor {
             streams.add(contents);
         }
         Parser.ByteBuilder data = new Parser.ByteBuilder();
+        long size = 0;
+        Map<PdfStream, byte[]> decoded = new IdentityHashMap<>(); // a page may list one stream many times
         for (PdfObject item : streams) {
             if (reader.resolve(item) instanceof PdfStream stream) {
-                byte[] decoded = reader.decodeStream(stream);
-                data.add(decoded, 0, decoded.length);
+                byte[] part = decoded.get(stream);
+                if (part == null) {
+                    part = reader.decodeStream(stream);
+                    decoded.put(stream, part);
+                }
+                size += part.length + 1;
+                if (size > maxContentBytes) {
+                    throw new PdfSyntaxException("page content runs more than " + maxContentBytes + " bytes");
+                }
+                data.add(part, 0, part.length);
                 data.add('\n'); // streams split at token boundaries (7.8.2)
             }
         }

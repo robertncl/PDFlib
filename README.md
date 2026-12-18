@@ -78,8 +78,9 @@ headers found when the file is repaired), so a damaged object such as an
 unterminated string cannot make every object scan the rest of the file; reading
 or repairing a file takes time linear in its size. Malformed input raises
 `PdfSyntaxError` (`PdfSyntaxException`), including names containing `#00` and
-numbers too large for a double. The whole file is still read into memory, so
-cap the size of files you accept.
+numbers too large for a double. A string that many objects share (an outline
+title, a field value) is turned into text once, so every use shares one copy.
+The whole file is still read into memory, so cap the size of files you accept.
 
 The shared test files in `testdata/` are built byte by byte by
 `testdata/generate.py`, without using this library. The exceptions are the
@@ -131,8 +132,11 @@ font's default width. That only affects how spaces between words are inferred.
 Not yet: CNS-EUC and Johab CMaps; Identity-H fonts with neither ToUnicode nor an embedded `cmap`,
 which need Adobe's CID-to-Unicode tables; Type 3 glyph
 procedures, marked-content `ActualText`, and text in annotations. For untrusted
-files, the work for one page is capped at two million content operators, so
-forms that draw each other many times over cannot run for hours.
+files, the work for one page is capped at two million content operators and
+256 MiB of content (`MAX_CONTENT_BYTES`), counting a form's content each time it
+is drawn, so forms that draw each other many times over cannot run for hours,
+and neither can a small form of white space drawn again and again. Each content
+stream, form and CMap is decoded once per page, however often the page uses it.
 
 ## Extracting images
 
@@ -608,7 +612,10 @@ an associated file (the catalog's `AF`) with an `AFRelationship`,
 hybrid invoices such as Factur-X and ZUGFeRD carry their XML. Reading follows
 the name tree's `Kids` at most 32 levels deep, each node once, and reads at most
 100,000 entries. Page label trees are read the same way. Letters and Roman
-numerals give way to decimal for numbers too large to write that way.
+numerals give way to decimal for numbers too large to write that way, and a
+label's prefix is cut to 256 characters, since every page of its range repeats
+it. A stream that several attachments share is decoded once, and they share its
+data.
 
 ## Annotations
 

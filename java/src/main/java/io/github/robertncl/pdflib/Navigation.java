@@ -9,7 +9,9 @@ import java.util.Collection;
 import java.util.Comparator;
 import java.util.Deque;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.function.Function;
 
@@ -20,12 +22,16 @@ import java.util.function.Function;
  *
  * <p>Untrusted files: the number and name trees are read at most {@link #MAX_TREE_DEPTH} levels
  * deep, each node once, and at most {@link #MAX_ENTRIES} entries in all; a label's number is
- * written in decimal when letters or Roman numerals would be too long.
+ * written in decimal when letters or Roman numerals would be too long, and a label's prefix is cut
+ * to {@link #MAX_PREFIX} characters (code points), since it is repeated on every page of its range.
+ * An attachment's data is decoded once, however many file specifications share it.
  */
 final class Navigation {
 
     static final int MAX_TREE_DEPTH = 32;
     static final int MAX_ENTRIES = 100_000;
+    /** The longest page label prefix read, in characters (code points). */
+    static final int MAX_PREFIX = 256;
     private static final int MAX_LETTERED = 26 * 100;
     private static final int MAX_ROMAN = 4999;
 
@@ -219,6 +225,9 @@ final class Navigation {
             }
             PageLabelStyle style = reader.resolve(label.get("S")) instanceof PdfName s ? PageLabelStyle.of(s.getValue()) : null;
             String prefix = reader.resolve(label.get("P")) instanceof PdfString p ? p.toText() : "";
+            if (prefix.codePointCount(0, prefix.length()) > MAX_PREFIX) {
+                prefix = prefix.substring(0, prefix.offsetByCodePoints(0, MAX_PREFIX));
+            }
             long start = reader.resolve(label.get("St")) instanceof PdfInteger st && st.getValue() >= 1
                     && st.getValue() <= Integer.MAX_VALUE ? st.getValue() : 1;
             ranges.add(new Range((int) key.getValue(), style, prefix, start));
@@ -243,6 +252,7 @@ final class Navigation {
         if (!(reader.resolve(reader.getCatalog().get("Names")) instanceof PdfDictionary names)) {
             return out;
         }
+        Map<PdfStream, byte[]> decoded = new IdentityHashMap<>(); // file specifications may share a stream
         for (Entry entry : treeEntries(reader, names.get("EmbeddedFiles"), "Names")) {
             if (!(reader.resolve(entry.value()) instanceof PdfDictionary spec)
                     || !(reader.resolve(spec.get("EF")) instanceof PdfDictionary files)) {
@@ -265,7 +275,12 @@ final class Navigation {
             String mimeType = reader.resolve(stream.getDictionary().get("Subtype")) instanceof PdfName s ? s.getValue() : null;
             String description = reader.resolve(spec.get("Desc")) instanceof PdfString d ? d.toText() : null;
             String relationship = reader.resolve(spec.get("AFRelationship")) instanceof PdfName r ? r.getValue() : null;
-            out.add(new Attachment(name, reader.decodeStream(stream), mimeType, description, relationship));
+            byte[] data = decoded.get(stream);
+            if (data == null) {
+                data = reader.decodeStream(stream);
+                decoded.put(stream, data);
+            }
+            out.add(new Attachment(name, data, mimeType, description, relationship));
         }
         return out;
     }

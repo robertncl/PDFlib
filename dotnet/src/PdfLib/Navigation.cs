@@ -137,12 +137,16 @@ public sealed class ViewerPreferences
 /// <remarks>
 /// Untrusted files: the number and name trees are read at most <see cref="MaxTreeDepth"/> levels
 /// deep, each node once, and at most <see cref="MaxEntries"/> entries in all; a label's number is
-/// written in decimal when letters or Roman numerals would be too long.
+/// written in decimal when letters or Roman numerals would be too long, and a label's prefix is cut
+/// to <see cref="MaxPrefix"/> characters (code points), since it is repeated on every page of its
+/// range. An attachment's data is decoded once, however many file specifications share it.
 /// </remarks>
 internal static class Navigation
 {
     internal const int MaxTreeDepth = 32;
     internal const int MaxEntries = 100_000;
+    /// <summary>The longest page label prefix read, in characters (code points).</summary>
+    internal const int MaxPrefix = 256;
     private const int MaxLettered = 26 * 100;
     private const int MaxRoman = 4999;
 
@@ -393,7 +397,7 @@ internal static class Navigation
                 continue;
             }
             PageLabelStyle? style = reader.Resolve(label.Get("S")) is PdfName s ? StyleOf(s.Value) : null;
-            string prefix = reader.Resolve(label.Get("P")) is PdfString p ? p.ToText() : "";
+            string prefix = reader.Resolve(label.Get("P")) is PdfString p ? CutPrefix(p.ToText()) : "";
             long start = reader.Resolve(label.Get("St")) is PdfInteger st && st.Value >= 1 && st.Value <= int.MaxValue
                 ? st.Value : 1;
             ranges.Add(((int)k.Value, style, prefix, start));
@@ -416,6 +420,17 @@ internal static class Navigation
         return labels.Count > count ? labels.GetRange(0, count) : labels;
     }
 
+    /// <summary>The first <see cref="MaxPrefix"/> code points of a prefix.</summary>
+    private static string CutPrefix(string prefix)
+    {
+        int end = 0;
+        for (int count = 0; end < prefix.Length && count < MaxPrefix; count++)
+        {
+            end += char.IsSurrogatePair(prefix, end) ? 2 : 1;
+        }
+        return end < prefix.Length ? prefix[..end] : prefix;
+    }
+
     internal static List<Attachment> ReadAttachments(PdfReader reader)
     {
         var output = new List<Attachment>();
@@ -423,6 +438,8 @@ internal static class Navigation
         {
             return output;
         }
+        // File specifications may share a stream: decode it once.
+        var decoded = new Dictionary<PdfStream, byte[]>(ReferenceEqualityComparer.Instance);
         foreach (var (key, value) in TreeEntries(reader, names.Get("EmbeddedFiles"), "Names"))
         {
             if (reader.Resolve(value) is not PdfDictionary spec || reader.Resolve(spec.Get("EF")) is not PdfDictionary files)
@@ -447,7 +464,12 @@ internal static class Navigation
             string? mimeType = reader.Resolve(stream.Dictionary.Get("Subtype")) is PdfName s ? s.Value : null;
             string? description = reader.Resolve(spec.Get("Desc")) is PdfString d ? d.ToText() : null;
             string? relationship = reader.Resolve(spec.Get("AFRelationship")) is PdfName r ? r.Value : null;
-            output.Add(new Attachment(name, reader.DecodeStream(stream), mimeType, description, relationship));
+            if (!decoded.TryGetValue(stream, out byte[]? data))
+            {
+                data = reader.DecodeStream(stream);
+                decoded[stream] = data;
+            }
+            output.Add(new Attachment(name, data, mimeType, description, relationship));
         }
         return output;
     }

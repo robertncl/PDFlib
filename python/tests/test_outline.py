@@ -198,3 +198,20 @@ def test_text_strings():
     assert PdfString(b"\xfe\xff\x00A\xd8\x3d\xde\x00").to_text() == "A😀"
     assert PdfString(b"\xef\xbb\xbfcaf\xc3\xa9").to_text() == "café"
     assert PdfString.text("Ünïcode ✓").to_text() == "Ünïcode ✓"
+
+
+def test_shared_title_is_read_once():
+    # Many items with one long title: each must not get its own copy.
+    def build(writer, page, outlines):
+        title = writer.add(PdfString(b"t" * 10_000))
+        items = [writer.reserve() for _ in range(100)]
+        for i, item in enumerate(items):
+            entry = {"Title": title, "Parent": outlines}
+            if i + 1 < len(items):
+                entry["Next"] = items[i + 1]
+            writer.set(item, entry)
+        writer.set(outlines, {"First": items[0], "Last": items[-1], "Count": len(items)})
+
+    found = _with_outline(build).outline()
+    assert len(found) == 100 and found[0].title == "t" * 10_000
+    assert all(item.title is found[0].title for item in found)

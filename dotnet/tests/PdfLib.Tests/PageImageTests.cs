@@ -111,4 +111,27 @@ public class PageImageTests
         Assert.Equal("jpg", found[0].Format);
         Assert.Equal(File.ReadAllBytes(TestData("gray.jpg")), found[0].Data);
     }
+
+    [Fact]
+    public void SharedColorTable()
+    {
+        var writer = new PdfWriter();
+        PdfReference table = writer.Add(new PdfStream(new byte[] { 0, 0, 0, 255, 255, 255 }));
+        var space = PdfArray.Of(new PdfName("Indexed"), new PdfName("DeviceRGB"), 1, table);
+        var xobjects = new PdfDictionary();
+        for (int i = 0; i < 20; i++)
+        {
+            xobjects.Set("Im" + i, writer.Add(new PdfStream(new byte[] { 0x80 }, new PdfDictionary()
+                .Set("Type", new PdfName("XObject")).Set("Subtype", new PdfName("Image")).Set("Width", 1)
+                .Set("Height", 1).Set("BitsPerComponent", 1).Set("ColorSpace", space))));
+        }
+        PdfReference pages = writer.Reserve();
+        PdfReference page = writer.Add(new PdfDictionary().Set("Type", new PdfName("Page")).Set("Parent", pages)
+            .Set("MediaBox", PdfArray.Of(0, 0, 1, 1)).Set("Resources", new PdfDictionary().Set("XObject", xobjects)));
+        writer.Set(pages, new PdfDictionary().Set("Type", new PdfName("Pages")).Set("Kids", PdfArray.Of(page)).Set("Count", 1));
+        var reader = new PdfReader(writer.ToBytes(writer.Add(new PdfDictionary().Set("Type", new PdfName("Catalog")).Set("Pages", pages))));
+        var found = reader.GetImages(0);
+        Assert.Equal(20, found.Count);
+        Assert.All(found, image => Assert.Equal("png", image.Format));
+    }
 }

@@ -13,6 +13,9 @@ in the resources of the forms it uses, each as a file:
 - anything else (JBIG2, Lab, Separation, DeviceN) as its data with the
   filters before the image codec undone (``raw``).
 
+A color table (an Indexed color space's lookup stream) shared by many images
+is decoded once per call.
+
 Not read: inline images, soft masks (SMask) and color key masking; colors are
 not color-managed (an ICC profile is read only for its number of components).
 """
@@ -59,12 +62,16 @@ class PageImage:
 
 def page_images(reader: "PdfReader", resources: PdfObject | None) -> list[PageImage]:
     out: list[PageImage] = []
-    _walk(reader, resources, "", set(), 0, out)
+    _walk(reader, resources, "", set(), 0, out, {})
     return out
 
 
+# Decoded color tables, by id of their stream (kept with it, so the id stays its own).
+_Lookups = dict[int, tuple[PdfStream, bytes]]
+
+
 def _walk(reader: "PdfReader", resources: PdfObject | None, prefix: str, seen: set[int], depth: int,
-          out: list[PageImage]) -> None:
+          out: list[PageImage], lookups: _Lookups) -> None:
     resources = reader.resolve(resources)
     if not isinstance(resources, PdfDictionary) or depth > _MAX_DEPTH:
         return
@@ -81,9 +88,9 @@ def _walk(reader: "PdfReader", resources: PdfObject | None, prefix: str, seen: s
             continue
         subtype = stream.dictionary.get("Subtype")
         if subtype == PdfName("Image"):
-            out.append(_image(reader, prefix + name, stream))
+            out.append(_image(reader, prefix + name, stream, lookups))
         elif subtype == PdfName("Form"):
-            _walk(reader, stream.dictionary.get("Resources"), f"{prefix}{name}/", seen, depth + 1, out)
+            _walk(reader, stream.dictionary.get("Resources"), f"{prefix}{name}/", seen, depth + 1, out, lookups)
 
 
 def _int(reader: "PdfReader", d: PdfDictionary, key: str, default: int) -> int:
@@ -91,7 +98,7 @@ def _int(reader: "PdfReader", d: PdfDictionary, key: str, default: int) -> int:
     return value.value if isinstance(value, PdfInteger) else default
 
 
-def _image(reader: "PdfReader", name: str, stream: PdfStream) -> PageImage:
+def _image(reader: "PdfReader", name: str, stream: PdfStream, lookups: _Lookups) -> PageImage:
     d = stream.dictionary
     width, height = _int(reader, d, "Width", 0), _int(reader, d, "Height", 0)
     mask = reader.resolve(d.get("ImageMask")) == PdfBoolean(True)
@@ -113,7 +120,7 @@ def _image(reader: "PdfReader", name: str, stream: PdfStream) -> PageImage:
                                     PdfArray(list(parms)[:len(names) - 1]) if isinstance(parms, PdfArray) else None)
             return image(_CODECS[last], before)
         samples = reader.decode_stream(stream)
-        png = _png(reader, d, width, height, bits, mask, samples)
+        png = _png(reader, d, width, height, bits, mask, samples, lookups)
     except PdfError:
         return image("raw", stream.data)
     return image("png", png) if png is not None else image("raw", samples)
@@ -145,7 +152,7 @@ def _components(reader: "PdfReader", value: PdfObject | None, depth: int = 0) ->
 
 
 def _png(reader: "PdfReader", d: PdfDictionary, width: int, height: int, bits: int, mask: bool,
-         samples: bytes) -> bytes | None:
+         samples: bytes, lookups: _Lookups) -> bytes | None:
     if width <= 0 or height <= 0 or bits not in (1, 2, 4, 8, 16):
         return None
     space = reader.resolve(d.get("ColorSpace"))
@@ -158,8 +165,12 @@ def _png(reader: "PdfReader", d: PdfDictionary, width: int, height: int, bits: i
         lookup = reader.resolve(space[3])
         if base is None or not isinstance(hival, PdfInteger) or bits > 8:
             return None
-        table = lookup.value if isinstance(lookup, PdfString) else \
-            reader.decode_stream(lookup) if isinstance(lookup, PdfStream) else b""
+        if isinstance(lookup, PdfStream):
+            if id(lookup) not in lookups:
+                lookups[id(lookup)] = (lookup, reader.decode_stream(lookup))
+            table = lookups[id(lookup)][1]
+        else:
+            table = lookup.value if isinstance(lookup, PdfString) else b""
         count = min(max(hival.value, 0) + 1, 1 << bits)
         table = (table + bytes(count * base[1]))[:count * base[1]]
         palette = b"".join(_rgb(base[0], table[i * base[1]:(i + 1) * base[1]], 8) for i in range(count))

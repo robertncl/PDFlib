@@ -326,7 +326,10 @@ public final class PdfReader {
         return Navigation.readPageLabels(this);
     }
 
-    /** The files embedded in the document (7.11.4), in name order. */
+    /**
+     * The files embedded in the document (7.11.4), in name order. Attachments whose file
+     * specifications share one stream share one array of data.
+     */
     public List<Attachment> getAttachments() {
         return Navigation.readAttachments(this);
     }
