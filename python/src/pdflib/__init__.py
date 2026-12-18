@@ -1,6 +1,7 @@
 """An MIT-licensed PDF library written from the PDF specification (ISO 32000)."""
 
 from .annotations import Annotation
+from .barcodes import Barcode, Code128, QRCode
 from .forms import FieldWidget, FormField
 from .signatures import CertificateInfo, SignatureInfo, Signer
 from .structure import MarkedContent, StructureGroup
@@ -47,6 +48,9 @@ __version__ = "0.1.0"
 
 __all__ = [
     "Attachment",
+    "Barcode",
+    "Code128",
+    "QRCode",
     "Layer",
     "LayerInfo",
     "LayerScope",

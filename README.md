@@ -30,6 +30,7 @@ same calls produce byte-identical files in every language.
 | Editing encrypted files (same passwords, permissions enforced) | ✅ | ✅ | ✅ |
 | Digital signatures: sign (PAdES B-B, RSA) and verify | ✅ | ✅ | ✅ |
 | Tables: wrapped cells, column spans, repeated headers, page breaks, rows split across pages | ✅ | ✅ | ✅ |
+| Barcodes: Code 128, QR Code | ✅ | ✅ | ✅ |
 | Text extraction from predefined CJK CMaps (Shift-JIS, EUC, GBK, GB 18030, Big5, UHC, UTF-8/16/32) | ✅ | ✅ | ✅ |
 | Tagged PDF: structure tree, reading order, alternate text, artifacts, language | ✅ | ✅ | ✅ |
 | PDF/A-2 and PDF/A-3, levels B and U | ✅ | ✅ | ✅ |
@@ -533,6 +534,40 @@ Each part of a split row shows the lines of each cell that fit, aligned to the t
 keeps the cells' backgrounds and borders. In a tagged document the row stays one `TR`
 element, and each cell one `TD`, across the pages. Not yet: row spans, splitting a single line
 taller than a page, and fixed row heights.
+
+## Barcodes
+
+```python
+from pdflib import Code128, QRCode
+
+page.draw_barcode(Code128("PDFlib-128"), 72, 700, 200)              # 30 points tall by default
+page.draw_barcode(QRCode("https://example.com", "Q"), 72, 520, 120)  # 120 by 120 points
+```
+
+Java: `page.drawBarcode(new QRCode("https://example.com", QRCode.Level.Q), 72, 520, 120)`. .NET:
+`page.DrawBarcode(new QRCode("https://example.com", QRLevel.Q), 72, 520, 120)`.
+
+The encoders are written from ISO/IEC 15417 (Code 128) and ISO/IEC 18004 (QR Code).
+
+- **Code 128** encodes ASCII text. The code sets are chosen for the shortest symbol: digits go
+  in pairs in code set C, and a lone character of the other set is shifted.
+- **QR Code** has the four error correction levels (`L`, `M`, `Q`, `H`) and versions 1–40; the
+  smallest version that holds the data is used. Text goes in numeric, alphanumeric or byte mode,
+  whichever fits all of it. Text outside ISO 8859-1 is encoded as UTF-8 with an ECI saying so.
+  Bytes are encoded as they are. The mask is chosen by the standard's penalty rules.
+- `draw_barcode(code, x, y, width, height=None, color=..., alt=None)` fills the dark modules
+  with a color or a pattern. A QR Code is square by default; Code 128 is 15% of its width tall,
+  and at least 18 points. Leave the quiet zone clear: 10 modules either side of Code 128, 4 all
+  round a QR Code. In a tagged document the barcode is a `Figure`, described by the text it
+  encodes unless `alt` says otherwise.
+- `code.shape(x, y, width, height)` gives the modules as a `Shape`, to draw or clip with in
+  any other way.
+
+The symbols are the same in all three languages: the tests share SHA-256 digests of the QR
+modules and of a sample file. While writing the encoders, every version, level and mode was
+checked by decoding with an independent reader (zxing-cpp), which is not part of the tests.
+Not yet: GS1-128 (FNC1), Code 128 beyond ASCII, mixed-mode QR segments, Kanji mode, structured
+append, Micro QR and other symbologies (EAN, PDF417, Data Matrix).
 
 ## Tagged PDF
 

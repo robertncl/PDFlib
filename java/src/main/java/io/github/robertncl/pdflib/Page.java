@@ -592,6 +592,48 @@ public class Page {
                 from == null ? null : from.lines(), split, null);
     }
 
+    /** Draws {@code barcode} in black, its default height; see {@link #drawBarcode(Barcode, double, double, double, Double, Paint, String)}. */
+    public void drawBarcode(Barcode barcode, double x, double y, double width) {
+        drawBarcode(barcode, x, y, width, null, Color.BLACK, null);
+    }
+
+    /**
+     * Draws {@code barcode} ({@link Code128} or {@link QRCode}) with its lower-left corner at (x, y),
+     * {@code width} points wide. {@code height} (null for the default) is the width for a QR Code,
+     * and 15% of the width (at least 18 points) for Code 128. {@code color} paints the dark modules.
+     * Leave the quiet zone around it clear: 10 modules on either side of Code 128, 4 all round a QR
+     * Code. In a tagged document the barcode is a Figure whose alternate description is {@code alt},
+     * or the text it encodes if that is null.
+     */
+    public void drawBarcode(Barcode barcode, double x, double y, double width, Double height, Paint color, String alt) {
+        drawBarcodeWith(barcode, x, y, width, height, color, alt);
+    }
+
+    /** Draws {@code barcode} like {@link #drawBarcode(Barcode, double, double, double, Double, Paint, String)}, its dark modules painted with {@code pattern}. */
+    public void drawBarcode(Barcode barcode, double x, double y, double width, Double height, Pattern pattern,
+            String alt) {
+        drawBarcodeWith(barcode, x, y, width, height, pattern, alt);
+    }
+
+    private void drawBarcodeWith(Barcode barcode, double x, double y, double width, Double height, Object paint,
+            String alt) {
+        if (barcode == null) {
+            throw new IllegalArgumentException("barcode must be a Code128 or a QRCode");
+        }
+        if (paint == null) {
+            throw new IllegalArgumentException("the barcode needs a color");
+        }
+        double h = height != null ? height : barcode.getRows() > 1 ? width : Math.max(0.15 * width, 18);
+        Shape shape = barcode.shape(x, y, width, h);
+        boolean marked = Structure.begin(this, "Figure", alt != null ? alt : barcode.getText(), null, null);
+        content.saveState();
+        paint(paint, false);
+        shape.writeTo(content);
+        content.fill();
+        content.restoreState();
+        Structure.end(this, marked);
+    }
+
     /** Draws {@code image} at (x, y), one point per pixel. */
     public void drawImage(Image image, double x, double y) {
         drawImage(image, x, y, null, null);
