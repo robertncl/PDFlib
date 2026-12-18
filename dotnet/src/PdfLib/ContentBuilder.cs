@@ -233,6 +233,19 @@ public sealed class ContentBuilder
         return Op("BDC");
     }
 
+    /// <summary>
+    /// Begins a marked-content sequence with a property list from the Properties resources, such
+    /// as a layer's (8.11.3.2): <c>/tag /properties BDC</c>.
+    /// </summary>
+    public ContentBuilder BeginMarkedContent(string tag, string properties)
+    {
+        new PdfName(tag).WriteTo(_output);
+        _output.WriteByte((byte)' ');
+        new PdfName(properties).WriteTo(_output);
+        _output.WriteByte((byte)' ');
+        return Op("BDC");
+    }
+
     /// <summary>Ends a marked-content sequence: <c>EMC</c>.</summary>
     public ContentBuilder EndMarkedContent() => Op("EMC");
 

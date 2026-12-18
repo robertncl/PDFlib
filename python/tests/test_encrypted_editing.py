@@ -94,6 +94,7 @@ def test_permissions():
                          (lambda e: e.page(0).rotate(90), "change its content"),
                          (lambda e: setattr(e.info, "title", "x"), "change its content"),
                          (lambda e: e.flatten_fields(), "change its content"),
+                         (lambda e: e.add_layer("Notes"), "change its content"),
                          (lambda e: e.page(0).add_note(0, 0, "x"), "add annotations"),
                          (lambda e: e.page(0).add_link(0, 0, 10, 10, "https://example.com"), "add annotations"),
                          (lambda e: e.page(0).add_text_field("new", 0, 0, 10, 10), "add form fields")]:

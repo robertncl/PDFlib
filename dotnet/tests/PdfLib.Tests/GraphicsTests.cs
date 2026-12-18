@@ -129,7 +129,7 @@ public class GraphicsTests
         inner.Dispose();
         inner.Dispose(); // closing twice does nothing
         var e = Assert.Throws<InvalidOperationException>(() => doc.ToBytes());
-        Assert.Contains("graphics scope", e.Message);
+        Assert.Contains("still open on a page", e.Message);
         outer.Dispose();
         doc.ToBytes();
     }

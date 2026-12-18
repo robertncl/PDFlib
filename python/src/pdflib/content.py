@@ -167,10 +167,18 @@ class ContentBuilder:
         return self._op(b"TJ")
 
     # Marked content (14.6)
-    def begin_marked_content(self, tag: str, mcid: int | None = None) -> "ContentBuilder":
-        """Begin a marked-content sequence: ``/tag BMC``, or with ``mcid`` (a
-        marked-content identifier, for the structure tree) ``/tag <</MCID n>> BDC``."""
+    def begin_marked_content(self, tag: str, mcid: int | None = None, *,
+                             properties: str | None = None) -> "ContentBuilder":
+        """Begin a marked-content sequence: ``/tag BMC``; with ``mcid`` (a
+        marked-content identifier, for the structure tree) ``/tag <</MCID n>> BDC``;
+        or with ``properties``, the name of a Properties resource (such as a
+        layer's, 8.11.3.2), ``/tag /properties BDC``."""
         self._out += PdfName(tag).to_bytes() + b" "
+        if properties is not None:
+            if mcid is not None:
+                raise ValueError("give an MCID or a Properties resource, not both")
+            self._out += PdfName(properties).to_bytes() + b" "
+            return self._op(b"BDC")
         if mcid is None:
             return self._op(b"BMC")
         if not isinstance(mcid, int) or mcid < 0:

@@ -37,8 +37,10 @@ public class Page
     // Graphics state parameter dictionaries (8.4.5) this page uses: resource name -> opacity.
     private readonly List<KeyValuePair<string, double>> _opacities = new();
 
-    /// <summary>The open graphics scopes (opacity, transformation, clipping), innermost last.</summary>
+    /// <summary>The open graphics scopes (opacity, transformation, clipping, layers), innermost last.</summary>
     internal List<GraphicsScope> Scopes { get; } = new();
+
+    private readonly List<KeyValuePair<string, Layer>> _properties = new(); // layers drawn in, in order of first use
 
     /// <summary>Whether a CMYK color was used, which PDF/A with an sRGB output intent forbids.</summary>
     internal bool UsesCmyk { get; private set; }
@@ -825,6 +827,50 @@ public class Page
         return resources;
     }
 
+    /// <summary>
+    /// Draws in <paramref name="layer"/> (from <see cref="PdfLib.Document.AddLayer"/>) until the
+    /// returned scope is disposed: what is drawn shows, hides and prints with the layer (8.11.3.2).
+    /// It nests with the other scopes, and marked content opened inside it must close first.
+    /// </summary>
+    /// <example><code>
+    /// using (page.Layer(notes))
+    /// {
+    ///     page.DrawText("Check these figures", 72, 700);
+    /// }
+    /// </code></example>
+    /// <exception cref="ArgumentException">The layer belongs to another document.</exception>
+    /// <exception cref="InvalidOperationException">Marked content is open on the page.</exception>
+    public GraphicsScope Layer(Layer layer)
+    {
+        if (layer is null || layer.Owner != _document)
+        {
+            throw new ArgumentException("the layer belongs to another document", nameof(layer));
+        }
+        if (Marking)
+        {
+            throw new InvalidOperationException("a layer cannot start inside marked content; open it first");
+        }
+        string? name = null;
+        foreach (var (resource, used) in _properties)
+        {
+            if (used == layer)
+            {
+                name = resource;
+                break;
+            }
+        }
+        if (name is null)
+        {
+            name = "OC" + (_properties.Count + 1);
+            _properties.Add(new(name, layer));
+        }
+        Content.BeginMarkedContent("OC", name);
+        return new GraphicsScope(this, layer: true);
+    }
+
+    /// <summary>The layers this page draws in (Properties resources), by resource name, in order of first use.</summary>
+    public IReadOnlyList<KeyValuePair<string, Layer>> Layers => _properties;
+
     /// <summary>Resource names of the opacities this page uses (ExtGState), in order of first use.</summary>
     public IReadOnlyList<KeyValuePair<string, double>> Opacities => _opacities;
 
@@ -901,8 +947,31 @@ public sealed class Document : IPageOwner
 
     private readonly SortedDictionary<int, Navigation.Label> _labels = new(); // by first page
     private readonly List<Navigation.NewFile> _files = new();
+    private readonly List<Layer> _layers = new();
+    private readonly List<List<Layer>> _radioGroups = new();
     private string? _pageLayout;
     private string? _pageMode;
+
+    /// <summary>
+    /// Makes a layer (an optional content group, 8.11): content drawn in it with
+    /// <see cref="Page.Layer"/> shows or hides with it. <paramref name="visible"/> is whether it
+    /// shows when the document opens; <paramref name="printable"/>, if not null, whether it prints,
+    /// whatever is shown (not allowed in PDF/A); <paramref name="locked"/> stops the user from
+    /// showing or hiding it; <paramref name="parent"/>, if not null, nests it under another layer
+    /// in the viewer's list.
+    /// </summary>
+    public Layer AddLayer(string name, bool visible = true, bool? printable = null, bool locked = false, Layer? parent = null)
+    {
+        var layer = new Layer(this, name, visible, printable, locked, parent);
+        _layers.Add(layer);
+        return layer;
+    }
+
+    /// <summary>
+    /// Makes showing one of <paramref name="layers"/> hide the others (RBGroups, 8.11.4.3): at most
+    /// one of them may be visible to start with.
+    /// </summary>
+    public void AddLayerRadioGroup(IEnumerable<Layer> layers) => _radioGroups.Add(OptionalContent.CheckRadioGroup(layers, this));
 
     /// <summary>
     /// Labels the pages from <paramref name="page"/> (a zero-based index) up to the next label's page
@@ -1144,8 +1213,8 @@ public sealed class Document : IPageOwner
 
     /// <summary>
     /// Writes the document. The object order is fixed so every language writes the same bytes:
-    /// page tree root, the pages, fonts, images (each soft mask before its image), then per page
-    /// its content and links, then the outline, catalog and info.
+    /// page tree root, the pages, fonts, images (each soft mask before its image), layers, then per
+    /// page its content and links, then the outline, catalog and info.
     /// </summary>
     public byte[] ToBytes()
     {
@@ -1164,7 +1233,7 @@ public sealed class Document : IPageOwner
         if (_pages.Exists(p => p.Scopes.Count > 0))
         {
             throw new InvalidOperationException(
-                "a graphics scope (opacity, transform or clip) is still open on a page; close it first");
+                "a scope (opacity, transform, clip or layer) is still open on a page; close it first");
         }
         if (_pdfa is not null)
         {
@@ -1207,6 +1276,16 @@ public sealed class Document : IPageOwner
                 xobject = new PdfStream(xobject.Data, dict);
             }
             imageRefs[image] = writer.Add(xobject);
+        }
+        Dictionary<Layer, PdfReference> layerRefs = new(ReferenceEqualityComparer.Instance);
+        PdfDictionary? ocProperties = null;
+        if (_layers.Count > 0)
+        {
+            if (string.CompareOrdinal(Version, "1.5") < 0)
+            {
+                throw new InvalidOperationException("layers (optional content) need PDF 1.5 or later");
+            }
+            (layerRefs, ocProperties) = OptionalContent.WriteProperties(o => writer.Add(o), _layers, _radioGroups, _pdfa is not null);
         }
         var kids = new PdfArray();
         var objects = new Forms.Objects(o => writer.Add(o), writer.Reserve, (r, o) => writer.Set(r, o));
@@ -1291,6 +1370,10 @@ public sealed class Document : IPageOwner
             {
                 resources.Set("Shading", page.ShadingResources());
             }
+            if (page.Layers.Count > 0)
+            {
+                resources.Set("Properties", OptionalContent.PropertiesResources(page.Layers, layerRefs));
+            }
             var pageDict = new PdfDictionary()
                 .Set("Type", new PdfName("Page"))
                 .Set("Parent", pagesRef)
@@ -1368,6 +1451,10 @@ public sealed class Document : IPageOwner
         if (formFields.Count > 0)
         {
             catalog.Set("AcroForm", Forms.FormDictionary(formFields, fieldFonts, null, o => o!));
+        }
+        if (ocProperties is not null)
+        {
+            catalog.Set("OCProperties", ocProperties);
         }
         if (!string.IsNullOrEmpty(Language))
         {

@@ -1,17 +1,25 @@
 package io.github.robertncl.pdflib;
 
 /**
- * Drawing on a page with a changed graphics state (opacity, transformation or clipping) until
- * {@link #close}, which restores the state before it. Use it in a try-with-resources statement.
- * Scopes on one page close in the reverse order they were opened.
+ * Drawing on a page with a changed graphics state (opacity, transformation or clipping), or in a
+ * layer, until {@link #close}, which restores the state before it or ends the layer. Use it in a
+ * try-with-resources statement. Scopes on one page close in the reverse order they were opened.
  */
 public final class GraphicsScope implements AutoCloseable {
 
     private final Page page;
+    private final boolean layer; // ends optional content (EMC) rather than restoring the state (Q)
+    private final boolean marking; // whether marked content was open when the layer began
     private boolean open = true;
 
     GraphicsScope(Page page) {
+        this(page, false);
+    }
+
+    GraphicsScope(Page page, boolean layer) {
         this.page = page;
+        this.layer = layer;
+        this.marking = page.marking;
         page.scopes.add(this);
     }
 
@@ -23,8 +31,15 @@ public final class GraphicsScope implements AutoCloseable {
         if (page.scopes.get(page.scopes.size() - 1) != this) {
             throw new IllegalStateException("close the graphics scopes opened after this one first");
         }
+        if (layer && page.marking && !marking) {
+            throw new IllegalStateException("close the marked content opened in the layer first");
+        }
         open = false;
         page.scopes.remove(page.scopes.size() - 1);
-        page.getContent().restoreState();
+        if (layer) {
+            page.getContent().endMarkedContent();
+        } else {
+            page.getContent().restoreState();
+        }
     }
 }

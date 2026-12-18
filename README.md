@@ -42,6 +42,7 @@ same calls produce byte-identical files in every language.
 | Page labels, page boxes and rotation, page layout and mode, viewer preferences | ✅ | ✅ | ✅ |
 | File attachments (embedded files; PDF/A-3 associated files) | ✅ | ✅ | ✅ |
 | Vector graphics: paths, circles, ellipses, polygons, rounded rectangles, dashes, caps, joins; gray, RGB and CMYK; opacity; transforms; clipping; linear and radial gradients | ✅ | ✅ | ✅ |
+| Layers (optional content): visibility, printing, locking, nesting, radio groups; on new and edited documents; read | ✅ | ✅ | ✅ |
 
 ## Reading
 
@@ -295,6 +296,39 @@ functions, stitched together when there are more than two stops. A gradient used
 one resource.
 
 Not yet: patterns, blend modes, soft masks, and ICC-based or spot colors.
+
+Layers (optional content, ISO 32000-1 8.11) are parts of a page a viewer can show or hide:
+
+```python
+notes = doc.add_layer("Notes")
+draft = doc.add_layer("Draft", visible=False, printable=True)   # hidden on screen, always printed
+grid = doc.add_layer("Grid", locked=True, parent=notes)         # nested under Notes, cannot be toggled
+english, french = doc.add_layer("English"), doc.add_layer("Français", visible=False)
+doc.add_layer_radio_group([english, french])                    # showing one hides the other
+
+with page.layer(notes):
+    page.draw_text("Check these figures", 72, 700)
+    with page.layer(grid):
+        page.draw_line(72, 690, 522, 690)
+
+for layer in PdfReader("in.pdf").layers():
+    print(layer.name, layer.visible, layer.locked, layer.printable, layer.parent)
+```
+
+`visible` is whether a layer shows when the document opens; `printable`, if given, whether it
+prints whatever is shown; `parent` nests it in the viewer's list. Drawing in a layer is a scope like
+`opacity` and nests with them; marked content opened inside it (tagged text) closes first. An
+`Editor` adds layers the same way (`editor.add_layer`, then `editor.page(0).layer(...)`, also on
+`under`), after any the file has, and marks a file older than PDF 1.5 as 1.5. Java:
+`doc.addLayer(name, visible, printable, locked, parent)`, `try (var s = page.layer(notes)) { … }`,
+`reader.getLayers()`; .NET: `doc.AddLayer(name, visible: false, printable: true)`,
+`using (page.Layer(notes)) { … }`, `reader.GetLayers()`. Layers need PDF 1.5. PDF/A allows them
+but not `printable`, which needs the configuration's AS entry (ISO 19005-2, 6.9). Reading takes the
+default configuration's ON, OFF, Locked and Order entries, and at most 10,000 groups and 40,000
+Order items, 32 levels deep.
+
+Not yet: layers on annotations and form fields, membership dictionaries (OCMDs) and visibility
+expressions, alternate configurations, and showing or hiding an existing file's layers.
 
 TrueType and OpenType fonts:
 

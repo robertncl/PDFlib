@@ -1,0 +1,327 @@
+package io.github.robertncl.pdflib;
+
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Deque;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.IdentityHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.function.Function;
+import java.util.function.UnaryOperator;
+
+/**
+ * Layers: optional content (ISO 32000-1, 8.11) that a viewer can show or hide, and print or not;
+ * writing them for {@link Document} and {@link Editor}, reading them for {@link PdfReader}.
+ *
+ * <p>Each layer is an optional content group (8.11.2). The catalog's OCProperties (8.11.4.3)
+ * lists them with one configuration: its Order array nests a layer under its parent in the
+ * viewer's list, OFF lists the hidden layers, Locked those the user cannot show or hide, and
+ * RBGroups the radio groups, of which at most one layer shows at a time. A layer with a printable
+ * setting has a Print usage (8.11.4.4) and the configuration an AS entry that applies it when
+ * printing. PDF/A forbids AS (ISO 19005-2, 6.9), so that setting cannot be used there.
+ *
+ * <p>Untrusted files: at most {@link #MAX_LAYERS} groups are read, and of the Order array at most
+ * {@link #MAX_ORDER_ITEMS} items, {@link #MAX_ORDER_DEPTH} levels deep.
+ */
+final class Layers {
+
+    static final int MAX_LAYERS = 10_000;
+    static final int MAX_ORDER_DEPTH = 32;
+    static final int MAX_ORDER_ITEMS = 4 * MAX_LAYERS; // items of the Order arrays looked at, in all
+
+    private Layers() {
+    }
+
+    static List<Layer> checkRadioGroup(List<Layer> layers, Object owner) {
+        List<Layer> group = new ArrayList<>(layers);
+        if (group.size() < 2) {
+            throw new IllegalArgumentException("a radio group needs at least two layers");
+        }
+        Set<Layer> seen = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
+        int visible = 0;
+        for (Layer layer : group) {
+            if (layer == null || layer.owner != owner) {
+                throw new IllegalArgumentException("a radio group's layers must be layers of this document");
+            }
+            if (!seen.add(layer)) {
+                throw new IllegalArgumentException("a layer is in the radio group twice");
+            }
+            visible += layer.isVisible() ? 1 : 0;
+        }
+        if (visible > 1) {
+            throw new IllegalArgumentException("at most one layer of a radio group can be visible");
+        }
+        return group;
+    }
+
+    /** Writes each layer's group, in the order they were made; their references by layer. */
+    static Map<Layer, PdfReference> writeGroups(Function<PdfObject, PdfReference> add, List<Layer> layers) {
+        Map<Layer, PdfReference> refs = new IdentityHashMap<>();
+        for (Layer layer : layers) {
+            PdfDictionary group = new PdfDictionary().put("Type", new PdfName("OCG")).put("Name", PdfString.text(layer.getName()));
+            if (layer.getPrintable() != null) {
+                group.put("Usage", new PdfDictionary().put("Print", new PdfDictionary()
+                        .put("PrintState", new PdfName(layer.getPrintable() ? "ON" : "OFF"))));
+            }
+            refs.put(layer, add.apply(group));
+        }
+        return refs;
+    }
+
+    /** The Order array (Table 101): each layer, followed by an array of the layers under it. */
+    private static List<PdfObject> order(List<Layer> layers, Map<Layer, PdfReference> refs) {
+        Map<Layer, List<Layer>> children = new IdentityHashMap<>();
+        List<Layer> top = new ArrayList<>();
+        for (Layer layer : layers) {
+            if (layer.getParent() == null) {
+                top.add(layer);
+            } else {
+                children.computeIfAbsent(layer.getParent(), k -> new ArrayList<>()).add(layer);
+            }
+        }
+        return items(top, children, refs);
+    }
+
+    private static List<PdfObject> items(List<Layer> layers, Map<Layer, List<Layer>> children,
+            Map<Layer, PdfReference> refs) {
+        List<PdfObject> out = new ArrayList<>();
+        for (Layer layer : layers) {
+            out.add(refs.get(layer));
+            if (children.containsKey(layer)) {
+                out.add(new PdfArray(items(children.get(layer), children, refs)));
+            }
+        }
+        return out;
+    }
+
+    /**
+     * The default configuration dictionary (Table 101) for {@code layers}, added to {@code base}
+     * (an existing file's, which is kept, its values read with {@code resolve}) if not null.
+     */
+    static PdfDictionary configuration(List<Layer> layers, List<List<Layer>> radioGroups, Map<Layer, PdfReference> refs,
+            boolean pdfa, PdfDictionary base, UnaryOperator<PdfObject> resolve) {
+        if (pdfa && layers.stream().anyMatch(layer -> layer.getPrintable() != null)) {
+            throw new IllegalStateException(
+                    "PDF/A does not allow a layer's printing to differ from its showing (no AS entry)");
+        }
+        PdfDictionary d = base != null ? new PdfDictionary(base.entries())
+                : new PdfDictionary().put("Name", PdfString.text("Layers"));
+        if (new PdfName("OFF").equals(resolve.apply(d.get("BaseState")))) { // an existing file's layers start hidden
+            extend(d, "ON", layers.stream().filter(Layer::isVisible).map(refs::get).map(PdfObject.class::cast).toList(),
+                    resolve);
+        }
+        extend(d, "Order", order(layers, refs), resolve);
+        extend(d, "OFF", layers.stream().filter(l -> !l.isVisible()).map(refs::get).map(PdfObject.class::cast).toList(),
+                resolve);
+        extend(d, "Locked", layers.stream().filter(Layer::isLocked).map(refs::get).map(PdfObject.class::cast).toList(),
+                resolve);
+        List<PdfObject> groups = new ArrayList<>();
+        for (List<Layer> group : radioGroups) {
+            groups.add(new PdfArray(group.stream().map(refs::get).toList()));
+        }
+        extend(d, "RBGroups", groups, resolve);
+        List<PdfObject> printed = layers.stream().filter(l -> l.getPrintable() != null).map(refs::get)
+                .map(PdfObject.class::cast).toList();
+        if (!printed.isEmpty()) {
+            extend(d, "AS", List.of(new PdfDictionary().put("Event", new PdfName("Print"))
+                    .put("OCGs", new PdfArray(printed)).put("Category", PdfArray.of(new PdfName("Print")))), resolve);
+        }
+        return d;
+    }
+
+    private static void extend(PdfDictionary d, String key, List<PdfObject> items, UnaryOperator<PdfObject> resolve) {
+        if (!items.isEmpty()) {
+            List<PdfObject> all = new ArrayList<>();
+            if (resolve.apply(d.get(key)) instanceof PdfArray old) {
+                all.addAll(old.items());
+            }
+            all.addAll(items);
+            d.put(key, new PdfArray(all));
+        }
+    }
+
+    /** The groups, and the catalog's OCProperties for a new document. */
+    record Written(Map<Layer, PdfReference> refs, PdfDictionary properties) {
+    }
+
+    static Written writeProperties(Function<PdfObject, PdfReference> add, List<Layer> layers,
+            List<List<Layer>> radioGroups, boolean pdfa) {
+        Map<Layer, PdfReference> refs = writeGroups(add, layers);
+        PdfArray groups = new PdfArray(layers.stream().map(refs::get).toList());
+        return new Written(refs, new PdfDictionary().put("OCGs", groups)
+                .put("D", configuration(layers, radioGroups, refs, pdfa, null, o -> o)));
+    }
+
+    /** A page's Properties resources: resource name -> group. */
+    static PdfDictionary propertiesResources(Map<String, Layer> properties, Map<Layer, PdfReference> refs) {
+        PdfDictionary d = new PdfDictionary();
+        properties.forEach((name, layer) -> d.put(name, refs.get(layer)));
+        return d;
+    }
+
+    // -- reading ------------------------------------------------------------------
+
+    private static final class Info {
+        final String name;
+        boolean visible = true;
+        boolean locked;
+        final Boolean printable;
+        Integer parent;
+
+        Info(String name, Boolean printable) {
+            this.name = name;
+            this.printable = printable;
+        }
+    }
+
+    static List<LayerInfo> read(PdfReader reader) {
+        List<LayerInfo> out = new ArrayList<>();
+        if (!(reader.resolve(reader.getCatalog().get("OCProperties")) instanceof PdfDictionary properties)
+                || !(reader.resolve(properties.get("OCGs")) instanceof PdfArray groups)) {
+            return out;
+        }
+        Map<Object, Integer> index = new HashMap<>(); // object number, or the dictionary itself if direct
+        List<Info> infos = new ArrayList<>();
+        Map<PdfObject, Boolean> direct = new IdentityHashMap<>();
+        int count = 0;
+        for (PdfObject item : groups) {
+            if (count++ >= MAX_LAYERS) {
+                break;
+            }
+            PdfObject group = reader.resolve(item);
+            if (!(group instanceof PdfDictionary dict)) {
+                continue;
+            }
+            Object key = item instanceof PdfReference ref ? (Object) ref.getNumber() : null;
+            if (key == null ? direct.put(group, Boolean.TRUE) != null : index.containsKey(key)) {
+                continue;
+            }
+            Boolean printable = null;
+            if (reader.resolve(dict.get("Usage")) instanceof PdfDictionary usage
+                    && reader.resolve(usage.get("Print")) instanceof PdfDictionary printing
+                    && reader.resolve(printing.get("PrintState")) instanceof PdfName state
+                    && (state.getValue().equals("ON") || state.getValue().equals("OFF"))) {
+                printable = state.getValue().equals("ON");
+            }
+            if (key != null) {
+                index.put(key, infos.size());
+            }
+            String name = reader.resolve(dict.get("Name")) instanceof PdfString s ? s.toText() : "";
+            infos.add(new Info(name, printable));
+        }
+        if (reader.resolve(properties.get("D")) instanceof PdfDictionary config) {
+            if (new PdfName("OFF").equals(reader.resolve(config.get("BaseState")))) {
+                infos.forEach(info -> info.visible = false);
+            }
+            for (int position : members(reader, config, "ON", index)) {
+                infos.get(position).visible = true;
+            }
+            for (int position : members(reader, config, "OFF", index)) {
+                infos.get(position).visible = false;
+            }
+            for (int position : members(reader, config, "Locked", index)) {
+                infos.get(position).locked = true;
+            }
+            readOrder(reader, reader.resolve(config.get("Order")), index, infos);
+        }
+        for (Info info : infos) {
+            out.add(new LayerInfo(info.name, info.visible, info.locked, info.printable, info.parent));
+        }
+        return out;
+    }
+
+    private static Integer position(PdfObject item, Map<Object, Integer> index) {
+        return item instanceof PdfReference ref ? index.get(ref.getNumber()) : null;
+    }
+
+    private static List<Integer> members(PdfReader reader, PdfDictionary config, String key, Map<Object, Integer> index) {
+        List<Integer> out = new ArrayList<>();
+        if (reader.resolve(config.get(key)) instanceof PdfArray found) {
+            int count = 0;
+            for (PdfObject item : found) {
+                if (count++ >= MAX_LAYERS) {
+                    break;
+                }
+                Integer position = position(item, index);
+                if (position != null) {
+                    out.add(position);
+                }
+            }
+        }
+        return out;
+    }
+
+    /**
+     * Whether {@code layer} is {@code start} or above it, so that nesting {@code layer} under
+     * {@code start} would make a loop (a chain too long to follow counts as one).
+     */
+    private static boolean above(List<Info> infos, int layer, int start) {
+        Integer position = start;
+        for (int i = 0; i < MAX_ORDER_DEPTH * 2; i++) {
+            if (position == null) {
+                return false;
+            }
+            if (position == layer) {
+                return true;
+            }
+            position = infos.get(position).parent;
+        }
+        return true;
+    }
+
+    private record Pending(PdfObject array, Integer parent, int depth) {
+    }
+
+    /**
+     * Finds each layer's parent: in the Order array, a group followed by an array has the groups
+     * in that array under it (a label string first makes the array a plain heading).
+     */
+    private static void readOrder(PdfReader reader, PdfObject order, Map<Object, Integer> index, List<Info> infos) {
+        Deque<Pending> stack = new ArrayDeque<>();
+        stack.push(new Pending(order, null, 0));
+        Set<Integer> seen = new HashSet<>();
+        int budget = MAX_ORDER_ITEMS; // items looked at, in all the arrays together
+        while (!stack.isEmpty() && budget > 0) {
+            Pending next = stack.pop();
+            PdfObject array = next.array();
+            if (array instanceof PdfReference ref) {
+                if (!seen.add(ref.getNumber())) {
+                    continue;
+                }
+                array = reader.resolve(ref);
+            }
+            if (!(array instanceof PdfArray items) || next.depth() > MAX_ORDER_DEPTH) {
+                continue;
+            }
+            budget--;
+            Integer previous = null;
+            List<Pending> nested = new ArrayList<>();
+            for (PdfObject item : items) {
+                if (budget-- <= 0) {
+                    break;
+                }
+                Integer position = position(item, index);
+                if (position != null) {
+                    Info info = infos.get(position);
+                    if (next.parent() != null && info.parent == null && !above(infos, position, next.parent())) {
+                        info.parent = next.parent();
+                    }
+                    previous = position;
+                    continue;
+                }
+                PdfObject resolved = item instanceof PdfReference ? reader.resolve(item) : item;
+                if (resolved instanceof PdfArray inner) {
+                    boolean label = inner.size() > 0 && reader.resolve(inner.get(0)) instanceof PdfString;
+                    nested.add(new Pending(item, label ? next.parent() : previous, next.depth() + 1));
+                }
+                previous = null;
+            }
+            for (int i = nested.size() - 1; i >= 0; i--) {
+                stack.push(nested.get(i));
+            }
+        }
+    }
+}

@@ -248,6 +248,18 @@ public final class ContentBuilder {
         return op("BDC");
     }
 
+    /**
+     * Begins a marked-content sequence with a property list from the Properties resources, such
+     * as a layer's (8.11.3.2): {@code /tag /properties BDC}.
+     */
+    public ContentBuilder beginMarkedContent(String tag, String properties) {
+        new PdfName(tag).writeTo(out);
+        out.write(' ');
+        new PdfName(properties).writeTo(out);
+        out.write(' ');
+        return op("BDC");
+    }
+
     public ContentBuilder endMarkedContent() {
         return op("EMC");
     }

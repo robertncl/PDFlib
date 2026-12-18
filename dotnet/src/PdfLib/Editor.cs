@@ -294,6 +294,24 @@ public sealed class Editor : IPageOwner
     /// </summary>
     public void FlattenFields() => _flatten = true;
 
+    private readonly List<Layer> _layers = new();
+    private readonly List<List<Layer>> _radioGroups = new();
+
+    /// <summary>
+    /// Adds a layer to the document, after any it has; draw in it with <see cref="Page.Layer"/>.
+    /// The arguments are as for <see cref="Document.AddLayer"/> (<paramref name="parent"/> is a
+    /// layer added here). A file older than PDF 1.5 is marked 1.5.
+    /// </summary>
+    public Layer AddLayer(string name, bool visible = true, bool? printable = null, bool locked = false, Layer? parent = null)
+    {
+        var layer = new Layer(this, name, visible, printable, locked, parent);
+        _layers.Add(layer);
+        return layer;
+    }
+
+    /// <summary>As <see cref="Document.AddLayerRadioGroup"/>, for layers added here.</summary>
+    public void AddLayerRadioGroup(IEnumerable<Layer> layers) => _radioGroups.Add(OptionalContent.CheckRadioGroup(layers, this));
+
     /// <summary>A signature to make: see <see cref="Sign(PdfLib.Signer, SignatureOptions?)"/>.</summary>
     private sealed record Signing(Signer Signer, string Name, Forms.Node? Node, int Page, double[] Rect,
         string? Reason, string? Location, string? ContactInfo, DateTimeOffset Time);
@@ -392,6 +410,52 @@ public sealed class Editor : IPageOwner
 
     // -- the changes ------------------------------------------------------------
 
+    /// <summary>Adds the new layers to the catalog's OCProperties, keeping the file's own.</summary>
+    private void WriteLayers(Changes c, Dictionary<Layer, PdfReference> refs, PdfReference catalogRef,
+        Func<PdfObject?, PdfObject> current)
+    {
+        var original = (PdfDictionary)current(catalogRef);
+        PdfDictionary catalog = Copy(original);
+        PdfObject? entry = catalog.Get("OCProperties");
+        PdfObject existing = current(entry);
+        PdfDictionary properties = existing is PdfDictionary d ? Copy(d) : new PdfDictionary();
+        var groups = new List<object?>();
+        if (current(properties.Get("OCGs")) is PdfArray old)
+        {
+            groups.AddRange(old);
+        }
+        groups.AddRange(_layers.Select(layer => refs[layer]));
+        properties.Set("OCGs", new PdfArray(groups));
+        PdfObject? configEntry = properties.Get("D");
+        PdfObject baseConfig = current(configEntry);
+        PdfDictionary config = OptionalContent.Configuration(_layers, _radioGroups, refs, false,
+            baseConfig as PdfDictionary, o => current(o));
+        if (configEntry is PdfReference configRef && baseConfig is PdfDictionary)
+        {
+            c.Replaced[configRef.Number] = (configRef, config);
+        }
+        else
+        {
+            properties.Set("D", config);
+        }
+        if (entry is PdfReference entryRef && existing is PdfDictionary)
+        {
+            c.Replaced[entryRef.Number] = (entryRef, properties);
+        }
+        else
+        {
+            catalog.Set("OCProperties", properties);
+        }
+        if (string.CompareOrdinal(Reader.Version, "1.5") < 0)
+        {
+            catalog.Set("Version", new PdfName("1.5")); // optional content is PDF 1.5 (7.7.2)
+        }
+        if (!catalog.Equals(original))
+        {
+            c.Replaced[catalogRef.Number] = (catalogRef, catalog);
+        }
+    }
+
     private sealed class Changes
     {
         internal Changes(int start) => Start = start;
@@ -425,7 +489,7 @@ public sealed class Editor : IPageOwner
 
     /// <summary>
     /// The objects to write: replaced pages (by number), new objects (numbered from
-    /// <paramref name="start"/>, in this order: fonts, images, then for each changed page its forms,
+    /// <paramref name="start"/>, in this order: fonts, images, layers, then for each changed page its forms,
     /// content and links, then the information dictionary), and the trailer's Info entry.
     /// </summary>
     private Changes GetChanges(int start)
@@ -489,6 +553,7 @@ public sealed class Editor : IPageOwner
                 imageRefs[image] = c.Add(xobject);
             }
         }
+        var layerRefs = OptionalContent.WriteGroups(c.Add, _layers);
         Forms.ApplyFills(_fills.Select(f => f.Fill), c.Add, (reference, original) =>
         {
             if (!c.Replaced.TryGetValue(reference.Number, out var entry))
@@ -567,6 +632,10 @@ public sealed class Editor : IPageOwner
                     if (layer.HasShadings)
                     {
                         own.Set("Shading", layer.ShadingResources());
+                    }
+                    if (layer.Layers.Count > 0)
+                    {
+                        own.Set("Properties", OptionalContent.PropertiesResources(layer.Layers, layerRefs));
                     }
                     IReadOnlyList<double> box = page.Box;
                     PdfReference form = c.Add(new PdfStream(layer.Content.Data, new PdfDictionary()
@@ -701,6 +770,11 @@ public sealed class Editor : IPageOwner
                 root.Set("AcroForm", form);
                 c.Replaced[rootRef.Number] = (rootRef, root);
             }
+        }
+
+        if (_layers.Count > 0)
+        {
+            WriteLayers(c, layerRefs, rootRef, Current);
         }
 
         c.Info = Reader.Trailer.Get("Info");
@@ -848,7 +922,7 @@ public sealed class Editor : IPageOwner
         if (_pages.Values.Any(p => p.Scopes.Count > 0 || p.Under.Scopes.Count > 0))
         {
             throw new InvalidOperationException(
-                "a graphics scope (opacity, transform or clip) is still open on a page; close it first");
+                "a scope (opacity, transform, clip or layer) is still open on a page; close it first");
         }
         long start = FirstNewNumber(incremental);
         Changes c = GetChanges((int)Math.Min(start, int.MaxValue));
@@ -875,7 +949,7 @@ public sealed class Editor : IPageOwner
     private void CheckPermissions()
     {
         Permission allowed = Reader.Permissions;
-        bool modify = _flatten || Info.ToDictionary() is not null || _pages.Values.Any(p =>
+        bool modify = _flatten || Info.ToDictionary() is not null || _layers.Count > 0 || _pages.Values.Any(p =>
             p.RotationChanged || p.Boxes.Count > 0 || p.Content.Data.Length > 0 || p.Under.Content.Data.Length > 0);
         bool annotate = _pages.Values.Any(p => p.Links.Count > 0 || p.Annotations.Count > 0);
         bool newFields = _pages.Values.Any(p => p.Fields.Count > 0);

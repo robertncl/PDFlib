@@ -138,7 +138,7 @@ class GraphicsTest {
         inner.close();
         inner.close(); // closing twice does nothing
         IllegalStateException e = assertThrows(IllegalStateException.class, doc::toBytes);
-        assertTrue(e.getMessage().contains("graphics scope"));
+        assertTrue(e.getMessage().contains("still open on a page"));
         outer.close();
         doc.toBytes();
     }

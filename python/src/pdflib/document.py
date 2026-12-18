@@ -26,6 +26,8 @@ from .fonts import StandardFont, standard_font
 from .graphics import Gradient, GraphicsScope, Paint, Shape, check_paint, ext_gstates, set_paint, shadings, stroke_style
 from .truetype import TrueTypeFont
 from .images import Image
+from . import layers as _layers
+from .layers import Layer, LayerScope
 from .security import Permission
 from .objects import PdfDictionary, PdfName, PdfObject, PdfReference, PdfStream, PdfString
 from .structure import MarkedContent, StructureGroup, _Element, begin, check_tag, marked, write_structure
@@ -113,7 +115,9 @@ class Page:
         self.ext_gstates: dict[str, float] = {}
         #: Shading resources (8.7.4.3) this page uses: resource name -> gradient, in order of first use.
         self.shadings: dict[str, Gradient] = {}
-        self._scopes: list[GraphicsScope] = []  # opacity, transformation and clipping, innermost last
+        self._scopes: list[GraphicsScope] = []  # opacity, transformation, clipping and layers, innermost last
+        #: Layers (optional content groups) this page draws in: resource name -> layer, in order of first use.
+        self.properties: dict[str, Layer] = {}
         self._cmyk = False  # whether a CMYK color was used, which PDF/A with an sRGB intent forbids
         self._rotation = 0
         self._boxes: dict[str, tuple[float, float, float, float]] = {}  # CropBox... -> (x, y, width, height)
@@ -605,6 +609,17 @@ class Page:
             cos, sin = math.cos(radians), math.sin(radians)
         return self.transform(cos, sin, -sin, cos, x - cos * x + sin * y, y - sin * x - cos * y)
 
+    def layer(self, layer: Layer) -> LayerScope:
+        """Draw in ``layer`` (from :meth:`Document.add_layer`) until the returned
+        scope is closed: what is drawn shows, hides and prints with the layer
+        (8.11.3.2). Use it in a ``with`` statement; it nests with the other
+        scopes, and marked content opened inside it must close first::
+
+            with page.layer(notes):
+                page.draw_text("Check these figures", 72, 700)
+        """
+        return _layers.begin(self, layer)
+
     def clip(self, shape: Shape, even_odd: bool = False) -> GraphicsScope:
         """Draw only inside ``shape`` on this page until the returned scope is
         closed (8.5.4). With ``even_odd``, areas where subpaths overlap an even
@@ -821,6 +836,8 @@ class Document:
         #: :data:`pdflib.navigation.PAGE_MODES`; by default the bookmarks, if there are any.
         self.page_mode: str | None = None
         self.viewer_preferences: ViewerPreferences | None = None
+        self._layers: list[Layer] = []
+        self._radio_groups: list[list[Layer]] = []
 
     @property
     def tagged(self) -> bool:
@@ -877,6 +894,23 @@ class Document:
         bookmark = Bookmark(self, title, page, top, open)
         self.bookmarks.append(bookmark)
         return bookmark
+
+    def add_layer(self, name: str, visible: bool = True, *, printable: bool | None = None, locked: bool = False,
+                  parent: Layer | None = None) -> Layer:
+        """Make a layer (an optional content group, 8.11): content drawn in it
+        with :meth:`Page.layer` shows or hides with it. ``visible`` is whether
+        it shows when the document opens; ``printable``, if not None, whether
+        it prints, whatever is shown (not allowed in PDF/A); ``locked`` stops
+        the user from showing or hiding it; ``parent`` nests it under another
+        layer in the viewer's list. See :mod:`pdflib.layers`."""
+        layer = Layer(self, name, visible, printable, locked, parent)
+        self._layers.append(layer)
+        return layer
+
+    def add_layer_radio_group(self, layers: Sequence[Layer]) -> None:
+        """Make showing one of ``layers`` hide the others (RBGroups, 8.11.4.3):
+        at most one of them may be visible to start with."""
+        self._radio_groups.append(_layers.check_radio_group(layers, self))
 
     def add_page_label(self, page: int, style: str | None = "decimal", prefix: str = "", start: int = 1) -> None:
         """Label the pages from ``page`` (a zero-based index) up to the next label's
@@ -975,8 +1009,8 @@ class Document:
     def _build(self) -> tuple[PdfWriter, PdfReference, PdfReference | None]:
         """Lay out the objects. The order is fixed so every language writes the same bytes:
         page tree root, the pages, fonts, images (each soft mask before its image),
-        then per page its content, links, annotations and fields (each field's font
-        before its first field), then the outline, catalog and info."""
+        layers, then per page its content, links, annotations and fields (each field's
+        font before its first field), then the outline, catalog and info."""
         writer = PdfWriter(self.version, self.compress, self.object_streams)
         pages_ref = writer.reserve()
         page_refs = {id(page): writer.reserve() for page in self.pages}  # links may point ahead
@@ -988,6 +1022,13 @@ class Document:
                 xobject = PdfStream(xobject.data, PdfDictionary(xobject.dictionary))
                 xobject.dictionary["SMask"] = writer.add(image.smask)
             image_refs[id(image)] = writer.add(xobject)
+        layer_refs: dict[int, PdfReference] = {}
+        oc_properties = None
+        if self._layers:
+            if self.version < "1.5":
+                raise ValueError("layers (optional content) need PDF 1.5 or later")
+            layer_refs, oc_properties = _layers.write_properties(writer.add, self._layers, self._radio_groups,
+                                                                 bool(self._pdfa))
         kids = []
         # In a tagged document, each page with marked content has a key in the parent tree (14.7.4.4).
         parent_keys: dict[int, int] = {}
@@ -1024,6 +1065,8 @@ class Document:
                 resources["ExtGState"] = ext_gstates(page.ext_gstates)
             if page.shadings:
                 resources["Shading"] = shadings(page.shadings)
+            if page.properties:
+                resources["Properties"] = _layers.properties_resources(page.properties, layer_refs)
             page_dict = {
                 "Type": PdfName("Page"),
                 "Parent": pages_ref,
@@ -1079,6 +1122,8 @@ class Document:
                 catalog["AF"] = files[1]  # associated files (ISO 19005-3 6.8)
         if form_fields:
             catalog["AcroForm"] = form_dictionary(form_fields, field_fonts)
+        if oc_properties is not None:
+            catalog["OCProperties"] = oc_properties
         if self.language:
             catalog["Lang"] = PdfString.text(self.language)
         if tree is not None:
@@ -1104,7 +1149,7 @@ class Document:
         if any(page._marking for page in self.pages):
             raise ValueError("marked content is still open on a page; close it first")
         if any(page._scopes for page in self.pages):
-            raise ValueError("a graphics scope (opacity, transform or clip) is still open on a page; close it first")
+            raise ValueError("a scope (opacity, transform, clip or layer) is still open on a page; close it first")
         if self._pdfa:
             from .pdfa import check
 

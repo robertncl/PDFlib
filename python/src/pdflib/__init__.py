@@ -35,6 +35,7 @@ from .objects import (
 )
 from .outline import OutlineItem
 from .navigation import Attachment, ViewerPreferences
+from .layers import Layer, LayerInfo, LayerScope
 from .page_images import PageImage
 from .parser import Parser
 from .reader import PdfReader
@@ -46,6 +47,9 @@ __version__ = "0.1.0"
 
 __all__ = [
     "Attachment",
+    "Layer",
+    "LayerInfo",
+    "LayerScope",
     "ViewerPreferences",
     "PdfPasswordError",
     "PdfPermissionError",
