@@ -1,5 +1,5 @@
-"""Images for pages: JPEG and PNG (ISO 32000-1:2008, 8.9 "Images" and 11.6.5.3
-"Soft-Mask Images").
+"""Images for pages: JPEG, PNG, GIF and BMP (ISO 32000-1:2008, 8.9 "Images"
+and 11.6.5.3 "Soft-Mask Images").
 
 JPEG data is embedded unchanged with the DCTDecode filter. PNG data without
 an alpha channel is embedded unchanged too, as FlateDecode with the PNG
@@ -8,6 +8,13 @@ or a transparent palette are decoded so that the alpha can go in a separate
 soft mask; both parts are then compressed again. So are interlaced PNGs
 (PNG specification, 8.2 "Interlace methods"), whose seven passes of Adam7
 are put back together into rows, because PDF images have no interlacing.
+
+GIF (GIF89a specification) and BMP (Windows bitmap) images are decoded and
+compressed again: palette images as indexed color, others as RGB. A GIF's
+first frame is taken, at its own size; its transparent color becomes a color
+key mask. A BMP's alpha channel, if it has one that is not all opaque, becomes
+a soft mask. Both are bounded by their declared size, like PNGs, and never
+read past the end of the data.
 """
 
 from __future__ import annotations
@@ -23,7 +30,7 @@ __all__ = ["Image", "ImageFormatError"]
 
 
 class ImageFormatError(ValueError):
-    """The bytes are not a JPEG or PNG image this library can read."""
+    """The bytes are not a JPEG, PNG, GIF or BMP image this library can read."""
 
 
 class Image:
@@ -49,7 +56,11 @@ class Image:
             return _jpeg(data)
         if data.startswith(b"\x89PNG\r\n\x1a\n"):
             return _png(data)
-        raise ImageFormatError("not a JPEG or PNG image")
+        if data.startswith((b"GIF87a", b"GIF89a")):
+            return _gif(data)
+        if data.startswith(b"BM"):
+            return _bmp(data)
+        raise ImageFormatError("not a JPEG, PNG, GIF or BMP image")
 
     def __repr__(self) -> str:
         return f"Image({self.width}x{self.height})"
@@ -294,3 +305,351 @@ def _unfilter(raw: bytes, passes: list[tuple[int, int, int, int, int, int]], row
                     at = (x0 + i * dx) * depth
                     out[base + (at >> 3)] |= value << (8 - depth - (at & 7))
     return bytes(out)
+
+
+def _indexed(width: int, height: int, palette: bytes) -> PdfDictionary:
+    """An 8-bit indexed image over ``palette`` (RGB triples), compressed."""
+    d = _image_dict(width, height, PdfArray([PdfName("Indexed"), PdfName("DeviceRGB"), len(palette) // 3 - 1,
+                                             PdfString(palette, hex=True)]), 8)
+    d["Filter"] = PdfName("FlateDecode")
+    return d
+
+
+def _check_size(width: int, height: int, bytes_per_pixel: int, kind: str) -> None:
+    if width <= 0 or height <= 0:
+        raise ImageFormatError(f"{kind} image has no pixels")
+    if width * height * bytes_per_pixel > MAX_DECODED_SIZE:
+        raise ImageFormatError(f"{kind} image is too large to decode ({width}x{height})")
+
+
+# -- GIF -------------------------------------------------------------------
+
+def _sub_blocks(data: bytes, pos: int) -> tuple[bytes, int]:
+    """The data sub-blocks from ``pos`` joined, and the position after their terminator."""
+    parts = []
+    n = len(data)
+    while pos < n:
+        size = data[pos]
+        pos += 1
+        if size == 0:
+            return b"".join(parts), pos
+        if pos + size > n:
+            raise ImageFormatError("truncated GIF data")
+        parts.append(data[pos : pos + size])
+        pos += size
+    raise ImageFormatError("truncated GIF data")
+
+
+def _lzw_gif(data: bytes, min_size: int, count: int) -> bytearray:
+    """Decode GIF LZW (codes packed from the least significant bit) to ``count``
+    indexes; codes past them are ignored and missing ones are 0."""
+    out = bytearray()
+    clear = 1 << min_size
+    end = clear + 1
+    roots = [bytes([i]) for i in range(clear)]
+    table: list[bytes] = roots + [b"", b""]
+    size = min_size + 1
+    previous: bytes | None = None
+    bits = 0
+    nbits = 0
+    for byte in data:
+        bits |= byte << nbits
+        nbits += 8
+        while nbits >= size:
+            code = bits & ((1 << size) - 1)
+            bits >>= size
+            nbits -= size
+            if code == clear:
+                table = roots + [b"", b""]
+                size = min_size + 1
+                previous = None
+                continue
+            if code == end:
+                return _fill(out, count)
+            if code < len(table) and code != clear and code != end:
+                entry = table[code]
+                if previous is not None and len(table) < 4096:
+                    table.append(previous + entry[:1])
+            elif code == len(table) and previous is not None:
+                entry = previous + previous[:1]
+                if len(table) < 4096:
+                    table.append(entry)
+            else:
+                raise ImageFormatError("corrupt GIF image data")
+            out += entry
+            if len(out) >= count:
+                return _fill(out, count)
+            previous = entry
+            if len(table) == 1 << size and size < 12:
+                size += 1
+    return _fill(out, count)
+
+
+def _fill(out: bytearray, count: int) -> bytearray:
+    if len(out) < count:
+        out += bytes(count - len(out))
+    del out[count:]
+    return out
+
+
+def _gif(data: bytes) -> Image:
+    if len(data) < 13:
+        raise ImageFormatError("truncated GIF header")
+    flags = data[10]
+    pos = 13
+    palette = b""
+    if flags & 0x80:
+        size = 3 << ((flags & 7) + 1)
+        palette = data[pos : pos + size]
+        if len(palette) != size:
+            raise ImageFormatError("truncated GIF color table")
+        pos += size
+    transparent = None
+    n = len(data)
+    while pos < n:
+        kind = data[pos]
+        pos += 1
+        if kind == 0x3B:  # trailer
+            break
+        if kind == 0x21:  # extension: label, then sub-blocks
+            if pos >= n:
+                break
+            label = data[pos]
+            body, pos = _sub_blocks(data, pos + 1)
+            if label == 0xF9 and len(body) >= 4:  # graphic control (23.)
+                transparent = body[3] if body[0] & 1 else None
+            continue
+        if kind != 0x2C:
+            raise ImageFormatError(f"unknown GIF block 0x{kind:02x}")
+        if pos + 9 > n:
+            raise ImageFormatError("truncated GIF image descriptor")
+        width = int.from_bytes(data[pos + 4 : pos + 6], "little")
+        height = int.from_bytes(data[pos + 6 : pos + 8], "little")
+        image_flags = data[pos + 8]
+        pos += 9
+        if image_flags & 0x80:
+            size = 3 << ((image_flags & 7) + 1)
+            palette = data[pos : pos + size]
+            if len(palette) != size:
+                raise ImageFormatError("truncated GIF color table")
+            pos += size
+        if not palette:
+            raise ImageFormatError("GIF image has no color table")
+        _check_size(width, height, 1, "GIF")
+        if pos >= n:
+            raise ImageFormatError("truncated GIF image data")
+        min_size = data[pos]
+        if not 2 <= min_size <= 8:
+            raise ImageFormatError(f"bad GIF LZW code size {min_size}")
+        body, pos = _sub_blocks(data, pos + 1)
+        indexes = _lzw_gif(body, min_size, width * height)
+        if image_flags & 0x40:  # interlaced: rows 0, 8, ...; 4, 12, ...; 2, 6, ...; 1, 3, ...
+            rows = [y for start, step in ((0, 8), (4, 8), (2, 4), (1, 2)) for y in range(start, height, step)]
+            ordered = bytearray(width * height)
+            for i, y in enumerate(rows):
+                ordered[y * width : (y + 1) * width] = indexes[i * width : (i + 1) * width]
+            indexes = ordered
+        d = _indexed(width, height, palette)
+        if transparent is not None:
+            d["Mask"] = [transparent, transparent]  # color key masking (8.9.6.4)
+        return Image(width, height, PdfStream(zlib.compress(bytes(indexes)), d))
+    raise ImageFormatError("GIF has no image")
+
+
+# -- BMP -------------------------------------------------------------------
+
+_BMP_HEADERS = {12, 40, 52, 56, 108, 124}
+
+
+def _u16(data: bytes, pos: int) -> int:
+    return int.from_bytes(data[pos : pos + 2], "little")
+
+
+def _u32(data: bytes, pos: int) -> int:
+    return int.from_bytes(data[pos : pos + 4], "little")
+
+
+def _bmp(data: bytes) -> Image:
+    if len(data) < 26:
+        raise ImageFormatError("truncated BMP header")
+    offset = _u32(data, 10)
+    header = _u32(data, 14)
+    if header not in _BMP_HEADERS or len(data) < 14 + header:
+        raise ImageFormatError(f"unsupported BMP header size {header}")
+    if header == 12:
+        width, height = _u16(data, 18), _u16(data, 20)
+        bits, compression, used = _u16(data, 24), 0, 0
+    else:
+        width = int.from_bytes(data[18:22], "little", signed=True)
+        height = int.from_bytes(data[22:26], "little", signed=True)
+        bits, compression, used = _u16(data, 28), _u32(data, 30), _u32(data, 46)
+    top_down = height < 0
+    height = abs(height)
+    if bits not in (1, 4, 8, 16, 24, 32):
+        raise ImageFormatError(f"unsupported BMP bit depth {bits}")
+    if compression not in (0, 1, 2, 3, 6) or (compression == 1 and bits != 8) or (compression == 2 and bits != 4) \
+            or (compression in (3, 6) and bits not in (16, 32)):
+        raise ImageFormatError(f"unsupported BMP compression {compression} at {bits} bits")
+    _check_size(width, height, 3, "BMP")
+
+    # Channel masks: in the header from version 2 on, else after it for BITFIELDS.
+    masks = None
+    if bits in (16, 32):
+        if compression in (3, 6):
+            at = 54 if header >= 52 else 14 + header
+            count = 4 if (header >= 56 or compression == 6) else 3
+            if len(data) < at + 4 * count:
+                raise ImageFormatError("truncated BMP channel masks")
+            masks = [_u32(data, at + 4 * i) for i in range(count)] + [0] * (4 - count)
+        elif bits == 16:
+            masks = [0x7C00, 0x03E0, 0x001F, 0]
+        else:
+            masks = [0xFF0000, 0x00FF00, 0x0000FF, 0]
+
+    palette = b""
+    if bits <= 8:
+        entry = 3 if header == 12 else 4
+        at = 14 + header
+        count = min(used or 1 << bits, 1 << bits, 256)
+        table = data[at : at + entry * count]
+        count = len(table) // entry
+        if count == 0:
+            raise ImageFormatError("BMP palette is missing")
+        palette = bytes(b for i in range(count) for b in (table[i * entry + 2], table[i * entry + 1], table[i * entry]))
+
+    if offset > len(data):
+        raise ImageFormatError("BMP pixel data is missing")
+    pixels = data[offset:]
+    if compression in (1, 2):
+        indexes = _rle(pixels, width, height, bits)
+        rows = [indexes[y * width : (y + 1) * width] for y in range(height)]
+    else:
+        stride = (width * bits + 31) // 32 * 4
+        if len(pixels) < stride * height:
+            raise ImageFormatError("BMP pixel data is too short")
+        rows = [pixels[y * stride : y * stride + stride] for y in range(height)]
+        if bits < 8:
+            rows = [_unpack(row, width, bits) for row in rows]
+    if not top_down:
+        rows.reverse()
+
+    if bits <= 8:
+        indexes = b"".join(row[:width] for row in rows)
+        return Image(width, height, PdfStream(zlib.compress(indexes), _indexed(width, height, palette)))
+
+    color = bytearray(width * height * 3)
+    alpha = bytearray(width * height) if masks and masks[3] else None
+    if bits == 24:
+        for y, row in enumerate(rows):
+            line = row[: width * 3]
+            base = y * width * 3
+            color[base : base + width * 3 : 3] = line[2::3]
+            color[base + 1 : base + width * 3 : 3] = line[1::3]
+            color[base + 2 : base + width * 3 : 3] = line[0::3]
+    elif masks in ([0xFF0000, 0xFF00, 0xFF, 0], [0xFF0000, 0xFF00, 0xFF, 0xFF000000]):  # BGRX or BGRA bytes
+        for y, row in enumerate(rows):
+            line = row[: width * 4]
+            base = y * width * 3
+            color[base : base + width * 3 : 3] = line[2::4]
+            color[base + 1 : base + width * 3 : 3] = line[1::4]
+            color[base + 2 : base + width * 3 : 3] = line[0::4]
+            if alpha is not None:
+                alpha[y * width : (y + 1) * width] = line[3::4]
+    elif bits == 16:  # every value through a table of all 65536
+        assert masks is not None
+        channels = [_channel(m) for m in masks]
+        colors = [bytes(_scaled(v, channels[c]) for c in range(3)) for v in range(65536)]
+        alphas = bytes(_scaled(v, channels[3]) for v in range(65536)) if alpha is not None else b""
+        for y, row in enumerate(rows):
+            values = [row[2 * x] | row[2 * x + 1] << 8 for x in range(width)]
+            color[y * width * 3 : (y + 1) * width * 3] = b"".join(colors[v] for v in values)
+            if alpha is not None:
+                alpha[y * width : (y + 1) * width] = bytes(alphas[v] for v in values)
+    else:
+        assert masks is not None
+        size = bits // 8
+        channels = [_channel(m) for m in masks]
+        i = 0
+        for row in rows:
+            for x in range(width):
+                value = int.from_bytes(row[x * size : x * size + size], "little")
+                for c in range(3):
+                    color[3 * i + c] = _scaled(value, channels[c])
+                if alpha is not None:
+                    alpha[i] = _scaled(value, channels[3])
+                i += 1
+    d = _image_dict(width, height, PdfName("DeviceRGB"), 8)
+    d["Filter"] = PdfName("FlateDecode")
+    smask = None
+    if alpha is not None and alpha.count(255) != len(alpha):
+        soft = _image_dict(width, height, PdfName("DeviceGray"), 8)
+        soft["Filter"] = PdfName("FlateDecode")
+        smask = PdfStream(zlib.compress(bytes(alpha)), soft)
+    return Image(width, height, PdfStream(zlib.compress(bytes(color)), d), smask)
+
+
+def _channel(mask: int) -> tuple[int, int, int]:
+    """A channel mask's mask, shift and largest value."""
+    if mask == 0:
+        return 0, 0, 0
+    shift = (mask & -mask).bit_length() - 1
+    return mask, shift, mask >> shift
+
+
+def _scaled(value: int, channel: tuple[int, int, int]) -> int:
+    """A channel of ``value``, scaled to 0..255 and rounded (0 if the channel is absent)."""
+    mask, shift, top = channel
+    if top == 0:
+        return 0
+    return (((value & mask) >> shift) * 255 + top // 2) // top
+
+
+_UNPACK = {bits: [bytes((b >> (8 - bits * (k + 1))) & ((1 << bits) - 1) for k in range(8 // bits)) for b in range(256)]
+           for bits in (1, 4)}
+
+
+def _unpack(row: bytes, width: int, bits: int) -> bytes:
+    """A row of 1- or 4-bit indexes as one byte each."""
+    table = _UNPACK[bits]
+    return b"".join(table[b] for b in row)[:width]
+
+
+def _rle(data: bytes, width: int, height: int, bits: int) -> bytearray:
+    """Decode RLE8 or RLE4 to one index a byte, rows from the bottom; pixels not
+    set are 0, and pixels outside the image are dropped."""
+    out = bytearray(width * height)
+    x = y = 0
+    pos = 0
+    n = len(data)
+    while pos + 1 < n and y < height:
+        count, value = data[pos], data[pos + 1]
+        pos += 2
+        if count:  # a run: one index (RLE8) or two alternating (RLE4)
+            pair = (value >> 4, value & 15) if bits == 4 else (value, value)
+            for k in range(count):
+                if x < width:
+                    out[y * width + x] = pair[k & 1]
+                x += 1
+        elif value == 0:  # end of line
+            x, y = 0, y + 1
+        elif value == 1:  # end of bitmap
+            break
+        elif value == 2:  # delta
+            if pos + 1 >= n:
+                break
+            x += data[pos]
+            y += data[pos + 1]
+            pos += 2
+        else:  # an absolute run of `value` indexes, padded to a 16-bit boundary
+            length = value if bits == 8 else (value + 1) // 2
+            chunk = data[pos : pos + length]
+            pos += length + (length & 1)
+            for k in range(value):
+                if bits == 8:
+                    index = chunk[k] if k < len(chunk) else 0
+                else:
+                    index = (chunk[k >> 1] >> (0 if k & 1 else 4)) & 15 if (k >> 1) < len(chunk) else 0
+                if x < width:
+                    out[y * width + x] = index
+                x += 1
+    return out
