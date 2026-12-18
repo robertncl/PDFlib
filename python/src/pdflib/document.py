@@ -23,7 +23,22 @@ from .forms import (
     _Checkbox, _Choice, _FieldFonts, _NewField, _Objects, _RadioGroup, _TextField, form_dictionary, write_fields,
 )
 from .fonts import StandardFont, standard_font
-from .graphics import Gradient, GraphicsScope, Paint, Shape, check_paint, ext_gstates, set_paint, shadings, stroke_style
+from .graphics import (
+    BLEND_MODES,
+    Gradient,
+    GraphicsScope,
+    Matrix,
+    Paint,
+    Shape,
+    SoftMask,
+    area_in,
+    check_paint,
+    ext_gstates,
+    multiply,
+    set_paint,
+    shadings,
+    stroke_style,
+)
 from .truetype import TrueTypeFont
 from .images import Image
 from . import layers as _layers
@@ -113,6 +128,10 @@ class Page:
         self._marking = False  # whether marked content is open
         #: Graphics state parameter dictionaries (8.4.5) this page uses: resource name -> opacity.
         self.ext_gstates: dict[str, float] = {}
+        #: Blend modes this page uses (ExtGState BM): resource name -> PDF name, in order of first use.
+        self.blend_modes: dict[str, str] = {}
+        #: Soft masks this page uses (ExtGState SMask): resource name -> mask, in order of first use.
+        self.soft_masks: dict[str, SoftMask] = {}
         #: Shading resources (8.7.4.3) this page uses: resource name -> gradient, in order of first use.
         self.shadings: dict[str, Gradient] = {}
         self._scopes: list[GraphicsScope] = []  # opacity, transformation, clipping and layers, innermost last
@@ -588,6 +607,64 @@ class Page:
         self.content.save_state().set_graphics_state(resource)
         return GraphicsScope(self)
 
+    def blend(self, mode: str) -> GraphicsScope:
+        """Blend what is drawn on this page until the returned scope is closed
+        with what is under it by ``mode`` (11.3.5): ``"normal"``,
+        ``"multiply"``, ``"screen"``, ``"overlay"``, ``"darken"``,
+        ``"lighten"``, ``"color-dodge"``, ``"color-burn"``, ``"hard-light"``,
+        ``"soft-light"``, ``"difference"``, ``"exclusion"``, ``"hue"``,
+        ``"saturation"``, ``"color"`` or ``"luminosity"``::
+
+            with page.blend("multiply"):
+                page.draw_shape(Shape().circle(200, 400, 80), stroke=None, fill=(1, 0.8, 0))
+        """
+        if mode not in BLEND_MODES:
+            raise ValueError(f"unknown blend mode {mode!r}; one of {', '.join(BLEND_MODES)}")
+        name = BLEND_MODES[mode]
+        resource = next((r for r, value in self.blend_modes.items() if value == name), None)
+        if resource is None:
+            resource = f"BM{len(self.blend_modes) + 1}"
+            self.blend_modes[resource] = name
+        self.content.save_state().set_graphics_state(resource)
+        return GraphicsScope(self)
+
+    def soft_mask(self, gradient: Gradient) -> GraphicsScope:
+        """Fade what is drawn on this page until the returned scope is closed by
+        ``gradient``, a gray :class:`LinearGradient` or :class:`RadialGradient`:
+        where it is 1 the drawing shows, where it is 0 it is hidden, and in
+        between it is partly transparent (a luminosity soft mask, 11.6.5.2). Its
+        coordinates are those in force when the scope opens, like a drawing's,
+        and it covers the page::
+
+            fade = LinearGradient(72, 0, 522, 0, [(0, 1), (1, 0)])
+            with page.soft_mask(fade):
+                page.draw_image(photo, 72, 400, 450, 300)
+        """
+        if not isinstance(gradient, Gradient):
+            raise TypeError("gradient must be a LinearGradient or a RadialGradient")
+        if len(gradient.colors[0]) != 1:
+            raise ValueError("a soft mask's gradient is gray: 0 hides, 1 shows")
+        bbox = area_in(self._matrix(), self._area())
+        resource = next((r for r, m in self.soft_masks.items() if m.gradient is gradient and m.bbox == bbox), None)
+        if resource is None:
+            resource = f"SM{len(self.soft_masks) + 1}"
+            self.soft_masks[resource] = SoftMask(gradient, bbox)
+        self.content.save_state().set_graphics_state(resource)
+        return GraphicsScope(self)
+
+    def _area(self) -> tuple[float, float, float, float]:
+        """The page's area (x0, y0, x1, y1) in its default coordinates."""
+        return 0.0, 0.0, self.width, self.height
+
+    def _matrix(self) -> Matrix:
+        """The transformation the open scopes apply, from the coordinates
+        drawn in to the page's."""
+        matrix: Matrix = (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+        for scope in self._scopes:
+            if scope.matrix is not None:
+                matrix = multiply(scope.matrix, matrix)
+        return matrix
+
     def transform(self, a: float, b: float, c: float, d: float, e: float, f: float) -> GraphicsScope:
         """Transform what is drawn on this page until the returned scope is
         closed by the matrix [a b c d e f] (8.3.4): a point (x, y) is drawn at
@@ -596,7 +673,7 @@ class Page:
         if a * d - b * c == 0:
             raise ValueError("the matrix cannot be inverted")
         self.content.save_state().transform(a, b, c, d, e, f)
-        return GraphicsScope(self)
+        return GraphicsScope(self, (float(a), float(b), float(c), float(d), float(e), float(f)))
 
     def rotated(self, degrees: float, x: float = 0, y: float = 0) -> GraphicsScope:
         """Rotate what is drawn on this page until the returned scope is closed
@@ -1061,8 +1138,8 @@ class Document:
                 resources["Font"] = PdfDictionary({r: font_refs[n] for r, n in page.fonts.items()})
             if page.images:
                 resources["XObject"] = PdfDictionary({r: image_refs[id(i)] for r, i in page.images.items()})
-            if page.ext_gstates:
-                resources["ExtGState"] = ext_gstates(page.ext_gstates)
+            if page.ext_gstates or page.blend_modes or page.soft_masks:
+                resources["ExtGState"] = ext_gstates(page.ext_gstates, page.blend_modes, page.soft_masks, writer.add)
             if page.shadings:
                 resources["Shading"] = shadings(page.shadings)
             if page.properties:

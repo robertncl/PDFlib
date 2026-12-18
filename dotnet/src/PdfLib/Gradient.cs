@@ -58,6 +58,8 @@ public abstract class Gradient
 
     internal bool IsCmyk => _colors[0].Length == 4;
 
+    internal bool IsGray => _colors[0].Length == 1;
+
     private protected static void Finite(params double[] values)
     {
         if (!values.All(double.IsFinite))

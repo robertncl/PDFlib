@@ -20,6 +20,8 @@ public sealed class EditPage : Page
             _page = page;
         }
 
+        internal override double[] Area() => _page.Box.ToArray();
+
         public override void AddLink(double x, double y, double width, double height, string uri) =>
             _page.AddLink(x, y, width, height, uri);
 
@@ -50,6 +52,8 @@ public sealed class EditPage : Page
 
     /// <summary>The media box: lower left x and y, upper right x and y.</summary>
     public IReadOnlyList<double> Box => _box;
+
+    internal override double[] Area() => _box.ToArray();
 
     /// <summary>Draws under the page's content.</summary>
     public Page Under => _under;
@@ -625,9 +629,9 @@ public sealed class Editor : IPageOwner
                         }
                         own.Set("XObject", imageDict);
                     }
-                    if (layer.Opacities.Count > 0)
+                    if (layer.HasExtGStates)
                     {
-                        own.Set("ExtGState", layer.ExtGStateResources());
+                        own.Set("ExtGState", layer.ExtGStateResources(c.Add));
                     }
                     if (layer.HasShadings)
                     {

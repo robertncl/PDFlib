@@ -720,6 +720,127 @@ public class Page
         return new GraphicsScope(this);
     }
 
+    private readonly List<KeyValuePair<string, BlendMode>> _blendModes = new(); // ExtGState BM, in order of first use
+    private readonly List<KeyValuePair<string, MaskEntry>> _softMasks = new(); // ExtGState SMask, in order of first use
+
+    /// <summary>A soft mask this page uses: a gray gradient over a box, in the coordinates in force when it is set.</summary>
+    internal sealed record MaskEntry(Gradient Gradient, double[] BBox);
+
+    /// <summary>
+    /// Blends what is drawn on this page until the returned scope is disposed with what is under it
+    /// by <paramref name="mode"/> (11.3.5).
+    /// </summary>
+    /// <example><code>
+    /// using (page.Blend(BlendMode.Multiply))
+    /// {
+    ///     page.DrawShape(new Shape().Circle(200, 400, 80), new ShapeStyle { Stroke = null, Fill = Paint.Rgb(1, 0.8, 0) });
+    /// }
+    /// </code></example>
+    public GraphicsScope Blend(BlendMode mode)
+    {
+        if (!Enum.IsDefined(mode))
+        {
+            throw new ArgumentException("unknown blend mode", nameof(mode));
+        }
+        string? resource = null;
+        foreach (var (name, value) in _blendModes)
+        {
+            if (value == mode)
+            {
+                resource = name;
+                break;
+            }
+        }
+        if (resource is null)
+        {
+            resource = "BM" + (_blendModes.Count + 1);
+            _blendModes.Add(new(resource, mode));
+        }
+        Content.SaveState().SetGraphicsState(resource);
+        return new GraphicsScope(this);
+    }
+
+    /// <summary>
+    /// Fades what is drawn on this page until the returned scope is disposed by
+    /// <paramref name="gradient"/>, a gray <see cref="LinearGradient"/> or
+    /// <see cref="RadialGradient"/>: where it is 1 the drawing shows, where it is 0 it is hidden,
+    /// and in between it is partly transparent (a luminosity soft mask, 11.6.5.2). Its coordinates
+    /// are those in force when the scope opens, like a drawing's, and it covers the page.
+    /// </summary>
+    public GraphicsScope SoftMask(Gradient gradient)
+    {
+        ArgumentNullException.ThrowIfNull(gradient);
+        if (!gradient.IsGray)
+        {
+            throw new ArgumentException("a soft mask's gradient is gray: 0 hides, 1 shows", nameof(gradient));
+        }
+        double[] bbox = AreaIn(Matrix(), Area());
+        string? resource = null;
+        foreach (var (name, mask) in _softMasks)
+        {
+            if (ReferenceEquals(mask.Gradient, gradient) && mask.BBox.SequenceEqual(bbox))
+            {
+                resource = name;
+                break;
+            }
+        }
+        if (resource is null)
+        {
+            resource = "SM" + (_softMasks.Count + 1);
+            _softMasks.Add(new(resource, new MaskEntry(gradient, bbox)));
+        }
+        Content.SaveState().SetGraphicsState(resource);
+        return new GraphicsScope(this);
+    }
+
+    /// <summary>The page's area (x0, y0, x1, y1) in its default coordinates.</summary>
+    internal virtual double[] Area() => new[] { 0, 0, Width, Height };
+
+    /// <summary>The transformation the open scopes apply, from the coordinates drawn in to the page's.</summary>
+    private double[] Matrix()
+    {
+        double[] m = { 1, 0, 0, 1, 0, 0 };
+        foreach (GraphicsScope scope in Scopes)
+        {
+            if (scope.Matrix is not null)
+            {
+                m = Multiply(scope.Matrix, m);
+            }
+        }
+        return m;
+    }
+
+    /// <summary>The matrix m × n: transforming by m, then by n.</summary>
+    internal static double[] Multiply(double[] m, double[] n) => new[]
+    {
+        m[0] * n[0] + m[1] * n[2], m[0] * n[1] + m[1] * n[3],
+        m[2] * n[0] + m[3] * n[2], m[2] * n[1] + m[3] * n[3],
+        m[4] * n[0] + m[5] * n[2] + n[4], m[4] * n[1] + m[5] * n[3] + n[5],
+    };
+
+    /// <summary>
+    /// The smallest rectangle, in the coordinates that <paramref name="m"/> maps to the page's, that
+    /// covers <paramref name="area"/> (x0, y0, x1, y1) of the page.
+    /// </summary>
+    internal static double[] AreaIn(double[] m, double[] area)
+    {
+        double a = m[0], b = m[1], c = m[2], d = m[3], e = m[4], f = m[5];
+        double det = a * d - b * c;
+        double ia = d / det, ib = -b / det, ic = -c / det, id = a / det, ie = (c * f - d * e) / det, iff = (b * e - a * f) / det;
+        double[][] corners = { new[] { area[0], area[1] }, new[] { area[2], area[1] }, new[] { area[0], area[3] }, new[] { area[2], area[3] } };
+        double x0 = double.PositiveInfinity, y0 = double.PositiveInfinity, x1 = double.NegativeInfinity, y1 = double.NegativeInfinity;
+        foreach (double[] p in corners)
+        {
+            double x = ia * p[0] + ic * p[1] + ie;
+            double y = ib * p[0] + id * p[1] + iff;
+            x0 = Math.Min(x0, x);
+            y0 = Math.Min(y0, y);
+            x1 = Math.Max(x1, x);
+            y1 = Math.Max(y1, y);
+        }
+        return new[] { x0, y0, x1, y1 };
+    }
+
     /// <summary>
     /// Transforms what is drawn on this page until the returned scope is disposed by the matrix
     /// [a b c d e f] (8.3.4): a point (x, y) is drawn at (a·x + c·y + e, b·x + d·y + f).
@@ -735,7 +856,7 @@ public class Page
             throw new ArgumentException("the matrix cannot be inverted");
         }
         Content.SaveState().Transform(a, b, c, d, e, f);
-        return new GraphicsScope(this);
+        return new GraphicsScope(this, matrix: new[] { a, b, c, d, e, f });
     }
 
     /// <summary>
@@ -874,14 +995,39 @@ public class Page
     /// <summary>Resource names of the opacities this page uses (ExtGState), in order of first use.</summary>
     public IReadOnlyList<KeyValuePair<string, double>> Opacities => _opacities;
 
-    /// <summary>The ExtGState resources for this page's opacities: stroking (CA) and nonstroking (ca) alike.</summary>
-    internal PdfDictionary ExtGStateResources()
+    /// <summary>Resource names of the blend modes this page uses (ExtGState), in order of first use.</summary>
+    public IReadOnlyList<KeyValuePair<string, BlendMode>> BlendModes => _blendModes;
+
+    /// <summary>Whether this page uses opacities, blend modes or soft masks (ExtGState resources).</summary>
+    internal bool HasExtGStates => _opacities.Count > 0 || _blendModes.Count > 0 || _softMasks.Count > 0;
+
+    /// <summary>
+    /// The ExtGState resources: for opacities, stroking (CA) and nonstroking (ca) alike; for blend
+    /// modes, BM; for soft masks, a luminosity SMask whose group, a form painting the gradient, is
+    /// added with <paramref name="add"/>.
+    /// </summary>
+    internal PdfDictionary ExtGStateResources(Func<PdfObject, PdfReference> add)
     {
         var states = new PdfDictionary();
         foreach (var (name, alpha) in _opacities)
         {
             states.Set(name, new PdfDictionary()
                 .Set("Type", new PdfName("ExtGState")).Set("CA", new PdfReal(alpha)).Set("ca", new PdfReal(alpha)));
+        }
+        foreach (var (name, mode) in _blendModes)
+        {
+            states.Set(name, new PdfDictionary().Set("Type", new PdfName("ExtGState")).Set("BM", new PdfName(mode.ToString())));
+        }
+        foreach (var (name, mask) in _softMasks)
+        {
+            var dict = new PdfDictionary().Set("Type", new PdfName("XObject")).Set("Subtype", new PdfName("Form"))
+                .Set("BBox", PdfArray.Of(mask.BBox[0], mask.BBox[1], mask.BBox[2], mask.BBox[3]))
+                .Set("Group", new PdfDictionary().Set("Type", new PdfName("Group"))
+                    .Set("S", new PdfName("Transparency")).Set("CS", new PdfName("DeviceGray")))
+                .Set("Resources", new PdfDictionary().Set("Shading", new PdfDictionary().Set("Sh1", mask.Gradient.ToDictionary())));
+            var group = new PdfStream(new ContentBuilder().PaintShading("Sh1").Data, dict);
+            states.Set(name, new PdfDictionary().Set("Type", new PdfName("ExtGState")).Set("SMask", new PdfDictionary()
+                .Set("Type", new PdfName("Mask")).Set("S", new PdfName("Luminosity")).Set("G", add(group))));
         }
         return states;
     }
@@ -1362,9 +1508,9 @@ public sealed class Document : IPageOwner
                 }
                 resources.Set("XObject", xobjects);
             }
-            if (page.Opacities.Count > 0)
+            if (page.HasExtGStates)
             {
-                resources.Set("ExtGState", page.ExtGStateResources());
+                resources.Set("ExtGState", page.ExtGStateResources(o => writer.Add(o)));
             }
             if (page.HasShadings)
             {

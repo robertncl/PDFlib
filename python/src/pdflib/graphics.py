@@ -1,6 +1,7 @@
 """Shapes, colors and graphics state for drawing on pages (ISO 32000-1:2008,
 8.4 "Graphics State", 8.5 "Path Construction and Painting" and 8.6.4
-"Device Colour Spaces"; 11.3.7 "Constant Opacity").
+"Device Colour Spaces"; 11.3.5 "Blend Mode", 11.3.7 "Constant Opacity" and
+11.6.5 "Specifying Soft Masks").
 
 A :class:`Shape` is a path made of lines, Bézier curves, rectangles and
 ellipses: :meth:`Page.draw_shape` strokes or fills it, and :meth:`Page.clip`
@@ -9,19 +10,19 @@ limits later drawing to it. Colors are gray (one number), RGB (three) or CMYK
 with control points at 4(√2 − 1)/3 of each radius from the ends, which is off
 by less than 0.03% of the radius.
 
-:meth:`Page.opacity`, :meth:`Page.transform`, :meth:`Page.rotated` and
-:meth:`Page.clip` return a :class:`GraphicsScope`: what is drawn on the page
-until it is closed is transparent, moved or clipped. Use it in a ``with``
-statement.
+:meth:`Page.opacity`, :meth:`Page.blend`, :meth:`Page.soft_mask`,
+:meth:`Page.transform`, :meth:`Page.rotated` and :meth:`Page.clip` return a
+:class:`GraphicsScope`: what is drawn on the page until it is closed is
+transparent, blended, faded, moved or clipped. Use it in a ``with`` statement.
 """
 
 from __future__ import annotations
 
 import math
-from typing import TYPE_CHECKING, Sequence, Union
+from typing import TYPE_CHECKING, Callable, Sequence, Union
 
 from .content import ContentBuilder
-from .objects import PdfDictionary, PdfName
+from .objects import PdfDictionary, PdfName, PdfObject, PdfReference, PdfStream
 
 if TYPE_CHECKING:
     from .document import Page
@@ -36,6 +37,18 @@ _KAPPA = 4 * (math.sqrt(2) - 1) / 3
 
 _CAPS = {"butt": 0, "round": 1, "square": 2}
 _JOINS = {"miter": 0, "round": 1, "bevel": 2}
+
+#: The blend modes (Tables 136 and 137) by the name :meth:`Page.blend` takes, with their PDF names.
+BLEND_MODES = {
+    "normal": "Normal", "multiply": "Multiply", "screen": "Screen", "overlay": "Overlay",
+    "darken": "Darken", "lighten": "Lighten", "color-dodge": "ColorDodge", "color-burn": "ColorBurn",
+    "hard-light": "HardLight", "soft-light": "SoftLight", "difference": "Difference",
+    "exclusion": "Exclusion", "hue": "Hue", "saturation": "Saturation", "color": "Color",
+    "luminosity": "Luminosity",
+}
+
+#: A matrix [a b c d e f] (8.3.4).
+Matrix = tuple[float, float, float, float, float, float]
 
 
 def check_paint(color: Paint) -> tuple[float, ...]:
@@ -170,9 +183,10 @@ class GraphicsScope:
     it in a ``with`` statement. Scopes on one page close in the reverse order
     they were opened."""
 
-    def __init__(self, page: "Page") -> None:
+    def __init__(self, page: "Page", matrix: Matrix | None = None) -> None:
         self._page = page
         self._open = True
+        self.matrix = matrix  # the transformation it applies, if any
         page._scopes.append(self)
 
     def close(self) -> None:
@@ -284,10 +298,57 @@ def shadings(gradients: dict[str, Gradient]) -> PdfDictionary:
     return PdfDictionary({name: gradient.to_dictionary() for name, gradient in gradients.items()})
 
 
-def ext_gstates(states: dict[str, float]) -> PdfDictionary:
-    """The ExtGState resources for opacities: stroking (CA) and nonstroking (ca) alike."""
-    return PdfDictionary({name: PdfDictionary({"Type": PdfName("ExtGState"), "CA": alpha, "ca": alpha})
-                          for name, alpha in states.items()})
+class SoftMask:
+    """A soft mask (11.6.5.2) a page uses: ``gradient``'s gray levels, from 0
+    (hidden) to 1 (shown), over ``bbox`` in the coordinates in force when it is set."""
+
+    __slots__ = ("gradient", "bbox")
+
+    def __init__(self, gradient: Gradient, bbox: tuple[float, float, float, float]) -> None:
+        self.gradient = gradient
+        self.bbox = bbox
+
+
+def multiply(m: Matrix, n: Matrix) -> Matrix:
+    """The matrix m × n: transforming by m, then by n."""
+    return (m[0] * n[0] + m[1] * n[2], m[0] * n[1] + m[1] * n[3],
+            m[2] * n[0] + m[3] * n[2], m[2] * n[1] + m[3] * n[3],
+            m[4] * n[0] + m[5] * n[2] + n[4], m[4] * n[1] + m[5] * n[3] + n[5])
+
+
+def area_in(matrix: Matrix, area: tuple[float, float, float, float]) -> tuple[float, float, float, float]:
+    """The smallest rectangle, in the coordinates that ``matrix`` maps to the
+    page's, that covers ``area`` (x0, y0, x1, y1) of the page."""
+    a, b, c, d, e, f = matrix
+    det = a * d - b * c
+    ia, ib, ic, id_, ie, if_ = d / det, -b / det, -c / det, a / det, (c * f - d * e) / det, (b * e - a * f) / det
+    xs, ys = [], []
+    for x, y in ((area[0], area[1]), (area[2], area[1]), (area[0], area[3]), (area[2], area[3])):
+        xs.append(ia * x + ic * y + ie)
+        ys.append(ib * x + id_ * y + if_)
+    return min(xs), min(ys), max(xs), max(ys)
+
+
+def ext_gstates(states: dict[str, float], blends: dict[str, str] | None = None,
+                masks: dict[str, SoftMask] | None = None,
+                add: Callable[[PdfObject], PdfReference] | None = None) -> PdfDictionary:
+    """The ExtGState resources: for opacities, stroking (CA) and nonstroking (ca)
+    alike; for blend modes, BM; for soft masks, a luminosity SMask whose group,
+    a form painting the gradient, is added with ``add``."""
+    resources = PdfDictionary({name: PdfDictionary({"Type": PdfName("ExtGState"), "CA": alpha, "ca": alpha})
+                               for name, alpha in states.items()})
+    for name, mode in (blends or {}).items():
+        resources[name] = PdfDictionary({"Type": PdfName("ExtGState"), "BM": PdfName(mode)})
+    for name, mask in (masks or {}).items():
+        assert add is not None
+        group = PdfStream(ContentBuilder().paint_shading("Sh1").data, PdfDictionary({
+            "Type": PdfName("XObject"), "Subtype": PdfName("Form"), "BBox": list(mask.bbox),
+            "Group": PdfDictionary({"Type": PdfName("Group"), "S": PdfName("Transparency"),
+                                    "CS": PdfName("DeviceGray")}),
+            "Resources": PdfDictionary({"Shading": PdfDictionary({"Sh1": mask.gradient.to_dictionary()})})}))
+        resources[name] = PdfDictionary({"Type": PdfName("ExtGState"), "SMask": PdfDictionary({
+            "Type": PdfName("Mask"), "S": PdfName("Luminosity"), "G": add(group)})})
+    return resources
 
 
 def stroke_style(c: ContentBuilder, line_width: float, dash: Sequence[float] | None, dash_phase: float,
