@@ -221,3 +221,11 @@ def test_shared_streams_are_decoded_once(monkeypatch):
     monkeypatch.setattr(reader, "decode_stream", lambda stream: calls.append(stream) or decode(stream))
     assert reader.extract_text(0).replace(" ", "").startswith("B" * 20)
     assert len(calls) == 3  # the page, the CMap and the form
+
+
+def test_glyph_memory_is_bounded(monkeypatch):
+    # Each font remembers the first _MAX_GLYPHS codes it shows; the rest are worked out each time.
+    reader = PdfReader(TESTDATA / "text.pdf")
+    expected = reader.extract_chunks(0)
+    monkeypatch.setattr(text_module, "_MAX_GLYPHS", 3)
+    assert PdfReader(TESTDATA / "text.pdf").extract_chunks(0) == expected

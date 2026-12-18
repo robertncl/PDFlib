@@ -214,7 +214,7 @@ final class Navigation {
     }
 
     static List<String> readPageLabels(PdfReader reader) {
-        int count = reader.getPages().size();
+        int count = reader.walkPages().size();
         record Range(int first, PageLabelStyle style, String prefix, long start) {
         }
         List<Range> ranges = new ArrayList<>();

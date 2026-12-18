@@ -184,7 +184,7 @@ public sealed class Assembler
         {
             targets.Add(writer.Reserve());
         }
-        var sources = new Dictionary<PdfReader, (PageCopier Copier, List<PdfReader.PageEntry> Tree)>(ReferenceEqualityComparer.Instance);
+        var sources = new Dictionary<PdfReader, (PageCopier Copier, IReadOnlyList<PdfReader.PageEntry> Tree)>(ReferenceEqualityComparer.Instance);
         for (int i = 0; i < _pages.Count; i++)
         {
             var (reader, index) = _pages[i];

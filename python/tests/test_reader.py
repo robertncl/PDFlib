@@ -255,3 +255,31 @@ def test_pages_stay_the_same_when_a_later_read_repairs_the_file():
     assert reader.repaired
     assert len(reader.pages) == 2
     assert reader.extract_text(1) == ""
+
+
+def test_per_page_calls_on_many_pages_are_quick():
+    # Each call used to copy the whole page list, so a loop over the pages took quadratic time.
+    import time
+
+    from pdflib import Assembler, Editor, PdfWriter
+
+    writer = PdfWriter()
+    pages = writer.reserve()
+    kids = [writer.add({"Type": PdfName("Page"), "Parent": pages, "MediaBox": [0, 0, 10, 10]})
+            for _ in range(20_000)]
+    writer.set(pages, {"Type": PdfName("Pages"), "Kids": kids, "Count": len(kids)})
+    data = writer.to_bytes(writer.add({"Type": PdfName("Catalog"), "Pages": pages}))
+    start = time.perf_counter()
+    reader = PdfReader(data)
+    count = len(reader.pages)
+    for i in range(count):
+        assert reader.annotations(i) == [] and reader.images(i) == []
+    assert reader.fields() == []
+    editor = Editor(PdfReader(data))
+    for i in range(count):
+        editor.page(i)
+    out = Assembler()
+    for i in range(count):
+        out.add_pages(reader, [i])
+    assert time.perf_counter() - start < 5
+    assert count == 20_000

@@ -52,6 +52,7 @@ MAX_OPERATIONS = 2_000_000
 #: content streams, and each form's content every time the form is drawn.
 MAX_CONTENT_BYTES = 256 * 1024 * 1024
 _MAX_FORM_DEPTH = 16
+_MAX_GLYPHS = 65536  # glyphs a font remembers; a composite font has billions of codes
 _MAX_STATE_DEPTH = 256
 
 Matrix = tuple  # (a, b, c, d, e, f)
@@ -325,6 +326,7 @@ class _Font:
         r = reader.resolve
         if cmap is None:
             cmap = lambda stream: _parse_cmap(reader, stream)  # noqa: E731
+        self._glyphs: dict[tuple[int, int], tuple[str, float, bool]] = {}
         self.composite = font.get("Subtype") == PdfName("Type0")
         self.to_unicode: CMap | None = None
         to_unicode = r(font.get("ToUnicode"))
@@ -529,6 +531,17 @@ class _Font:
         """Word spacing applies to the single-byte code 32 (9.3.3)."""
         return size == 1 and code == 32
 
+    def glyph(self, size: int, code: int) -> tuple[str, float, bool]:
+        """A code's text, width and whether word spacing applies, worked out once
+        for each of the first :data:`_MAX_GLYPHS` codes the font shows."""
+        key = (size, code)
+        found = self._glyphs.get(key)
+        if found is None:
+            found = (self.text(size, code), self.width(size, code), self.is_space(size, code))
+            if len(self._glyphs) < _MAX_GLYPHS:
+                self._glyphs[key] = found
+        return found
+
 
 def _number(obj: PdfObject | None) -> float | None:
     if isinstance(obj, PdfInteger):
@@ -697,19 +710,23 @@ class _Extractor:
         font = ts.font
         if font is None:
             return tm
-        parts = []
-        start: Matrix | None = None
-        size_matrix = (ts.size * ts.scale, 0.0, 0.0, ts.size, 0.0, ts.rise)
-        for length, code in font.split(data):
-            trm = _multiply(_multiply(size_matrix, tm), ctm)
-            if start is None:
-                start = trm
-            parts.append(font.text(length, code))
-            spacing = ts.char_spacing + (ts.word_spacing if font.is_space(length, code) else 0.0)
-            tx = (font.width(length, code) * ts.size + spacing) * ts.scale
-            tm = _multiply((1.0, 0.0, 0.0, 1.0, tx, 0.0), tm)
-        if start is None:
+        codes = font.split(data)
+        if not codes:
             return tm
+        size_matrix = (ts.size * ts.scale, 0.0, 0.0, ts.size, 0.0, ts.rise)
+        start = _multiply(_multiply(size_matrix, tm), ctm)
+        parts = []
+        glyph, size, scale = font.glyph, ts.size, ts.scale
+        char_spacing, word_spacing = ts.char_spacing, ts.word_spacing
+        a, b, c, d, e, f = tm
+        for length, code in codes:
+            text, width, space = glyph(length, code)
+            parts.append(text)
+            tx = (width * size + (char_spacing + (word_spacing if space else 0.0))) * scale
+            # tm = _multiply((1, 0, 0, 1, tx, 0), tm), written out: the same arithmetic, without a call a glyph.
+            a, b, c, d, e, f = (1.0 * a + 0.0 * c, 1.0 * b + 0.0 * d, 0.0 * a + 1.0 * c, 0.0 * b + 1.0 * d,
+                                tx * a + 0.0 * c + e, tx * b + 0.0 * d + f)
+        tm = (a, b, c, d, e, f)
         end = _multiply(_multiply(size_matrix, tm), ctm)
         # The size on the page: the length of the text space's vertical unit.
         size = math.hypot(start[2], start[3])

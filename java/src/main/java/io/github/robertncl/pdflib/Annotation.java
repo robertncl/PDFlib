@@ -27,7 +27,7 @@ public record Annotation(String subtype, double[] rect, String contents, String 
     private static final int MAX_ANNOTATIONS = 100_000;
 
     static List<Annotation> read(PdfReader reader, int index) {
-        PdfDictionary page = reader.getPages().get(index);
+        PdfDictionary page = reader.pageList().get(index);
         List<Annotation> out = new ArrayList<>();
         if (!(reader.resolve(page.get("Annots")) instanceof PdfArray annots)) {
             return out;

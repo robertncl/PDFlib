@@ -174,7 +174,7 @@ final class Forms {
     /** Object number of each annotation listed by a page -> the page index. */
     private static Map<Integer, Integer> widgetPages(PdfReader reader) {
         Map<Integer, Integer> pages = new HashMap<>();
-        List<PdfDictionary> all = reader.getPages();
+        List<PdfDictionary> all = reader.pageList();
         for (int index = 0; index < all.size(); index++) {
             if (reader.resolve(all.get(index).get("Annots")) instanceof PdfArray annots) {
                 int n = 0;

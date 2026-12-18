@@ -65,7 +65,7 @@ class Assembler:
         copy here, and those above them (which open their first entry's page
         if their own page is left out). A bookmark's view becomes the top of its page at the
         height it gave, or the whole page."""
-        count = len(reader.pages)
+        count = len(reader._walk_pages())
         indexes = list(range(count)) if pages is None else list(pages)
         for index in indexes:
             if not isinstance(index, int) or not 0 <= index < count:

@@ -136,7 +136,7 @@ public final class Editor implements PageOwner {
             if (ref == null) {
                 throw new PdfUnsupportedException("the page is not an indirect object, so it cannot be replaced");
             }
-            PdfDictionary dictionary = reader.getPages().get(index);
+            PdfDictionary dictionary = reader.pageList().get(index);
             double[] corners = DEFAULT_BOX.clone();
             if (inherited(reader, dictionary, "MediaBox") instanceof PdfArray box && box.size() == 4) {
                 Double[] values = new Double[4];
@@ -368,7 +368,7 @@ public final class Editor implements PageOwner {
                             "fields added in this edit cannot be flattened in it: save, then flatten");
                 }
             }
-            List<PdfDictionary> all = reader.getPages();
+            List<PdfDictionary> all = reader.pageList();
             for (int index = 0; index < all.size(); index++) {
                 if (reader.resolve(all.get(index).get("Annots")) instanceof PdfArray annots) {
                     for (PdfObject item : annots) {

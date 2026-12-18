@@ -249,8 +249,8 @@ public class PdfReaderTests
     {
         PdfReader reader = Fixture("classic.pdf");
         var first = reader.Pages;
-        Assert.Equal(first, reader.Pages);
-        Assert.NotSame(first, reader.Pages);
+        Assert.Same(first, reader.Pages); // remembered, so asking again costs nothing
+        Assert.Throws<NotSupportedException>(() => ((IList<PdfDictionary>)first).Clear()); // and it cannot be changed
         Assert.Equal(2, reader.Pages.Count);
     }
 
@@ -295,5 +295,42 @@ public class PdfReaderTests
         Assert.True(reader.IsRepaired);
         Assert.Equal(2, reader.Pages.Count);
         Assert.Equal("", reader.ExtractText(1));
+    }
+
+    [Fact]
+    public void PerPageCallsOnManyPagesAreQuick()
+    {
+        // Each call used to copy the whole page list, so a loop over the pages took quadratic time.
+        var writer = new PdfWriter();
+        PdfReference pages = writer.Reserve();
+        var kids = new List<object?>();
+        for (int i = 0; i < 20_000; i++)
+        {
+            kids.Add(writer.Add(new PdfDictionary().Set("Type", new PdfName("Page")).Set("Parent", pages)
+                .Set("MediaBox", PdfArray.Of(0, 0, 10, 10))));
+        }
+        writer.Set(pages, new PdfDictionary().Set("Type", new PdfName("Pages")).Set("Kids", new PdfArray(kids)).Set("Count", kids.Count));
+        byte[] data = writer.ToBytes(writer.Add(new PdfDictionary().Set("Type", new PdfName("Catalog")).Set("Pages", pages)));
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        var reader = new PdfReader(data);
+        int count = reader.Pages.Count;
+        for (int i = 0; i < count; i++)
+        {
+            Assert.Empty(reader.GetAnnotations(i));
+            Assert.Empty(reader.GetImages(i));
+        }
+        Assert.Empty(reader.GetFields());
+        var editor = new Editor(new PdfReader(data));
+        for (int i = 0; i < count; i++)
+        {
+            editor.Page(i);
+        }
+        var output = new Assembler();
+        for (int i = 0; i < count; i++)
+        {
+            output.AddPages(reader, i);
+        }
+        Assert.True(watch.Elapsed < TimeSpan.FromSeconds(5));
+        Assert.Equal(20_000, count);
     }
 }
