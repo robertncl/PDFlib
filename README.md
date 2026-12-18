@@ -29,7 +29,7 @@ same calls produce byte-identical files in every language.
 | Editing: stamps, watermarks, rotation, links, info; incremental update | ✅ | ✅ | ✅ |
 | Editing encrypted files (same passwords, permissions enforced) | ✅ | ✅ | ✅ |
 | Digital signatures: sign (PAdES B-B, RSA) and verify | ✅ | ✅ | ✅ |
-| Tables: wrapped cells, column spans, repeated headers, page breaks | ✅ | ✅ | ✅ |
+| Tables: wrapped cells, column spans, repeated headers, page breaks, rows split across pages | ✅ | ✅ | ✅ |
 | Text extraction from predefined CJK CMaps (Shift-JIS, EUC, GBK, GB 18030, Big5, UHC, UTF-8/16/32) | ✅ | ✅ | ✅ |
 | Tagged PDF: structure tree, reading order, alternate text, artifacts, language | ✅ | ✅ | ✅ |
 | PDF/A-2 and PDF/A-3, levels B and U | ✅ | ✅ | ✅ |
@@ -478,7 +478,7 @@ standard fonts show only the Windows-1252 characters; other characters show as `
 Not supported: floats, positioning, flex and grid layout, borders and padding drawn as boxes,
 justified text, `rowspan`, rich text inside table cells (each cell is plain text in one style),
 backgrounds behind tables, scripts, forms, and CSS selectors beyond the simple ones above. A table
-row taller than a page raises an error.
+row taller than a page is split between pages, as `add_table` does.
 
 ## Tables
 
@@ -515,7 +515,24 @@ tallest cell. Header rows (bold on light gray by default) repeat at the top of e
 
 `page.draw_table` draws the rows that fit above `bottom` and returns the next row to draw.
 That works on the pages of an `Editor` too. `Document.add_table` keeps adding pages until the
-table is done. Not yet: row spans, splitting a row taller than a page, and fixed row heights.
+table is done.
+
+Rows are split between pages, between lines of their cells' text:
+
+- `add_table` moves a row that does not fit to the next page, unless it would not fit on a page
+  of its own either. Then the row is split at once, over as many pages as it needs, so a tall
+  row never leaves a page empty.
+- With `split_rows=True` (Java `addTable(..., true)`, .NET `splitRows: true`), every row that
+  reaches the end of a page is split there, so pages fill up.
+- `page.draw_table(..., split=True)` splits the row that does not fit. Give the result as
+  `start` to the next call (Java and .NET: the overload that takes a `TableResult`), with the
+  same width, to go on with that row's next lines; `result.split` says whether the row was
+  split.
+
+Each part of a split row shows the lines of each cell that fit, aligned to the top, and
+keeps the cells' backgrounds and borders. In a tagged document the row stays one `TR`
+element, and each cell one `TD`, across the pages. Not yet: row spans, splitting a single line
+taller than a page, and fixed row heights.
 
 ## Tagged PDF
 

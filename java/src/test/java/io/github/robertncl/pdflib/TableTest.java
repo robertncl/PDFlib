@@ -122,9 +122,6 @@ class TableTest {
         narrow.addRow("a", "b", "c");
         assertThrows(IllegalArgumentException.class, () -> page.drawTable(narrow, 0, 500, 30));
         assertThrows(IllegalArgumentException.class, () -> page.drawTable(t, 0, 500, 300, 0, 5));
-        Table tall = Table.columns(1).size(40);
-        tall.addRow(String.join("\n", java.util.Collections.nCopies(30, "line")));
-        assertThrows(IllegalArgumentException.class, () -> new Document().addTable(tall, 50, 800, 400));
         Table bad = Table.columns(1);
         bad.addRow("中文");
         assertThrows(IllegalArgumentException.class, () -> page.drawTable(bad, 0, 500, 100));

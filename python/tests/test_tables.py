@@ -119,10 +119,6 @@ def test_checks():
         page.draw_table(narrow, 0, 500, 30)
     with pytest.raises(ValueError, match="start"):
         page.draw_table(t, 0, 500, 300, start=5)
-    tall = Table(1, size=40)
-    tall.add_row(["\n".join(["line"] * 30)])
-    with pytest.raises(ValueError, match="does not fit on a page"):
-        Document().add_table(tall, 50, 800, 400)
     with pytest.raises(ValueError, match="cannot show"):
         bad = Table(1)
         bad.add_row(["中文"])

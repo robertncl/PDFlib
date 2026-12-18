@@ -58,20 +58,39 @@ public sealed class Cell
     public VAlign? VAlign { get; init; }
 }
 
-/// <summary>Where drawing a table stopped.</summary>
+/// <summary>
+/// Where drawing a table stopped. Pass it to <see cref="Page.DrawTable(Table, double, double, double, double, TableResult, bool)"/>
+/// to go on from there, with the rest of a row that was split.
+/// </summary>
 /// <param name="Page">The page it ended on.</param>
-/// <param name="NextRow">The index of the first body row not drawn yet (the number of body rows when all are).</param>
+/// <param name="NextRow">The index of the first body row not drawn yet, or not drawn whole (the number of body rows when all are).</param>
 /// <param name="Bottom">The y coordinate of the table's bottom edge on that page.</param>
-public sealed record TableResult(Page Page, int NextRow, double Bottom);
+public sealed record TableResult(Page Page, int NextRow, double Bottom)
+{
+    /// <summary>For a row split between pages: how many lines of each of its cells are drawn.</summary>
+    internal int[]? Lines { get; init; }
+
+    /// <summary>Whether the row <see cref="NextRow"/> was split: part of it is drawn.</summary>
+    public bool Split => Lines is not null;
+
+    /// <summary>Equal when the page, the next row and the bottom are.</summary>
+    public bool Equals(TableResult? other) =>
+        other is not null && ReferenceEquals(Page, other.Page) && NextRow == other.NextRow && Bottom.Equals(other.Bottom);
+
+    /// <inheritdoc/>
+    public override int GetHashCode() => HashCode.Combine(System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(Page), NextRow, Bottom);
+}
 
 /// <summary>
-/// A table to draw with <see cref="Page.DrawTable"/> or <see cref="Document.AddTable"/>: rows of
+/// A table to draw with <see cref="Page.DrawTable(Table, double, double, double, double, int)"/> or <see cref="Document.AddTable"/>: rows of
 /// cells with wrapped text, across as many pages as they need.
 /// </summary>
 /// <remarks>
 /// The columns have relative widths (<c>new Table(1, 2, 1)</c> makes the middle one twice as wide).
 /// A cell may span several columns. Header rows are drawn again at the top of every page the table
-/// continues on. Each row is as tall as its tallest cell; a row is never split between pages. The
+/// continues on. Each row is as tall as its tallest cell. A row that does not fit on a page is split
+/// between lines of its cells' text, when the caller asks for that: each part shows the lines of each
+/// cell that fit, aligned to the top, and the rest goes on the next page. The
 /// properties give the style of every cell, unless a row or cell says otherwise: header rows use
 /// the header font and background.
 /// </remarks>
@@ -87,6 +106,14 @@ public sealed class Table
     private double _borderWidth = 0.5;
     private Document? _elementDocument; // with _element: the Table element, when drawn in a tagged document
     private Structure.Element? _element;
+    // A row split between pages, when tagged: its document, body row index, TR element and cells.
+    private Document? _splitDocument;
+    private int _splitRow;
+    private Structure.Element? _splitTr;
+    private List<Structure.Element?>? _splitCells;
+    // The layout of the row split last, so that a very tall row is wrapped once, not again on every
+    // page it goes on.
+    private (Row Row, double X, double[] Widths, Laid Laid)? _splitLayout;
 
     /// <summary>A table whose columns have these relative widths.</summary>
     public Table(params double[] widths)
@@ -189,9 +216,72 @@ public sealed class Table
 
     /// <summary>A cell laid out: where it is, its style and its lines.</summary>
     private sealed record Placed(Cell Cell, double X, double Width, Font Font, double Size, double Leading,
-        List<byte[]> Lines, double ContentHeight);
+        List<byte[]> Lines, double ContentHeight, bool Split = false);
 
-    private sealed record Laid(List<Placed> Cells, double Height, Row Row);
+    /// <summary>
+    /// Laid-out cells of a row, or of part of one: <paramref name="Number"/> is the body row index
+    /// (-1 for a header) and <paramref name="Before"/> the lines of each cell drawn on earlier pages, or null.
+    /// </summary>
+    private sealed record Laid(List<Placed> Cells, double Height, Row Row, int Number = -1, int[]? Before = null);
+
+    /// <summary>A row's TR element and its cells' elements, when tagged.</summary>
+    private sealed record Tagged(Structure.Element? Tr, List<Structure.Element?> Cells);
+
+    private static double ContentHeight(Font font, double size, double leading, int lines) =>
+        lines == 0 ? 0.0 : (font.Ascent - font.Descent) * size / 1000 + (lines - 1) * leading;
+
+    /// <summary>The height of a part of a row that shows <c>counts[i]</c> lines of each cell.</summary>
+    private double PartHeight(Laid full, int[] counts)
+    {
+        double height = 0.0;
+        for (int i = 0; i < counts.Length; i++)
+        {
+            Placed p = full.Cells[i];
+            height = Math.Max(height, ContentHeight(p.Font, p.Size, p.Leading, counts[i]) + 2 * _padding);
+        }
+        return height;
+    }
+
+    /// <summary>The lines <c>starts[i]</c> to <c>starts[i] + counts[i]</c> of each cell, and the height they need.</summary>
+    private Laid Part(Laid full, int[] starts, int[] counts, int number, int[]? before)
+    {
+        var cells = new List<Placed>();
+        for (int i = 0; i < full.Cells.Count; i++)
+        {
+            Placed p = full.Cells[i];
+            List<byte[]> lines = p.Lines.GetRange(starts[i], counts[i]);
+            cells.Add(p with { Lines = lines, ContentHeight = ContentHeight(p.Font, p.Size, p.Leading, lines.Count), Split = true });
+        }
+        return new Laid(cells, PartHeight(full, counts), full.Row, number, before);
+    }
+
+    /// <summary>
+    /// How many of the lines left in each cell, from <paramref name="starts"/>, fit between
+    /// <paramref name="y"/> and <paramref name="bottom"/>: the test is the one a whole row passes,
+    /// so the counts agree with it.
+    /// </summary>
+    private int[] Fitting(Laid full, int[] starts, double y, double bottom)
+    {
+        var counts = new int[starts.Length];
+        for (int i = 0; i < starts.Length; i++)
+        {
+            Placed p = full.Cells[i];
+            int left = p.Lines.Count - starts[i];
+            bool Fits(int k) => y - (ContentHeight(p.Font, p.Size, p.Leading, k) + 2 * _padding) >= bottom;
+            double space = y - bottom - 2 * _padding - (p.Font.Ascent - p.Font.Descent) * p.Size / 1000;
+            int k = space < 0 ? 0 : Math.Min(left, 1 + (int)Math.Min(space / p.Leading, left));
+            while (k > 0 && !Fits(k))
+            {
+                k--;
+            }
+            while (k < left && Fits(k + 1))
+            {
+                k++;
+            }
+            counts[i] = k;
+        }
+        return counts;
+    }
 
     private Laid Layout(Row row, double x, double[] widths)
     {
@@ -220,14 +310,20 @@ public sealed class Table
             double s = cell.Size ?? _size;
             double lead = _leading ?? s * 1.2;
             List<byte[]> lines = f.Wrap(cell.Text, s, inner);
-            double content = (f.Ascent - f.Descent) * s / 1000 + (lines.Count - 1) * lead;
+            double content = ContentHeight(f, s, lead, lines.Count);
             placed.Add(new Placed(cell, left, width, f, s, lead, lines, content));
             height = Math.Max(height, content + 2 * _padding);
         }
         return new Laid(placed, height, row);
     }
 
-    internal TableResult Draw(Page page, double x, double top, double width, double bottom, int start)
+    /// <summary>
+    /// Draws the rows that fit; see <see cref="Page.DrawTable(Table, double, double, double, double, int)"/>.
+    /// With <paramref name="nextTop"/>, the top of the table on the pages to come, a row is split
+    /// also when it would not fit whole on such a page.
+    /// </summary>
+    internal TableResult Draw(Page page, double x, double top, double width, double bottom, int start, int[]? done = null,
+        bool split = false, double? nextTop = null)
     {
         if (!double.IsFinite(x) || !double.IsFinite(top) || !double.IsFinite(bottom))
         {
@@ -239,6 +335,10 @@ public sealed class Table
         {
             throw new ArgumentException($"start must be a body row index from 0 to {body.Count}");
         }
+        if (done is not null && (start == body.Count || done.Length != body[start].Cells.Count))
+        {
+            done = null; // not from this table: start the row from its beginning
+        }
         double total = 0.0;
         foreach (double w in _weights)
         {
@@ -247,32 +347,66 @@ public sealed class Table
         double[] widths = _weights.Select(w => width * w / total).ToArray();
         var headers = new List<Laid>();
         double y = top;
+        double? fresh = nextTop; // where rows start on a new page
         foreach (Row row in _rows.Where(r => r.Header))
         {
             Laid laid = Layout(row, x, widths);
             headers.Add(laid);
             y -= laid.Height;
+            fresh -= laid.Height;
         }
         if (y < bottom)
         {
-            return new TableResult(page, start, top); // not even the header rows fit
+            return new TableResult(page, start, top) { Lines = done }; // not even the header rows fit
         }
         var drawn = new List<Laid>();
         int index = start;
+        int[]? stopped = null; // lines of each cell drawn, if the last row drawn was split
         while (index < body.Count)
         {
-            Laid laid = Layout(body[index], x, widths);
-            if (y - laid.Height < bottom)
+            int[]? before = index == start ? done : null;
+            Laid full = before is not null && _splitLayout is var (row, cachedX, cachedWidths, cached)
+                && ReferenceEquals(row, body[index]) && cachedX == x && cachedWidths.SequenceEqual(widths)
+                ? cached : Layout(body[index], x, widths);
+            var starts = new int[full.Cells.Count];
+            Laid laid = full with { Number = index };
+            if (before is not null) // the rest of a row split on an earlier page
             {
-                break;
+                var rest = new int[starts.Length];
+                for (int i = 0; i < starts.Length; i++)
+                {
+                    int lines = full.Cells[i].Lines.Count;
+                    starts[i] = Math.Min(Math.Max(before[i], 0), lines);
+                    rest[i] = lines - starts[i];
+                }
+                double restHeight = PartHeight(full, rest);
+                laid = y - restHeight >= bottom ? Part(full, starts, rest, index, before)
+                    : full with { Height = restHeight, Number = index, Before = before };
             }
-            drawn.Add(laid);
-            y -= laid.Height;
-            index++;
+            if (y - laid.Height >= bottom)
+            {
+                drawn.Add(laid);
+                y -= laid.Height;
+                index++;
+                continue;
+            }
+            if (split || (fresh is double f && f - laid.Height < bottom)) // draw the lines that fit; the rest goes on
+            {
+                int[] counts = Fitting(full, starts, y, bottom);
+                if (counts.Any(c => c > 0))
+                {
+                    Laid part = Part(full, starts, counts, index, before);
+                    drawn.Add(part);
+                    y -= part.Height;
+                    stopped = starts.Zip(counts, (s, c) => s + c).ToArray();
+                    _splitLayout = (body[index], x, widths, full);
+                }
+            }
+            break;
         }
         if (body.Count > 0 && drawn.Count == 0)
         {
-            return new TableResult(page, start, top); // nothing drawn: no room for the next row, or none left
+            return new TableResult(page, start, top) { Lines = done }; // nothing drawn: no room for the next row, or none left
         }
         var all = headers.Concat(drawn).ToList();
         var resources = new Dictionary<Placed, string>(ReferenceEqualityComparer.Instance); // every font is checked first
@@ -292,7 +426,7 @@ public sealed class Table
         bool headersContent = true;
         if (Structure.Tagging(page))
         {
-            if (start > 0 && _element is not null && ReferenceEquals(_elementDocument, page.Document))
+            if ((start > 0 || done is not null) && _element is not null && ReferenceEquals(_elementDocument, page.Document))
             {
                 tableElement = _element;
                 headersContent = false;
@@ -308,26 +442,42 @@ public sealed class Table
         y = top;
         foreach (Laid laid in all)
         {
-            DrawRow(page, laid, y, resources, tableElement, !laid.Row.Header || headersContent);
+            // A row split between pages is one TR element, its cells one element each.
+            bool goOn = tableElement is not null && laid.Before is not null && _splitTr is not null
+                && ReferenceEquals(_splitDocument, page.Document) && _splitRow == laid.Number;
+            Tagged tagged = DrawRow(page, laid, y, resources, tableElement, !laid.Row.Header || headersContent,
+                goOn ? _splitTr : null, goOn ? _splitCells : null);
+            if (tableElement is not null && stopped is not null && laid.Number == index)
+            {
+                _splitDocument = page.Document;
+                _splitRow = index;
+                _splitTr = tagged.Tr;
+                _splitCells = tagged.Cells;
+            }
             y -= laid.Height;
         }
         c.RestoreState();
-        return new TableResult(page, index, y);
+        return new TableResult(page, index, y) { Lines = stopped };
     }
 
-    private void DrawRow(Page page, Laid laid, double top, Dictionary<Placed, string> resources,
-        Structure.Element? tableElement, bool isContent)
+    /// <summary>
+    /// Draws one row, or part of one, and returns its elements. <paramref name="goOnTr"/> and
+    /// <paramref name="goOnCells"/> are those of the row's part on an earlier page, to go on with.
+    /// </summary>
+    private Tagged DrawRow(Page page, Laid laid, double top, Dictionary<Placed, string> resources,
+        Structure.Element? tableElement, bool isContent, Structure.Element? goOnTr, List<Structure.Element?>? goOnCells)
     {
         ContentBuilder c = page.Content;
         double height = laid.Height;
         Row row = laid.Row;
         Structure.Element? tr = null;
+        var cells = new List<Structure.Element?>();
         bool artifact = false;
         if (tableElement is not null)
         {
             if (isContent)
             {
-                tr = new Structure.Element("TR", tableElement);
+                tr = goOnTr ?? new Structure.Element("TR", tableElement);
             }
             else
             {
@@ -349,25 +499,39 @@ public sealed class Table
             }
             Structure.End(page, marked);
         }
-        foreach (Placed p in laid.Cells)
+        for (int i = 0; i < laid.Cells.Count; i++)
         {
+            Placed p = laid.Cells[i];
+            bool drawsText = p.Cell.Text.Length > 0 && p.Lines.Count > 0;
             bool cell = false;
             if (tr is not null)
             {
-                var attributes = Structure.CellAttributes(row.Header, p.Cell.Colspan);
-                string tag = row.Header ? "TH" : "TD";
-                if (p.Cell.Text.Length == 0)
+                if (goOnCells is not null) // the rest of a split row: its cells go on
                 {
-                    _ = new Structure.Element(tag, tr, null, attributes);
-                    continue;
+                    Structure.Element? made = goOnCells[i];
+                    cells.Add(made);
+                    if (made is not null && drawsText)
+                    {
+                        cell = Structure.BeginPart(page, made);
+                    }
                 }
-                cell = Structure.Begin(page, tag, null, attributes, tr);
+                else
+                {
+                    // An empty cell, or one whose lines all go on the next page, has no content here.
+                    var made = new Structure.Element(row.Header ? "TH" : "TD", tr, null,
+                        Structure.CellAttributes(row.Header, p.Cell.Colspan));
+                    cells.Add(made);
+                    if (drawsText)
+                    {
+                        cell = Structure.BeginPart(page, made);
+                    }
+                }
             }
-            if (p.Cell.Text.Length == 0)
+            if (!drawsText)
             {
                 continue;
             }
-            double textTop = (p.Cell.VAlign ?? VAlign) switch
+            double textTop = (p.Split ? PdfLib.VAlign.Top : p.Cell.VAlign ?? VAlign) switch
             {
                 VAlign.Top => top - _padding,
                 VAlign.Middle => top - (height - p.ContentHeight) / 2,
@@ -408,5 +572,6 @@ public sealed class Table
             Structure.End(page, marked);
         }
         Structure.End(page, artifact);
+        return new Tagged(tr, cells);
     }
 }

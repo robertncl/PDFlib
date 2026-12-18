@@ -514,6 +514,18 @@ public class Page
     public TableResult DrawTable(Table table, double x, double top, double width, double bottom = 0, int start = 0) =>
         (table ?? throw new ArgumentNullException(nameof(table))).Draw(this, x, top, width, bottom, start);
 
+    /// <summary>
+    /// Draws <paramref name="table"/> like <see cref="DrawTable(Table, double, double, double, double, int)"/>,
+    /// from where an earlier call stopped: <paramref name="from"/> is its result, so a row that was
+    /// split goes on with its next lines (give the same width). With <paramref name="split"/>, the
+    /// row that does not fit is split: the lines of its cells that fit are drawn, and the result
+    /// goes on with the rest. Otherwise nothing of that row is drawn.
+    /// </summary>
+    public TableResult DrawTable(Table table, double x, double top, double width, double bottom, TableResult? from,
+        bool split = false) =>
+        (table ?? throw new ArgumentNullException(nameof(table)))
+            .Draw(this, x, top, width, bottom, from?.NextRow ?? 0, from?.Lines, split);
+
     /// <summary>Draws a straight line.</summary>
     public void DrawLine(double x1, double y1, double x2, double y2, double lineWidth = 1, Paint? color = null) =>
         DrawLine(x1, y1, x2, y2, lineWidth, color, null);
@@ -1322,7 +1334,7 @@ public sealed class Document : IPageOwner
     /// show only the Windows-1252 characters; others show as <c>?</c>, so add TrueType fonts with
     /// <see cref="HtmlOptions.AddFont"/> for other scripts.
     /// </summary>
-    /// <exception cref="ArgumentException">For bad options, or a table row taller than a page.</exception>
+    /// <exception cref="ArgumentException">For bad options, or a table whose header rows and one line of a row do not fit on a page.</exception>
     public Page AddHtml(string html, HtmlOptions? options = null) => Html.Render(this, html, options);
 
     /// <summary>
@@ -1374,22 +1386,30 @@ public sealed class Document : IPageOwner
     /// page if null), and goes on on new pages of the same size, starting at
     /// <paramref name="nextTop"/> (<paramref name="top"/> if null), until every row is drawn; header
     /// rows repeat on each page. Returns the last page and the y of the table's bottom edge on it.
+    /// A row that does not fit on a page goes to the next one whole, unless it would not fit on a
+    /// new page either: then it is split at once, between lines of its cells' text, over as many
+    /// pages as it needs. With <paramref name="splitRows"/>, every row that reaches the end of a
+    /// page is split there.
     /// </summary>
-    /// <exception cref="ArgumentException">A row is too tall to fit on a page by itself.</exception>
+    /// <exception cref="ArgumentException">The header rows and one line of a row do not fit on a page.</exception>
     public TableResult AddTable(Table table, double x, double top, double width, double bottom = 36, Page? page = null,
-        double? nextTop = null)
+        double? nextTop = null, bool splitRows = false)
     {
+        ArgumentNullException.ThrowIfNull(table);
         page ??= AddPage();
         CheckPage(page);
-        TableResult result = page.DrawTable(table, x, top, width, bottom);
+        double rest = nextTop ?? top;
+        TableResult result = table.Draw(page, x, top, width, bottom, 0, null, splitRows, rest);
         while (result.NextRow < table.BodyRows)
         {
-            int start = result.NextRow;
+            TableResult before = result;
             page = AddPage(page.Width, page.Height);
-            result = page.DrawTable(table, x, nextTop ?? top, width, bottom, start);
-            if (result.NextRow == start)
+            result = table.Draw(page, x, rest, width, bottom, before.NextRow, before.Lines, splitRows, rest);
+            if (result.NextRow == before.NextRow && (result.Lines ?? []).SequenceEqual(before.Lines ?? [])
+                && (result.Lines is null) == (before.Lines is null))
             {
-                throw new ArgumentException($"row {start} of the table, with the header rows, does not fit on a page");
+                throw new ArgumentException($"row {before.NextRow} of the table, with the header rows, "
+                    + "does not fit on a page, not even one line of it");
             }
         }
         return result;
