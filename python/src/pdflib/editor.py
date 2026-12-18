@@ -46,7 +46,7 @@ from .forms import (
     write_fields,
 )
 from .document import DocumentInfo, Page, _destination, _use_font, _write_font
-from .graphics import ext_gstates, shadings
+from .graphics import ext_gstates, patterns, shadings
 from .errors import PdfPermissionError, PdfSyntaxError, PdfUnsupportedError
 from .fonts import StandardFont
 from .truetype import TrueTypeFont
@@ -435,6 +435,8 @@ class Editor:
                         own["ExtGState"] = ext_gstates(layer.ext_gstates, layer.blend_modes, layer.soft_masks, add)
                     if layer.shadings:
                         own["Shading"] = shadings(layer.shadings)
+                    if layer.patterns:
+                        own["Pattern"] = patterns(layer.patterns, add)
                     if layer.properties:
                         own["Properties"] = _layers.properties_resources(layer.properties, layer_refs)
                     form = add(PdfStream(layer.content.data, PdfDictionary({

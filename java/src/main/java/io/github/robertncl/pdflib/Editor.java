@@ -548,6 +548,9 @@ public final class Editor implements PageOwner {
                     if (layer.hasShadings()) {
                         own.put("Shading", layer.shadingResources());
                     }
+                    if (layer.hasPatterns()) {
+                        own.put("Pattern", layer.patternResources(c::add));
+                    }
                     if (!layer.getLayers().isEmpty()) {
                         own.put("Properties", Layers.propertiesResources(layer.getLayers(), layerRefs));
                     }

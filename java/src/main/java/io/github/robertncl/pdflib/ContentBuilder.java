@@ -264,6 +264,24 @@ public final class ContentBuilder {
         return op("EMC");
     }
 
+    /** Fills with a Pattern resource (8.7.3.2): {@code /Pattern cs /name scn}. */
+    public ContentBuilder setFillPattern(String resourceName) {
+        PdfObject.writeAscii(out, "/Pattern ");
+        op("cs");
+        new PdfName(resourceName).writeTo(out);
+        out.write(' ');
+        return op("scn");
+    }
+
+    /** Strokes with a Pattern resource (8.7.3.2): {@code /Pattern CS /name SCN}. */
+    public ContentBuilder setStrokePattern(String resourceName) {
+        PdfObject.writeAscii(out, "/Pattern ");
+        op("CS");
+        new PdfName(resourceName).writeTo(out);
+        out.write(' ');
+        return op("SCN");
+    }
+
     /** Paints a Shading resource across the clipping region (8.7.4.2). */
     public ContentBuilder paintShading(String resourceName) {
         new PdfName(resourceName).writeTo(out);

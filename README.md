@@ -41,7 +41,7 @@ same calls produce byte-identical files in every language.
 | HTML and CSS to PDF (basic: blocks, inline styles, lists, tables, images, links) | ✅ | ✅ | ✅ |
 | Page labels, page boxes and rotation, page layout and mode, viewer preferences | ✅ | ✅ | ✅ |
 | File attachments (embedded files; PDF/A-3 associated files) | ✅ | ✅ | ✅ |
-| Vector graphics: paths, circles, ellipses, polygons, rounded rectangles, dashes, caps, joins; gray, RGB and CMYK; opacity, blend modes and soft masks; transforms; clipping; linear and radial gradients | ✅ | ✅ | ✅ |
+| Vector graphics: paths, circles, ellipses, polygons, rounded rectangles, dashes, caps, joins; gray, RGB and CMYK; opacity, blend modes and soft masks; transforms; clipping; linear and radial gradients; tiling and gradient patterns | ✅ | ✅ | ✅ |
 | Layers (optional content): visibility, printing, locking, nesting, radio groups; on new and edited documents; read | ✅ | ✅ | ✅ |
 
 ## Reading
@@ -313,7 +313,27 @@ Each gradient is an axial or radial shading (ISO 32000-1, 8.7.4.5) with exponent
 functions, stitched together when there are more than two stops. A gradient used twice on a page is
 one resource.
 
-Not yet: patterns, soft masks from drawings or images (rather than gradients), knockout and
+Patterns stroke and fill shapes in place of a color: a `TilingPattern` repeats a cell of shapes, and
+a gradient can stroke or fill too (a shading pattern):
+
+```python
+from pdflib import TilingPattern
+
+checks = TilingPattern(20, 20).fill(Shape().rect(0, 0, 10, 10).rect(10, 10, 10, 10), (0, 0, 0.8))
+page.draw_rect(72, 600, 200, 100, stroke=None, fill=checks)
+stripes = TilingPattern(10, 4, x_step=12).stroke(Shape().polygon([(0, 2), (10, 2)], close=False), 0.3, 2)
+page.draw_shape(Shape().circle(300, 400, 60), stroke=rainbow, fill=stripes, line_width=4)
+```
+
+The cell is `width` by `height` points, drawn with `fill` and `stroke` in its own coordinates, and
+repeated every `x_step` and `y_step` points (its size by default). Patterns line up with the
+coordinates in force where they are used, so a pattern inside `rotated` turns with the shape.
+`draw_shape`, `draw_rect`, `draw_circle`, `draw_ellipse`, `draw_polygon`, `draw_polyline` and
+`draw_line` take them. Java: `new ShapeStyle().fillPattern(checks).strokePattern(rainbow)`; .NET:
+`new ShapeStyle { FillPattern = checks, StrokePattern = rainbow }`. Each is a colored tiling pattern
+(PatternType 1, 8.7.3.3) or a shading pattern (PatternType 2, 8.7.3.4).
+
+Not yet: text filled with patterns, uncolored tiling patterns, images or text in a pattern cell, soft masks from drawings or images (rather than gradients), knockout and
 isolated groups, and ICC-based or spot colors.
 
 Layers (optional content, ISO 32000-1 8.11) are parts of a page a viewer can show or hide:

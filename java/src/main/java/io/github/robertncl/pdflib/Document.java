@@ -545,6 +545,9 @@ public final class Document implements PageOwner {
             if (page.hasShadings()) {
                 resources.put("Shading", page.shadingResources());
             }
+            if (page.hasPatterns()) {
+                resources.put("Pattern", page.patternResources(writer::add));
+            }
             if (!page.getLayers().isEmpty()) {
                 resources.put("Properties", Layers.propertiesResources(page.getLayers(), layerRefs));
             }

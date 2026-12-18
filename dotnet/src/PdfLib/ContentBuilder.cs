@@ -249,6 +249,21 @@ public sealed class ContentBuilder
     /// <summary>Ends a marked-content sequence: <c>EMC</c>.</summary>
     public ContentBuilder EndMarkedContent() => Op("EMC");
 
+    /// <summary>Fills with a Pattern resource (8.7.3.2): <c>/Pattern cs /name scn</c>.</summary>
+    public ContentBuilder SetFillPattern(string resourceName) => SetPattern(resourceName, "cs", "scn");
+
+    /// <summary>Strokes with a Pattern resource (8.7.3.2): <c>/Pattern CS /name SCN</c>.</summary>
+    public ContentBuilder SetStrokePattern(string resourceName) => SetPattern(resourceName, "CS", "SCN");
+
+    private ContentBuilder SetPattern(string resourceName, string space, string color)
+    {
+        PdfObject.WriteAscii(_output, "/Pattern ");
+        Op(space);
+        new PdfName(resourceName).WriteTo(_output);
+        _output.WriteByte((byte)' ');
+        return Op(color);
+    }
+
     /// <summary>Paints a Shading resource across the clipping region (8.7.4.2): <c>sh</c>.</summary>
     public ContentBuilder PaintShading(string resourceName)
     {

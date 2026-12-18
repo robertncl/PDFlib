@@ -106,6 +106,21 @@ public sealed class ShapeStyle
     /// <summary>The fill color, or null for no fill.</summary>
     public Paint? Fill { get; init; }
 
+    /// <summary>
+    /// A pattern (a <see cref="TilingPattern"/> or a gradient, 8.7.3) to stroke the outline with;
+    /// if set, it is used in place of <see cref="Stroke"/>.
+    /// </summary>
+    public Pattern? StrokePattern { get; init; }
+
+    /// <summary>A pattern to fill with; if set, it is used in place of <see cref="Fill"/>.</summary>
+    public Pattern? FillPattern { get; init; }
+
+    /// <summary>The outline's pattern or color, or null.</summary>
+    internal object? StrokeValue => StrokePattern ?? (object?)Stroke;
+
+    /// <summary>The fill's pattern or color, or null.</summary>
+    internal object? FillValue => FillPattern ?? (object?)Fill;
+
     /// <summary>The outline's width in points.</summary>
     public double LineWidth
     {
