@@ -157,6 +157,98 @@ internal static class OptionalContent
         return Items(top);
     }
 
+    /// <summary>A change to an existing layer: its group, whether locking (or else showing), and the value.</summary>
+    internal sealed record StateChange(PdfReference Group, bool Locked, bool Value);
+
+    /// <summary>
+    /// An existing file's configuration dictionary with <paramref name="changes"/> made in order.
+    /// Showing a layer of a radio group hides the others in it.
+    /// </summary>
+    internal static PdfDictionary ChangeStates(PdfDictionary config, List<StateChange> changes,
+        Func<PdfObject?, PdfObject?> resolve)
+    {
+        var d = new PdfDictionary();
+        foreach (var (key, value) in config)
+        {
+            d.Set(key, value);
+        }
+
+        List<PdfObject> Members(string key) =>
+            resolve(d.Get(key)) is PdfArray found ? found.Take(MaxOrderItems).ToList() : new List<PdfObject>();
+
+        static bool Same(PdfObject item, PdfReference group) => item is PdfReference r && r.Number == group.Number;
+
+        void Put(string key, PdfReference group, bool present)
+        {
+            List<PdfObject> items = Members(key);
+            List<PdfObject> kept = items.Where(item => !Same(item, group)).ToList();
+            if (present)
+            {
+                kept.Add(group);
+            }
+            if (kept.SequenceEqual(items))
+            {
+                return;
+            }
+            if (kept.Count > 0)
+            {
+                d.Set(key, new PdfArray(kept));
+            }
+            else
+            {
+                d.Remove(key);
+            }
+        }
+
+        void Show(PdfReference group, bool visible)
+        {
+            bool baseOff = new PdfName("OFF").Equals(resolve(d.Get("BaseState")));
+            if (visible)
+            {
+                Put("OFF", group, false);
+                if (baseOff)
+                {
+                    Put("ON", group, true);
+                }
+            }
+            else
+            {
+                Put("ON", group, false);
+                if (!baseOff)
+                {
+                    Put("OFF", group, true);
+                }
+            }
+        }
+
+        foreach (StateChange change in changes)
+        {
+            if (change.Locked)
+            {
+                Put("Locked", change.Group, change.Value);
+                continue;
+            }
+            Show(change.Group, change.Value);
+            if (change.Value)
+            {
+                foreach (PdfObject item in Members("RBGroups"))
+                {
+                    if (resolve(item) is PdfArray group && group.Any(member => Same(member, change.Group)))
+                    {
+                        foreach (PdfObject member in group.Take(MaxLayers))
+                        {
+                            if (member is PdfReference r && !Same(member, change.Group))
+                            {
+                                Show(r, false);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return d;
+    }
+
     /// <summary>
     /// The default configuration dictionary (Table 101) for <paramref name="layers"/>, added to
     /// <paramref name="baseConfig"/> (an existing file's, which is kept, its values read with
@@ -253,26 +345,48 @@ internal static class OptionalContent
         internal int? Parent { get; set; }
     }
 
-    internal static List<LayerInfo> Read(PdfReader reader)
+    /// <summary>
+    /// The groups of OCProperties' OCGs without repeats, in the order <see cref="Read"/> lists them,
+    /// each as the array has it: a reference, or a direct dictionary.
+    /// </summary>
+    internal static List<PdfObject> Groups(PdfReader reader)
     {
+        var output = new List<PdfObject>();
         if (reader.Resolve(reader.Catalog.Get("OCProperties")) is not PdfDictionary properties
             || reader.Resolve(properties.Get("OCGs")) is not PdfArray groups)
         {
-            return new List<LayerInfo>();
+            return output;
         }
-        var index = new Dictionary<int, int>(); // object number -> index
+        var numbers = new HashSet<int>();
         var direct = new HashSet<PdfObject>(ReferenceEqualityComparer.Instance);
-        var infos = new List<Info>();
         foreach (PdfObject item in groups.Take(MaxLayers))
         {
             if (reader.Resolve(item) is not PdfDictionary group)
             {
                 continue;
             }
-            if (item is PdfReference r ? index.ContainsKey(r.Number) : !direct.Add(group))
+            if (item is PdfReference r ? !numbers.Add(r.Number) : !direct.Add(group))
             {
                 continue;
             }
+            output.Add(item);
+        }
+        return output;
+    }
+
+    internal static List<LayerInfo> Read(PdfReader reader)
+    {
+        List<PdfObject> groups = Groups(reader);
+        if (groups.Count == 0)
+        {
+            return new List<LayerInfo>();
+        }
+        var properties = (PdfDictionary)reader.Resolve(reader.Catalog.Get("OCProperties"))!;
+        var index = new Dictionary<int, int>(); // object number -> index
+        var infos = new List<Info>();
+        foreach (PdfObject item in groups)
+        {
+            var group = (PdfDictionary)reader.Resolve(item)!;
             bool? printable = null;
             if (reader.Resolve(group.Get("Usage")) is PdfDictionary usage
                 && reader.Resolve(usage.Get("Print")) is PdfDictionary printing

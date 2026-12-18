@@ -98,17 +98,19 @@ class _Under(Page):
     def _area(self) -> tuple[float, float, float, float]:
         return self._page.box
 
-    def add_link(self, *args, **kwargs) -> None:
-        self._page.add_link(*args, **kwargs)
+    # Links, annotations and fields go on the page, in the layer open here.
 
-    def add_page_link(self, *args, **kwargs) -> None:
-        self._page.add_page_link(*args, **kwargs)
+    def _link(self, link: tuple) -> None:
+        self._page.links.append((*link, _layers.current(self)))
 
     def _annotate(self, annotation) -> None:
-        self._page._annotate(annotation)
+        annotation.layer = _layers.current(self)
+        self._page.annotations.append(annotation)
 
     def _add_field(self, field) -> None:
-        self._page._add_field(field)
+        self.document._claim_field_name(field.name)
+        field.layer = _layers.current(self)
+        self._page.fields.append(field)
 
 
 class EditPage(Page):
@@ -191,6 +193,7 @@ class Editor:
         self._highest_reference: int | None = None  # found when first needed
         self._layers: list[Layer] = []
         self._radio_groups: list[list[Layer]] = []
+        self._layer_changes: list[tuple[PdfReference, str, bool]] = []  # existing layers' new states, in order
 
     @classmethod
     def open(cls, path: str | os.PathLike[str], password: str = "") -> "Editor":
@@ -268,6 +271,29 @@ class Editor:
     def add_layer_radio_group(self, layers: Sequence[Layer]) -> None:
         """As :meth:`Document.add_layer_radio_group`, for layers added here."""
         self._radio_groups.append(_layers.check_radio_group(layers, self))
+
+    def set_layer_visible(self, index: int, visible: bool) -> None:
+        """Show or hide, when the document opens, the file's layer ``index`` (in the list
+        :meth:`PdfReader.layers` gives). Showing a layer of a radio group hides the others in
+        it. The default configuration's ON and OFF arrays (8.11.4.3) are changed; a layer's
+        print setting, if it has one, still applies when printing."""
+        self._layer_changes.append((self._existing_layer(index), "visible", bool(visible)))
+
+    def set_layer_locked(self, index: int, locked: bool) -> None:
+        """Stop the user from showing or hiding the file's layer ``index`` (in the list
+        :meth:`PdfReader.layers` gives), or let them again (the configuration's Locked array)."""
+        self._layer_changes.append((self._existing_layer(index), "locked", bool(locked)))
+
+    def _existing_layer(self, index: int) -> PdfReference:
+        if isinstance(index, bool) or not isinstance(index, int):
+            raise TypeError("index must be an int")
+        refs = _layers.layer_refs(self.reader)
+        if not 0 <= index < len(refs):
+            raise IndexError(f"the document has {len(refs)} layers; there is no layer {index}")
+        ref = refs[index]
+        if not isinstance(ref, PdfReference):
+            raise ValueError("the layer is a direct object, which the configuration cannot refer to")
+        return ref
 
     def flatten_fields(self) -> None:
         """Draw every form field into its page as it looks now, with the values
@@ -472,17 +498,19 @@ class Editor:
                 d["Rotate"] = page.rotation
             page._put_boxes(d)
             if page.links or page.annotations or page.fields or page._flatten or page._signature:
-                for rect, uri, target, top in page.links:
+                for rect, uri, target, top, layer in page.links:
                     annot: dict = {"Type": PdfName("Annot"), "Subtype": PdfName("Link"), "Rect": list(rect),
                                    "Border": [0, 0, 0]}
                     if uri is not None:
                         annot["A"] = {"S": PdfName("URI"), "URI": PdfString(uri.encode("ascii"))}
                     else:
                         annot["Dest"] = _destination(target._ref, top)
+                    if layer is not None:
+                        annot["OC"] = layer_refs[id(layer)]
                     annots.append(add(annot))
-                annots.extend(write_annotations(add, page.annotations))
+                annots.extend(write_annotations(add, page.annotations, layer_refs))
                 if page.fields:
-                    refs, widgets = write_fields(objects, page.fields, page._ref, field_fonts)
+                    refs, widgets = write_fields(objects, page.fields, page._ref, field_fonts, layer_refs)
                     form_fields.extend(refs)
                     annots.extend(widgets)
                 if page._signature:
@@ -513,7 +541,7 @@ class Editor:
                 changed["AcroForm"] = form
                 replaced[catalog_ref.number] = (catalog_ref, changed)
 
-        if self._layers:
+        if self._layers or self._layer_changes:
             self._write_layers(layer_refs, catalog_ref, current, replaced)
 
         info = reader.trailer.get("Info")
@@ -564,18 +592,23 @@ class Editor:
     def _write_layers(self, refs: dict[int, PdfReference], catalog_ref: PdfReference,
                       current: Callable[[PdfObject | None], PdfObject],
                       replaced: dict[int, tuple[PdfReference, PdfObject]]) -> None:
-        """Add the new layers to the catalog's OCProperties, keeping the file's own."""
+        """Add the new layers to the catalog's OCProperties, keeping the file's own, and
+        change the states of its own as asked."""
         catalog = PdfDictionary(current(catalog_ref))  # type: ignore[arg-type]
         entry = catalog.get("OCProperties")
         existing = current(entry)
         properties = PdfDictionary(existing) if isinstance(existing, PdfDictionary) else PdfDictionary()
-        groups = current(properties.get("OCGs"))
-        properties["OCGs"] = PdfArray((list(groups) if isinstance(groups, PdfArray) else [])
-                                      + [refs[id(layer)] for layer in self._layers])
+        if self._layers:
+            groups = current(properties.get("OCGs"))
+            properties["OCGs"] = PdfArray((list(groups) if isinstance(groups, PdfArray) else [])
+                                          + [refs[id(layer)] for layer in self._layers])
         config_entry = properties.get("D")
         config = current(config_entry)
-        config = _layers.configuration(self._layers, self._radio_groups, refs, False,
-                                       config if isinstance(config, PdfDictionary) else None, current)
+        base = config if isinstance(config, PdfDictionary) else None
+        if self._layer_changes:
+            base = _layers.change_states(base if base is not None else PdfDictionary(), self._layer_changes,
+                                         current)
+        config = _layers.configuration(self._layers, self._radio_groups, refs, False, base, current)
         if isinstance(config_entry, PdfReference) and isinstance(current(config_entry), PdfDictionary):
             replaced[config_entry.number] = (config_entry, config)
         else:
@@ -595,7 +628,7 @@ class Editor:
         allowed = self.reader.permissions
         pages = list(self._pages.values())
         needs = []
-        if (self._flatten or self.info.to_dictionary() is not None or self._layers
+        if (self._flatten or self.info.to_dictionary() is not None or self._layers or self._layer_changes
                 or any(p._rotated or p._boxes or p.content.data or p.under.content.data for p in pages)):
             needs.append((Permission.MODIFY, "change its content", Permission.MODIFY))
         if any(p.links or p.annotations for p in pages):

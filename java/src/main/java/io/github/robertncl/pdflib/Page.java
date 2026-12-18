@@ -39,8 +39,11 @@ public class Page {
     private int rotation;
     final java.util.EnumMap<PageBox, double[]> boxes = new java.util.EnumMap<>(PageBox.class); // x, y, width, height
 
-    /** A link annotation (12.5.6.5): a URI, or a page of the document and the top of the view. */
-    record Link(double[] rect, String uri, Page target, Double top) {
+    /**
+     * A link annotation (12.5.6.5): a URI, or a page of the document and the top of the view; and
+     * the layer open when it was added, or null.
+     */
+    record Link(double[] rect, String uri, Page target, Double top, Layer layer) {
     }
 
     Page(PageOwner document, double width, double height) {
@@ -186,6 +189,7 @@ public class Page {
 
     void addField(Forms.NewField field) {
         owner().claimFieldName(field.name);
+        field.layer = currentLayer();
         fields.add(field);
     }
 
@@ -262,7 +266,18 @@ public class Page {
     }
 
     void annotate(Annotation.New annotation) {
+        annotation.layer = currentLayer();
         annotations.add(annotation);
+    }
+
+    /** The innermost layer open on this page, which links, annotations and fields added now go in. */
+    Layer currentLayer() {
+        for (int i = scopes.size() - 1; i >= 0; i--) {
+            if (scopes.get(i).layer() != null) {
+                return scopes.get(i).layer();
+            }
+        }
+        return null;
     }
 
     // -- annotations (12.5) -----------------------------------------------------------------------
@@ -428,7 +443,7 @@ public class Page {
         if (uri == null || uri.isEmpty() || !uri.chars().allMatch(c -> c >= 0x20 && c <= 0x7E)) {
             throw new IllegalArgumentException("a link's URI is printable ASCII; percent-encode other characters");
         }
-        links.add(new Link(linkRect(x, y, width, height), uri, null, null));
+        link(linkRect(x, y, width, height), uri, null, null);
     }
 
     public void addPageLink(double x, double y, double width, double height, Page target) {
@@ -443,7 +458,11 @@ public class Page {
     public void addPageLink(double x, double y, double width, double height, Page target, Double top) {
         document.checkPage(target);
         double[] rect = linkRect(x, y, width, height);
-        links.add(new Link(rect, null, target, Document.checkTop(top)));
+        link(rect, null, target, Document.checkTop(top));
+    }
+
+    void link(double[] rect, String uri, Page target, Double top) {
+        links.add(new Link(rect, uri, target, top, currentLayer()));
     }
 
     private static double[] linkRect(double x, double y, double width, double height) {
@@ -1059,7 +1078,8 @@ public class Page {
 
     /**
      * Draws in {@code layer} (from {@link Document#addLayer}) until the returned scope is closed:
-     * what is drawn shows, hides and prints with the layer (8.11.3.2). It nests with the other
+     * what is drawn shows, hides and prints with the layer (8.11.3.2), and so do the annotations,
+     * links and form fields added. It nests with the other
      * scopes, and marked content opened inside it must close first.
      *
      * <pre>{@code
@@ -1090,7 +1110,7 @@ public class Page {
             properties.put(name, layer);
         }
         content.beginMarkedContent("OC", name);
-        return new GraphicsScope(this, true);
+        return new GraphicsScope(this, layer);
     }
 
     /** The layers this page draws in (Properties resources), by resource name, in order of first use. */

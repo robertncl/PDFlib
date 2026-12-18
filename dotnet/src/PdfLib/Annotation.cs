@@ -138,9 +138,25 @@ public sealed record Annotation(string Subtype, double[]? Rect, string? Contents
         c.ClosePath();
     }
 
-    /// <summary>Writes each annotation's appearance stream, then the annotation; returns their references.</summary>
-    internal static List<PdfReference> Write(Func<PdfObject, PdfReference> add, IEnumerable<New> annotations) =>
-        annotations.Select(a => add(a.ToDictionary(add))).ToList();
+    /// <summary>
+    /// Writes each annotation's appearance stream, then the annotation; returns their references.
+    /// <paramref name="layers"/> are the groups' references, for the OC entries.
+    /// </summary>
+    internal static List<PdfReference> Write(Func<PdfObject, PdfReference> add, IEnumerable<New> annotations,
+        Dictionary<Layer, PdfReference> layers)
+    {
+        var refs = new List<PdfReference>();
+        foreach (New annotation in annotations)
+        {
+            PdfDictionary d = annotation.ToDictionary(add);
+            if (annotation.Layer is not null)
+            {
+                d.Set("OC", layers[annotation.Layer]);
+            }
+            refs.Add(add(d));
+        }
+        return refs;
+    }
 
     /// <summary>An annotation to write. Subclasses give the subtype, its own entries and the appearance.</summary>
     internal abstract class New
@@ -165,6 +181,9 @@ public sealed record Annotation(string Subtype, double[]? Rect, string? Contents
         public string? Author { get; }
         public Color? Color { get; }
         public double? Opacity { get; }
+
+        /// <summary>The layer open when the annotation was added, or null.</summary>
+        internal Layer? Layer { get; set; }
 
         protected virtual void Entries(PdfDictionary d)
         {

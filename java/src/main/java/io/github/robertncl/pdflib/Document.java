@@ -535,14 +535,18 @@ public final class Document implements PageOwner {
                 } else {
                     annot.put("Dest", destination(pageRefs.get(link.target()), link.top()));
                 }
+                if (link.layer() != null) {
+                    annot.put("OC", layerRefs.get(link.layer()));
+                }
                 annots.add(writer.add(annot));
             }
-            for (PdfReference ref : Annotation.write(writer::add, page.getAnnotations())) {
+            for (PdfReference ref : Annotation.write(writer::add, page.getAnnotations(), layerRefs)) {
                 annots.add(ref);
             }
             if (!page.getFields().isEmpty()) {
                 List<PdfReference> widgets = new ArrayList<>();
-                Forms.writeFields(objects, page.getFields(), pageRefs.get(page), fieldFonts, formFields, widgets);
+                Forms.writeFields(objects, page.getFields(), pageRefs.get(page), fieldFonts, layerRefs, formFields,
+                        widgets);
                 widgets.forEach(annots::add);
             }
             PdfDictionary resources = new PdfDictionary();

@@ -504,6 +504,8 @@ class _NewField:
         self.border = _rgb(border, "border")
         self.background = _rgb(background, "background")
         self.flags = (READ_ONLY if read_only else 0) | (REQUIRED if required else 0)
+        self.layer: object = None  # the Layer open when the field was added
+        self.oc: PdfReference | None = None  # its group, while the field is written
 
     def look(self, width: float, height: float, font_name: str = "", align: int = 0) -> _Look:
         return _Look(width, height, self.font or standard_font("Helvetica"), font_name, self.size, self.color,
@@ -522,6 +524,8 @@ class _NewField:
             d["MK"] = mk
         if self.border is not None:
             d["BS"] = {"W": 1, "S": PdfName("S")}
+        if self.oc is not None:
+            d["OC"] = self.oc
 
     def da(self, font_name: str) -> PdfString:
         r, g, b = self.color  # type: ignore[misc]
@@ -713,12 +717,15 @@ class _Choice(_NewField):
 
 
 def write_fields(objects: _Objects, fields: Sequence[_NewField], page: PdfReference,
-                 fonts: _FieldFonts) -> tuple[list[PdfReference], list[PdfReference]]:
+                 fonts: _FieldFonts, layers: dict[int, PdfReference] | None = None,
+                 ) -> tuple[list[PdfReference], list[PdfReference]]:
     """Writes a page's new fields; returns the fields' references (for the form's
-    Fields) and the widgets' (for the page's Annots)."""
+    Fields) and the widgets' (for the page's Annots). ``layers`` are the groups'
+    references, by id of their Layer, for the widgets' OC entries."""
     field_refs: list[PdfReference] = []
     widget_refs: list[PdfReference] = []
     for f in fields:
+        f.oc = None if f.layer is None or layers is None else layers[id(f.layer)]
         ref, widgets = f.write(objects, page, fonts)
         field_refs.append(ref)
         widget_refs.extend(widgets)
