@@ -3,7 +3,7 @@ using System.Text;
 
 namespace PdfLib;
 
-/// <summary>The bytes are not a JPEG or PNG image this library can read.</summary>
+/// <summary>The bytes are not a JPEG, PNG, GIF or BMP image this library can read.</summary>
 public class ImageFormatException : ArgumentException
 {
     /// <summary>Makes an exception.</summary>
@@ -14,15 +14,16 @@ public class ImageFormatException : ArgumentException
 }
 
 /// <summary>
-/// An image to draw on pages: JPEG or PNG (ISO 32000-1:2008, 8.9 and 11.6.5.3). JPEG data is
+/// An image to draw on pages: JPEG, PNG, GIF or BMP (ISO 32000-1:2008, 8.9 and 11.6.5.3). JPEG data is
 /// embedded unchanged with the DCTDecode filter. PNG data without an alpha channel is embedded
 /// unchanged too, as FlateDecode with the PNG predictor. PNGs with an alpha channel or a
 /// transparent palette are decoded so that the alpha can go in a separate soft mask; both parts
-/// are then compressed again.
+/// are then compressed again. GIF and BMP images are decoded and compressed again (see
+/// <c>Bitmaps</c>).
 /// </summary>
 public sealed class Image
 {
-    private Image(int width, int height, PdfStream xobject, PdfStream? smask)
+    internal Image(int width, int height, PdfStream xobject, PdfStream? smask)
     {
         Width = width;
         Height = height;
@@ -45,7 +46,7 @@ public sealed class Image
     /// <summary>Loads the image file at <paramref name="path"/>.</summary>
     public static Image Open(string path) => FromBytes(File.ReadAllBytes(path));
 
-    /// <summary>Loads a JPEG or PNG image from its bytes.</summary>
+    /// <summary>Loads a JPEG, PNG, GIF or BMP image from its bytes.</summary>
     public static Image FromBytes(byte[] data)
     {
         if (data.Length >= 2 && data[0] == 0xFF && data[1] == 0xD8)
@@ -56,13 +57,21 @@ public sealed class Image
         {
             return Png(data);
         }
-        throw new ImageFormatException("not a JPEG or PNG image");
+        if (data.AsSpan().StartsWith("GIF87a"u8) || data.AsSpan().StartsWith("GIF89a"u8))
+        {
+            return Bitmaps.Gif(data);
+        }
+        if (data.AsSpan().StartsWith("BM"u8))
+        {
+            return Bitmaps.Bmp(data);
+        }
+        throw new ImageFormatException("not a JPEG, PNG, GIF or BMP image");
     }
 
     /// <inheritdoc/>
     public override string ToString() => $"Image({Width}x{Height})";
 
-    private static PdfDictionary ImageDict(int width, int height, PdfObject colorSpace, int bits) => new PdfDictionary()
+    internal static PdfDictionary ImageDict(int width, int height, PdfObject colorSpace, int bits) => new PdfDictionary()
         .Set("Type", new PdfName("XObject"))
         .Set("Subtype", new PdfName("Image"))
         .Set("Width", width)

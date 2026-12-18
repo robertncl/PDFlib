@@ -18,7 +18,7 @@ same calls produce byte-identical files in every language.
 | Object model and file writer | ✅ | ✅ | ✅ |
 | Parser and reader | ✅ | ✅ | ✅ |
 | Pages, text and standard 14 fonts | ✅ | ✅ | ✅ |
-| Images (JPEG, PNG) | ✅ | ✅ | ✅ |
+| Images (JPEG, PNG, GIF, BMP) | ✅ | ✅ | ✅ |
 | Merge and split (bookmarks kept) | ✅ | ✅ | ✅ |
 | Encryption (passwords: RC4, AES-128, AES-256) | ✅ | ✅ | ✅ |
 | Text extraction | ✅ | ✅ | ✅ |
@@ -85,7 +85,8 @@ The whole file is still read into memory, so cap the size of files you accept.
 
 The shared test files in `testdata/` are built byte by byte by
 `testdata/generate.py`, without using this library. The exceptions are the
-JPEGs (`make_jpegs.java`, Java's ImageIO) and the encrypted files
+JPEGs (`make_jpegs.java`, Java's ImageIO), the GIFs and BMPs (`make_bitmaps.py`, partly
+Pillow and partly byte by byte) and the encrypted files
 (`make_encrypted.java` with PDFBox, `make_encrypted_pypdf.py` with pypdf), which
 come from independent implementations on purpose. `testdata/signing/` holds keys and
 certificates made with OpenSSL (`make_keys.sh`). They exist only for the tests: the private
@@ -207,7 +208,7 @@ Images:
 ```python
 from pdflib import Image
 
-logo = Image.open("logo.png")        # or Image.from_bytes(data); JPEG works the same way
+logo = Image.open("logo.png")        # or Image.from_bytes(data); JPEG, GIF and BMP work the same way
 page.draw_image(logo, 72, 700, width=120)   # height follows the aspect ratio
 ```
 
@@ -217,9 +218,21 @@ transparent palette; then the alpha goes into a soft mask. Interlaced PNGs
 (Adam7) are decoded and their seven passes put back together, since PDF images
 are not interlaced. An image drawn on several pages is stored once.
 
+GIFs and BMPs are decoded and compressed again. A GIF gives its first frame, at
+its own size, as an indexed image; its transparent color becomes a color key
+mask, so those pixels are not painted. BMPs may be 1, 4 or 8 bits with a palette
+(uncompressed, RLE8 or RLE4), or 16, 24 or 32 bits (with or without channel
+masks), stored either way up, with any header from OS/2 1.x to version 5. A BMP
+alpha channel that is not fully opaque goes into a soft mask; channels narrower
+than 8 bits are scaled up and rounded. An image larger than 256 MiB decoded is
+refused before anything is decoded, and so is a GIF or BMP that names a feature
+this library does not read. Decoding is the same in all three languages: tests
+in each check the same SHA-256 of the decoded pixels, and Java's tests also
+compare every pixel with Java's own decoder (ImageIO).
+
 Files are byte-identical across the three languages except where an image is
-recompressed (PNGs with alpha, and interlaced PNGs): each platform's zlib may
-compress differently.
+recompressed (PNGs with alpha, interlaced PNGs, GIFs and BMPs): each platform's
+zlib may compress differently.
 
 Font widths come from Adobe's AFM files: see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
@@ -445,7 +458,7 @@ returns the last one. The three languages write the same bytes. What it does:
 - **Inline text.** Fonts, sizes, bold, italic, colors, underline, line-through, background colors,
   `sub`, `sup` and `br`. Lines break at spaces; a word longer than a line breaks between letters.
 - **Links.** `<a href>` makes a link to a web address, or to an element's `id` in the document.
-- **Images.** `img` loads JPEG or PNG from `data:` URIs, and from files under `base_dir` (never
+- **Images.** `img` loads JPEG, PNG, GIF or BMP from `data:` URIs, and from files under `base_dir` (never
   outside it); `alt` text stands in for an image that cannot be loaded. Nothing is fetched over a
   network.
 - **Document information.** Headings become nested bookmarks and `<title>` becomes the document

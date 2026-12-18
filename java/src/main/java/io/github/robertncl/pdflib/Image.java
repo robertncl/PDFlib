@@ -9,12 +9,13 @@ import java.util.List;
 import java.util.zip.Deflater;
 
 /**
- * An image to draw on pages: JPEG or PNG (ISO 32000-1:2008, 8.9 and 11.6.5.3).
+ * An image to draw on pages: JPEG, PNG, GIF or BMP (ISO 32000-1:2008, 8.9 and 11.6.5.3).
  *
  * <p>JPEG data is embedded unchanged with the DCTDecode filter. PNG data without an
  * alpha channel is embedded unchanged too, as FlateDecode with the PNG predictor.
  * PNGs with an alpha channel or a transparent palette are decoded so that the alpha
- * can go in a separate soft mask; both parts are then compressed again.
+ * can go in a separate soft mask; both parts are then compressed again. GIF and BMP images are
+ * decoded and compressed again (see {@code Bitmaps}).
  */
 public final class Image {
 
@@ -62,7 +63,25 @@ public final class Image {
         if (data.length >= 8 && Arrays.equals(Arrays.copyOf(data, 8), signature)) {
             return png(data);
         }
-        throw new ImageFormatException("not a JPEG or PNG image");
+        if (data.length >= 6 && (startsWith(data, "GIF87a") || startsWith(data, "GIF89a"))) {
+            return Bitmaps.gif(data);
+        }
+        if (startsWith(data, "BM")) {
+            return Bitmaps.bmp(data);
+        }
+        throw new ImageFormatException("not a JPEG, PNG, GIF or BMP image");
+    }
+
+    private static boolean startsWith(byte[] data, String prefix) {
+        if (data.length < prefix.length()) {
+            return false;
+        }
+        for (int i = 0; i < prefix.length(); i++) {
+            if (data[i] != (byte) prefix.charAt(i)) {
+                return false;
+            }
+        }
+        return true;
     }
 
     @Override
@@ -70,7 +89,7 @@ public final class Image {
         return "Image(" + width + "x" + height + ")";
     }
 
-    private static PdfDictionary imageDict(int width, int height, PdfObject colorSpace, int bits) {
+    static PdfDictionary imageDict(int width, int height, PdfObject colorSpace, int bits) {
         return new PdfDictionary()
                 .put("Type", new PdfName("XObject"))
                 .put("Subtype", new PdfName("Image"))
