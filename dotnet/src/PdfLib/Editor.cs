@@ -10,7 +10,7 @@ namespace PdfLib;
 /// </summary>
 public sealed class EditPage : Page
 {
-    /// <summary>What is drawn here goes under the page's content. Links go to the page.</summary>
+    /// <summary>What is drawn here goes under the page's content. Links, annotations and fields go to the page.</summary>
     private sealed class UnderLayer : Page
     {
         private readonly EditPage _page;
@@ -22,15 +22,13 @@ public sealed class EditPage : Page
 
         internal override double[] Area() => _page.Box.ToArray();
 
-        public override void AddLink(double x, double y, double width, double height, string uri) =>
-            _page.AddLink(x, y, width, height, uri);
+        // Links, annotations and fields go on the page, in the layer open here.
 
-        public override void AddPageLink(double x, double y, double width, double height, Page target, double? top = null) =>
-            _page.AddPageLink(x, y, width, height, target, top);
+        internal override void AddLink(Link link) => _page.KeepLink(link with { Layer = CurrentLayer() });
 
-        internal override void Annotate(Annotation.New annotation) => _page.Annotate(annotation);
+        internal override void Annotate(Annotation.New annotation) => _page.Annotate(annotation, CurrentLayer());
 
-        internal override void AddField(Forms.NewField field) => _page.AddField(field);
+        internal override void AddField(Forms.NewField field) => _page.AddField(field, CurrentLayer());
     }
 
     private readonly double[] _box;
@@ -300,6 +298,7 @@ public sealed class Editor : IPageOwner
 
     private readonly List<Layer> _layers = new();
     private readonly List<List<Layer>> _radioGroups = new();
+    private readonly List<OptionalContent.StateChange> _layerChanges = new(); // existing layers' new states, in order
 
     /// <summary>
     /// Adds a layer to the document, after any it has; draw in it with <see cref="Page.Layer"/>.
@@ -315,6 +314,39 @@ public sealed class Editor : IPageOwner
 
     /// <summary>As <see cref="Document.AddLayerRadioGroup"/>, for layers added here.</summary>
     public void AddLayerRadioGroup(IEnumerable<Layer> layers) => _radioGroups.Add(OptionalContent.CheckRadioGroup(layers, this));
+
+    /// <summary>
+    /// Shows or hides, when the document opens, the file's layer <paramref name="index"/> (in the
+    /// list <see cref="PdfReader.GetLayers"/> gives). Showing a layer of a radio group hides the
+    /// others in it. The default configuration's ON and OFF arrays (8.11.4.3) are changed; a
+    /// layer's print setting, if it has one, still applies when printing.
+    /// </summary>
+    /// <exception cref="ArgumentOutOfRangeException">The file has no such layer.</exception>
+    /// <exception cref="ArgumentException">The layer is a direct object, which the configuration cannot refer to.</exception>
+    public void SetLayerVisible(int index, bool visible) =>
+        _layerChanges.Add(new OptionalContent.StateChange(ExistingLayer(index), false, visible));
+
+    /// <summary>
+    /// Stops the user from showing or hiding the file's layer <paramref name="index"/> (in the list
+    /// <see cref="PdfReader.GetLayers"/> gives), or lets them again (the configuration's Locked array).
+    /// </summary>
+    /// <exception cref="ArgumentOutOfRangeException">The file has no such layer.</exception>
+    /// <exception cref="ArgumentException">The layer is a direct object.</exception>
+    public void SetLayerLocked(int index, bool locked) =>
+        _layerChanges.Add(new OptionalContent.StateChange(ExistingLayer(index), true, locked));
+
+    private PdfReference ExistingLayer(int index)
+    {
+        List<PdfObject> groups = OptionalContent.Groups(Reader);
+        if (index < 0 || index >= groups.Count)
+        {
+            throw new ArgumentOutOfRangeException(nameof(index),
+                $"the document has {groups.Count} layers; there is no layer {index}");
+        }
+        return groups[index] as PdfReference
+            ?? throw new ArgumentException("the layer is a direct object, which the configuration cannot refer to",
+                nameof(index));
+    }
 
     /// <summary>A signature to make: see <see cref="Sign(PdfLib.Signer, SignatureOptions?)"/>.</summary>
     private sealed record Signing(Signer Signer, string Name, Forms.Node? Node, int Page, double[] Rect,
@@ -423,17 +455,25 @@ public sealed class Editor : IPageOwner
         PdfObject? entry = catalog.Get("OCProperties");
         PdfObject existing = current(entry);
         PdfDictionary properties = existing is PdfDictionary d ? Copy(d) : new PdfDictionary();
-        var groups = new List<object?>();
-        if (current(properties.Get("OCGs")) is PdfArray old)
+        if (_layers.Count > 0)
         {
-            groups.AddRange(old);
+            var groups = new List<object?>();
+            if (current(properties.Get("OCGs")) is PdfArray old)
+            {
+                groups.AddRange(old);
+            }
+            groups.AddRange(_layers.Select(layer => refs[layer]));
+            properties.Set("OCGs", new PdfArray(groups));
         }
-        groups.AddRange(_layers.Select(layer => refs[layer]));
-        properties.Set("OCGs", new PdfArray(groups));
         PdfObject? configEntry = properties.Get("D");
         PdfObject baseConfig = current(configEntry);
-        PdfDictionary config = OptionalContent.Configuration(_layers, _radioGroups, refs, false,
-            baseConfig as PdfDictionary, o => current(o));
+        PdfDictionary? changed = baseConfig as PdfDictionary;
+        if (_layerChanges.Count > 0)
+        {
+            changed = OptionalContent.ChangeStates(changed ?? new PdfDictionary(), _layerChanges, o => current(o));
+        }
+        PdfDictionary config = OptionalContent.Configuration(_layers, _radioGroups, refs, false, changed,
+            o => current(o));
         if (configEntry is PdfReference configRef && baseConfig is PdfDictionary)
         {
             c.Replaced[configRef.Number] = (configRef, config);
@@ -724,13 +764,17 @@ public sealed class Editor : IPageOwner
                     {
                         annot.Set("Dest", Document.Destination(((EditPage)link.Target!).Reference, link.Top));
                     }
+                    if (link.Layer is not null)
+                    {
+                        annot.Set("OC", layerRefs[link.Layer]);
+                    }
                     annots.Add(c.Add(annot));
                 }
-                annots.AddRange(Annotation.Write(c.Add, page.Annotations));
+                annots.AddRange(Annotation.Write(c.Add, page.Annotations, layerRefs));
                 if (page.Fields.Count > 0)
                 {
                     var widgets = new List<PdfReference>();
-                    Forms.WriteFields(objects, page.Fields, page.Reference, fieldFonts, formFields, widgets);
+                    Forms.WriteFields(objects, page.Fields, page.Reference, fieldFonts, layerRefs, formFields, widgets);
                     annots.AddRange(widgets);
                 }
                 if (page.Signature)
@@ -780,7 +824,7 @@ public sealed class Editor : IPageOwner
             }
         }
 
-        if (_layers.Count > 0)
+        if (_layers.Count > 0 || _layerChanges.Count > 0)
         {
             WriteLayers(c, layerRefs, rootRef, Current);
         }
@@ -957,7 +1001,8 @@ public sealed class Editor : IPageOwner
     private void CheckPermissions()
     {
         Permission allowed = Reader.Permissions;
-        bool modify = _flatten || Info.ToDictionary() is not null || _layers.Count > 0 || _pages.Values.Any(p =>
+        bool modify = _flatten || Info.ToDictionary() is not null || _layers.Count > 0 || _layerChanges.Count > 0
+            || _pages.Values.Any(p =>
             p.RotationChanged || p.Boxes.Count > 0 || p.Content.Data.Length > 0 || p.Under.Content.Data.Length > 0);
         bool annotate = _pages.Values.Any(p => p.Links.Count > 0 || p.Annotations.Count > 0);
         bool newFields = _pages.Values.Any(p => p.Fields.Count > 0);

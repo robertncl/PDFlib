@@ -132,6 +132,97 @@ final class Layers {
         return d;
     }
 
+    /** A change to an existing layer: its group, whether locking (or else showing), and the value. */
+    record StateChange(PdfReference group, boolean locked, boolean value) {
+    }
+
+    /**
+     * An existing file's configuration dictionary with {@code changes} made in order. Showing a
+     * layer of a radio group hides the others in it.
+     */
+    static PdfDictionary changeStates(PdfDictionary config, List<StateChange> changes, UnaryOperator<PdfObject> resolve) {
+        PdfDictionary d = new PdfDictionary(config.entries());
+        for (StateChange change : changes) {
+            if (change.locked()) {
+                put(d, "Locked", change.group(), change.value(), resolve);
+                continue;
+            }
+            show(d, change.group(), change.value(), resolve);
+            if (change.value()) {
+                for (PdfObject item : members(d, "RBGroups", resolve)) {
+                    if (resolve.apply(item) instanceof PdfArray group
+                            && group.items().stream().anyMatch(member -> same(member, change.group()))) {
+                        int count = 0;
+                        for (PdfObject member : group) {
+                            if (count++ >= MAX_LAYERS) {
+                                break;
+                            }
+                            if (member instanceof PdfReference ref && !same(member, change.group())) {
+                                show(d, ref, false, resolve);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return d;
+    }
+
+    private static void show(PdfDictionary d, PdfReference group, boolean visible, UnaryOperator<PdfObject> resolve) {
+        boolean baseOff = new PdfName("OFF").equals(resolve.apply(d.get("BaseState")));
+        if (visible) {
+            put(d, "OFF", group, false, resolve);
+            if (baseOff) {
+                put(d, "ON", group, true, resolve);
+            }
+        } else {
+            put(d, "ON", group, false, resolve);
+            if (!baseOff) {
+                put(d, "OFF", group, true, resolve);
+            }
+        }
+    }
+
+    private static List<PdfObject> members(PdfDictionary d, String key, UnaryOperator<PdfObject> resolve) {
+        List<PdfObject> out = new ArrayList<>();
+        if (resolve.apply(d.get(key)) instanceof PdfArray found) {
+            for (PdfObject item : found) {
+                if (out.size() >= MAX_ORDER_ITEMS) {
+                    break;
+                }
+                out.add(item);
+            }
+        }
+        return out;
+    }
+
+    private static boolean same(PdfObject item, PdfReference group) {
+        return item instanceof PdfReference ref && ref.getNumber() == group.getNumber();
+    }
+
+    /** Puts {@code group} in the array {@code key} of {@code d}, or takes it out; an emptied array goes. */
+    private static void put(PdfDictionary d, String key, PdfReference group, boolean present,
+            UnaryOperator<PdfObject> resolve) {
+        List<PdfObject> items = members(d, key, resolve);
+        List<PdfObject> kept = new ArrayList<>();
+        for (PdfObject item : items) {
+            if (!same(item, group)) {
+                kept.add(item);
+            }
+        }
+        if (present) {
+            kept.add(group);
+        }
+        if (kept.equals(items)) {
+            return;
+        }
+        if (!kept.isEmpty()) {
+            d.put(key, new PdfArray(kept));
+        } else {
+            d.remove(key);
+        }
+    }
+
     private static void extend(PdfDictionary d, String key, List<PdfObject> items, UnaryOperator<PdfObject> resolve) {
         if (!items.isEmpty()) {
             List<PdfObject> all = new ArrayList<>();
@@ -177,14 +268,17 @@ final class Layers {
         }
     }
 
-    static List<LayerInfo> read(PdfReader reader) {
-        List<LayerInfo> out = new ArrayList<>();
+    /**
+     * The groups of OCProperties' OCGs without repeats, in the order {@link #read} lists them, each
+     * as the array has it: a reference, or a direct dictionary.
+     */
+    static List<PdfObject> groups(PdfReader reader) {
+        List<PdfObject> out = new ArrayList<>();
         if (!(reader.resolve(reader.getCatalog().get("OCProperties")) instanceof PdfDictionary properties)
                 || !(reader.resolve(properties.get("OCGs")) instanceof PdfArray groups)) {
             return out;
         }
-        Map<Object, Integer> index = new HashMap<>(); // object number, or the dictionary itself if direct
-        List<Info> infos = new ArrayList<>();
+        Set<Integer> numbers = new HashSet<>();
         Map<PdfObject, Boolean> direct = new IdentityHashMap<>();
         int count = 0;
         for (PdfObject item : groups) {
@@ -192,13 +286,29 @@ final class Layers {
                 break;
             }
             PdfObject group = reader.resolve(item);
-            if (!(group instanceof PdfDictionary dict)) {
+            if (!(group instanceof PdfDictionary)) {
                 continue;
             }
+            if (item instanceof PdfReference ref ? !numbers.add(ref.getNumber()) : direct.put(group, Boolean.TRUE) != null) {
+                continue;
+            }
+            out.add(item);
+        }
+        return out;
+    }
+
+    static List<LayerInfo> read(PdfReader reader) {
+        List<LayerInfo> out = new ArrayList<>();
+        List<PdfObject> groups = groups(reader);
+        if (groups.isEmpty()) {
+            return out;
+        }
+        PdfDictionary properties = (PdfDictionary) reader.resolve(reader.getCatalog().get("OCProperties"));
+        Map<Object, Integer> index = new HashMap<>(); // object number
+        List<Info> infos = new ArrayList<>();
+        for (PdfObject item : groups) {
+            PdfDictionary dict = (PdfDictionary) reader.resolve(item);
             Object key = item instanceof PdfReference ref ? (Object) ref.getNumber() : null;
-            if (key == null ? direct.put(group, Boolean.TRUE) != null : index.containsKey(key)) {
-                continue;
-            }
             Boolean printable = null;
             if (reader.resolve(dict.get("Usage")) instanceof PdfDictionary usage
                     && reader.resolve(usage.get("Print")) instanceof PdfDictionary printing

@@ -626,6 +626,12 @@ internal static class Forms
         protected double[]? Background { get; }
         protected int FieldFlags { get; set; }
 
+        /// <summary>The layer open when the field was added, or null.</summary>
+        internal Layer? Layer { get; set; }
+
+        /// <summary>The layer's group, while the field is written.</summary>
+        internal PdfReference? Oc { get; set; }
+
         protected Look MakeLook(double width, double height, string fontName, int align) =>
             new(width, height, Font ?? StandardFont.Of("Helvetica"), fontName, Size, Color, align, Border, 1.0,
                 Background);
@@ -649,6 +655,10 @@ internal static class Forms
             if (Border is not null)
             {
                 d.Set("BS", new PdfDictionary().Set("W", 1).Set("S", new PdfName("S")));
+            }
+            if (Oc is not null)
+            {
+                d.Set("OC", Oc);
             }
         }
 
@@ -877,10 +887,12 @@ internal static class Forms
     /// the form's Fields) and the widgets' to <paramref name="widgetRefs"/> (for the page's Annots).
     /// </summary>
     internal static void WriteFields(Objects objects, IEnumerable<NewField> fields, PdfReference page,
-        FieldFonts fonts, List<PdfReference> fieldRefs, List<PdfReference> widgetRefs)
+        FieldFonts fonts, Dictionary<Layer, PdfReference> layers, List<PdfReference> fieldRefs,
+        List<PdfReference> widgetRefs)
     {
         foreach (NewField field in fields)
         {
+            field.Oc = field.Layer is null ? null : layers[field.Layer];
             var (reference, widgets) = field.Write(objects, page, fonts);
             fieldRefs.Add(reference);
             widgetRefs.AddRange(widgets);

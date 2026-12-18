@@ -343,17 +343,19 @@ public sealed class Shape
 public sealed class GraphicsScope : IDisposable
 {
     private readonly Page _page;
-    private readonly bool _layer; // ends optional content (EMC) rather than restoring the state (Q)
     private readonly bool _marking; // whether marked content was open when the layer began
     private bool _open = true;
 
     /// <summary>The transformation it applies, or null.</summary>
     internal double[]? Matrix { get; }
 
-    internal GraphicsScope(Page page, bool layer = false, double[]? matrix = null)
+    /// <summary>The layer drawn in, or null if this scope is not a layer: then it restores the state (Q) rather than ending optional content (EMC).</summary>
+    internal Layer? Layer { get; }
+
+    internal GraphicsScope(Page page, Layer? layer = null, double[]? matrix = null)
     {
         _page = page;
-        _layer = layer;
+        Layer = layer;
         Matrix = matrix;
         _marking = page.Marking;
         page.Scopes.Add(this);
@@ -370,13 +372,13 @@ public sealed class GraphicsScope : IDisposable
         {
             throw new InvalidOperationException("close the graphics scopes opened after this one first");
         }
-        if (_layer && _page.Marking && !_marking)
+        if (Layer is not null && _page.Marking && !_marking)
         {
             throw new InvalidOperationException("close the marked content opened in the layer first");
         }
         _open = false;
         _page.Scopes.RemoveAt(_page.Scopes.Count - 1);
-        if (_layer)
+        if (Layer is not null)
         {
             _page.Content.EndMarkedContent();
         }

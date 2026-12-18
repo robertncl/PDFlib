@@ -127,7 +127,9 @@ class Page:
         self.fonts: dict[str, str | TrueTypeFont] = {}
         self.images: dict[str, Image] = {}  # resource name -> image, in order of first use
         # Link annotations (12.5.6.5): (rectangle, URI or None, target page or None, top or None).
-        self.links: list[tuple[tuple[float, float, float, float], str | None, Page | None, float | None]] = []
+        # rectangle, URI or target page and top, and the layer open when it was added
+        self.links: list[tuple[tuple[float, float, float, float], str | None, Page | None, float | None,
+                               Layer | None]] = []
         # Other annotations, in the order they were added (12.5).
         self.annotations: list[_New] = []
         # Form fields made on this page, in the order they were added (12.7).
@@ -222,7 +224,7 @@ class Page:
         rectangle is not drawn; draw text or a shape there to show it."""
         if not uri or any(not 0x20 <= ord(c) <= 0x7E for c in uri):
             raise ValueError("a link's URI is printable ASCII; percent-encode other characters")
-        self.links.append((_link_rect(x, y, width, height), uri, None, None))
+        self._link((_link_rect(x, y, width, height), uri, None, None))
 
     def add_page_link(self, x: float, y: float, width: float, height: float, target: Page,
                       top: float | None = None) -> None:
@@ -230,11 +232,15 @@ class Page:
         page of this document. With ``top``, the view opens with that height of
         the page at its top edge; otherwise the whole page shows."""
         self.document._check_page(target)
-        self.links.append((_link_rect(x, y, width, height), None, target, _check_top(top)))
+        self._link((_link_rect(x, y, width, height), None, target, _check_top(top)))
+
+    def _link(self, link: tuple) -> None:
+        self.links.append((*link, _layers.current(self)))
 
     # -- annotations (12.5): see the annotations module ---------------------
 
     def _annotate(self, annotation: _New) -> None:
+        annotation.layer = _layers.current(self)
         self.annotations.append(annotation)
 
     def add_note(self, x: float, y: float, text: str, author: str | None = None,
@@ -322,6 +328,7 @@ class Page:
 
     def _add_field(self, field: _NewField) -> None:
         self.document._claim_field_name(field.name)
+        field.layer = _layers.current(self)
         self.fields.append(field)
 
     def add_text_field(self, name: str, x: float, y: float, width: float, height: float, value: str = "", *,
@@ -732,8 +739,9 @@ class Page:
     def layer(self, layer: Layer) -> LayerScope:
         """Draw in ``layer`` (from :meth:`Document.add_layer`) until the returned
         scope is closed: what is drawn shows, hides and prints with the layer
-        (8.11.3.2). Use it in a ``with`` statement; it nests with the other
-        scopes, and marked content opened inside it must close first::
+        (8.11.3.2), and so do the annotations, links and form fields added. Use
+        it in a ``with`` statement; it nests with the other scopes, and marked
+        content opened inside it must close first::
 
             with page.layer(notes):
                 page.draw_text("Check these figures", 72, 700)
@@ -1183,7 +1191,7 @@ class Document:
         for page in self.pages:
             content = writer.add(PdfStream(page.content.data))
             annots = []
-            for rect, uri, target, top in page.links:
+            for rect, uri, target, top, layer in page.links:
                 annot = {"Type": PdfName("Annot"), "Subtype": PdfName("Link"), "Rect": list(rect), "Border": [0, 0, 0]}
                 if self._pdfa:
                     annot["F"] = 4  # printed (ISO 19005-2 6.3.2)
@@ -1191,10 +1199,12 @@ class Document:
                     annot["A"] = {"S": PdfName("URI"), "URI": PdfString(uri.encode("ascii"))}
                 else:
                     annot["Dest"] = _destination(page_refs[id(target)], top)
+                if layer is not None:
+                    annot["OC"] = layer_refs[id(layer)]
                 annots.append(writer.add(annot))
-            annots.extend(write_annotations(writer.add, page.annotations))
+            annots.extend(write_annotations(writer.add, page.annotations, layer_refs))
             if page.fields:
-                refs, widgets = write_fields(objects, page.fields, page_refs[id(page)], field_fonts)
+                refs, widgets = write_fields(objects, page.fields, page_refs[id(page)], field_fonts, layer_refs)
                 form_fields.extend(refs)
                 annots.extend(widgets)
             resources = PdfDictionary()

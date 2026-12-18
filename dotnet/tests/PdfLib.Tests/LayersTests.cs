@@ -10,7 +10,7 @@ public class LayersTests
     // The sample built the same way in the Python and Java suites.
     private const string SampleSha256 = "04b6d2f548008931dd8ceaac9d970f27fb925d29efe334951f048027e743ae70";
 
-    private static Document Sample()
+    internal static Document Sample()
     {
         var doc = new Document();
         Layer notes = doc.AddLayer("Notes");

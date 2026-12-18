@@ -587,6 +587,8 @@ final class Forms {
         final double[] border;
         final double[] background;
         int flags;
+        Layer layer; // the layer open when the field was added
+        PdfReference oc; // its group, while the field is written
 
         NewField(String name, String font, double size, FieldOptions o) {
             checkName(name);
@@ -625,6 +627,9 @@ final class Forms {
             }
             if (border != null) {
                 d.put("BS", new PdfDictionary().put("W", 1).put("S", new PdfName("S")));
+            }
+            if (oc != null) {
+                d.put("OC", oc);
             }
         }
 
@@ -843,8 +848,9 @@ final class Forms {
      * Fields) and the widgets' to {@code widgetRefs} (for the page's Annots).
      */
     static void writeFields(Objects objects, List<NewField> fields, PdfReference page, FieldFonts fonts,
-            List<PdfReference> fieldRefs, List<PdfReference> widgetRefs) {
+            Map<Layer, PdfReference> layers, List<PdfReference> fieldRefs, List<PdfReference> widgetRefs) {
         for (NewField field : fields) {
+            field.oc = field.layer == null ? null : layers.get(field.layer);
             List<PdfReference> refs = field.write(objects, page, fonts);
             fieldRefs.add(refs.get(0));
             widgetRefs.addAll(refs.subList(1, refs.size()));

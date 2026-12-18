@@ -105,6 +105,7 @@ class _New:
         self.author = None if author is None else str(author)
         self.color = color
         self.opacity = _opacity(opacity)
+        self.layer: object = None  # the Layer open when the annotation was added
 
     def entries(self, d: dict) -> None:
         """Entries particular to the subtype."""
@@ -380,9 +381,16 @@ class _Text(_New):
         c.end_text().restore_state()
 
 
-def write_annotations(add: Add, annotations: Sequence[_New]) -> list[PdfReference]:
-    """Write each annotation's appearance stream, then the annotation; return their references."""
-    return [add(annotation.to_dictionary(add)) for annotation in annotations]
+def write_annotations(add: Add, annotations: Sequence[_New], layers: dict[int, PdfReference]) -> list[PdfReference]:
+    """Write each annotation's appearance stream, then the annotation; return their references.
+    ``layers`` are the groups' references, by id of their Layer, for the OC entries."""
+    refs = []
+    for annotation in annotations:
+        d = annotation.to_dictionary(add)
+        if annotation.layer is not None:
+            d["OC"] = layers[id(annotation.layer)]
+        refs.append(add(d))
+    return refs
 
 
 # -- reading ------------------------------------------------------------------

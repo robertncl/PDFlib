@@ -72,6 +72,7 @@ public final class Editor implements PageOwner {
     private Signing signing;
     private final List<Layer> layers = new ArrayList<>();
     private final List<List<Layer>> radioGroups = new ArrayList<>();
+    private final List<Layers.StateChange> layerChanges = new ArrayList<>(); // existing layers' new states, in order
     private int highestReference = -1; // found when first needed
 
     /** A signature to make: see {@link #sign(Signer, SignatureOptions)}. */
@@ -243,6 +244,43 @@ public final class Editor implements PageOwner {
     }
 
     /**
+     * Shows or hides, when the document opens, the file's layer {@code index} (in the list
+     * {@link PdfReader#getLayers()} gives). Showing a layer of a radio group hides the others in
+     * it. The default configuration's ON and OFF arrays (8.11.4.3) are changed; a layer's print
+     * setting, if it has one, still applies when printing.
+     *
+     * @throws IndexOutOfBoundsException if the file has no such layer
+     * @throws IllegalArgumentException if the layer is a direct object, which the configuration
+     *     cannot refer to
+     */
+    public void setLayerVisible(int index, boolean visible) {
+        layerChanges.add(new Layers.StateChange(existingLayer(index), false, visible));
+    }
+
+    /**
+     * Stops the user from showing or hiding the file's layer {@code index} (in the list
+     * {@link PdfReader#getLayers()} gives), or lets them again (the configuration's Locked array).
+     *
+     * @throws IndexOutOfBoundsException if the file has no such layer
+     * @throws IllegalArgumentException if the layer is a direct object
+     */
+    public void setLayerLocked(int index, boolean locked) {
+        layerChanges.add(new Layers.StateChange(existingLayer(index), true, locked));
+    }
+
+    private PdfReference existingLayer(int index) {
+        List<PdfObject> groups = Layers.groups(reader);
+        if (index < 0 || index >= groups.size()) {
+            throw new IndexOutOfBoundsException(
+                    "the document has " + groups.size() + " layers; there is no layer " + index);
+        }
+        if (!(groups.get(index) instanceof PdfReference ref)) {
+            throw new IllegalArgumentException("the layer is a direct object, which the configuration cannot refer to");
+        }
+        return ref;
+    }
+
+    /**
      * Draws every form field into its page as it looks now, with the values set by
      * {@link #setField}, and removes the form: the result can no longer be filled in. Hidden
      * widgets are dropped.
@@ -342,17 +380,22 @@ public final class Editor implements PageOwner {
         PdfObject entry = catalog.get("OCProperties");
         PdfObject existing = current.apply(entry);
         PdfDictionary properties = existing instanceof PdfDictionary d ? new PdfDictionary(d.entries()) : new PdfDictionary();
-        List<PdfObject> groups = new ArrayList<>();
-        if (current.apply(properties.get("OCGs")) instanceof PdfArray old) {
-            groups.addAll(old.items());
+        if (!layers.isEmpty()) {
+            List<PdfObject> groups = new ArrayList<>();
+            if (current.apply(properties.get("OCGs")) instanceof PdfArray old) {
+                groups.addAll(old.items());
+            }
+            layers.forEach(layer -> groups.add(refs.get(layer)));
+            properties.put("OCGs", new PdfArray(groups));
         }
-        layers.forEach(layer -> groups.add(refs.get(layer)));
-        properties.put("OCGs", new PdfArray(groups));
         PdfObject configEntry = properties.get("D");
-        PdfObject base = current.apply(configEntry);
-        PdfDictionary config = Layers.configuration(layers, radioGroups, refs, false,
-                base instanceof PdfDictionary b ? b : null, current::apply);
-        if (configEntry instanceof PdfReference configRef && base instanceof PdfDictionary) {
+        PdfObject existingConfig = current.apply(configEntry);
+        PdfDictionary base = existingConfig instanceof PdfDictionary b ? b : null;
+        if (!layerChanges.isEmpty()) {
+            base = Layers.changeStates(base != null ? base : new PdfDictionary(), layerChanges, current::apply);
+        }
+        PdfDictionary config = Layers.configuration(layers, radioGroups, refs, false, base, current::apply);
+        if (configEntry instanceof PdfReference configRef && existingConfig instanceof PdfDictionary) {
             c.replaced.put(configRef.getNumber(), new Replaced(configRef, config));
         } else {
             properties.put("D", config);
@@ -620,12 +663,16 @@ public final class Editor implements PageOwner {
                     } else {
                         annot.put("Dest", Document.destination(((EditPage) link.target()).ref(), link.top()));
                     }
+                    if (link.layer() != null) {
+                        annot.put("OC", layerRefs.get(link.layer()));
+                    }
                     annots.add(c.add(annot));
                 }
-                annots.addAll(Annotation.write(c::add, page.getAnnotations()));
+                annots.addAll(Annotation.write(c::add, page.getAnnotations(), layerRefs));
                 if (!page.getFields().isEmpty()) {
                     List<PdfReference> widgets = new ArrayList<>();
-                    Forms.writeFields(objects, page.getFields(), page.ref(), fieldFonts, formFields, widgets);
+                    Forms.writeFields(objects, page.getFields(), page.ref(), fieldFonts, layerRefs, formFields,
+                            widgets);
                     annots.addAll(widgets);
                 }
                 if (page.signature) {
@@ -663,7 +710,7 @@ public final class Editor implements PageOwner {
             }
         }
 
-        if (!layers.isEmpty()) {
+        if (!layers.isEmpty() || !layerChanges.isEmpty()) {
             writeLayers(c, layerRefs, (PdfReference) catalogRef, current);
         }
 
@@ -819,7 +866,7 @@ public final class Editor implements PageOwner {
      */
     private void checkPermissions() {
         int allowed = reader.getPermissions();
-        boolean modify = flatten || info.toDictionary() != null || !layers.isEmpty();
+        boolean modify = flatten || info.toDictionary() != null || !layers.isEmpty() || !layerChanges.isEmpty();
         boolean annotate = false;
         boolean newFields = false;
         for (EditPage page : pages.values()) {

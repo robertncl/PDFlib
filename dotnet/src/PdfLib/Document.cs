@@ -96,7 +96,7 @@ public class Page
     }
 
     /// <summary>A link annotation (12.5.6.5): a URI, or a page of the document and the top of the view.</summary>
-    internal sealed record Link(double[] Rect, string? Uri, Page? Target, double? Top);
+    internal sealed record Link(double[] Rect, string? Uri, Page? Target, double? Top, Layer? Layer);
 
     internal Page(IPageOwner document, double width, double height)
     {
@@ -147,15 +147,39 @@ public class Page
 
     internal IReadOnlyList<Annotation.New> Annotations => _annotations;
 
-    internal virtual void Annotate(Annotation.New annotation) => _annotations.Add(annotation);
+    internal virtual void Annotate(Annotation.New annotation) => Annotate(annotation, CurrentLayer());
+
+    /// <summary>Adds <paramref name="annotation"/> to this page, in <paramref name="layer"/>.</summary>
+    internal void Annotate(Annotation.New annotation, Layer? layer)
+    {
+        annotation.Layer = layer;
+        _annotations.Add(annotation);
+    }
+
+    /// <summary>The innermost layer open on this page, which links, annotations and fields added now go in.</summary>
+    internal Layer? CurrentLayer()
+    {
+        for (int i = Scopes.Count - 1; i >= 0; i--)
+        {
+            if (Scopes[i].Layer is Layer layer)
+            {
+                return layer;
+            }
+        }
+        return null;
+    }
 
     private readonly List<Forms.NewField> _fields = new(); // form fields made here, in order
 
     internal IReadOnlyList<Forms.NewField> Fields => _fields;
 
-    internal virtual void AddField(Forms.NewField field)
+    internal virtual void AddField(Forms.NewField field) => AddField(field, CurrentLayer());
+
+    /// <summary>Adds <paramref name="field"/> to this page, its widgets in <paramref name="layer"/>.</summary>
+    internal void AddField(Forms.NewField field, Layer? layer)
     {
         _document.ClaimFieldName(field.Name);
+        field.Layer = layer;
         _fields.Add(field);
     }
 
@@ -302,13 +326,13 @@ public class Page
     /// <paramref name="uri"/>, such as a web address (a URI action, 12.6.4.7). The rectangle is
     /// not drawn; draw text or a shape there to show it.
     /// </summary>
-    public virtual void AddLink(double x, double y, double width, double height, string uri)
+    public void AddLink(double x, double y, double width, double height, string uri)
     {
         if (string.IsNullOrEmpty(uri) || uri.Any(c => c < 0x20 || c > 0x7E))
         {
             throw new ArgumentException("a link's URI is printable ASCII; percent-encode other characters", nameof(uri));
         }
-        _links.Add(new Link(LinkRect(x, y, width, height), uri, null, null));
+        AddLink(new Link(LinkRect(x, y, width, height), uri, null, null, null));
     }
 
     /// <summary>
@@ -316,12 +340,18 @@ public class Page
     /// With <paramref name="top"/>, the view opens with that height of the page at its top edge;
     /// otherwise the whole page shows.
     /// </summary>
-    public virtual void AddPageLink(double x, double y, double width, double height, Page target, double? top = null)
+    public void AddPageLink(double x, double y, double width, double height, Page target, double? top = null)
     {
         _document.CheckPage(target);
         double[] rect = LinkRect(x, y, width, height);
-        _links.Add(new Link(rect, null, target, Document.CheckTop(top)));
+        AddLink(new Link(rect, null, target, Document.CheckTop(top), null));
     }
+
+    /// <summary>Adds <paramref name="link"/>, in the layer open here.</summary>
+    internal virtual void AddLink(Link link) => _links.Add(link with { Layer = CurrentLayer() });
+
+    /// <summary>Adds <paramref name="link"/> to this page as it is.</summary>
+    internal void KeepLink(Link link) => _links.Add(link);
 
     private static double[] LinkRect(double x, double y, double width, double height)
     {
@@ -997,8 +1027,8 @@ public class Page
 
     /// <summary>
     /// Draws in <paramref name="layer"/> (from <see cref="PdfLib.Document.AddLayer"/>) until the
-    /// returned scope is disposed: what is drawn shows, hides and prints with the layer (8.11.3.2).
-    /// It nests with the other scopes, and marked content opened inside it must close first.
+    /// returned scope is disposed: what is drawn shows, hides and prints with the layer (8.11.3.2),
+    /// and so do the annotations, links and form fields added. It nests with the other scopes, and marked content opened inside it must close first.
     /// </summary>
     /// <example><code>
     /// using (page.Layer(notes))
@@ -1033,7 +1063,7 @@ public class Page
             _properties.Add(new(name, layer));
         }
         Content.BeginMarkedContent("OC", name);
-        return new GraphicsScope(this, layer: true);
+        return new GraphicsScope(this, layer);
     }
 
     /// <summary>The layers this page draws in (Properties resources), by resource name, in order of first use.</summary>
@@ -1599,16 +1629,20 @@ public sealed class Document : IPageOwner
                 {
                     annot.Set("Dest", Destination(pageRefs[link.Target!], link.Top));
                 }
+                if (link.Layer is not null)
+                {
+                    annot.Set("OC", layerRefs[link.Layer]);
+                }
                 annots.Add(writer.Add(annot));
             }
-            foreach (PdfReference reference in Annotation.Write(writer.Add, page.Annotations))
+            foreach (PdfReference reference in Annotation.Write(writer.Add, page.Annotations, layerRefs))
             {
                 annots.Add(reference);
             }
             if (page.Fields.Count > 0)
             {
                 var widgets = new List<PdfReference>();
-                Forms.WriteFields(objects, page.Fields, pageRefs[page], fieldFonts, formFields, widgets);
+                Forms.WriteFields(objects, page.Fields, pageRefs[page], fieldFonts, layerRefs, formFields, widgets);
                 foreach (PdfReference widget in widgets)
                 {
                     annots.Add(widget);

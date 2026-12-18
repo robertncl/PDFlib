@@ -7,7 +7,7 @@ package io.github.robertncl.pdflib;
  */
 public final class EditPage extends Page {
 
-    /** What is drawn here goes under the page's content. Links go to the page. */
+    /** What is drawn here goes under the page's content. Links, annotations and fields go to the page. */
     private static final class Under extends Page {
         private final EditPage page;
 
@@ -21,24 +21,24 @@ public final class EditPage extends Page {
             return page.getBox();
         }
 
-        @Override
-        public void addLink(double x, double y, double width, double height, String uri) {
-            page.addLink(x, y, width, height, uri);
-        }
+        // Links, annotations and fields go on the page, in the layer open here.
 
         @Override
-        public void addPageLink(double x, double y, double width, double height, Page target, Double top) {
-            page.addPageLink(x, y, width, height, target, top);
+        void link(double[] rect, String uri, Page target, Double top) {
+            page.getLinks().add(new Link(rect, uri, target, top, currentLayer()));
         }
 
         @Override
         void annotate(Annotation.New annotation) {
-            page.annotate(annotation);
+            annotation.layer = currentLayer();
+            page.getAnnotations().add(annotation);
         }
 
         @Override
         void addField(Forms.NewField field) {
-            page.addField(field);
+            owner().claimFieldName(field.name);
+            field.layer = currentLayer();
+            page.getFields().add(field);
         }
     }
 

@@ -21,6 +21,11 @@ applies it when printing, so a layer can be printed but not shown, or the other
 way round. PDF/A forbids ``AS`` (ISO 19005-2, 6.9), so ``printable`` cannot be
 set there.
 
+Annotations, links and form fields added while a layer is open on the page
+belong to it too (their ``OC`` entry, 12.5.2): they show, hide and print with
+it. :meth:`pdflib.Editor.set_layer_visible` and
+:meth:`pdflib.Editor.set_layer_locked` change an existing file's layers.
+
 Read the layers of a file with :meth:`pdflib.PdfReader.layers`. Untrusted
 files: at most :data:`MAX_LAYERS` groups are read, and of the ``Order`` array
 at most :data:`MAX_ORDER_ITEMS` items, :data:`MAX_ORDER_DEPTH` levels deep.
@@ -94,9 +99,11 @@ class LayerScope(GraphicsScope):
     """Drawing in a layer until :meth:`close`. Use it in a ``with`` statement;
     it nests with :meth:`pdflib.Page.opacity` and the other graphics scopes."""
 
-    def __init__(self, page: "Page") -> None:
+    def __init__(self, page: "Page", layer: Layer) -> None:
         super().__init__(page)
         self._marking = page._marking
+        #: The layer drawn in.
+        self.layer = layer
 
     def close(self) -> None:
         if not self._open:
@@ -124,7 +131,15 @@ def begin(page: "Page", layer: Layer) -> LayerScope:
         name = f"OC{len(page.properties) + 1}"
         page.properties[name] = layer
     page.content.begin_marked_content("OC", properties=name)
-    return LayerScope(page)
+    return LayerScope(page, layer)
+
+
+def current(page: "Page") -> Layer | None:
+    """The innermost layer open on ``page``, which annotations, links and fields added now go in."""
+    for scope in reversed(page._scopes):
+        if isinstance(scope, LayerScope):
+            return scope.layer
+    return None
 
 
 def check_radio_group(layers: Sequence[Layer], owner: object) -> list[Layer]:
@@ -209,19 +224,72 @@ def properties_resources(properties: dict[str, Layer], refs: dict[int, PdfRefere
     return PdfDictionary({name: refs[id(layer)] for name, layer in properties.items()})
 
 
+def change_states(config: PdfDictionary, changes: Sequence[tuple[PdfReference, str, bool]],
+                  resolve: Callable[[PdfObject | None], PdfObject | None]) -> PdfDictionary:
+    """An existing file's configuration dictionary with ``changes`` made in order: each a
+    group, ``"visible"`` or ``"locked"``, and the new value. Showing a layer of a radio
+    group hides the others in it."""
+    d = PdfDictionary(config)
+
+    def members(key: str) -> list[PdfObject]:
+        found = resolve(d.get(key))
+        return list(itertools.islice(found, MAX_ORDER_ITEMS)) if isinstance(found, PdfArray) else []
+
+    def same(item: PdfObject, ref: PdfReference) -> bool:
+        return isinstance(item, PdfReference) and item.number == ref.number
+
+    def put(key: str, ref: PdfReference, present: bool) -> None:
+        items = members(key)
+        kept = [item for item in items if not same(item, ref)]
+        if present:
+            kept.append(ref)
+        if kept == items:
+            return
+        if kept:
+            d[key] = PdfArray(kept)
+        elif key in d:
+            del d[key]
+
+    def show(ref: PdfReference, visible: bool) -> None:
+        if visible:
+            put("OFF", ref, False)
+            if resolve(d.get("BaseState")) == PdfName("OFF"):
+                put("ON", ref, True)
+        else:
+            put("ON", ref, False)
+            if resolve(d.get("BaseState")) != PdfName("OFF"):
+                put("OFF", ref, True)
+
+    for ref, what, value in changes:
+        if what == "locked":
+            put("Locked", ref, value)
+            continue
+        show(ref, value)
+        if value:
+            for group in members("RBGroups"):
+                group = resolve(group)
+                if isinstance(group, PdfArray) and any(same(item, ref) for item in group):
+                    for item in itertools.islice(group, MAX_LAYERS):
+                        if isinstance(item, PdfReference) and not same(item, ref):
+                            show(item, False)
+    return d
+
+
 # -- reading ------------------------------------------------------------------
 
 
-def read_layers(reader: "PdfReader") -> list[LayerInfo]:
-    properties = reader.resolve(reader.catalog.get("OCProperties"))
-    if not isinstance(properties, PdfDictionary):
-        return []
-    groups = reader.resolve(properties.get("OCGs"))
-    if not isinstance(groups, PdfArray):
-        return []
+def _groups(reader: "PdfReader", properties: PdfObject | None) -> tuple[list[PdfObject], dict[int, int], list[LayerInfo]]:
+    """The groups of OCProperties' OCGs, without repeats: each as the array has it (a
+    reference, or a direct dictionary), the index of each by object number (or id), and
+    each one's name and print state."""
     refs: list[PdfObject] = []
     index: dict[int, int] = {}  # object number (or id, for a direct dictionary) -> index
     infos: list[LayerInfo] = []
+    if not isinstance(properties, PdfDictionary):
+        return refs, index, infos
+    groups = reader.resolve(properties.get("OCGs"))
+    if not isinstance(groups, PdfArray):
+        return refs, index, infos
     for item in itertools.islice(groups, MAX_LAYERS):
         group = reader.resolve(item)
         key = item.number if isinstance(item, PdfReference) else id(group)
@@ -239,6 +307,20 @@ def read_layers(reader: "PdfReader") -> list[LayerInfo]:
         index[key] = len(infos)
         refs.append(item)
         infos.append(LayerInfo(name.to_text() if isinstance(name, PdfString) else "", True, False, printable))
+    return refs, index, infos
+
+
+def layer_refs(reader: "PdfReader") -> list[PdfObject]:
+    """The groups in the order :func:`read_layers` lists them."""
+    return _groups(reader, reader.resolve(reader.catalog.get("OCProperties")))[0]
+
+
+def read_layers(reader: "PdfReader") -> list[LayerInfo]:
+    properties = reader.resolve(reader.catalog.get("OCProperties"))
+    _, index, infos = _groups(reader, properties)
+    if not infos:
+        return infos
+    assert isinstance(properties, PdfDictionary)
     config = reader.resolve(properties.get("D"))
     if not isinstance(config, PdfDictionary):
         return infos

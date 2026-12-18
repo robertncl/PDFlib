@@ -3,6 +3,7 @@ package io.github.robertncl.pdflib;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.function.Function;
 
 /**
@@ -144,11 +145,19 @@ public record Annotation(String subtype, double[] rect, String contents, String 
         c.closePath();
     }
 
-    /** Writes each annotation's appearance stream, then the annotation; returns their references. */
-    static List<PdfReference> write(Function<PdfObject, PdfReference> add, List<New> annotations) {
+    /**
+     * Writes each annotation's appearance stream, then the annotation; returns their references.
+     * {@code layers} are the groups' references, for the OC entries.
+     */
+    static List<PdfReference> write(Function<PdfObject, PdfReference> add, List<New> annotations,
+            Map<Layer, PdfReference> layers) {
         List<PdfReference> refs = new ArrayList<>();
         for (New annotation : annotations) {
-            refs.add(add.apply(annotation.toDictionary(add)));
+            PdfDictionary d = annotation.toDictionary(add);
+            if (annotation.layer != null) {
+                d.put("OC", layers.get(annotation.layer));
+            }
+            refs.add(add.apply(d));
         }
         return refs;
     }
@@ -161,6 +170,7 @@ public record Annotation(String subtype, double[] rect, String contents, String 
         final String author;
         final Color color;
         final Double opacity;
+        Layer layer; // the layer open when the annotation was added
 
         New(String subtype, double[] rect, String contents, String author, Color color, Double opacity) {
             this.subtype = subtype;

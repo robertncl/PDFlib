@@ -43,7 +43,7 @@ same calls produce byte-identical files in every language.
 | Page labels, page boxes and rotation, page layout and mode, viewer preferences | ✅ | ✅ | ✅ |
 | File attachments (embedded files; PDF/A-3 associated files) | ✅ | ✅ | ✅ |
 | Vector graphics: paths, circles, ellipses, polygons, rounded rectangles, dashes, caps, joins; gray, RGB and CMYK; opacity, blend modes and soft masks; transforms; clipping; linear and radial gradients; tiling and gradient patterns | ✅ | ✅ | ✅ |
-| Layers (optional content): visibility, printing, locking, nesting, radio groups; on new and edited documents; read | ✅ | ✅ | ✅ |
+| Layers (optional content): visibility, printing, locking, nesting, radio groups; annotations and fields in layers; on new and edited documents; an existing file's layers shown, hidden or locked; read | ✅ | ✅ | ✅ |
 
 ## Reading
 
@@ -368,6 +368,19 @@ for layer in PdfReader("in.pdf").layers():
     print(layer.name, layer.visible, layer.locked, layer.printable, layer.parent)
 ```
 
+Annotations, links and form fields added while a layer is open go in it too: they show, hide and
+print with it.
+
+```python
+with page.layer(notes):
+    page.add_note(72, 700, "Check these figures")
+    page.add_text_field("checked_by", 72, 660, 150, 20)
+
+editor = Editor.open("in.pdf")              # an existing file's layers, by their index in reader.layers()
+editor.set_layer_visible(0, False)          # hidden when the document opens
+editor.set_layer_locked(2, True)            # the user cannot show or hide it
+```
+
 `visible` is whether a layer shows when the document opens; `printable`, if given, whether it
 prints whatever is shown; `parent` nests it in the viewer's list. Drawing in a layer is a scope like
 `opacity` and nests with them; marked content opened inside it (tagged text) closes first. An
@@ -375,13 +388,16 @@ prints whatever is shown; `parent` nests it in the viewer's list. Drawing in a l
 `under`), after any the file has, and marks a file older than PDF 1.5 as 1.5. Java:
 `doc.addLayer(name, visible, printable, locked, parent)`, `try (var s = page.layer(notes)) { … }`,
 `reader.getLayers()`; .NET: `doc.AddLayer(name, visible: false, printable: true)`,
-`using (page.Layer(notes)) { … }`, `reader.GetLayers()`. Layers need PDF 1.5. PDF/A allows them
+`using (page.Layer(notes)) { … }`, `reader.GetLayers()`. `set_layer_visible` changes the default
+configuration's ON and OFF arrays, and showing a layer of a radio group hides the others in it;
+a layer's print setting still applies when printing. Java: `editor.setLayerVisible(0, false)`;
+.NET: `editor.SetLayerVisible(0, false)`. Layers need PDF 1.5. PDF/A allows them
 but not `printable`, which needs the configuration's AS entry (ISO 19005-2, 6.9). Reading takes the
 default configuration's ON, OFF, Locked and Order entries, and at most 10,000 groups and 40,000
 Order items, 32 levels deep.
 
-Not yet: layers on annotations and form fields, membership dictionaries (OCMDs) and visibility
-expressions, alternate configurations, and showing or hiding an existing file's layers.
+Not yet: membership dictionaries (OCMDs) and visibility expressions, alternate configurations,
+and renaming, removing or re-nesting an existing file's layers.
 
 TrueType and OpenType fonts:
 
