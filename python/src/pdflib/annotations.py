@@ -391,7 +391,7 @@ _MAX_ANNOTATIONS = 100_000
 
 
 def read_annotations(reader: "PdfReader", index: int) -> list[Annotation]:
-    page = reader.pages[index]
+    page = reader._page_dicts()[index]
     annots = reader.resolve(page.get("Annots"))
     out: list[Annotation] = []
     if not isinstance(annots, PdfArray):

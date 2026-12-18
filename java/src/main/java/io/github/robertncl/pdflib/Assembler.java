@@ -182,7 +182,7 @@ public final class Assembler {
     }
 
     private static int checkedCount(PdfReader reader) {
-        return reader.getPages().size();
+        return reader.walkPages().size();
     }
 
     /**
@@ -292,7 +292,7 @@ public final class Assembler {
         if (size < 1) {
             throw new IllegalArgumentException("size must be at least 1");
         }
-        int count = reader.getPages().size();
+        int count = reader.walkPages().size();
         List<List<OutlineItem>> outlines = splitOutline(reader.getOutline(), count, size);
         List<byte[]> parts = new ArrayList<>();
         for (int start = 0; start < count; start += size) {

@@ -9,6 +9,7 @@ and a missing ``endobj``.
 from __future__ import annotations
 
 import math
+import re
 from collections.abc import Callable
 
 from .errors import PdfSyntaxError
@@ -41,8 +42,16 @@ MAX_DEPTH = 256
 LengthResolver = Callable[[PdfReference], PdfObject]
 
 
-def _is_regular(byte: int) -> bool:
-    return byte not in WHITESPACE and byte not in DELIMITERS
+# Runs of bytes the lexer passes over, matched in C rather than a byte at a time:
+# white space and comments; a token's regular characters; a name's characters up
+# to a '#' escape; a literal string's bytes up to the next one that needs care;
+# a hexadecimal string's digits and white space.
+_SKIP_RUN = re.compile(rb"(?:[\x00\t\n\x0c\r ]+|%[^\r\n]*)*")
+_REGULAR_RUN = re.compile(rb"[^\x00\t\n\x0c\r ()<>\[\]{}/%]*")
+_NAME_RUN = re.compile(rb"[^\x00\t\n\x0c\r ()<>\[\]{}/%#]*")
+_STRING_RUN = re.compile(rb"[^\\()\r]*")
+_HEX_RUN = re.compile(rb"[0-9a-fA-F\x00\t\n\x0c\r ]*")
+_HEX_WHITESPACE = b"\x00\t\n\x0c\r "
 
 
 class Parser:
@@ -72,17 +81,9 @@ class Parser:
         return PdfSyntaxError(message, self.pos if offset is None else offset)
 
     def skip_whitespace(self) -> None:
-        """Skip white-space characters and comments."""
-        data, n = self.data, self.end
-        while self.pos < n:
-            c = data[self.pos]
-            if c in WHITESPACE:
-                self.pos += 1
-            elif c == 0x25:  # '%' starts a comment that runs to the end of the line
-                while self.pos < n and data[self.pos] not in (0x0A, 0x0D):
-                    self.pos += 1
-            else:
-                break
+        """Skip white-space characters and comments (a '%' to the end of the line)."""
+        if self.pos < self.end:
+            self.pos = _SKIP_RUN.match(self.data, self.pos, self.end).end()
 
     def at_end(self) -> bool:
         self.skip_whitespace()
@@ -92,10 +93,10 @@ class Parser:
         """Read a run of regular characters (a number or keyword); empty if none."""
         self.skip_whitespace()
         start = self.pos
-        data, n = self.data, self.end
-        while self.pos < n and _is_regular(data[self.pos]):
-            self.pos += 1
-        return data[start : self.pos]
+        if start >= self.end:
+            return b""
+        self.pos = _REGULAR_RUN.match(self.data, start, self.end).end()
+        return self.data[start : self.pos]
 
     def expect_keyword(self, keyword: bytes) -> None:
         start = self.pos
@@ -176,13 +177,17 @@ class Parser:
         start = self.pos
         self.pos += 1  # skip '/'
         raw = bytearray()
-        while self.pos < n and _is_regular(data[self.pos]):
-            c = data[self.pos]
-            if c == 0x23 and self.pos + 2 < n and data[self.pos + 1] in _HEX and data[self.pos + 2] in _HEX:
-                raw.append(int(data[self.pos + 1 : self.pos + 3], 16))
+        while self.pos < n:
+            end = _NAME_RUN.match(data, self.pos, n).end()
+            raw += data[self.pos : end]
+            self.pos = end
+            if end >= n or data[end] != 0x23:
+                break
+            if end + 2 < n and data[end + 1] in _HEX and data[end + 2] in _HEX:  # '#' and two hex digits
+                raw.append(int(data[end + 1 : end + 3], 16))
                 self.pos += 3
             else:
-                raw.append(c)
+                raw.append(0x23)
                 self.pos += 1
         if 0 in raw:
             raise self.error("a name cannot contain a null byte (#00)", start)
@@ -195,6 +200,10 @@ class Parser:
         out = bytearray()
         depth = 1
         while True:
+            if self.pos < n:
+                end = _STRING_RUN.match(data, self.pos, n).end()
+                out += data[self.pos : end]
+                self.pos = end
             if self.pos >= n:
                 raise self.error("unterminated string", start)
             c = data[self.pos]
@@ -241,18 +250,15 @@ class Parser:
         data, n = self.data, self.end
         start = self.pos
         self.pos += 1  # skip '<'
-        digits = bytearray()
-        while True:
-            if self.pos >= n:
-                raise self.error("unterminated hex string", start)
-            c = data[self.pos]
-            self.pos += 1
-            if c == 0x3E:  # >
-                break
-            if c in _HEX:
-                digits.append(c)
-            elif c not in WHITESPACE:
-                raise self.error(f"invalid character {chr(c)!r} in hex string", self.pos - 1)
+        end = _HEX_RUN.match(data, self.pos, n).end() if self.pos < n else self.pos
+        digits = bytearray(data[self.pos : end].translate(None, _HEX_WHITESPACE))
+        self.pos = end
+        if self.pos >= n:
+            raise self.error("unterminated hex string", start)
+        c = data[self.pos]
+        if c != 0x3E:  # >
+            raise self.error(f"invalid character {chr(c)!r} in hex string", self.pos)
+        self.pos += 1
         if len(digits) % 2:
             digits.append(0x30)  # a missing final digit is taken as 0
         return PdfString(bytes.fromhex(digits.decode("ascii")), hex=True)

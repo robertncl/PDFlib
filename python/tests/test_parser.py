@@ -235,3 +235,26 @@ def test_stream_endstream_search_stops_at_limit():
 def test_parse_indirect_checks_the_number_first():
     with pytest.raises(PdfSyntaxError, match="expected object 2"):
         Parser(b"1 0 obj (never read").parse_indirect(expected=2)
+
+
+def test_lexer_edges():
+    # The lexer passes over runs of bytes at once; these are the places a run ends.
+    assert parse(b"/A#") == PdfName("A#")
+    assert parse(b"/A##41") == PdfName("A#A")
+    assert parse(b"/A#4G") == PdfName("A#4G")
+    assert Parser(b"/A#41", limit=4).parse_object() == PdfName("A#4")  # the limit cuts the escape
+    assert Parser(b"/AB/C", limit=3).parse_object() == PdfName("AB")
+    assert parse(b"<\x00 4\t1\r\n4\x0c2 >") == PdfString(b"AB")
+    with pytest.raises(PdfSyntaxError, match="'G'") as info:
+        parse(b"<41 4G>")
+    assert info.value.offset == 5
+    with pytest.raises(PdfSyntaxError, match="unterminated hex"):
+        Parser(b"<4142>", limit=5).parse_object()
+    assert parse(b"(a\\)b(c)d\re\r\nf)") == PdfString(b"a)b(c)d\ne\nf")
+    with pytest.raises(PdfSyntaxError, match="unterminated string"):
+        Parser(b"(abc)", limit=4).parse_object()
+    p = Parser(b"  % comment\r\n%\n  1 % no end of line")
+    assert p.read_token() == b"1" and p.at_end()
+    p = Parser(b"abc", 5)  # a position past the end stays where it is
+    p.skip_whitespace()
+    assert p.pos == 5 and p.read_token() == b""

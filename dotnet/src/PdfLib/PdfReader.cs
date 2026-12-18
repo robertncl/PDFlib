@@ -59,7 +59,9 @@ public sealed class PdfReader
     // Sorted offsets where objects (or cross-reference sections) start. An object is parsed only
     // up to the next one, so a damaged object cannot make every object scan the rest of the file.
     private long[] _bounds;
-    private List<PageEntry>? _pages;
+    private IReadOnlyList<PageEntry>? _pages;
+    private IReadOnlyList<PdfDictionary>? _pageList;
+    private IReadOnlyList<PdfReference?>? _pageReferences;
     private long _xrefStreamBytes;
 
     /// <summary>
@@ -132,6 +134,8 @@ public sealed class PdfReader
         _cache.Clear();
         ClearObjectStreams();
         _pages = null;
+        _pageList = null;
+        _pageReferences = null;
     }
 
     private void ClearObjectStreams()
@@ -310,7 +314,7 @@ public sealed class PdfReader
 
     private PdfDictionary PageAt(int index)
     {
-        List<PageEntry> pages = WalkPages();
+        IReadOnlyList<PageEntry> pages = WalkPages();
         if (index < 0 || index >= pages.Count)
         {
             throw new ArgumentOutOfRangeException(nameof(index), $"page index {index} is out of range for a document of {pages.Count} pages");
@@ -319,23 +323,24 @@ public sealed class PdfReader
     }
 
     /// <summary>The page dictionaries, in document order.</summary>
-    public IReadOnlyList<PdfDictionary> Pages => WalkPages().Select(p => p.Page).ToList();
+    /// <remarks>Found once and then remembered: asking again costs nothing.</remarks>
+    public IReadOnlyList<PdfDictionary> Pages => _pageList ??= WalkPages().Select(p => p.Page).ToList().AsReadOnly();
 
     /// <summary>
     /// References to the page objects, in document order (null for a page stored directly in
     /// its parent's Kids array, which the spec does not allow).
     /// </summary>
-    public IReadOnlyList<PdfReference?> PageReferences => WalkPages().Select(p => p.Reference).ToList();
+    public IReadOnlyList<PdfReference?> PageReferences =>
+        _pageReferences ??= WalkPages().Select(p => p.Reference).ToList().AsReadOnly();
 
     /// <summary>A page and the reference it was reached by (null if stored directly).</summary>
     internal readonly record struct PageEntry(PdfReference? Reference, PdfDictionary Page);
 
-    /// <summary>The pages, found once and then remembered: the file does not change.</summary>
-    internal List<PageEntry> WalkPages()
-    {
-        _pages ??= FindPages();
-        return new List<PageEntry>(_pages);
-    }
+    /// <summary>
+    /// The pages, found once and then remembered: the file does not change. The list cannot be
+    /// changed, so that asking for one page costs no copy of them all.
+    /// </summary>
+    internal IReadOnlyList<PageEntry> WalkPages() => _pages ??= FindPages().AsReadOnly();
 
     private List<PageEntry> FindPages()
     {

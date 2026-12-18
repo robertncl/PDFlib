@@ -93,6 +93,7 @@ class PdfReader:
         # make every object scan the rest of the file.
         self._bounds: list[int] = [len(self.data)]
         self._pages: list[tuple[PdfReference | None, PdfDictionary]] | None = None
+        self._page_list: list[PdfDictionary] | None = None
         self.trailer = PdfDictionary()
         #: True when the cross-reference information had to be rebuilt.
         self.repaired = False
@@ -131,6 +132,7 @@ class PdfReader:
         self._cache.clear()
         self._clear_object_streams()
         self._pages = None
+        self._page_list = None
 
     def _clear_object_streams(self) -> None:
         self._object_streams.clear()
@@ -248,7 +250,7 @@ class PdfReader:
         the forms it uses: see :class:`~pdflib.page_images.PageImage`."""
         from .page_images import page_images
         from .text import _inherited
-        return page_images(self, _inherited(self, self.pages[page], "Resources"))
+        return page_images(self, _inherited(self, self._page_dicts()[page], "Resources"))
 
     def page_labels(self) -> list[str]:
         """Each page's label (12.4.2), as a viewer shows it: ``"iv"``, ``"A-3"``...
@@ -287,8 +289,8 @@ class PdfReader:
 
     @property
     def pages(self) -> list[PdfDictionary]:
-        """The page dictionaries, in document order."""
-        return [page for _, page in self._walk_pages()]
+        """The page dictionaries, in document order (a new list each time)."""
+        return list(self._page_dicts())
 
     @property
     def page_references(self) -> list[PdfReference | None]:
@@ -297,10 +299,18 @@ class PdfReader:
         return [ref for ref, _ in self._walk_pages()]
 
     def _walk_pages(self) -> list[tuple[PdfReference | None, PdfDictionary]]:
-        """The pages, found once and then remembered: the file does not change."""
+        """The pages, found once and then remembered: the file does not change.
+        The list is the reader's own, so that asking for one page costs no copy
+        of them all: callers must not change it."""
         if self._pages is None:
             self._pages = self._find_pages()
-        return list(self._pages)
+        return self._pages
+
+    def _page_dicts(self) -> list[PdfDictionary]:
+        """The page dictionaries, as :meth:`_walk_pages` keeps them: do not change the list."""
+        if self._page_list is None:
+            self._page_list = [page for _, page in self._walk_pages()]
+        return self._page_list
 
     def _find_pages(self) -> list[tuple[PdfReference | None, PdfDictionary]]:
         pages: list[tuple[PdfReference | None, PdfDictionary]] = []

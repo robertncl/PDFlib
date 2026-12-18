@@ -304,4 +304,36 @@ class PdfReaderTest {
         assertEquals(2, reader.getPages().size());
         assertEquals("", reader.extractText(1));
     }
+
+    @Test
+    void perPageCallsOnManyPagesAreQuick() {
+        // Each call used to copy the whole page list, so a loop over the pages took quadratic time.
+        PdfWriter writer = new PdfWriter();
+        PdfReference pages = writer.reserve();
+        PdfArray kids = new PdfArray();
+        for (int i = 0; i < 20_000; i++) {
+            kids.add(writer.add(new PdfDictionary().put("Type", new PdfName("Page")).put("Parent", pages)
+                    .put("MediaBox", PdfArray.of(0, 0, 10, 10))));
+        }
+        writer.set(pages, new PdfDictionary().put("Type", new PdfName("Pages")).put("Kids", kids).put("Count", kids.size()));
+        byte[] data = writer.toBytes(writer.add(new PdfDictionary().put("Type", new PdfName("Catalog")).put("Pages", pages)), null);
+        long start = System.nanoTime();
+        PdfReader reader = new PdfReader(data);
+        int count = reader.getPages().size();
+        for (int i = 0; i < count; i++) {
+            assertTrue(reader.getAnnotations(i).isEmpty());
+            assertTrue(reader.getImages(i).isEmpty());
+        }
+        assertTrue(reader.getFields().isEmpty());
+        Editor editor = new Editor(new PdfReader(data));
+        for (int i = 0; i < count; i++) {
+            editor.page(i);
+        }
+        Assembler out = new Assembler();
+        for (int i = 0; i < count; i++) {
+            out.addPages(reader, i);
+        }
+        assertTrue(System.nanoTime() - start < 5_000_000_000L);
+        assertEquals(20_000, count);
+    }
 }

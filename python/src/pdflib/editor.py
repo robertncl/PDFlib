@@ -199,7 +199,7 @@ class Editor:
             ref = self._refs[index]
             if ref is None:
                 raise PdfUnsupportedError("the page is not an indirect object, so it cannot be replaced")
-            dictionary = self.reader.pages[index]
+            dictionary = self.reader._page_dicts()[index]
             box = _inherited(self.reader, dictionary, "MediaBox")
             values = [_number(self.reader.resolve(v)) for v in box] if isinstance(box, PdfArray) else []
             if len(values) == 4 and all(v is not None for v in values):

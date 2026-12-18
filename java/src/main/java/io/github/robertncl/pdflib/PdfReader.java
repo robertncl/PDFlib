@@ -85,6 +85,7 @@ public final class PdfReader {
     // up to the next one, so a damaged object cannot make every object scan the rest of the file.
     private long[] bounds;
     private List<PageEntry> pages;
+    private List<PdfDictionary> pageList;
     private long xrefStreamBytes;
     private SecurityHandler security;
     private int encryptNumber;
@@ -167,6 +168,7 @@ public final class PdfReader {
         cache.clear();
         clearObjectStreams();
         pages = null;
+        pageList = null;
     }
 
     private void clearObjectStreams() {
@@ -315,7 +317,7 @@ public final class PdfReader {
      * uses: see {@link PageImage}.
      */
     public List<PageImage> getImages(int page) {
-        return PageImage.read(this, TextExtractor.inherited(this, getPages().get(page), "Resources"));
+        return PageImage.read(this, TextExtractor.inherited(this, pageList().get(page), "Resources"));
     }
 
     /**
@@ -382,13 +384,21 @@ public final class PdfReader {
         return pages.get(index).page();
     }
 
-    /** The page dictionaries, in document order. */
+    /** The page dictionaries, in document order (a new list each time). */
     public List<PdfDictionary> getPages() {
-        List<PdfDictionary> pages = new ArrayList<>();
-        for (PageEntry entry : walkPages()) {
-            pages.add(entry.page());
+        return new ArrayList<>(pageList());
+    }
+
+    /** The page dictionaries, found once and then remembered; the list cannot be changed. */
+    List<PdfDictionary> pageList() {
+        if (pageList == null) {
+            List<PdfDictionary> list = new ArrayList<>();
+            for (PageEntry entry : walkPages()) {
+                list.add(entry.page());
+            }
+            pageList = java.util.Collections.unmodifiableList(list);
         }
-        return pages;
+        return pageList;
     }
 
     /**
@@ -407,12 +417,15 @@ public final class PdfReader {
     record PageEntry(PdfReference reference, PdfDictionary page) {
     }
 
-    /** The pages, found once and then remembered: the file does not change. */
+    /**
+     * The pages, found once and then remembered: the file does not change. The list cannot be
+     * changed, so that asking for one page costs no copy of them all.
+     */
     List<PageEntry> walkPages() {
         if (pages == null) {
-            pages = findPages();
+            pages = java.util.Collections.unmodifiableList(findPages());
         }
-        return new ArrayList<>(pages);
+        return pages;
     }
 
     private List<PageEntry> findPages() {
