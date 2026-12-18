@@ -576,7 +576,20 @@ public class Page {
      * one row fits. {@link Document#addTable} adds pages as needed.
      */
     public TableResult drawTable(Table table, double x, double top, double width, double bottom, int start) {
-        return table.draw(this, x, top, width, bottom, start);
+        return table.draw(this, x, top, width, bottom, start, null, false, null);
+    }
+
+    /**
+     * Draws {@code table} like {@link #drawTable(Table, double, double, double, double, int)}, from
+     * where an earlier call stopped: {@code from} is its result, so a row that was split goes on with
+     * its next lines (give the same width). With {@code split}, the row that does not fit is split:
+     * the lines of its cells that fit are drawn, and the result goes on with the rest. Otherwise
+     * nothing of that row is drawn.
+     */
+    public TableResult drawTable(Table table, double x, double top, double width, double bottom, TableResult from,
+            boolean split) {
+        return table.draw(this, x, top, width, bottom, from == null ? 0 : from.nextRow(),
+                from == null ? null : from.lines(), split, null);
     }
 
     /** Draws {@code image} at (x, y), one point per pixel. */

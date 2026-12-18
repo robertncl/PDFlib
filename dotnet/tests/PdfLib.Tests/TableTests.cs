@@ -126,10 +126,6 @@ public class TableTests
         narrow.AddRow("a", "b", "c");
         Assert.Throws<ArgumentException>(() => page.DrawTable(narrow, 0, 500, 30));
         Assert.Throws<ArgumentException>(() => page.DrawTable(t, 0, 500, 300, start: 5));
-        Table tall = Table.Columns(1);
-        tall.Size = 40;
-        tall.AddRow(string.Join("\n", Enumerable.Repeat("line", 30)));
-        Assert.Throws<ArgumentException>(() => new Document().AddTable(tall, 50, 800, 400));
         Table bad = Table.Columns(1);
         bad.AddRow("中文");
         Assert.Throws<ArgumentException>(() => page.DrawTable(bad, 0, 500, 100));

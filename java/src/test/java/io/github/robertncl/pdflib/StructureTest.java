@@ -77,7 +77,7 @@ class StructureTest {
     }
 
     /** The text of each marked-content sequence, by page and MCID, as PDFBox extracts it. */
-    private static Map<String, String> markedText(PDDocument pdf) throws Exception {
+    static Map<String, String> markedText(PDDocument pdf) throws Exception {
         Map<String, String> texts = new HashMap<>();
         for (int i = 0; i < pdf.getNumberOfPages(); i++) {
             PDFMarkedContentExtractor extractor = new PDFMarkedContentExtractor();
@@ -98,7 +98,7 @@ class StructureTest {
     }
 
     /** The element's type and the text of its marked content, in reading order. */
-    private static void walk(PDDocument pdf, PDStructureNode node, Map<String, String> texts, List<String> out) {
+    static void walk(PDDocument pdf, PDStructureNode node, Map<String, String> texts, List<String> out) {
         for (Object kid : node.getKids()) {
             if (kid instanceof PDStructureElement e) {
                 out.add("<" + e.getStructureType() + ">");

@@ -132,24 +132,40 @@ public final class Document implements PageOwner {
      * Draws {@code table} from {@code top} on {@code page} (a new page if null), and goes on on new
      * pages of the same size, starting at {@code nextTop} ({@code top} if null), until every row is
      * drawn; header rows repeat on each page. Returns the last page and the y of the table's bottom
-     * edge on it.
+     * edge on it. Rows are split between pages only when they do not fit on a page by themselves; see
+     * {@link #addTable(Table, double, double, double, double, Page, Double, boolean)}.
      *
-     * @throws IllegalArgumentException if a row is too tall to fit on a page by itself
+     * @throws IllegalArgumentException if the header rows and one line of a row do not fit on a page
      */
     public TableResult addTable(Table table, double x, double top, double width, double bottom, Page page,
             Double nextTop) {
+        return addTable(table, x, top, width, bottom, page, nextTop, false);
+    }
+
+    /**
+     * Draws {@code table} like {@link #addTable(Table, double, double, double, double, Page, Double)}.
+     * A row that does not fit on a page goes to the next one whole, unless it would not fit on a new
+     * page either: then it is split at once, between lines of its cells' text, over as many pages as
+     * it needs.
+     * With {@code splitRows}, every row that reaches the end of a page is split there.
+     *
+     * @throws IllegalArgumentException if the header rows and one line of a row do not fit on a page
+     */
+    public TableResult addTable(Table table, double x, double top, double width, double bottom, Page page,
+            Double nextTop, boolean splitRows) {
         if (page == null) {
             page = addPage();
         }
         checkPage(page);
-        TableResult result = page.drawTable(table, x, top, width, bottom, 0);
+        double rest = nextTop != null ? nextTop : top;
+        TableResult result = table.draw(page, x, top, width, bottom, 0, null, splitRows, rest);
         while (result.nextRow() < table.getBodyRows()) {
-            int start = result.nextRow();
+            TableResult before = result;
             page = addPage(page.getWidth(), page.getHeight());
-            result = page.drawTable(table, x, nextTop != null ? nextTop : top, width, bottom, start);
-            if (result.nextRow() == start) {
-                throw new IllegalArgumentException("row " + start
-                        + " of the table, with the header rows, does not fit on a page");
+            result = table.draw(page, x, rest, width, bottom, before.nextRow(), before.lines(), splitRows, rest);
+            if (result.nextRow() == before.nextRow() && java.util.Arrays.equals(result.lines(), before.lines())) {
+                throw new IllegalArgumentException("row " + before.nextRow()
+                        + " of the table, with the header rows, does not fit on a page, not even one line of it");
             }
         }
         return result;
@@ -182,7 +198,8 @@ public final class Document implements PageOwner {
      * Standard fonts show only the Windows-1252 characters; others show as {@code ?}, so add
      * TrueType fonts with {@link HtmlOptions#addFont} for other scripts.
      *
-     * @throws IllegalArgumentException for bad options, or a table row taller than a page
+     * @throws IllegalArgumentException for bad options, or a table whose header rows and one line of a row
+     *     do not fit on a page
      */
     public Page addHtml(String html, HtmlOptions options) {
         return Html.render(this, html, options);

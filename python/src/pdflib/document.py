@@ -433,16 +433,22 @@ class Page:
         return baseline + leading + f.descent * size / 1000
 
     def draw_table(self, table: "Table", x: float, top: float, width: float, bottom: float = 0,
-                   start: int = 0) -> "TableResult":
+                   start: "int | TableResult" = 0, split: bool = False) -> "TableResult":
         """Draw ``table`` with its top left corner at (x, ``top``), ``width``
         points wide: its header rows, then its other rows from ``start`` (an
-        index among the rows that are not headers) for as long as they fit above
+        index among the rows that are not headers, or the result of the last
+        call, to go on where it stopped) for as long as they fit above
         ``bottom``. Returns where it stopped: the next row to draw, on another
-        page, and the y of the table's bottom edge. Nothing is drawn if not even
-        one row fits. :meth:`Document.add_table` adds pages as needed."""
+        page, and the y of the table's bottom edge.
+
+        With ``split``, the row that does not fit is split: the lines of its
+        cells that fit are drawn, and the returned result goes on with the
+        rest (give the same width next time). Otherwise nothing of that row is
+        drawn, and nothing at all if not even one row fits.
+        :meth:`Document.add_table` adds pages as needed."""
         from .tables import draw_table
 
-        return draw_table(self, table, x, top, width, bottom, start)
+        return draw_table(self, table, x, top, width, bottom, start, split)
 
     def draw_image(self, image: Image, x: float, y: float, width: float | None = None,
                    height: float | None = None) -> None:
@@ -1030,23 +1036,33 @@ class Document:
         self._files.append(_File(name, data, mime_type, description, relationship, modified))
 
     def add_table(self, table: "Table", x: float, top: float, width: float, bottom: float = 36,
-                  page: Page | None = None, next_top: float | None = None) -> "TableResult":
+                  page: Page | None = None, next_top: float | None = None, split_rows: bool = False) -> "TableResult":
         """Draw ``table`` from ``top`` on ``page`` (a new page if None), and go on
         on new pages of the same size, starting at ``next_top`` (``top`` by
         default), until every row is drawn; header rows repeat on each page.
         Returns the last page and the y of the table's bottom edge on it.
 
-        Raises ValueError if a row is too tall to fit on a page by itself."""
+        A row that does not fit on a page goes to the next one whole, unless it
+        would not fit on a new page either: then it is split at once, between
+        lines of its cells' text, over as many pages as it needs. With
+        ``split_rows``, every row that reaches the end of a page is split there.
+
+        Raises ValueError if the header rows and one line of a row do not fit
+        on a page."""
         if page is None:
             page = self.add_page()
         self._check_page(page)
-        result = page.draw_table(table, x, top, width, bottom)
+        from .tables import draw_table
+
+        rest = next_top if next_top is not None else top
+        result = draw_table(page, table, x, top, width, bottom, 0, split_rows, rest)
         while result.next_row < table.body_rows:
-            start = result.next_row
+            before = result
             page = self.add_page(page.width, page.height)
-            result = page.draw_table(table, x, next_top if next_top is not None else top, width, bottom, start)
-            if result.next_row == start:
-                raise ValueError(f"row {start} of the table, with the header rows, does not fit on a page")
+            result = draw_table(page, table, x, rest, width, bottom, before, split_rows, rest)
+            if result.next_row == before.next_row and result._lines == before._lines:  # not even on a new page
+                raise ValueError(f"row {before.next_row} of the table, with the header rows, "
+                                 "does not fit on a page, not even one line of it")
         return result
 
     def add_html(self, html: str, *, width: float = PageSize.A4[0], height: float = PageSize.A4[1],
@@ -1070,7 +1086,8 @@ class Document:
         (paths relative to it, never outside it) if it is given. Nothing is
         fetched over a network. With ``bookmarks``, headings are bookmarked.
 
-        Raises ValueError if a table row is taller than a page.
+        Raises ValueError if a table's header rows and one line of a row do not
+        fit on a page.
         """
         from .html import render
 
