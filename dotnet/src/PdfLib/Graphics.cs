@@ -332,10 +332,14 @@ public sealed class GraphicsScope : IDisposable
     private readonly bool _marking; // whether marked content was open when the layer began
     private bool _open = true;
 
-    internal GraphicsScope(Page page, bool layer = false)
+    /// <summary>The transformation it applies, or null.</summary>
+    internal double[]? Matrix { get; }
+
+    internal GraphicsScope(Page page, bool layer = false, double[]? matrix = null)
     {
         _page = page;
         _layer = layer;
+        Matrix = matrix;
         _marking = page.Marking;
         page.Scopes.Add(this);
     }
@@ -366,4 +370,59 @@ public sealed class GraphicsScope : IDisposable
             _page.Content.RestoreState();
         }
     }
+}
+
+/// <summary>
+/// How what is drawn mixes with what is under it (ISO 32000-1, 11.3.5, Tables 136 and 137): see
+/// <see cref="Page.Blend"/>. Each name is the mode's name in PDF.
+/// </summary>
+public enum BlendMode
+{
+    /// <summary>The color drawn replaces the color under it.</summary>
+    Normal,
+
+    /// <summary>Multiplies the colors: never lighter, black stays black, white changes nothing.</summary>
+    Multiply,
+
+    /// <summary>Multiplies the complements: never darker, white stays white, black changes nothing.</summary>
+    Screen,
+
+    /// <summary>Multiply or screen, by the color under it.</summary>
+    Overlay,
+
+    /// <summary>The darker of the two, component by component.</summary>
+    Darken,
+
+    /// <summary>The lighter of the two, component by component.</summary>
+    Lighten,
+
+    /// <summary>Brightens the color under it to reflect the color drawn.</summary>
+    ColorDodge,
+
+    /// <summary>Darkens the color under it to reflect the color drawn.</summary>
+    ColorBurn,
+
+    /// <summary>Multiply or screen, by the color drawn.</summary>
+    HardLight,
+
+    /// <summary>A softer hard light: darkens or lightens, by the color drawn.</summary>
+    SoftLight,
+
+    /// <summary>The difference of the two, darker subtracted from lighter.</summary>
+    Difference,
+
+    /// <summary>Like difference, with lower contrast.</summary>
+    Exclusion,
+
+    /// <summary>The hue of the color drawn, with the saturation and luminosity under it.</summary>
+    Hue,
+
+    /// <summary>The saturation of the color drawn, with the hue and luminosity under it.</summary>
+    Saturation,
+
+    /// <summary>The hue and saturation of the color drawn, with the luminosity under it.</summary>
+    Color,
+
+    /// <summary>The luminosity of the color drawn, with the hue and saturation under it.</summary>
+    Luminosity,
 }

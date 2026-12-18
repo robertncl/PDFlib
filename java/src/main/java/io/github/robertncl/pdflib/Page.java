@@ -30,6 +30,8 @@ public class Page {
     boolean marking; // whether marked content is open
     // Graphics state parameter dictionaries (8.4.5) this page uses: resource name -> opacity.
     private final Map<String, Double> extGStates = new LinkedHashMap<>();
+    private final Map<String, BlendMode> blendModes = new LinkedHashMap<>(); // ExtGState BM, in order of first use
+    private final Map<String, SoftMask> softMasks = new LinkedHashMap<>(); // ExtGState SMask, in order of first use
     private final Map<String, Gradient> shadings = new LinkedHashMap<>(); // Shading resources, in order of first use
     final List<GraphicsScope> scopes = new java.util.ArrayList<>(); // opacity, transformation, clipping, layers
     private final Map<String, Layer> properties = new LinkedHashMap<>(); // layers drawn in, in order of first use
@@ -787,6 +789,115 @@ public class Page {
     }
 
     /**
+     * Blends what is drawn on this page until the returned scope is closed with what is under it
+     * by {@code mode} (11.3.5).
+     *
+     * <pre>{@code
+     * try (var b = page.blend(BlendMode.MULTIPLY)) {
+     *     page.drawShape(new Shape().circle(200, 400, 80), new ShapeStyle().fill(Paint.rgb(1, 0.8, 0)));
+     * }
+     * }</pre>
+     */
+    public GraphicsScope blend(BlendMode mode) {
+        if (mode == null) {
+            throw new IllegalArgumentException("a blend mode is needed");
+        }
+        String resource = null;
+        for (Map.Entry<String, BlendMode> e : blendModes.entrySet()) {
+            if (e.getValue() == mode) {
+                resource = e.getKey();
+                break;
+            }
+        }
+        if (resource == null) {
+            resource = "BM" + (blendModes.size() + 1);
+            blendModes.put(resource, mode);
+        }
+        content.saveState().setGraphicsState(resource);
+        return new GraphicsScope(this);
+    }
+
+    /** A soft mask this page uses: a gray gradient over a box, in the coordinates in force when it is set. */
+    record SoftMask(Gradient gradient, double[] bbox) {
+    }
+
+    /**
+     * Fades what is drawn on this page until the returned scope is closed by {@code gradient}, a
+     * gray {@link LinearGradient} or {@link RadialGradient}: where it is 1 the drawing shows, where
+     * it is 0 it is hidden, and in between it is partly transparent (a luminosity soft mask,
+     * 11.6.5.2). Its coordinates are those in force when the scope opens, like a drawing's, and it
+     * covers the page.
+     */
+    public GraphicsScope softMask(Gradient gradient) {
+        if (gradient == null) {
+            throw new IllegalArgumentException("a gradient is needed");
+        }
+        if (gradient.colors.get(0).length != 1) {
+            throw new IllegalArgumentException("a soft mask's gradient is gray: 0 hides, 1 shows");
+        }
+        double[] bbox = areaIn(matrix(), area());
+        String resource = null;
+        for (Map.Entry<String, SoftMask> e : softMasks.entrySet()) {
+            if (e.getValue().gradient() == gradient && java.util.Arrays.equals(e.getValue().bbox(), bbox)) {
+                resource = e.getKey();
+                break;
+            }
+        }
+        if (resource == null) {
+            resource = "SM" + (softMasks.size() + 1);
+            softMasks.put(resource, new SoftMask(gradient, bbox));
+        }
+        content.saveState().setGraphicsState(resource);
+        return new GraphicsScope(this);
+    }
+
+    /** The page's area (x0, y0, x1, y1) in its default coordinates. */
+    double[] area() {
+        return new double[] {0, 0, width, height};
+    }
+
+    /** The transformation the open scopes apply, from the coordinates drawn in to the page's. */
+    private double[] matrix() {
+        double[] m = {1, 0, 0, 1, 0, 0};
+        for (GraphicsScope scope : scopes) {
+            if (scope.matrix != null) {
+                m = multiply(scope.matrix, m);
+            }
+        }
+        return m;
+    }
+
+    /** The matrix m × n: transforming by m, then by n. */
+    static double[] multiply(double[] m, double[] n) {
+        return new double[] {m[0] * n[0] + m[1] * n[2], m[0] * n[1] + m[1] * n[3],
+                m[2] * n[0] + m[3] * n[2], m[2] * n[1] + m[3] * n[3],
+                m[4] * n[0] + m[5] * n[2] + n[4], m[4] * n[1] + m[5] * n[3] + n[5]};
+    }
+
+    /**
+     * The smallest rectangle, in the coordinates that {@code m} maps to the page's, that covers
+     * {@code area} (x0, y0, x1, y1) of the page.
+     */
+    static double[] areaIn(double[] m, double[] area) {
+        double a = m[0], b = m[1], c = m[2], d = m[3], e = m[4], f = m[5];
+        double det = a * d - b * c;
+        double ia = d / det, ib = -b / det, ic = -c / det, id = a / det, ie = (c * f - d * e) / det,
+                iff = (b * e - a * f) / det;
+        double[][] corners = {{area[0], area[1]}, {area[2], area[1]}, {area[0], area[3]}, {area[2], area[3]}};
+        double x0 = Double.POSITIVE_INFINITY, y0 = Double.POSITIVE_INFINITY;
+        double x1 = Double.NEGATIVE_INFINITY, y1 = Double.NEGATIVE_INFINITY;
+        for (double[] p : corners) {
+            double x = ia * p[0] + ic * p[1] + ie;
+            double y = ib * p[0] + id * p[1] + iff;
+            x0 = Math.min(x0, x);
+            y0 = Math.min(y0, y);
+            x1 = Math.max(x1, x);
+            y1 = Math.max(y1, y);
+        }
+        return new double[] {x0, y0, x1, y1};
+    }
+
+    /**
      * Transforms what is drawn on this page until the returned scope is closed by the matrix
      * [a b c d e f] (8.3.4): a point (x, y) is drawn at (a·x + c·y + e, b·x + d·y + f).
      */
@@ -800,7 +911,7 @@ public class Page {
             throw new IllegalArgumentException("the matrix cannot be inverted");
         }
         content.saveState().transform(a, b, c, d, e, f);
-        return new GraphicsScope(this);
+        return new GraphicsScope(this, new double[] {a, b, c, d, e, f});
     }
 
     /** Rotates what is drawn on this page until the returned scope is closed by {@code degrees} counterclockwise about (x, y). */
@@ -937,11 +1048,38 @@ public class Page {
         return Collections.unmodifiableMap(extGStates);
     }
 
-    /** The ExtGState resources for this page's opacities: stroking (CA) and nonstroking (ca) alike. */
-    PdfDictionary extGStateResources() {
+    /** Resource names of the blend modes this page uses (ExtGState), in order of first use. */
+    public Map<String, BlendMode> getBlendModes() {
+        return Collections.unmodifiableMap(blendModes);
+    }
+
+    /** Whether this page uses opacities, blend modes or soft masks (ExtGState resources). */
+    boolean hasExtGStates() {
+        return !extGStates.isEmpty() || !blendModes.isEmpty() || !softMasks.isEmpty();
+    }
+
+    /**
+     * The ExtGState resources: for opacities, stroking (CA) and nonstroking (ca) alike; for blend
+     * modes, BM; for soft masks, a luminosity SMask whose group, a form painting the gradient, is
+     * added with {@code add}.
+     */
+    PdfDictionary extGStateResources(java.util.function.Function<PdfObject, PdfReference> add) {
         PdfDictionary states = new PdfDictionary();
         extGStates.forEach((name, alpha) -> states.put(name, new PdfDictionary()
                 .put("Type", new PdfName("ExtGState")).put("CA", new PdfReal(alpha)).put("ca", new PdfReal(alpha))));
+        blendModes.forEach((name, mode) -> states.put(name, new PdfDictionary()
+                .put("Type", new PdfName("ExtGState")).put("BM", new PdfName(mode.pdfName()))));
+        softMasks.forEach((name, mask) -> {
+            PdfDictionary dict = new PdfDictionary().put("Type", new PdfName("XObject")).put("Subtype", new PdfName("Form"))
+                    .put("BBox", PdfArray.of(mask.bbox()[0], mask.bbox()[1], mask.bbox()[2], mask.bbox()[3]))
+                    .put("Group", new PdfDictionary().put("Type", new PdfName("Group"))
+                            .put("S", new PdfName("Transparency")).put("CS", new PdfName("DeviceGray")))
+                    .put("Resources", new PdfDictionary().put("Shading",
+                            new PdfDictionary().put("Sh1", mask.gradient().toDictionary())));
+            PdfStream group = new PdfStream(new ContentBuilder().paintShading("Sh1").getData(), dict);
+            states.put(name, new PdfDictionary().put("Type", new PdfName("ExtGState")).put("SMask", new PdfDictionary()
+                    .put("Type", new PdfName("Mask")).put("S", new PdfName("Luminosity")).put("G", add.apply(group))));
+        });
         return states;
     }
 

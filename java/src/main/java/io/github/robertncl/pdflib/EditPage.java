@@ -17,6 +17,11 @@ public final class EditPage extends Page {
         }
 
         @Override
+        double[] area() {
+            return page.getBox();
+        }
+
+        @Override
         public void addLink(double x, double y, double width, double height, String uri) {
             page.addLink(x, y, width, height, uri);
         }
@@ -64,6 +69,11 @@ public final class EditPage extends Page {
     /** The media box: lower left x and y, upper right x and y. */
     public double[] getBox() {
         return box.clone();
+    }
+
+    @Override
+    double[] area() {
+        return getBox();
     }
 
     /** Draws under the page's content. */

@@ -539,8 +539,8 @@ public final class Document implements PageOwner {
                 page.getImages().forEach((resource, image) -> xobjects.put(resource, imageRefs.get(image)));
                 resources.put("XObject", xobjects);
             }
-            if (!page.getOpacities().isEmpty()) {
-                resources.put("ExtGState", page.extGStateResources());
+            if (page.hasExtGStates()) {
+                resources.put("ExtGState", page.extGStateResources(writer::add));
             }
             if (page.hasShadings()) {
                 resources.put("Shading", page.shadingResources());

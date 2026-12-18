@@ -95,6 +95,9 @@ class _Under(Page):
         super().__init__(page.document, page.width, page.height)
         self._page = page
 
+    def _area(self) -> tuple[float, float, float, float]:
+        return self._page.box
+
     def add_link(self, *args, **kwargs) -> None:
         self._page.add_link(*args, **kwargs)
 
@@ -146,6 +149,9 @@ class EditPage(Page):
             raise ValueError("pages turn by multiples of 90 degrees")
         self._rotation = (self._rotation + degrees) % 360
         self._rotated = True
+
+    def _area(self) -> tuple[float, float, float, float]:
+        return self.box
 
     def _changed(self) -> bool:
         return bool(self._rotated or self._boxes or self.links or self.annotations or self.fields or self._flatten
@@ -425,8 +431,8 @@ class Editor:
                         own["Font"] = PdfDictionary({r: font_refs[n] for r, n in layer.fonts.items()})
                     if layer.images:
                         own["XObject"] = PdfDictionary({r: image_refs[id(i)] for r, i in layer.images.items()})
-                    if layer.ext_gstates:
-                        own["ExtGState"] = ext_gstates(layer.ext_gstates)
+                    if layer.ext_gstates or layer.blend_modes or layer.soft_masks:
+                        own["ExtGState"] = ext_gstates(layer.ext_gstates, layer.blend_modes, layer.soft_masks, add)
                     if layer.shadings:
                         own["Shading"] = shadings(layer.shadings)
                     if layer.properties:

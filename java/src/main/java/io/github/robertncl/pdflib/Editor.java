@@ -542,8 +542,8 @@ public final class Editor implements PageOwner {
                         layer.getImages().forEach((resource, image) -> imageDict.put(resource, imageRefs.get(image)));
                         own.put("XObject", imageDict);
                     }
-                    if (!layer.getOpacities().isEmpty()) {
-                        own.put("ExtGState", layer.extGStateResources());
+                    if (layer.hasExtGStates()) {
+                        own.put("ExtGState", layer.extGStateResources(c::add));
                     }
                     if (layer.hasShadings()) {
                         own.put("Shading", layer.shadingResources());

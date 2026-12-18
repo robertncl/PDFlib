@@ -12,13 +12,24 @@ public final class GraphicsScope implements AutoCloseable {
     private final boolean marking; // whether marked content was open when the layer began
     private boolean open = true;
 
+    final double[] matrix; // the transformation it applies, or null
+
     GraphicsScope(Page page) {
-        this(page, false);
+        this(page, false, null);
+    }
+
+    GraphicsScope(Page page, double[] matrix) {
+        this(page, false, matrix);
     }
 
     GraphicsScope(Page page, boolean layer) {
+        this(page, layer, null);
+    }
+
+    private GraphicsScope(Page page, boolean layer, double[] matrix) {
         this.page = page;
         this.layer = layer;
+        this.matrix = matrix;
         this.marking = page.marking;
         page.scopes.add(this);
     }

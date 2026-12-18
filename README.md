@@ -41,7 +41,7 @@ same calls produce byte-identical files in every language.
 | HTML and CSS to PDF (basic: blocks, inline styles, lists, tables, images, links) | ✅ | ✅ | ✅ |
 | Page labels, page boxes and rotation, page layout and mode, viewer preferences | ✅ | ✅ | ✅ |
 | File attachments (embedded files; PDF/A-3 associated files) | ✅ | ✅ | ✅ |
-| Vector graphics: paths, circles, ellipses, polygons, rounded rectangles, dashes, caps, joins; gray, RGB and CMYK; opacity; transforms; clipping; linear and radial gradients | ✅ | ✅ | ✅ |
+| Vector graphics: paths, circles, ellipses, polygons, rounded rectangles, dashes, caps, joins; gray, RGB and CMYK; opacity, blend modes and soft masks; transforms; clipping; linear and radial gradients | ✅ | ✅ | ✅ |
 | Layers (optional content): visibility, printing, locking, nesting, radio groups; on new and edited documents; read | ✅ | ✅ | ✅ |
 
 ## Reading
@@ -252,6 +252,24 @@ which is within 0.03% of the radius.
 block ends; they nest, and the page cannot be written while one is open. The same opacity is one
 ExtGState resource however often it is used. These work on the layers of an `Editor` page too.
 
+`blend` mixes what is drawn with what is under it by a blend mode (ISO 32000-1, 11.3.5): `"normal"`,
+`"multiply"`, `"screen"`, `"overlay"`, `"darken"`, `"lighten"`, `"color-dodge"`, `"color-burn"`,
+`"hard-light"`, `"soft-light"`, `"difference"`, `"exclusion"`, `"hue"`, `"saturation"`, `"color"`
+and `"luminosity"`. `soft_mask` fades what is drawn by a gray gradient, 1 showing and 0 hiding it (a
+luminosity soft mask, 11.6.5.2):
+
+```python
+with page.blend("multiply"):
+    page.draw_shape(Shape().circle(200, 400, 80), stroke=None, fill=(1, 0.8, 0))
+with page.soft_mask(LinearGradient(72, 0, 522, 0, [(0, 1), (1, 0)])):   # fades out to the right
+    page.draw_image(photo, 72, 400, 450, 300)
+```
+
+Both are scopes like `opacity`. The mask's gradient is in the coordinates in force when the scope
+opens, and the mask covers the page whatever transformations are open. Java:
+`page.blend(BlendMode.MULTIPLY)`, `page.softMask(gradient)`; .NET: `page.Blend(BlendMode.Multiply)`,
+`page.SoftMask(gradient)`. PDF/A-2 and -3 allow both.
+
 Java uses a `ShapeStyle` builder and try-with-resources:
 
 ```java
@@ -295,7 +313,8 @@ Each gradient is an axial or radial shading (ISO 32000-1, 8.7.4.5) with exponent
 functions, stitched together when there are more than two stops. A gradient used twice on a page is
 one resource.
 
-Not yet: patterns, blend modes, soft masks, and ICC-based or spot colors.
+Not yet: patterns, soft masks from drawings or images (rather than gradients), knockout and
+isolated groups, and ICC-based or spot colors.
 
 Layers (optional content, ISO 32000-1 8.11) are parts of a page a viewer can show or hide:
 
