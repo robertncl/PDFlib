@@ -129,7 +129,7 @@ def test_scopes_close_in_order():
         outer.close()
     inner.close()
     inner.close()  # closing twice does nothing
-    with pytest.raises(ValueError, match="graphics scope"):
+    with pytest.raises(ValueError, match="still open on a page"):
         doc.to_bytes()
     outer.close()
     doc.to_bytes()

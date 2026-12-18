@@ -34,6 +34,7 @@ if TYPE_CHECKING:
     from .page_images import PageImage
     from .navigation import Attachment
     from .annotations import Annotation
+    from .layers import LayerInfo
     from .forms import FormField
     from .signatures import SignatureInfo
 
@@ -258,6 +259,13 @@ class PdfReader:
         from .navigation import read_page_labels
 
         return read_page_labels(self)
+
+    def layers(self) -> list["LayerInfo"]:
+        """The document's layers (optional content groups, 8.11), in the order
+        the catalog lists them, as the default configuration sets them up."""
+        from .layers import read_layers
+
+        return read_layers(self)
 
     def attachments(self) -> list["Attachment"]:
         """The files embedded in the document (7.11.4), in name order."""

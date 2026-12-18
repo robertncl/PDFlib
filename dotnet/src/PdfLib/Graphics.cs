@@ -321,22 +321,26 @@ public sealed class Shape
 }
 
 /// <summary>
-/// Drawing on a page with a changed graphics state (opacity, transformation or clipping) until
-/// <see cref="Dispose"/>, which restores the state before it. Use it in a <c>using</c> statement.
-/// Scopes on one page close in the reverse order they were opened.
+/// Drawing on a page with a changed graphics state (opacity, transformation or clipping), or in a
+/// layer, until <see cref="Dispose"/>, which restores the state before it or ends the layer. Use it
+/// in a <c>using</c> statement. Scopes on one page close in the reverse order they were opened.
 /// </summary>
 public sealed class GraphicsScope : IDisposable
 {
     private readonly Page _page;
+    private readonly bool _layer; // ends optional content (EMC) rather than restoring the state (Q)
+    private readonly bool _marking; // whether marked content was open when the layer began
     private bool _open = true;
 
-    internal GraphicsScope(Page page)
+    internal GraphicsScope(Page page, bool layer = false)
     {
         _page = page;
+        _layer = layer;
+        _marking = page.Marking;
         page.Scopes.Add(this);
     }
 
-    /// <summary>Restores the graphics state from before the scope.</summary>
+    /// <summary>Restores the graphics state from before the scope, or ends the layer.</summary>
     public void Dispose()
     {
         if (!_open)
@@ -347,8 +351,19 @@ public sealed class GraphicsScope : IDisposable
         {
             throw new InvalidOperationException("close the graphics scopes opened after this one first");
         }
+        if (_layer && _page.Marking && !_marking)
+        {
+            throw new InvalidOperationException("close the marked content opened in the layer first");
+        }
         _open = false;
         _page.Scopes.RemoveAt(_page.Scopes.Count - 1);
-        _page.Content.RestoreState();
+        if (_layer)
+        {
+            _page.Content.EndMarkedContent();
+        }
+        else
+        {
+            _page.Content.RestoreState();
+        }
     }
 }

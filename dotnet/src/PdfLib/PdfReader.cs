@@ -279,6 +279,12 @@ public sealed class PdfReader
     public List<Attachment> GetAttachments() => Navigation.ReadAttachments(this);
 
     /// <summary>
+    /// The document's layers (optional content groups, 8.11), in the order the catalog lists them,
+    /// as the default configuration sets them up.
+    /// </summary>
+    public List<LayerInfo> GetLayers() => OptionalContent.Read(this);
+
+    /// <summary>
     /// The text on a page (zero-based index), in reading order, a line of text per line. See
     /// <see cref="TextExtractor"/> for how the text is found and ordered.
     /// </summary>

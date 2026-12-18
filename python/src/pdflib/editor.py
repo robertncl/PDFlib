@@ -35,7 +35,7 @@ or "fill forms". Otherwise :class:`PdfPermissionError` is raised.
 from __future__ import annotations
 
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
@@ -51,6 +51,8 @@ from .errors import PdfPermissionError, PdfSyntaxError, PdfUnsupportedError
 from .fonts import StandardFont
 from .truetype import TrueTypeFont
 from .images import Image
+from . import layers as _layers
+from .layers import Layer
 from .objects import (
     NULL, PdfArray, PdfDictionary, PdfInteger, PdfName, PdfObject, PdfReal, PdfReference, PdfStream, PdfString, to_pdf,
 )
@@ -181,6 +183,8 @@ class Editor:
         self._field_names: set[str] | None = None
         self._signing: _Signing | None = None
         self._highest_reference: int | None = None  # found when first needed
+        self._layers: list[Layer] = []
+        self._radio_groups: list[list[Layer]] = []
 
     @classmethod
     def open(cls, path: str | os.PathLike[str], password: str = "") -> "Editor":
@@ -245,6 +249,19 @@ class Editor:
         if node is None:
             raise ValueError(f"the document has no field named {name!r}")
         self._fills[name] = plan_fill(self.reader, node, value)
+
+    def add_layer(self, name: str, visible: bool = True, *, printable: bool | None = None, locked: bool = False,
+                  parent: Layer | None = None) -> Layer:
+        """Add a layer to the document, after any it has; draw in it with
+        :meth:`EditPage.layer`. The arguments are as for :meth:`Document.add_layer`
+        (``parent`` is a layer added here). A file older than PDF 1.5 is marked 1.5."""
+        layer = Layer(self, name, visible, printable, locked, parent)
+        self._layers.append(layer)
+        return layer
+
+    def add_layer_radio_group(self, layers: Sequence[Layer]) -> None:
+        """As :meth:`Document.add_layer_radio_group`, for layers added here."""
+        self._radio_groups.append(_layers.check_radio_group(layers, self))
 
     def flatten_fields(self) -> None:
         """Draw every form field into its page as it looks now, with the values
@@ -320,10 +337,10 @@ class Editor:
 
     def _changes(self, start: int) -> tuple[dict[int, tuple[PdfReference, PdfObject]], list[PdfObject], PdfObject | None]:
         """The objects to write: replaced objects (by number), new objects (numbered
-        from ``start``, in this order: fonts, images, the appearances of filled
-        fields, then for each changed page its forms, content, links, annotations
-        and new fields, then the information dictionary), and the trailer's Info
-        entry."""
+        from ``start``, in this order: fonts, images, layers, the appearances of
+        filled fields, then for each changed page its forms, content, links,
+        annotations and new fields, then the information dictionary), and the
+        trailer's Info entry."""
         new: list[PdfObject] = []
 
         def add(obj: object) -> PdfReference:
@@ -373,6 +390,7 @@ class Editor:
                 xobject = PdfStream(xobject.data, PdfDictionary(xobject.dictionary))
                 xobject.dictionary["SMask"] = add(image.smask)
             image_refs[id(image)] = add(xobject)
+        layer_refs = _layers.write_groups(add, self._layers)
         apply_fills(reader, list(self._fills.values()), add, replaced)
 
         objects = _Objects(add, reserve, set_new)
@@ -411,6 +429,8 @@ class Editor:
                         own["ExtGState"] = ext_gstates(layer.ext_gstates)
                     if layer.shadings:
                         own["Shading"] = shadings(layer.shadings)
+                    if layer.properties:
+                        own["Properties"] = _layers.properties_resources(layer.properties, layer_refs)
                     form = add(PdfStream(layer.content.data, PdfDictionary({
                         "Type": PdfName("XObject"), "Subtype": PdfName("Form"),
                         "BBox": list(page.box), "Resources": own})))
@@ -485,6 +505,9 @@ class Editor:
                 changed["AcroForm"] = form
                 replaced[catalog_ref.number] = (catalog_ref, changed)
 
+        if self._layers:
+            self._write_layers(layer_refs, catalog_ref, current, replaced)
+
         info = reader.trailer.get("Info")
         fields = self.info.to_dictionary()
         if fields is not None:
@@ -530,13 +553,41 @@ class Editor:
                     replaced[widget_ref.number] = (widget_ref, target)
         return replaced, new, info, signature
 
+    def _write_layers(self, refs: dict[int, PdfReference], catalog_ref: PdfReference,
+                      current: Callable[[PdfObject | None], PdfObject],
+                      replaced: dict[int, tuple[PdfReference, PdfObject]]) -> None:
+        """Add the new layers to the catalog's OCProperties, keeping the file's own."""
+        catalog = PdfDictionary(current(catalog_ref))  # type: ignore[arg-type]
+        entry = catalog.get("OCProperties")
+        existing = current(entry)
+        properties = PdfDictionary(existing) if isinstance(existing, PdfDictionary) else PdfDictionary()
+        groups = current(properties.get("OCGs"))
+        properties["OCGs"] = PdfArray((list(groups) if isinstance(groups, PdfArray) else [])
+                                      + [refs[id(layer)] for layer in self._layers])
+        config_entry = properties.get("D")
+        config = current(config_entry)
+        config = _layers.configuration(self._layers, self._radio_groups, refs, False,
+                                       config if isinstance(config, PdfDictionary) else None, current)
+        if isinstance(config_entry, PdfReference) and isinstance(current(config_entry), PdfDictionary):
+            replaced[config_entry.number] = (config_entry, config)
+        else:
+            properties["D"] = config
+        if isinstance(entry, PdfReference) and isinstance(existing, PdfDictionary):
+            replaced[entry.number] = (entry, properties)
+        else:
+            catalog["OCProperties"] = properties
+        if self.reader.version < "1.5":
+            catalog["Version"] = PdfName("1.5")  # optional content is PDF 1.5 (7.7.2)
+        if catalog != current(catalog_ref):
+            replaced[catalog_ref.number] = (catalog_ref, catalog)
+
     def _check_permissions(self) -> None:
         """Raises PdfPermissionError if the changes need a permission the document
         does not give (it gives every one to its owner and when not encrypted)."""
         allowed = self.reader.permissions
         pages = list(self._pages.values())
         needs = []
-        if (self._flatten or self.info.to_dictionary() is not None
+        if (self._flatten or self.info.to_dictionary() is not None or self._layers
                 or any(p._rotated or p._boxes or p.content.data or p.under.content.data for p in pages)):
             needs.append((Permission.MODIFY, "change its content", Permission.MODIFY))
         if any(p.links or p.annotations for p in pages):
@@ -594,7 +645,7 @@ class Editor:
         self._check_permissions()
         for page in self._pages.values():
             if page._scopes or page.under._scopes:
-                raise ValueError("a graphics scope (opacity, transform or clip) is still open on a page; close it first")
+                raise ValueError("a scope (opacity, transform, clip or layer) is still open on a page; close it first")
         start = self._first_new_number(incremental)
         replaced, new, info, signature = self._changes(start)
         if start + len(new) >= _MAX_OBJECT_NUMBER:  # with room for an update's cross-reference stream

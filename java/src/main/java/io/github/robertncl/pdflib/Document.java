@@ -46,6 +46,8 @@ public final class Document implements PageOwner {
     private String pageLayout;
     private String pageMode;
     private ViewerPreferences viewerPreferences;
+    private final List<Layer> layers = new ArrayList<>();
+    private final List<List<Layer>> radioGroups = new ArrayList<>();
 
     public Document() {
         this("1.7");
@@ -205,6 +207,37 @@ public final class Document implements PageOwner {
     /** Sets the natural language of the text, such as "en-US" (BCP 47; the catalog's Lang, 14.9.2). */
     public void setLanguage(String language) {
         this.language = language;
+    }
+
+    /**
+     * Makes a layer (an optional content group, 8.11): content drawn in it with
+     * {@link Page#layer(Layer)} shows or hides with it. {@code visible} is whether it shows when
+     * the document opens; {@code printable}, if not null, whether it prints, whatever is shown (not
+     * allowed in PDF/A); {@code locked} stops the user from showing or hiding it; {@code parent},
+     * if not null, nests it under another layer in the viewer's list.
+     */
+    public Layer addLayer(String name, boolean visible, Boolean printable, boolean locked, Layer parent) {
+        Layer layer = new Layer(this, name, visible, printable, locked, parent);
+        layers.add(layer);
+        return layer;
+    }
+
+    /** Makes a layer that is shown when the document opens, or hidden; see {@link #addLayer(String, boolean, Boolean, boolean, Layer)}. */
+    public Layer addLayer(String name, boolean visible) {
+        return addLayer(name, visible, null, false, null);
+    }
+
+    /** Makes a layer that is shown when the document opens. */
+    public Layer addLayer(String name) {
+        return addLayer(name, true);
+    }
+
+    /**
+     * Makes showing one of {@code layers} hide the others (RBGroups, 8.11.4.3): at most one of them
+     * may be visible to start with.
+     */
+    public void addLayerRadioGroup(List<Layer> layers) {
+        radioGroups.add(Layers.checkRadioGroup(layers, this));
     }
 
     /**
@@ -377,9 +410,9 @@ public final class Document implements PageOwner {
 
     /**
      * Writes the document. The objects are laid out in a fixed order so every language writes the
-     * same bytes: page tree root, the pages, fonts, images (each soft mask before its image), then
-     * per page its content, links, annotations and fields (each field font before its first
-     * field), then the outline, catalog and info.
+     * same bytes: page tree root, the pages, fonts, images (each soft mask before its image),
+     * layers, then per page its content, links, annotations and fields (each field font before its
+     * first field), then the outline, catalog and info.
      */
     public byte[] toBytes() {
         if (pages.isEmpty()) {
@@ -394,7 +427,7 @@ public final class Document implements PageOwner {
             }
             if (!page.scopes.isEmpty()) {
                 throw new IllegalStateException(
-                        "a graphics scope (opacity, transform or clip) is still open on a page; close it first");
+                        "a scope (opacity, transform, clip or layer) is still open on a page; close it first");
             }
         }
         if (pdfa != null) {
@@ -430,6 +463,14 @@ public final class Document implements PageOwner {
             }
             imageRefs.put(image, writer.add(xobject));
         }
+        Layers.Written written = null;
+        if (!layers.isEmpty()) {
+            if (version.compareTo("1.5") < 0) {
+                throw new IllegalStateException("layers (optional content) need PDF 1.5 or later");
+            }
+            written = Layers.writeProperties(writer::add, layers, radioGroups, pdfa != null);
+        }
+        Map<Layer, PdfReference> layerRefs = written != null ? written.refs() : Map.of();
         PdfArray kids = new PdfArray();
         Forms.Objects objects = new Forms.Objects() {
             @Override
@@ -504,6 +545,9 @@ public final class Document implements PageOwner {
             if (page.hasShadings()) {
                 resources.put("Shading", page.shadingResources());
             }
+            if (!page.getLayers().isEmpty()) {
+                resources.put("Properties", Layers.propertiesResources(page.getLayers(), layerRefs));
+            }
             PdfDictionary pageDict = new PdfDictionary()
                     .put("Type", new PdfName("Page"))
                     .put("Parent", pagesRef)
@@ -568,6 +612,9 @@ public final class Document implements PageOwner {
         }
         if (!formFields.isEmpty()) {
             catalog.put("AcroForm", Forms.formDictionary(formFields, fieldFonts, null, o -> o));
+        }
+        if (written != null) {
+            catalog.put("OCProperties", written.properties());
         }
         if (language != null && !language.isEmpty()) {
             catalog.put("Lang", PdfString.text(language));

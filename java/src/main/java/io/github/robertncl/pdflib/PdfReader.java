@@ -329,6 +329,14 @@ public final class PdfReader {
     }
 
     /**
+     * The document's layers (optional content groups, 8.11), in the order the catalog lists them,
+     * as the default configuration sets them up.
+     */
+    public List<LayerInfo> getLayers() {
+        return Layers.read(this);
+    }
+
+    /**
      * The files embedded in the document (7.11.4), in name order. Attachments whose file
      * specifications share one stream share one array of data.
      */

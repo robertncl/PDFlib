@@ -1,0 +1,320 @@
+"""Layers: optional content (ISO 32000-1:2008, 8.11) that a viewer can show
+or hide, and print or not.
+
+Make a layer with :meth:`pdflib.Document.add_layer` (or
+:meth:`pdflib.Editor.add_layer`, to add one to an existing file) and draw in it
+with :meth:`pdflib.Page.layer`::
+
+    notes = doc.add_layer("Notes")
+    draft = doc.add_layer("Draft stamp", visible=False, printable=True)
+    with page.layer(draft):
+        page.draw_text("DRAFT", 200, 400, size=80)
+
+Each layer is an optional content group (8.11.2). The catalog's
+OCProperties (8.11.4.3) lists them with one configuration: its ``Order``
+array nests a layer under its ``parent`` in the viewer's list, ``OFF`` lists
+the hidden layers, ``Locked`` those the user cannot show or hide, and
+``RBGroups`` the radio groups, of which at most one layer shows at a time
+(:meth:`pdflib.Document.add_layer_radio_group`). A layer with ``printable``
+set has a Print usage (8.11.4.4) and the configuration an ``AS`` entry that
+applies it when printing, so a layer can be printed but not shown, or the other
+way round. PDF/A forbids ``AS`` (ISO 19005-2, 6.9), so ``printable`` cannot be
+set there.
+
+Read the layers of a file with :meth:`pdflib.PdfReader.layers`. Untrusted
+files: at most :data:`MAX_LAYERS` groups are read, and of the ``Order`` array
+at most :data:`MAX_ORDER_ITEMS` items, :data:`MAX_ORDER_DEPTH` levels deep.
+"""
+
+from __future__ import annotations
+
+import itertools
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, Callable, Sequence
+
+from .graphics import GraphicsScope
+from .objects import PdfArray, PdfDictionary, PdfName, PdfObject, PdfReference, PdfString
+
+if TYPE_CHECKING:
+    from .document import Page
+    from .reader import PdfReader
+
+__all__ = ["Layer", "LayerInfo", "LayerScope", "MAX_LAYERS", "MAX_ORDER_DEPTH"]
+
+MAX_LAYERS = 10_000
+MAX_ORDER_DEPTH = 32
+MAX_ORDER_ITEMS = 4 * MAX_LAYERS  # items of the Order arrays looked at, in all
+
+
+class Layer:
+    """An optional content group (8.11.2) of a document being made or edited:
+    content drawn in it with :meth:`pdflib.Page.layer` shows or hides with it.
+
+    ``visible`` is whether the viewer shows it when the document opens;
+    ``printable``, if not None, whether it is printed, whatever is shown;
+    ``locked`` stops the user from showing or hiding it; ``parent`` nests it
+    under another layer in the viewer's list of layers."""
+
+    def __init__(self, owner: object, name: str, visible: bool, printable: bool | None, locked: bool,
+                 parent: "Layer | None") -> None:
+        if not isinstance(name, str) or not name:
+            raise ValueError("a layer needs a name")
+        if printable is not None and not isinstance(printable, bool):
+            raise TypeError("printable must be True, False or None")
+        if parent is not None and (not isinstance(parent, Layer) or parent._owner is not owner):
+            raise ValueError("a layer's parent must be a layer of the same document")
+        self._owner = owner
+        self.name = name
+        self.visible = bool(visible)
+        self.printable = printable
+        self.locked = bool(locked)
+        self.parent = parent
+
+    def __repr__(self) -> str:
+        return f"Layer({self.name!r})"
+
+
+@dataclass
+class LayerInfo:
+    """A layer (optional content group) of a file, as :meth:`pdflib.PdfReader.layers` reads it."""
+
+    name: str
+    #: Whether the viewer shows it when the document opens (by the default configuration).
+    visible: bool
+    #: Whether the user is stopped from showing or hiding it.
+    locked: bool = False
+    #: Whether it is printed (its Print usage), or None if the file does not say.
+    printable: bool | None = None
+    #: The index, in the list :meth:`pdflib.PdfReader.layers` returns, of the layer this one is
+    #: nested under in the viewer's list, or None.
+    parent: int | None = None
+
+
+class LayerScope(GraphicsScope):
+    """Drawing in a layer until :meth:`close`. Use it in a ``with`` statement;
+    it nests with :meth:`pdflib.Page.opacity` and the other graphics scopes."""
+
+    def __init__(self, page: "Page") -> None:
+        super().__init__(page)
+        self._marking = page._marking
+
+    def close(self) -> None:
+        if not self._open:
+            return
+        page = self._page
+        if page._scopes[-1] is not self:
+            raise ValueError("close the graphics scopes opened after this one first")
+        if page._marking and not self._marking:
+            raise ValueError("close the marked content opened in the layer first")
+        self._open = False
+        page._scopes.pop()
+        page.content.end_marked_content()
+
+
+def begin(page: "Page", layer: Layer) -> LayerScope:
+    """Open ``layer`` on ``page``: its resource name in the page's Properties, then ``/OC /name BDC``."""
+    if not isinstance(layer, Layer):
+        raise TypeError("layer must be a Layer from add_layer")
+    if layer._owner is not page.document:
+        raise ValueError("the layer belongs to another document")
+    if page._marking:
+        raise ValueError("a layer cannot start inside marked content; open it first")
+    name = next((n for n, value in page.properties.items() if value is layer), None)
+    if name is None:
+        name = f"OC{len(page.properties) + 1}"
+        page.properties[name] = layer
+    page.content.begin_marked_content("OC", properties=name)
+    return LayerScope(page)
+
+
+def check_radio_group(layers: Sequence[Layer], owner: object) -> list[Layer]:
+    group = list(layers)
+    if len(group) < 2:
+        raise ValueError("a radio group needs at least two layers")
+    if any(not isinstance(layer, Layer) or layer._owner is not owner for layer in group):
+        raise ValueError("a radio group's layers must be layers of this document")
+    if len({id(layer) for layer in group}) != len(group):
+        raise ValueError("a layer is in the radio group twice")
+    if sum(layer.visible for layer in group) > 1:
+        raise ValueError("at most one layer of a radio group can be visible")
+    return group
+
+
+def write_groups(add: Callable[[Any], PdfReference], layers: list[Layer]) -> dict[int, PdfReference]:
+    """Write each layer's group, in the order they were made; their references by id of the layer."""
+    refs = {}
+    for layer in layers:
+        group: dict = {"Type": PdfName("OCG"), "Name": PdfString.text(layer.name)}
+        if layer.printable is not None:
+            group["Usage"] = {"Print": {"PrintState": PdfName("ON" if layer.printable else "OFF")}}
+        refs[id(layer)] = add(group)
+    return refs
+
+
+def _order(layers: list[Layer], refs: dict[int, PdfReference]) -> list[PdfObject]:
+    """The Order array (Table 101): each layer, followed by an array of the layers under it."""
+    children: dict[int | None, list[Layer]] = {}
+    for layer in layers:
+        children.setdefault(id(layer.parent) if layer.parent is not None else None, []).append(layer)
+
+    def items(parent: int | None) -> list[PdfObject]:
+        out: list[PdfObject] = []
+        for layer in children.get(parent, []):
+            out.append(refs[id(layer)])
+            if id(layer) in children:
+                out.append(PdfArray(items(id(layer))))
+        return out
+
+    return items(None)
+
+
+def configuration(layers: list[Layer], radio_groups: list[list[Layer]], refs: dict[int, PdfReference],
+                  pdfa: bool, base: PdfDictionary | None = None,
+                  resolve: Callable[[PdfObject | None], PdfObject | None] = lambda obj: obj) -> PdfDictionary:
+    """The default configuration dictionary (Table 101) for ``layers``, added to ``base`` (an
+    existing file's, which is kept, its values read with ``resolve``) if given."""
+    if pdfa and any(layer.printable is not None for layer in layers):
+        raise ValueError("PDF/A does not allow a layer's printing to differ from its showing (no AS entry)")
+    d = PdfDictionary(base) if base is not None else PdfDictionary({"Name": PdfString.text("Layers")})
+
+    def extend(key: str, items: list[PdfObject]) -> None:
+        if items:
+            old = resolve(d.get(key))
+            d[key] = PdfArray((list(old) if isinstance(old, PdfArray) else []) + items)
+
+    if resolve(d.get("BaseState")) == PdfName("OFF"):  # an existing file's layers start hidden
+        extend("ON", [refs[id(layer)] for layer in layers if layer.visible])
+
+    extend("Order", _order(layers, refs))
+    extend("OFF", [refs[id(layer)] for layer in layers if not layer.visible])
+    extend("Locked", [refs[id(layer)] for layer in layers if layer.locked])
+    extend("RBGroups", [PdfArray([refs[id(layer)] for layer in group]) for group in radio_groups])
+    printed = [refs[id(layer)] for layer in layers if layer.printable is not None]
+    if printed:
+        extend("AS", [PdfDictionary({"Event": PdfName("Print"), "OCGs": PdfArray(printed),
+                                     "Category": PdfArray([PdfName("Print")])})])
+    return d
+
+
+def write_properties(add: Callable[[Any], PdfReference], layers: list[Layer], radio_groups: list[list[Layer]],
+                     pdfa: bool) -> tuple[dict[int, PdfReference], PdfDictionary]:
+    """The groups, and the catalog's OCProperties for a new document."""
+    refs = write_groups(add, layers)
+    ocgs = PdfArray([refs[id(layer)] for layer in layers])
+    return refs, PdfDictionary({"OCGs": ocgs, "D": configuration(layers, radio_groups, refs, pdfa)})
+
+
+def properties_resources(properties: dict[str, Layer], refs: dict[int, PdfReference]) -> PdfDictionary:
+    """A page's Properties resources: resource name -> group."""
+    return PdfDictionary({name: refs[id(layer)] for name, layer in properties.items()})
+
+
+# -- reading ------------------------------------------------------------------
+
+
+def read_layers(reader: "PdfReader") -> list[LayerInfo]:
+    properties = reader.resolve(reader.catalog.get("OCProperties"))
+    if not isinstance(properties, PdfDictionary):
+        return []
+    groups = reader.resolve(properties.get("OCGs"))
+    if not isinstance(groups, PdfArray):
+        return []
+    refs: list[PdfObject] = []
+    index: dict[int, int] = {}  # object number (or id, for a direct dictionary) -> index
+    infos: list[LayerInfo] = []
+    for item in itertools.islice(groups, MAX_LAYERS):
+        group = reader.resolve(item)
+        key = item.number if isinstance(item, PdfReference) else id(group)
+        if not isinstance(group, PdfDictionary) or key in index:
+            continue
+        name = reader.resolve(group.get("Name"))
+        printable = None
+        usage = reader.resolve(group.get("Usage"))
+        if isinstance(usage, PdfDictionary):
+            printing = reader.resolve(usage.get("Print"))
+            if isinstance(printing, PdfDictionary):
+                state = reader.resolve(printing.get("PrintState"))
+                if isinstance(state, PdfName) and state.value in ("ON", "OFF"):
+                    printable = state.value == "ON"
+        index[key] = len(infos)
+        refs.append(item)
+        infos.append(LayerInfo(name.to_text() if isinstance(name, PdfString) else "", True, False, printable))
+    config = reader.resolve(properties.get("D"))
+    if not isinstance(config, PdfDictionary):
+        return infos
+
+    def members(key: str) -> list[int]:
+        found = reader.resolve(config.get(key))
+        out = []
+        if isinstance(found, PdfArray):
+            for item in itertools.islice(found, MAX_LAYERS):
+                position = _position(item, index)
+                if position is not None:
+                    out.append(position)
+        return out
+
+    base = reader.resolve(config.get("BaseState"))
+    if isinstance(base, PdfName) and base.value == "OFF":
+        for info in infos:
+            info.visible = False
+    for position in members("ON"):
+        infos[position].visible = True
+    for position in members("OFF"):
+        infos[position].visible = False
+    for position in members("Locked"):
+        infos[position].locked = True
+    _read_order(reader, reader.resolve(config.get("Order")), index, infos)
+    return infos
+
+
+def _position(item: PdfObject, index: dict[int, int]) -> int | None:
+    return index.get(item.number) if isinstance(item, PdfReference) else None
+
+
+def _above(infos: list[LayerInfo], layer: int, start: int) -> bool:
+    """Whether ``layer`` is ``start`` or above it, so that nesting ``layer`` under ``start``
+    would make a loop (a chain too long to follow counts as one)."""
+    position: int | None = start
+    for _ in range(MAX_ORDER_DEPTH * 2):
+        if position is None:
+            return False
+        if position == layer:
+            return True
+        position = infos[position].parent
+    return True
+
+
+def _read_order(reader: "PdfReader", order: PdfObject, index: dict[int, int], infos: list[LayerInfo]) -> None:
+    """Find each layer's parent: in the Order array, a group followed by an array has the
+    groups in that array under it (a label string first makes the array a plain heading)."""
+    stack: list[tuple[PdfObject, int | None, int]] = [(order, None, 0)]
+    seen: set[int] = set()
+    budget = MAX_ORDER_ITEMS  # items looked at, in all the arrays together
+    while stack and budget > 0:
+        array, parent, depth = stack.pop()
+        if isinstance(array, PdfReference):
+            if array.number in seen:
+                continue
+            seen.add(array.number)
+            array = reader.resolve(array)
+        if not isinstance(array, PdfArray) or depth > MAX_ORDER_DEPTH:
+            continue
+        budget -= 1
+        items = list(itertools.islice(array, budget))
+        budget -= len(items)
+        previous: int | None = None
+        nested: list[tuple[PdfObject, int | None, int]] = []
+        for item in items:
+            position = _position(item, index)
+            if position is not None:
+                if parent is not None and infos[position].parent is None and not _above(infos, position, parent):
+                    infos[position].parent = parent
+                previous = position
+                continue
+            resolved = reader.resolve(item) if isinstance(item, PdfReference) else item
+            if isinstance(resolved, PdfArray):
+                inner = reader.resolve(resolved[0]) if len(resolved) else None
+                label = isinstance(inner, PdfString)
+                nested.append((item, parent if label else previous, depth + 1))
+            previous = None
+        stack.extend(reversed(nested))

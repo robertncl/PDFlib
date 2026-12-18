@@ -105,6 +105,7 @@ class EncryptedEditingTest {
                 e -> e.page(0).rotate(90),
                 e -> e.getInfo().setTitle("x"),
                 Editor::flattenFields,
+                e -> e.addLayer("Notes"),
                 e -> e.page(0).addNote(0, 0, "x"),
                 e -> e.page(0).addLink(0, 0, 10, 10, "https://example.com"),
                 e -> e.page(0).addTextField("new", 0, 0, 10, 10, ""));

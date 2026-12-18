@@ -31,7 +31,8 @@ public class Page {
     // Graphics state parameter dictionaries (8.4.5) this page uses: resource name -> opacity.
     private final Map<String, Double> extGStates = new LinkedHashMap<>();
     private final Map<String, Gradient> shadings = new LinkedHashMap<>(); // Shading resources, in order of first use
-    final List<GraphicsScope> scopes = new java.util.ArrayList<>(); // opacity, transformation, clipping
+    final List<GraphicsScope> scopes = new java.util.ArrayList<>(); // opacity, transformation, clipping, layers
+    private final Map<String, Layer> properties = new LinkedHashMap<>(); // layers drawn in, in order of first use
     boolean cmyk; // whether a CMYK color was used, which PDF/A with an sRGB intent forbids
     private int rotation;
     final java.util.EnumMap<PageBox, double[]> boxes = new java.util.EnumMap<>(PageBox.class); // x, y, width, height
@@ -888,6 +889,47 @@ public class Page {
 
     boolean hasShadings() {
         return !shadings.isEmpty();
+    }
+
+    /**
+     * Draws in {@code layer} (from {@link Document#addLayer}) until the returned scope is closed:
+     * what is drawn shows, hides and prints with the layer (8.11.3.2). It nests with the other
+     * scopes, and marked content opened inside it must close first.
+     *
+     * <pre>{@code
+     * try (var notes = page.layer(notesLayer)) {
+     *     page.drawText("Check these figures", 72, 700);
+     * }
+     * }</pre>
+     *
+     * @throws IllegalArgumentException if the layer belongs to another document
+     * @throws IllegalStateException if marked content is open on the page
+     */
+    public GraphicsScope layer(Layer layer) {
+        if (layer == null || layer.owner != document) {
+            throw new IllegalArgumentException("the layer belongs to another document");
+        }
+        if (marking) {
+            throw new IllegalStateException("a layer cannot start inside marked content; open it first");
+        }
+        String name = null;
+        for (Map.Entry<String, Layer> e : properties.entrySet()) {
+            if (e.getValue() == layer) {
+                name = e.getKey();
+                break;
+            }
+        }
+        if (name == null) {
+            name = "OC" + (properties.size() + 1);
+            properties.put(name, layer);
+        }
+        content.beginMarkedContent("OC", name);
+        return new GraphicsScope(this, true);
+    }
+
+    /** The layers this page draws in (Properties resources), by resource name, in order of first use. */
+    public Map<String, Layer> getLayers() {
+        return Collections.unmodifiableMap(properties);
     }
 
     /** Resource names of the opacities this page uses (ExtGState), in order of first use. */

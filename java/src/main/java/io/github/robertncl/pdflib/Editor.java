@@ -70,6 +70,8 @@ public final class Editor implements PageOwner {
     private boolean flatten;
     private Set<String> fieldNames;
     private Signing signing;
+    private final List<Layer> layers = new ArrayList<>();
+    private final List<List<Layer>> radioGroups = new ArrayList<>();
     private int highestReference = -1; // found when first needed
 
     /** A signature to make: see {@link #sign(Signer, SignatureOptions)}. */
@@ -215,6 +217,32 @@ public final class Editor implements PageOwner {
     }
 
     /**
+     * Adds a layer to the document, after any it has; draw in it with {@link Page#layer(Layer)}.
+     * The arguments are as for {@link Document#addLayer(String, boolean, Boolean, boolean, Layer)}
+     * ({@code parent} is a layer added here). A file older than PDF 1.5 is marked 1.5.
+     */
+    public Layer addLayer(String name, boolean visible, Boolean printable, boolean locked, Layer parent) {
+        Layer layer = new Layer(this, name, visible, printable, locked, parent);
+        layers.add(layer);
+        return layer;
+    }
+
+    /** Adds a layer that is shown when the document opens, or hidden. */
+    public Layer addLayer(String name, boolean visible) {
+        return addLayer(name, visible, null, false, null);
+    }
+
+    /** Adds a layer that is shown when the document opens. */
+    public Layer addLayer(String name) {
+        return addLayer(name, true);
+    }
+
+    /** As {@link Document#addLayerRadioGroup(List)}, for layers added here. */
+    public void addLayerRadioGroup(List<Layer> layers) {
+        radioGroups.add(Layers.checkRadioGroup(layers, this));
+    }
+
+    /**
      * Draws every form field into its page as it looks now, with the values set by
      * {@link #setField}, and removes the form: the result can no longer be filled in. Hidden
      * widgets are dropped.
@@ -306,6 +334,42 @@ public final class Editor implements PageOwner {
     }
 
     /** The objects to write; see {@link #changes}. */
+    /** Adds the new layers to the catalog's OCProperties, keeping the file's own. */
+    private void writeLayers(Changes c, Map<Layer, PdfReference> refs, PdfReference catalogRef,
+            Function<PdfObject, PdfObject> current) {
+        PdfDictionary original = (PdfDictionary) current.apply(catalogRef);
+        PdfDictionary catalog = new PdfDictionary(original.entries());
+        PdfObject entry = catalog.get("OCProperties");
+        PdfObject existing = current.apply(entry);
+        PdfDictionary properties = existing instanceof PdfDictionary d ? new PdfDictionary(d.entries()) : new PdfDictionary();
+        List<PdfObject> groups = new ArrayList<>();
+        if (current.apply(properties.get("OCGs")) instanceof PdfArray old) {
+            groups.addAll(old.items());
+        }
+        layers.forEach(layer -> groups.add(refs.get(layer)));
+        properties.put("OCGs", new PdfArray(groups));
+        PdfObject configEntry = properties.get("D");
+        PdfObject base = current.apply(configEntry);
+        PdfDictionary config = Layers.configuration(layers, radioGroups, refs, false,
+                base instanceof PdfDictionary b ? b : null, current::apply);
+        if (configEntry instanceof PdfReference configRef && base instanceof PdfDictionary) {
+            c.replaced.put(configRef.getNumber(), new Replaced(configRef, config));
+        } else {
+            properties.put("D", config);
+        }
+        if (entry instanceof PdfReference entryRef && existing instanceof PdfDictionary) {
+            c.replaced.put(entryRef.getNumber(), new Replaced(entryRef, properties));
+        } else {
+            catalog.put("OCProperties", properties);
+        }
+        if (reader.getVersion().compareTo("1.5") < 0) {
+            catalog.put("Version", new PdfName("1.5")); // optional content is PDF 1.5 (7.7.2)
+        }
+        if (!catalog.equals(original)) {
+            c.replaced.put(catalogRef.getNumber(), new Replaced(catalogRef, catalog));
+        }
+    }
+
     private static final class Changes {
         final int start;
         final TreeMap<Integer, Replaced> replaced = new TreeMap<>();
@@ -337,7 +401,7 @@ public final class Editor implements PageOwner {
 
     /**
      * The objects to write: replaced objects (by number), new objects (numbered from {@code start},
-     * in this order: fonts, images, the appearances of filled fields, then for each changed page
+     * in this order: fonts, images, layers, the appearances of filled fields, then for each changed page
      * its forms, content, links, annotations and new fields, then the information dictionary), and
      * the trailer's Info entry.
      */
@@ -402,6 +466,7 @@ public final class Editor implements PageOwner {
                 imageRefs.put(image, c.add(xobject));
             }
         }
+        Map<Layer, PdfReference> layerRefs = Layers.writeGroups(c::add, layers);
         Forms.applyFills(new ArrayList<>(fills.values()), c::add, (ref, original) -> {
             Replaced entry = c.replaced.get(ref.getNumber());
             if (entry == null) {
@@ -482,6 +547,9 @@ public final class Editor implements PageOwner {
                     }
                     if (layer.hasShadings()) {
                         own.put("Shading", layer.shadingResources());
+                    }
+                    if (!layer.getLayers().isEmpty()) {
+                        own.put("Properties", Layers.propertiesResources(layer.getLayers(), layerRefs));
                     }
                     double[] box = page.getBox();
                     PdfReference form = c.add(new PdfStream(layer.getContent().getData(), new PdfDictionary()
@@ -590,6 +658,10 @@ public final class Editor implements PageOwner {
                 root.put("AcroForm", form);
                 c.replaced.put(((PdfReference) catalogRef).getNumber(), new Replaced((PdfReference) catalogRef, root));
             }
+        }
+
+        if (!layers.isEmpty()) {
+            writeLayers(c, layerRefs, (PdfReference) catalogRef, current);
         }
 
         c.info = reader.getTrailer().get("Info");
@@ -717,7 +789,7 @@ public final class Editor implements PageOwner {
         for (EditPage page : pages.values()) {
             if (!page.scopes.isEmpty() || !page.getUnder().scopes.isEmpty()) {
                 throw new IllegalStateException(
-                        "a graphics scope (opacity, transform or clip) is still open on a page; close it first");
+                        "a scope (opacity, transform, clip or layer) is still open on a page; close it first");
             }
         }
         long start = firstNewNumber(incremental);
@@ -744,7 +816,7 @@ public final class Editor implements PageOwner {
      */
     private void checkPermissions() {
         int allowed = reader.getPermissions();
-        boolean modify = flatten || info.toDictionary() != null;
+        boolean modify = flatten || info.toDictionary() != null || !layers.isEmpty();
         boolean annotate = false;
         boolean newFields = false;
         for (EditPage page : pages.values()) {

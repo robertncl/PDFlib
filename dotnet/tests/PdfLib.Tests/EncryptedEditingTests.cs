@@ -102,6 +102,7 @@ public class EncryptedEditingTests
             e => e.Page(0).Rotate(90),
             e => e.Info.Title = "x",
             e => e.FlattenFields(),
+            e => e.AddLayer("Notes"),
             e => e.Page(0).AddNote(0, 0, "x"),
             e => e.Page(0).AddLink(0, 0, 10, 10, "https://example.com"),
             e => e.Page(0).AddTextField("new", 0, 0, 10, 10),
