@@ -57,7 +57,7 @@ def test_resources():
     content = reader.decode_stream(reader.resolve(page["Contents"]))
     assert content.count(b"/Pattern cs\n/P1 scn") == 1 and content.count(b"/Pattern CS\n/P3 SCN") == 2
     second = reader.resolve(reader.resolve(reader.pages[1]["Resources"])["Pattern"])
-    assert list(second.keys()) == ["P1"]
+    assert list(second.keys()) == ["P1", "P2"]  # the checks, and the checks inside the rotations
     assert len(pypdf.PdfReader(io.BytesIO(sample().to_bytes())).pages) == 2
 
 
