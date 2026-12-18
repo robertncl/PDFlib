@@ -147,3 +147,26 @@ def test_ccitt_decoder_edges():
         _ccitt.decode(b"\x80" * 100, k=-1, columns=1 << 20, max_size=1000)  # each 1 bit is a white line
     with pytest.raises(PdfSyntaxError):
         _ccitt.decode(b"", columns=0)
+
+
+def test_shared_color_table_is_decoded_once(monkeypatch):
+    from pdflib import PdfName, PdfStream, PdfWriter
+
+    writer = PdfWriter()
+    table = writer.add(PdfStream(b"\x00\x00\x00\xff\xff\xff"))
+    space = [PdfName("Indexed"), PdfName("DeviceRGB"), 1, table]
+    xobjects = {f"Im{i}": writer.add(PdfStream(b"\x80", {
+        "Type": PdfName("XObject"), "Subtype": PdfName("Image"), "Width": 1, "Height": 1,
+        "BitsPerComponent": 1, "ColorSpace": space})) for i in range(20)}
+    pages = writer.reserve()
+    page = writer.add({"Type": PdfName("Page"), "Parent": pages, "MediaBox": [0, 0, 1, 1],
+                       "Resources": {"XObject": xobjects}})
+    writer.set(pages, {"Type": PdfName("Pages"), "Kids": [page], "Count": 1})
+    reader = PdfReader(writer.to_bytes(writer.add({"Type": PdfName("Catalog"), "Pages": pages})))
+    calls = []
+    decode = reader.decode_stream
+    monkeypatch.setattr(reader, "decode_stream", lambda stream: calls.append(stream) or decode(stream))
+    found = reader.images(0)
+    assert len(found) == 20 and all(im.format == "png" for im in found)
+    assert pixels(found[0].data) == [b"\x80"]
+    assert len(calls) == 21  # each image's samples, and the table once

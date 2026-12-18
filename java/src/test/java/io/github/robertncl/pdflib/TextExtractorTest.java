@@ -212,4 +212,70 @@ class TextExtractorTest {
         assertEquals("AB", chunk.text());
         assertEquals(20.0, chunk.endX(), 1e-9); // two glyphs, each 100 * 0.01 * 10 points wide
     }
+
+    private static PdfReader pageWith(PdfWriter writer, PdfObject contents, PdfDictionary resources) {
+        PdfReference pages = writer.reserve();
+        PdfReference page = writer.add(new PdfDictionary().put("Type", new PdfName("Page")).put("Parent", pages)
+                .put("MediaBox", PdfArray.of(0, 0, 1, 1)).put("Contents", contents).put("Resources", resources));
+        writer.set(pages, new PdfDictionary().put("Type", new PdfName("Pages")).put("Kids", PdfArray.of(page))
+                .put("Count", 1));
+        return new PdfReader(writer.toBytes(writer.add(new PdfDictionary().put("Type", new PdfName("Catalog"))
+                .put("Pages", pages)), null));
+    }
+
+    @Test
+    void contentBytesAreCapped() {
+        // A form of nothing but white space has no operators to count; drawing it again and again,
+        // or listing one content stream many times, must still end.
+        TextExtractor.maxContentBytes = 100_000;
+        try {
+            for (int draws : new int[] {5, 50}) {
+                PdfWriter writer = new PdfWriter();
+                PdfReference form = writer.add(new PdfStream(b(" ".repeat(10_000)), form(null)));
+                PdfReader reader = pageWith(writer, writer.add(new PdfStream(b("/X Do ".repeat(draws)))),
+                        new PdfDictionary().put("XObject", new PdfDictionary().put("X", form)));
+                if (draws == 5) {
+                    assertEquals("", reader.extractText(0));
+                } else {
+                    PdfSyntaxException e = assertThrows(PdfSyntaxException.class, () -> reader.extractText(0));
+                    assertTrue(e.getMessage().contains("bytes"));
+                }
+            }
+            for (int copies : new int[] {5, 50}) {
+                PdfWriter writer = new PdfWriter();
+                PdfReference spaces = writer.add(new PdfStream(b(" ".repeat(10_000))));
+                PdfArray contents = new PdfArray();
+                for (int i = 0; i < copies; i++) {
+                    contents.add(spaces);
+                }
+                PdfReader reader = pageWith(writer, contents, new PdfDictionary());
+                if (copies == 5) {
+                    assertEquals("", reader.extractText(0));
+                } else {
+                    PdfSyntaxException e = assertThrows(PdfSyntaxException.class, () -> reader.extractText(0));
+                    assertTrue(e.getMessage().contains("bytes"));
+                }
+            }
+        } finally {
+            TextExtractor.maxContentBytes = TextExtractor.MAX_CONTENT_BYTES;
+        }
+    }
+
+    @Test
+    void fontsShareACMap() {
+        String cmap = "begincmap 1 begincodespacerange <00> <FF> endcodespacerange "
+                + "1 beginbfchar <41> <0042> endbfchar endcmap";
+        PdfWriter writer = new PdfWriter();
+        PdfReference toUnicode = writer.add(new PdfStream(b(cmap)));
+        PdfDictionary fonts = new PdfDictionary();
+        StringBuilder content = new StringBuilder();
+        for (int i = 0; i < 20; i++) {
+            fonts.put("F" + i, new PdfDictionary().put("Type", new PdfName("Font")).put("Subtype", new PdfName("Type1"))
+                    .put("BaseFont", new PdfName("Helvetica")).put("ToUnicode", toUnicode));
+            content.append("BT /F").append(i).append(" 1 Tf ").append(10 * i).append(" 0 Td (A) Tj ET ");
+        }
+        PdfReader reader = pageWith(writer, writer.add(new PdfStream(b(content.toString()))),
+                new PdfDictionary().put("Font", fonts));
+        assertEquals("B".repeat(20), reader.extractText(0).replace(" ", ""));
+    }
 }

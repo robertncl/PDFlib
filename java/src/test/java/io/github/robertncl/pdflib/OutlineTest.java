@@ -1,5 +1,6 @@
 package io.github.robertncl.pdflib;
 
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static io.github.robertncl.pdflib.ParserTest.b;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -248,5 +249,33 @@ class OutlineTest {
         assertEquals("A😀", new PdfString(b("þÿ\0AØ=Þ\0")).toText());
         assertEquals("café", new PdfString(b("ï»¿cafÃ©")).toText());
         assertEquals("Ünïcode ✓", PdfString.text("Ünïcode ✓").toText());
+    }
+
+    @Test
+    void sharedTitleIsReadOnce() {
+        // Many items with one long title: each must not get its own copy.
+        PdfReader reader = withOutline((writer, refs) -> {
+            PdfReference title = writer.add(new PdfString(b("t".repeat(10_000))));
+            PdfReference[] items = new PdfReference[100];
+            for (int i = 0; i < items.length; i++) {
+                items[i] = writer.reserve();
+            }
+            for (int i = 0; i < items.length; i++) {
+                PdfDictionary entry = new PdfDictionary().put("Title", title).put("Parent", refs[1]);
+                if (i + 1 < items.length) {
+                    entry.put("Next", items[i + 1]);
+                }
+                writer.set(items[i], entry);
+            }
+            writer.set(refs[1], new PdfDictionary().put("First", items[0]).put("Last", items[items.length - 1])
+                    .put("Count", items.length));
+            return null;
+        });
+        List<OutlineItem> found = reader.getOutline();
+        assertEquals(100, found.size());
+        assertEquals("t".repeat(10_000), found.get(0).title());
+        for (OutlineItem item : found) {
+            assertSame(found.get(0).title(), item.title());
+        }
     }
 }

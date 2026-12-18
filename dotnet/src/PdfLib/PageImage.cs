@@ -15,6 +15,8 @@ namespace PdfLib;
 /// (<c>raw</c>).
 /// </summary>
 /// <remarks>
+/// A color table (an Indexed color space's lookup stream) shared by many images is decoded once
+/// per call.
 /// Not read: inline images, soft masks (SMask) and color key masking. Colors are not
 /// color-managed: an ICC profile is read only for its number of components.
 /// </remarks>
@@ -43,12 +45,14 @@ public sealed record PageImage(string Name, int Width, int Height, int BitsPerCo
     internal static List<PageImage> Read(PdfReader reader, PdfObject? resources)
     {
         var output = new List<PageImage>();
-        Walk(reader, resources, "", new HashSet<int>(), 0, output);
+        Walk(reader, resources, "", new HashSet<int>(), 0, output,
+            new Dictionary<PdfStream, byte[]>(ReferenceEqualityComparer.Instance));
         return output;
     }
 
+    // lookups: decoded color tables, by their stream, since many images can share one.
     private static void Walk(PdfReader reader, PdfObject? resources, string prefix, HashSet<int> seen, int depth,
-        List<PageImage> output)
+        List<PageImage> output, Dictionary<PdfStream, byte[]> lookups)
     {
         if (reader.Resolve(resources) is not PdfDictionary dict || depth > MaxDepth)
         {
@@ -72,11 +76,11 @@ public sealed record PageImage(string Name, int Width, int Height, int BitsPerCo
             PdfObject? subtype = stream.Dictionary.Get("Subtype");
             if (new PdfName("Image").Equals(subtype))
             {
-                output.Add(Image(reader, prefix + name, stream));
+                output.Add(Image(reader, prefix + name, stream, lookups));
             }
             else if (new PdfName("Form").Equals(subtype))
             {
-                Walk(reader, stream.Dictionary.Get("Resources"), prefix + name + "/", seen, depth + 1, output);
+                Walk(reader, stream.Dictionary.Get("Resources"), prefix + name + "/", seen, depth + 1, output, lookups);
             }
         }
     }
@@ -86,7 +90,7 @@ public sealed record PageImage(string Name, int Width, int Height, int BitsPerCo
             ? (i.Value is > int.MaxValue or < int.MinValue ? -1 : (int)i.Value)
             : defaultValue;
 
-    private static PageImage Image(PdfReader reader, string name, PdfStream stream)
+    private static PageImage Image(PdfReader reader, string name, PdfStream stream, Dictionary<PdfStream, byte[]> lookups)
     {
         PdfDictionary d = stream.Dictionary;
         int width = IntOf(reader, d, "Width", 0);
@@ -110,7 +114,7 @@ public sealed record PageImage(string Name, int Width, int Height, int BitsPerCo
                     Filters.Decode(stream.Data, before, beforeParms));
             }
             byte[] samples = reader.DecodeStream(stream);
-            byte[]? png = Png(reader, d, width, height, bits, mask, samples);
+            byte[]? png = Png(reader, d, width, height, bits, mask, samples, lookups);
             return png is not null
                 ? new PageImage(name, width, height, bits, space, last, "png", png)
                 : new PageImage(name, width, height, bits, space, last, "raw", samples);
@@ -161,7 +165,7 @@ public sealed record PageImage(string Name, int Width, int Height, int BitsPerCo
     }
 
     private static byte[]? Png(PdfReader reader, PdfDictionary d, int width, int height, int bits, bool mask,
-        byte[] samples)
+        byte[] samples, Dictionary<PdfStream, byte[]> lookups)
     {
         if (width <= 0 || height <= 0 || bits is not (1 or 2 or 4 or 8 or 16))
         {
@@ -186,8 +190,20 @@ public sealed record PageImage(string Name, int Width, int Height, int BitsPerCo
             {
                 return null;
             }
-            byte[] table = lookup is PdfString s ? s.Value.ToArray()
-                : lookup is PdfStream st ? reader.DecodeStream(st) : Array.Empty<byte>();
+            byte[] table;
+            if (lookup is PdfStream st)
+            {
+                if (!lookups.TryGetValue(st, out byte[]? decoded))
+                {
+                    decoded = reader.DecodeStream(st);
+                    lookups[st] = decoded;
+                }
+                table = decoded;
+            }
+            else
+            {
+                table = lookup is PdfString s ? s.Value.ToArray() : Array.Empty<byte>();
+            }
             int count = (int)Math.Min(Math.Max(h.Value, 0) + 1, 1 << bits);
             int baseN = baseSpace.Value.N;
             var entries = new byte[count * baseN];

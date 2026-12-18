@@ -207,4 +207,45 @@ public class NavigationTests
             Assert.Equal(new PdfInteger(270), reader.Pages[0].Get("Rotate"));
         }
     }
+
+    [Fact]
+    public void SharedValuesAreNotMultiplied()
+    {
+        // One long prefix for every page, and one large stream shared by many file specifications:
+        // neither may cost memory once per page or per name.
+        PdfReader labels = WithCatalog(writer => new PdfDictionary().Set("PageLabels", new PdfDictionary().Set("Nums",
+            PdfArray.Of(0, new PdfDictionary().Set("S", new PdfName("D")).Set("P", new PdfString(B(new string('p', 100_000))))))));
+        Assert.Equal(new[] { new string('p', 256) + "1", new string('p', 256) + "2" }, labels.GetPageLabels());
+        PdfReader files = WithCatalog(writer =>
+        {
+            PdfReference data = writer.Add(new PdfStream(B(new string('x', 1000)),
+                new PdfDictionary().Set("Type", new PdfName("EmbeddedFile"))));
+            PdfReference name = writer.Add(new PdfString(B("shared name")));
+            PdfReference spec = writer.Add(new PdfDictionary().Set("Type", new PdfName("Filespec")).Set("F", name)
+                .Set("EF", new PdfDictionary().Set("F", data)));
+            var names = new List<object?>();
+            for (int i = 0; i < 50; i++)
+            {
+                names.Add(new PdfString(B($"f{i:D2}")));
+                names.Add(spec);
+            }
+            return new PdfDictionary().Set("Names", new PdfDictionary().Set("EmbeddedFiles",
+                new PdfDictionary().Set("Names", new PdfArray(names))));
+        });
+        var found = files.GetAttachments();
+        Assert.Equal(50, found.Count);
+        Assert.Equal(B(new string('x', 1000)), found[0].Data);
+        Assert.All(found, a => Assert.Same(found[0].Data, a.Data));
+        Assert.All(found, a => Assert.Same(found[0].Name, a.Name));
+    }
+
+    [Fact]
+    public void LongPrefixIsCutByCodePoints()
+    {
+        // 255 letters, then a character outside the BMP: the cut keeps it whole.
+        string text = new string('p', 255) + "\U0001F600" + new string('q', 10);
+        PdfReader labels = WithCatalog(writer => new PdfDictionary().Set("PageLabels", new PdfDictionary().Set("Nums",
+            PdfArray.Of(0, new PdfDictionary().Set("P", PdfString.Text(text))))));
+        Assert.Equal(new string('p', 255) + "\U0001F600", labels.GetPageLabels()[0]);
+    }
 }

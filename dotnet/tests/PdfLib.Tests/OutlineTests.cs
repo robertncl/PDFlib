@@ -241,4 +241,30 @@ public class OutlineTests
         Assert.Equal("café", new PdfString(B("ï»¿cafÃ©")).ToText());
         Assert.Equal("Ünïcode ✓", PdfString.Text("Ünïcode ✓").ToText());
     }
+
+    [Fact]
+    public void SharedTitleIsReadOnce()
+    {
+        // Many items with one long title: each must not get its own copy.
+        PdfReader reader = WithOutline((writer, page, outlines) =>
+        {
+            PdfReference title = writer.Add(new PdfString(B(new string('t', 10_000))));
+            var items = Enumerable.Range(0, 100).Select(_ => writer.Reserve()).ToArray();
+            for (int i = 0; i < items.Length; i++)
+            {
+                var entry = new PdfDictionary().Set("Title", title).Set("Parent", outlines);
+                if (i + 1 < items.Length)
+                {
+                    entry.Set("Next", items[i + 1]);
+                }
+                writer.Set(items[i], entry);
+            }
+            writer.Set(outlines, new PdfDictionary().Set("First", items[0]).Set("Last", items[^1]).Set("Count", items.Length));
+            return null;
+        });
+        var found = reader.GetOutline();
+        Assert.Equal(100, found.Count);
+        Assert.Equal(new string('t', 10_000), found[0].Title);
+        Assert.All(found, item => Assert.Same(found[0].Title, item.Title));
+    }
 }

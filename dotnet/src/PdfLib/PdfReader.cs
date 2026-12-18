@@ -271,6 +271,7 @@ public sealed class PdfReader
     public List<string> GetPageLabels() => Navigation.ReadPageLabels(this);
 
     /// <summary>The files embedded in the document (7.11.4), in name order.</summary>
+    /// <remarks>Attachments whose file specifications share one stream share one array of data.</remarks>
     public List<Attachment> GetAttachments() => Navigation.ReadAttachments(this);
 
     /// <summary>

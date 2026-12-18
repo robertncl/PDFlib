@@ -9,6 +9,7 @@ namespace PdfLib;
 public sealed class PdfString : PdfObject, IEquatable<PdfString>
 {
     private readonly byte[] _value;
+    private string? _text; // ToText(), once worked out; the value never changes
 
     /// <summary>Makes a string object from bytes.</summary>
     public PdfString(byte[] value, bool hex = false)
@@ -47,7 +48,13 @@ public sealed class PdfString : PdfObject, IEquatable<PdfString>
     /// Reads a text string (7.9.2.2): UTF-16BE or UTF-8 after a byte order mark, otherwise
     /// PDFDocEncoding (Annex D.3). Bytes that are not valid become U+FFFD.
     /// </summary>
-    public string ToText()
+    /// <remarks>
+    /// The text is worked out once and kept: in a file, many objects can refer to one string,
+    /// and each would otherwise get its own copy.
+    /// </remarks>
+    public string ToText() => _text ??= DecodeText();
+
+    private string DecodeText()
     {
         ReadOnlySpan<byte> value = _value;
         if (value.Length >= 2 && value[0] == 0xFE && value[1] == 0xFF)

@@ -1,5 +1,6 @@
 package io.github.robertncl.pdflib;
 
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
@@ -219,5 +220,44 @@ class NavigationTest {
             assertEquals(PdfArray.of(10, 20, 110, 70), reader.getPages().get(0).get("CropBox"));
             assertEquals(new PdfInteger(270), reader.getPages().get(0).get("Rotate"));
         }
+    }
+
+    @Test
+    void sharedValuesAreNotMultiplied() {
+        // One long prefix for every page, and one large stream shared by many file specifications:
+        // neither may cost memory once per page or per name.
+        PdfReader labels = withCatalog(writer -> new PdfDictionary().put("PageLabels", new PdfDictionary().put("Nums",
+                PdfArray.of(0, new PdfDictionary().put("S", new PdfName("D")).put("P", new PdfString(b("p".repeat(100_000))))))));
+        assertEquals(List.of("p".repeat(256) + "1", "p".repeat(256) + "2"), labels.getPageLabels());
+        PdfReader files = withCatalog(writer -> {
+            PdfReference data = writer.add(new PdfStream(b("x".repeat(1000)),
+                    new PdfDictionary().put("Type", new PdfName("EmbeddedFile"))));
+            PdfReference name = writer.add(new PdfString(b("shared name")));
+            PdfReference spec = writer.add(new PdfDictionary().put("Type", new PdfName("Filespec")).put("F", name)
+                    .put("EF", new PdfDictionary().put("F", data)));
+            PdfArray names = new PdfArray();
+            for (int i = 0; i < 50; i++) {
+                names.add(new PdfString(b(String.format("f%02d", i))));
+                names.add(spec);
+            }
+            return new PdfDictionary().put("Names", new PdfDictionary().put("EmbeddedFiles",
+                    new PdfDictionary().put("Names", names)));
+        });
+        List<Attachment> found = files.getAttachments();
+        assertEquals(50, found.size());
+        assertArrayEquals(b("x".repeat(1000)), found.get(0).data());
+        for (Attachment a : found) {
+            assertSame(found.get(0).data(), a.data());
+            assertSame(found.get(0).name(), a.name());
+        }
+    }
+
+    @Test
+    void longPrefixIsCutByCodePoints() {
+        // 255 letters, then a character outside the BMP: the cut keeps it whole.
+        String text = "p".repeat(255) + "\uD83D\uDE00" + "q".repeat(10);
+        PdfReader labels = withCatalog(writer -> new PdfDictionary().put("PageLabels", new PdfDictionary().put("Nums",
+                PdfArray.of(0, new PdfDictionary().put("P", PdfString.text(text))))));
+        assertEquals("p".repeat(255) + "\uD83D\uDE00", labels.getPageLabels().get(0));
     }
 }

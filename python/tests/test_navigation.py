@@ -211,3 +211,35 @@ def test_editor_sets_boxes_and_rotation():
         reader = PdfReader(editor.to_bytes(incremental))
         assert reader.pages[0]["CropBox"] == PdfArray([10, 20, 110, 70])
         assert reader.pages[0]["Rotate"].value == 270
+
+
+def test_shared_values_are_not_multiplied():
+    # One long prefix for every page, and one large stream shared by many file
+    # specifications: neither may cost memory once per page or per name.
+    def labels(writer):
+        return {"PageLabels": {"Nums": [0, {"S": PdfName("D"), "P": PdfString(b"p" * 100_000)}]}}
+
+    assert _with_catalog(labels).page_labels() == ["p" * 256 + "1", "p" * 256 + "2"]
+
+    def files(writer):
+        data = writer.add(PdfStream(b"x" * 1000, {"Type": PdfName("EmbeddedFile")}))
+        name = writer.add(PdfString(b"shared name"))
+        spec = writer.add({"Type": PdfName("Filespec"), "F": name, "EF": {"F": data}})
+        names = []
+        for i in range(50):
+            names += [PdfString(b"f%02d" % i), spec]
+        return {"Names": {"EmbeddedFiles": {"Names": names}}}
+
+    found = _with_catalog(files).attachments()
+    assert len(found) == 50 and found[0].data == b"x" * 1000
+    assert all(a.data is found[0].data and a.name is found[0].name for a in found)
+
+
+def test_long_prefix_is_cut_by_code_points():
+    # 255 letters, then a character outside the BMP: the cut keeps it whole.
+    text = "p" * 255 + "\U0001F600" + "q" * 10
+
+    def labels(writer):
+        return {"PageLabels": {"Nums": [0, {"P": PdfString.text(text)}]}}
+
+    assert _with_catalog(labels).page_labels()[0] == "p" * 255 + "\U0001F600"

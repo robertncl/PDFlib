@@ -26,14 +26,24 @@ public sealed record ContentOperation(string Operator, IReadOnlyList<PdfObject> 
 /// The extractor runs a page's content stream, works out where each piece of text lands on the
 /// page, and then reads the pieces back in lines, top to bottom and left to right, adding a space
 /// where a gap is wider than about half a space. Form XObjects are followed. Untrusted files: the
-/// work for one page is capped at <see cref="MaxOperations"/> content operators, counting those in
-/// forms each time a form is drawn; past the cap, <see cref="PdfSyntaxException"/> is thrown.
+/// work for one page is capped at <see cref="MaxOperations"/> content operators and
+/// <see cref="MaxContentBytes"/> bytes of content, counting those in forms each time a form is
+/// drawn, so a file of forms that draw each other many times over cannot run for hours, and neither
+/// can a small form of nothing but white space drawn again and again; past either cap,
+/// <see cref="PdfSyntaxException"/> is thrown. Each stream (contents, form or CMap) is decoded once
+/// per page, however often it is used.
 /// </remarks>
 public static class TextExtractor
 {
     /// <summary>The most content operators run to extract one page's text.</summary>
     public const int MaxOperations = 2_000_000;
     internal static int OperationLimit = MaxOperations; // tests lower it
+    /// <summary>
+    /// The most bytes of content read to extract one page's text: the page's content streams, and
+    /// each form's content every time the form is drawn.
+    /// </summary>
+    public const long MaxContentBytes = 256L * 1024 * 1024;
+    internal static long ContentByteLimit = MaxContentBytes; // tests lower it
     private const int MaxFormDepth = 16;
     private const int MaxStateDepth = 256;
     private static readonly double[] Identity = { 1, 0, 0, 1, 0, 0 };
@@ -440,19 +450,12 @@ public static class TextExtractor
         private readonly Dictionary<long, double> _cidWidths = new();
         private readonly List<(long Low, long High, double Width)> _cidWidthRanges = new();
 
-        internal FontInfo(PdfReader reader, PdfDictionary font)
+        internal FontInfo(PdfReader reader, PdfDictionary font, Func<PdfStream, CMap?> cmaps)
         {
             Composite = new PdfName("Type0").Equals(font.Get("Subtype"));
             if (reader.Resolve(font.Get("ToUnicode")) is PdfStream stream)
             {
-                try
-                {
-                    ToUnicode = CMap.Parse(reader.DecodeStream(stream));
-                }
-                catch (PdfException)
-                {
-                    ToUnicode = null;
-                }
+                ToUnicode = cmaps(stream);
             }
             if (new PdfName("Type3").Equals(font.Get("Subtype"))
                 && reader.Resolve(font.Get("FontMatrix")) is PdfArray matrix && matrix.Count == 6
@@ -462,7 +465,7 @@ public static class TextExtractor
             }
             if (Composite)
             {
-                InitComposite(reader, font);
+                InitComposite(reader, font, cmaps);
             }
             else
             {
@@ -552,20 +555,13 @@ public static class TextExtractor
             _ => fallback,
         };
 
-        private void InitComposite(PdfReader reader, PdfDictionary font)
+        private void InitComposite(PdfReader reader, PdfDictionary font, Func<PdfStream, CMap?> cmaps)
         {
             PdfObject enc = reader.Resolve(font.Get("Encoding"));
             if (enc is PdfStream stream)
             {
-                try
-                {
-                    _encoding = CMap.Parse(reader.DecodeStream(stream));
-                    _identity = false;
-                }
-                catch (PdfException)
-                {
-                    _encoding = null;
-                }
+                _encoding = cmaps(stream);
+                _identity = _encoding is null;
             }
             else if (enc is PdfName name)
             {
@@ -759,6 +755,19 @@ public static class TextExtractor
 
     private static double[] Translate(double tx, double ty) => new[] { 1, 0, 0, 1, tx, ty };
 
+    /// <summary>An embedded CMap; null if it cannot be read.</summary>
+    private static CMap? ParseCMap(PdfReader reader, PdfStream stream)
+    {
+        try
+        {
+            return CMap.Parse(reader.DecodeStream(stream));
+        }
+        catch (PdfException)
+        {
+            return null;
+        }
+    }
+
     private sealed class Extractor
     {
         private readonly PdfReader _reader;
@@ -766,10 +775,50 @@ public static class TextExtractor
         private long _operations;
         private readonly Dictionary<PdfDictionary, FontInfo?> _fonts = new(ReferenceEqualityComparer.Instance);
         private readonly Stack<int> _formStack = new();
+        private long _contentBytes;
+        // Decoded forms and parsed CMaps, by their stream; null for those that cannot be read.
+        private readonly Dictionary<PdfStream, byte[]?> _decoded = new(ReferenceEqualityComparer.Instance);
+        private readonly Dictionary<PdfStream, CMap?> _cmaps = new(ReferenceEqualityComparer.Instance);
 
         internal Extractor(PdfReader reader)
         {
             _reader = reader;
+        }
+
+        private void CountBytes(long size)
+        {
+            _contentBytes += size;
+            if (_contentBytes > ContentByteLimit)
+            {
+                throw new PdfSyntaxException($"page content runs more than {ContentByteLimit} bytes");
+            }
+        }
+
+        private byte[]? Decoded(PdfStream stream)
+        {
+            if (!_decoded.TryGetValue(stream, out byte[]? data))
+            {
+                try
+                {
+                    data = _reader.DecodeStream(stream);
+                }
+                catch (PdfException)
+                {
+                    data = null;
+                }
+                _decoded[stream] = data;
+            }
+            return data;
+        }
+
+        private CMap? GetCMap(PdfStream stream)
+        {
+            if (!_cmaps.TryGetValue(stream, out CMap? cmap))
+            {
+                cmap = ParseCMap(_reader, stream);
+                _cmaps[stream] = cmap;
+            }
+            return cmap;
         }
 
         internal void Run(byte[] data, PdfDictionary? resources, double[] ctm)
@@ -778,6 +827,7 @@ public static class TextExtractor
             var ts = new TextState();
             double[] tm = Identity;
             double[] tlm = Identity;
+            CountBytes(data.Length);
             foreach (ContentOperation operation in ParseContent(data))
             {
                 if (++_operations > OperationLimit)
@@ -948,7 +998,7 @@ public static class TextExtractor
             {
                 try
                 {
-                    info = new FontInfo(_reader, font);
+                    info = new FontInfo(_reader, font, GetCMap);
                 }
                 catch (PdfException)
                 {
@@ -982,12 +1032,8 @@ public static class TextExtractor
             }
             matrix ??= Identity;
             PdfObject own = _reader.Resolve(form.Dictionary.Get("Resources"));
-            byte[] data;
-            try
-            {
-                data = _reader.DecodeStream(form);
-            }
-            catch (PdfException)
+            byte[]? data = Decoded(form);
+            if (data is null)
             {
                 return;
             }
@@ -1131,11 +1177,21 @@ public static class TextExtractor
         PdfObject contents = reader.Resolve(page.Get("Contents"));
         IEnumerable<PdfObject> streams = contents is PdfArray array ? array : new[] { contents };
         using var data = new MemoryStream();
+        var decoded = new Dictionary<PdfStream, byte[]>(ReferenceEqualityComparer.Instance); // a page may list one stream many times
         foreach (PdfObject item in streams)
         {
             if (reader.Resolve(item) is PdfStream stream)
             {
-                data.Write(reader.DecodeStream(stream));
+                if (!decoded.TryGetValue(stream, out byte[]? part))
+                {
+                    part = reader.DecodeStream(stream);
+                    decoded[stream] = part;
+                }
+                if (data.Length + part.Length + 1 > ContentByteLimit)
+                {
+                    throw new PdfSyntaxException($"page content runs more than {ContentByteLimit} bytes");
+                }
+                data.Write(part);
                 data.WriteByte((byte)'\n'); // streams split at token boundaries (7.8.2)
             }
         }

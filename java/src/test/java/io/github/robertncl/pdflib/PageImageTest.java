@@ -133,4 +133,29 @@ class PageImageTest {
         assertEquals("jpg", found.get(0).format());
         assertArrayEquals(Files.readAllBytes(TESTDATA.resolve("gray.jpg")), found.get(0).data());
     }
+
+    @Test
+    void sharedColorTable() {
+        PdfWriter writer = new PdfWriter();
+        PdfReference table = writer.add(new PdfStream(new byte[] {0, 0, 0, (byte) 255, (byte) 255, (byte) 255}));
+        PdfArray space = PdfArray.of(new PdfName("Indexed"), new PdfName("DeviceRGB"), 1, table);
+        PdfDictionary xobjects = new PdfDictionary();
+        for (int i = 0; i < 20; i++) {
+            xobjects.put("Im" + i, writer.add(new PdfStream(new byte[] {(byte) 0x80}, new PdfDictionary()
+                    .put("Type", new PdfName("XObject")).put("Subtype", new PdfName("Image")).put("Width", 1)
+                    .put("Height", 1).put("BitsPerComponent", 1).put("ColorSpace", space))));
+        }
+        PdfReference pages = writer.reserve();
+        PdfReference page = writer.add(new PdfDictionary().put("Type", new PdfName("Page")).put("Parent", pages)
+                .put("MediaBox", PdfArray.of(0, 0, 1, 1)).put("Resources", new PdfDictionary().put("XObject", xobjects)));
+        writer.set(pages, new PdfDictionary().put("Type", new PdfName("Pages")).put("Kids", PdfArray.of(page))
+                .put("Count", 1));
+        PdfReader reader = new PdfReader(writer.toBytes(writer.add(new PdfDictionary().put("Type", new PdfName("Catalog"))
+                .put("Pages", pages)), null));
+        List<PageImage> found = reader.getImages(0);
+        assertEquals(20, found.size());
+        for (PageImage image : found) {
+            assertEquals("png", image.format());
+        }
+    }
 }

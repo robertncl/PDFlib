@@ -9,16 +9,19 @@ bottom and left to right, adding a space where a gap is wider than about
 half a space. Form XObjects are followed.
 
 Untrusted files: the work for one page is capped at
-:data:`MAX_OPERATIONS` content operators, counting those in forms each time
-a form is drawn, so a file of forms that draw each other many times over
-cannot run for hours. Past the cap, :class:`PdfSyntaxError` is raised.
+:data:`MAX_OPERATIONS` content operators and :data:`MAX_CONTENT_BYTES` bytes
+of content, counting those in forms each time a form is drawn, so a file of
+forms that draw each other many times over cannot run for hours, and neither
+can a small form of nothing but white space drawn again and again. Past either
+cap, :class:`PdfSyntaxError` is raised. Each stream (contents, form or CMap) is
+decoded once per page, however often it is used.
 """
 
 from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Iterator
+from typing import TYPE_CHECKING, Callable, Iterator
 
 from . import _cjk
 from ._encodings import ENCODINGS, NAMES
@@ -41,10 +44,13 @@ from .parser import Parser, _OUT_OF_RANGE, _parse_number
 if TYPE_CHECKING:
     from .reader import PdfReader
 
-__all__ = ["TextChunk", "extract_text", "extract_chunks", "parse_content", "MAX_OPERATIONS"]
+__all__ = ["TextChunk", "extract_text", "extract_chunks", "parse_content", "MAX_OPERATIONS", "MAX_CONTENT_BYTES"]
 
 #: The most content operators run to extract one page's text.
 MAX_OPERATIONS = 2_000_000
+#: The most bytes of content read to extract one page's text: the page's
+#: content streams, and each form's content every time the form is drawn.
+MAX_CONTENT_BYTES = 256 * 1024 * 1024
 _MAX_FORM_DEPTH = 16
 _MAX_STATE_DEPTH = 256
 
@@ -303,19 +309,27 @@ _STANDARD_ALIASES = {
 }
 
 
+def _parse_cmap(reader: "PdfReader", stream: PdfStream) -> "CMap | None":
+    """An embedded CMap; None if it cannot be read."""
+    try:
+        return CMap.parse(reader.decode_stream(stream))
+    except PdfError:
+        return None
+
+
 class _Font:
     """What extraction needs from a font: code lengths, text and widths."""
 
-    def __init__(self, reader: "PdfReader", font: PdfDictionary) -> None:
+    def __init__(self, reader: "PdfReader", font: PdfDictionary,
+                 cmap: "Callable[[PdfStream], CMap | None] | None" = None) -> None:
         r = reader.resolve
+        if cmap is None:
+            cmap = lambda stream: _parse_cmap(reader, stream)  # noqa: E731
         self.composite = font.get("Subtype") == PdfName("Type0")
         self.to_unicode: CMap | None = None
         to_unicode = r(font.get("ToUnicode"))
         if isinstance(to_unicode, PdfStream):
-            try:
-                self.to_unicode = CMap.parse(reader.decode_stream(to_unicode))
-            except PdfError:
-                self.to_unicode = None
+            self.to_unicode = cmap(to_unicode)
         # Glyph space to text space: 1/1000, except Type 3 fonts, which give a FontMatrix.
         self.scale = 0.001
         if font.get("Subtype") == PdfName("Type3"):
@@ -325,7 +339,7 @@ class _Font:
                 if value is not None and math.isfinite(value):
                     self.scale = value
         if self.composite:
-            self._init_composite(reader, font)
+            self._init_composite(reader, font, cmap)
         else:
             self._init_simple(reader, font)
 
@@ -391,18 +405,16 @@ class _Font:
 
     # composite fonts (9.7)
 
-    def _init_composite(self, reader: "PdfReader", font: PdfDictionary) -> None:
+    def _init_composite(self, reader: "PdfReader", font: PdfDictionary,
+                        cmap: "Callable[[PdfStream], CMap | None]") -> None:
         r = reader.resolve
         self.encoding: CMap | None = None
         self.identity = True
         self.predefined: str | None = None  # the codes' encoding, for a predefined CJK CMap
         encoding = r(font.get("Encoding"))
         if isinstance(encoding, PdfStream):
-            try:
-                self.encoding = CMap.parse(reader.decode_stream(encoding))
-                self.identity = False
-            except PdfError:
-                self.encoding = None
+            self.encoding = cmap(encoding)
+            self.identity = self.encoding is None
         elif isinstance(encoding, PdfName):
             name = encoding.value
             self.identity = name in ("Identity-H", "Identity-V")
@@ -571,8 +583,34 @@ class _Extractor:
         self.reader = reader
         self.chunks: list[TextChunk] = []
         self.operations = 0
+        self.content_bytes = 0
         self._fonts: dict[int, _Font | None] = {}  # by id of the font dictionary
         self._form_stack: list[int] = []
+        # Decoded streams and parsed CMaps, by id of the stream (kept with it, so the id stays its own).
+        self._decoded: dict[int, tuple[PdfStream, bytes | None]] = {}
+        self._cmaps: dict[int, tuple[PdfStream, CMap | None]] = {}
+
+    def count_bytes(self, size: int) -> None:
+        self.content_bytes += size
+        if self.content_bytes > MAX_CONTENT_BYTES:
+            raise PdfSyntaxError(f"page content runs more than {MAX_CONTENT_BYTES} bytes")
+
+    def decoded(self, stream: PdfStream) -> bytes | None:
+        """A stream's data, decoded the first time it is asked for; None if it cannot be."""
+        entry = self._decoded.get(id(stream))
+        if entry is None:
+            try:
+                data: bytes | None = self.reader.decode_stream(stream)
+            except PdfError:
+                data = None
+            entry = self._decoded[id(stream)] = (stream, data)
+        return entry[1]
+
+    def cmap(self, stream: PdfStream) -> CMap | None:
+        entry = self._cmaps.get(id(stream))
+        if entry is None:
+            entry = self._cmaps[id(stream)] = (stream, _parse_cmap(self.reader, stream))
+        return entry[1]
 
     def run(self, data: bytes, resources: PdfDictionary | None, ctm: Matrix) -> None:
         r = self.reader.resolve
@@ -580,6 +618,7 @@ class _Extractor:
         ts = _TextState()
         tm: Matrix = _IDENTITY
         tlm: Matrix = _IDENTITY
+        self.count_bytes(len(data))
         for op, args in parse_content(data):
             self.operations += 1
             if self.operations > MAX_OPERATIONS:
@@ -692,7 +731,7 @@ class _Extractor:
         key = id(font)
         if key not in self._fonts:
             try:
-                self._fonts[key] = _Font(self.reader, font)
+                self._fonts[key] = _Font(self.reader, font, self.cmap)
             except PdfError:
                 self._fonts[key] = None
         return self._fonts[key]
@@ -712,9 +751,8 @@ class _Extractor:
         matrix_array = r(form.dictionary.get("Matrix"))
         matrix = (_matrix([r(x) for x in matrix_array]) if isinstance(matrix_array, PdfArray) else None) or _IDENTITY
         own = r(form.dictionary.get("Resources"))
-        try:
-            data = self.reader.decode_stream(form)
-        except PdfError:
+        data = self.decoded(form)
+        if data is None:
             return
         self._form_stack.append(key)
         try:
@@ -795,10 +833,16 @@ def extract_chunks(reader: "PdfReader", page: PdfDictionary) -> list[TextChunk]:
     contents = r(page.get("Contents"))
     streams = list(contents) if isinstance(contents, PdfArray) else [contents]
     data = bytearray()
+    decoded: dict[int, tuple[PdfStream, bytes]] = {}  # a page may list one stream many times
     for item in streams:
         stream = r(item)
         if isinstance(stream, PdfStream):
-            data += reader.decode_stream(stream)
+            if id(stream) not in decoded:
+                decoded[id(stream)] = (stream, reader.decode_stream(stream))
+            part = decoded[id(stream)][1]
+            if len(data) + len(part) + 1 > MAX_CONTENT_BYTES:
+                raise PdfSyntaxError(f"page content runs more than {MAX_CONTENT_BYTES} bytes")
+            data += part
             data += b"\n"  # streams split at token boundaries (7.8.2)
     extractor = _Extractor(reader)
     extractor.run(bytes(data), resources if isinstance(resources, PdfDictionary) else None, _IDENTITY)

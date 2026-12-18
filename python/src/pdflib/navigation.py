@@ -16,7 +16,10 @@ and read them with :meth:`pdflib.PdfReader.page_labels` and
 Untrusted files: the number and name trees are read at most
 :data:`MAX_TREE_DEPTH` levels deep, each node once, and at most
 :data:`MAX_ENTRIES` entries in all; a label's number is capped so that
-writing it as letters or Roman numerals stays short.
+writing it as letters or Roman numerals stays short, and a label's prefix is
+cut to :data:`MAX_PREFIX` characters, since it is repeated on every page of its
+range. An attachment's data is decoded once, however many file
+specifications share it.
 """
 
 from __future__ import annotations
@@ -43,6 +46,8 @@ __all__ = ["Attachment", "ViewerPreferences", "LABEL_STYLES", "PAGE_LAYOUTS", "P
 
 MAX_TREE_DEPTH = 32
 MAX_ENTRIES = 100_000
+#: The longest page label prefix read, in characters (code points).
+MAX_PREFIX = 256
 # Labels past this number are written in decimal: "Z" repeated a million times is no label.
 _MAX_LETTERED = 26 * 100
 _MAX_ROMAN = 4999
@@ -256,7 +261,7 @@ def read_page_labels(reader: "PdfReader") -> list[str]:
         prefix = reader.resolve(label.get("P"))
         start = reader.resolve(label.get("St"))
         ranges.append((key.value, styles.get(style.value) if isinstance(style, PdfName) else None,
-                       prefix.to_text() if isinstance(prefix, PdfString) else "",
+                       prefix.to_text()[:MAX_PREFIX] if isinstance(prefix, PdfString) else "",
                        start.value if isinstance(start, PdfInteger) and 1 <= start.value <= 2**31 - 1 else 1))
     ranges.sort(key=lambda r: r[0])
     if not ranges or ranges[0][0] != 0:
@@ -273,6 +278,7 @@ def read_attachments(reader: "PdfReader") -> list[Attachment]:
     if not isinstance(names, PdfDictionary):
         return []
     out = []
+    decoded: dict[int, tuple[PdfStream, bytes]] = {}  # by id of the stream: file specifications may share one
     for key, value in _tree_entries(reader, names.get("EmbeddedFiles"), "Names"):
         spec = reader.resolve(value)
         if not isinstance(spec, PdfDictionary):
@@ -294,7 +300,10 @@ def read_attachments(reader: "PdfReader") -> list[Attachment]:
         subtype = reader.resolve(stream.dictionary.get("Subtype"))
         description = reader.resolve(spec.get("Desc"))
         relationship = reader.resolve(spec.get("AFRelationship"))
-        out.append(Attachment(name, reader.decode_stream(stream),
+        if id(stream) not in decoded:
+            decoded[id(stream)] = (stream, reader.decode_stream(stream))
+        data = decoded[id(stream)][1]
+        out.append(Attachment(name, data,
                               subtype.value if isinstance(subtype, PdfName) else None,
                               description.to_text() if isinstance(description, PdfString) else None,
                               relationship.value if isinstance(relationship, PdfName) else None))

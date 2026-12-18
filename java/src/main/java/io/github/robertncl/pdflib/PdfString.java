@@ -15,6 +15,7 @@ public final class PdfString extends PdfObject {
 
     private final byte[] value;
     private final boolean hex;
+    private String text; // toText(), once worked out; the value never changes
 
     public PdfString(byte[] value) {
         this(value, false);
@@ -64,8 +65,20 @@ public final class PdfString extends PdfObject {
     /**
      * Reads a text string (7.9.2.2): UTF-16BE or UTF-8 after a byte order mark, otherwise
      * PDFDocEncoding (Annex D.3). Bytes that are not valid become U+FFFD.
+     *
+     * <p>The text is worked out once and kept: in a file, many objects can refer to one string,
+     * and each would otherwise get its own copy.
      */
     public String toText() {
+        String found = text;
+        if (found == null) {
+            found = decodeText();
+            text = found;
+        }
+        return found;
+    }
+
+    private String decodeText() {
         if (value.length >= 2 && (value[0] & 0xFF) == 0xFE && (value[1] & 0xFF) == 0xFF) {
             return new String(value, 2, value.length - 2, StandardCharsets.UTF_16BE);
         }

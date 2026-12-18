@@ -179,6 +179,8 @@ def _pdf_doc_encoding() -> tuple[str, ...]:
 
 
 _PDF_DOC = _pdf_doc_encoding()
+# For str.translate, after decoding as Latin-1: only the codes that differ.
+_PDF_DOC_TABLE = {code: char for code, char in enumerate(_PDF_DOC) if char != chr(code)}
 
 
 class PdfString(PdfObject):
@@ -188,13 +190,14 @@ class PdfString(PdfObject):
     which case it is written as a hexadecimal string ``<...>``.
     """
 
-    __slots__ = ("value", "hex")
+    __slots__ = ("value", "hex", "_text")
 
     def __init__(self, value: bytes | bytearray, hex: bool = False) -> None:
         if not isinstance(value, (bytes, bytearray)):
             raise TypeError("PdfString holds bytes; use PdfString.text() for text")
         self.value = bytes(value)
         self.hex = hex
+        self._text: tuple[bytes, str] | None = None
 
     @classmethod
     def text(cls, text: str) -> "PdfString":
@@ -211,13 +214,21 @@ class PdfString(PdfObject):
     def to_text(self) -> str:
         """Read a text string (7.9.2.2): UTF-16BE or UTF-8 after a byte order
         mark, otherwise PDFDocEncoding (Annex D.3). Bytes that are not valid
-        become U+FFFD."""
+        become U+FFFD.
+
+        The text is worked out once and kept: in a file, many objects can
+        refer to one string, and each would otherwise get its own copy."""
         value = self.value
+        if self._text is not None and self._text[0] is value:
+            return self._text[1]
         if value[:2] == b"\xfe\xff":
-            return value[2:].decode("utf-16-be", "replace")
-        if value[:3] == b"\xef\xbb\xbf":
-            return value[3:].decode("utf-8", "replace")
-        return "".join(map(_PDF_DOC.__getitem__, value))
+            text = value[2:].decode("utf-16-be", "replace")
+        elif value[:3] == b"\xef\xbb\xbf":
+            text = value[3:].decode("utf-8", "replace")
+        else:
+            text = value.decode("latin-1").translate(_PDF_DOC_TABLE)
+        self._text = (value, text)
+        return text
 
     def write_to(self, out: bytearray) -> None:
         if self.hex:
