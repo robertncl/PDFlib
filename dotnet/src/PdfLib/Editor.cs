@@ -637,6 +637,10 @@ public sealed class Editor : IPageOwner
                     {
                         own.Set("Shading", layer.ShadingResources());
                     }
+                    if (layer.HasPatterns)
+                    {
+                        own.Set("Pattern", layer.PatternResources(c.Add));
+                    }
                     if (layer.Layers.Count > 0)
                     {
                         own.Set("Properties", OptionalContent.PropertiesResources(layer.Layers, layerRefs));

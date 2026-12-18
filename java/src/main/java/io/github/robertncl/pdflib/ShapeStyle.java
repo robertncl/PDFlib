@@ -19,6 +19,8 @@ public final class ShapeStyle {
 
     private Paint stroke = Color.BLACK;
     private Paint fill;
+    private Pattern strokePattern;
+    private Pattern fillPattern;
     private double lineWidth = 1;
     private double[] dash;
     private double dashPhase;
@@ -29,12 +31,31 @@ public final class ShapeStyle {
     /** The outline's color, or null for no outline. */
     public ShapeStyle stroke(Paint paint) {
         stroke = paint;
+        strokePattern = null;
         return this;
     }
 
     /** The fill color, or null for no fill. */
     public ShapeStyle fill(Paint paint) {
         fill = paint;
+        fillPattern = null;
+        return this;
+    }
+
+    /**
+     * Strokes the outline with a pattern (a {@link TilingPattern} or a gradient, 8.7.3) in place
+     * of a color, or with none if null.
+     */
+    public ShapeStyle strokePattern(Pattern pattern) {
+        strokePattern = pattern;
+        stroke = null;
+        return this;
+    }
+
+    /** Fills with a pattern (a {@link TilingPattern} or a gradient) in place of a color, or not if null. */
+    public ShapeStyle fillPattern(Pattern pattern) {
+        fillPattern = pattern;
+        fill = null;
         return this;
     }
 
@@ -97,6 +118,24 @@ public final class ShapeStyle {
 
     public Paint getFill() {
         return fill;
+    }
+
+    public Pattern getStrokePattern() {
+        return strokePattern;
+    }
+
+    public Pattern getFillPattern() {
+        return fillPattern;
+    }
+
+    /** The outline's color or pattern, or null. */
+    Object strokeValue() {
+        return strokePattern != null ? strokePattern : stroke;
+    }
+
+    /** The fill color or pattern, or null. */
+    Object fillValue() {
+        return fillPattern != null ? fillPattern : fill;
     }
 
     public double getLineWidth() {

@@ -29,12 +29,14 @@ from .graphics import (
     GraphicsScope,
     Matrix,
     Paint,
+    Pattern,
     Shape,
     SoftMask,
     area_in,
     check_paint,
     ext_gstates,
     multiply,
+    patterns,
     set_paint,
     shadings,
     stroke_style,
@@ -104,6 +106,11 @@ def _check_color(color: Paint) -> tuple[float, ...]:
     return check_paint(color)
 
 
+def _check_fill(value: "Paint | Pattern") -> "tuple[float, ...] | Pattern":
+    """A color or a pattern (a tiling pattern or a gradient) to stroke or fill with."""
+    return value if isinstance(value, Pattern) else check_paint(value)
+
+
 class Page:
     """A page of a :class:`Document`. Draw on it with the ``draw_`` methods,
     or use :attr:`content` for direct access to the content stream."""
@@ -134,6 +141,8 @@ class Page:
         self.soft_masks: dict[str, SoftMask] = {}
         #: Shading resources (8.7.4.3) this page uses: resource name -> gradient, in order of first use.
         self.shadings: dict[str, Gradient] = {}
+        #: Pattern resources (8.7.3) this page uses: resource name -> (pattern, its matrix), in order of first use.
+        self.patterns: dict[str, tuple[Pattern, Matrix]] = {}
         self._scopes: list[GraphicsScope] = []  # opacity, transformation, clipping and layers, innermost last
         #: Layers (optional content groups) this page draws in: resource name -> layer, in order of first use.
         self.properties: dict[str, Layer] = {}
@@ -462,7 +471,7 @@ class Page:
         """Draw a straight line, ``width`` points wide, in ``color`` (black by
         default). ``dash`` and ``cap`` are as for :meth:`draw_shape`."""
         c = self.content
-        stroke = _check_color(color) if color is not None else None
+        stroke = _check_fill(color) if color is not None else None
         with marked(self, "Artifact"):
             c.save_state()
             stroke_style(c, width, dash, dash_phase, cap, None)
@@ -484,8 +493,8 @@ class Page:
             return
         if stroke is None and fill is None:
             return
-        stroke_color = _check_color(stroke) if stroke is not None else None
-        fill_color = _check_color(fill) if fill is not None else None
+        stroke_color = _check_fill(stroke) if stroke is not None else None
+        fill_color = _check_fill(fill) if fill is not None else None
         c = self.content
         with marked(self, "Artifact"):
             c.save_state()
@@ -510,7 +519,9 @@ class Page:
                    line_width: float = 1, *, even_odd: bool = False, dash: Sequence[float] | None = None,
                    dash_phase: float = 0, cap: str | None = None, join: str | None = None) -> None:
         """Stroke ``shape`` with ``stroke`` (black by default; None for no
-        outline) and fill it with ``fill`` (None by default).
+        outline) and fill it with ``fill`` (None by default). Each is a color
+        or a :class:`Pattern`: a :class:`TilingPattern`, or a gradient spread
+        over the page in the coordinates in force (8.7.3).
 
         ``line_width`` is the outline's width in points. ``dash`` is a dash
         pattern: lengths of dashes and gaps, in turn, such as ``[3, 2]``,
@@ -524,8 +535,8 @@ class Page:
             raise ValueError("draw_shape needs a Shape with at least one subpath")
         if stroke is None and fill is None:
             return
-        stroke_color = _check_color(stroke) if stroke is not None else None
-        fill_color = _check_color(fill) if fill is not None else None
+        stroke_color = _check_fill(stroke) if stroke is not None else None
+        fill_color = _check_fill(fill) if fill is not None else None
         c = self.content
         with marked(self, "Artifact"):
             c.save_state()
@@ -709,7 +720,17 @@ class Page:
         c.clip(even_odd).end_path()
         return GraphicsScope(self)
 
-    def _paint(self, color: Paint, stroke: bool) -> None:
+    def _paint(self, color: "Paint | Pattern", stroke: bool) -> None:
+        if isinstance(color, Pattern):
+            matrix = self._matrix()
+            resource = next((name for name, (p, m) in self.patterns.items() if p is color and m == matrix), None)
+            if resource is None:
+                resource = f"P{len(self.patterns) + 1}"
+                self.patterns[resource] = (color, matrix)
+            if color.cmyk:
+                self._cmyk = True
+            (self.content.set_stroke_pattern if stroke else self.content.set_fill_pattern)(resource)
+            return
         values = _check_color(color)
         if len(values) == 4:
             self._cmyk = True
@@ -1142,6 +1163,8 @@ class Document:
                 resources["ExtGState"] = ext_gstates(page.ext_gstates, page.blend_modes, page.soft_masks, writer.add)
             if page.shadings:
                 resources["Shading"] = shadings(page.shadings)
+            if page.patterns:
+                resources["Pattern"] = patterns(page.patterns, writer.add)
             if page.properties:
                 resources["Properties"] = _layers.properties_resources(page.properties, layer_refs)
             page_dict = {

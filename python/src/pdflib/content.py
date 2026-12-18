@@ -90,6 +90,20 @@ class ContentBuilder:
     def set_stroke_cmyk(self, c: float, m: float, y: float, k: float) -> "ContentBuilder":
         return self._op(b"K", c, m, y, k)
 
+    def set_fill_pattern(self, resource_name: str) -> "ContentBuilder":
+        """Fill with a Pattern resource (8.7.3.2): ``/Pattern cs /name scn``."""
+        self._out += b"/Pattern "
+        self._op(b"cs")
+        self._out += PdfName(resource_name).to_bytes() + b" "
+        return self._op(b"scn")
+
+    def set_stroke_pattern(self, resource_name: str) -> "ContentBuilder":
+        """Stroke with a Pattern resource (8.7.3.2): ``/Pattern CS /name SCN``."""
+        self._out += b"/Pattern "
+        self._op(b"CS")
+        self._out += PdfName(resource_name).to_bytes() + b" "
+        return self._op(b"SCN")
+
     # Path construction and painting (8.5)
     def move_to(self, x: float, y: float) -> "ContentBuilder":
         return self._op(b"m", x, y)

@@ -10,7 +10,7 @@ namespace PdfLib;
 /// <c>extend</c> (the default) the colors at the ends carry on beyond them; otherwise nothing is
 /// painted there.
 /// </remarks>
-public abstract class Gradient
+public abstract class Gradient : Pattern
 {
     /// <summary>A color at an offset along a gradient, from 0 to 1.</summary>
     public readonly record struct Stop(double Offset, Paint Color);
@@ -59,6 +59,12 @@ public abstract class Gradient
     internal bool IsCmyk => _colors[0].Length == 4;
 
     internal bool IsGray => _colors[0].Length == 1;
+
+    internal override bool UsesCmyk => IsCmyk;
+
+    /// <summary>The shading pattern dictionary (Table 76).</summary>
+    internal override PdfObject ToPattern(double[]? matrix, Func<PdfObject, PdfReference> add) =>
+        WithMatrix(new PdfDictionary().Set("Type", new PdfName("Pattern")).Set("PatternType", 2).Set("Shading", ToDictionary()), matrix);
 
     private protected static void Finite(params double[] values)
     {

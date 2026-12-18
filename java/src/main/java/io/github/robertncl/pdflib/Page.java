@@ -625,12 +625,12 @@ public class Page {
      * the style has no stroke color.
      */
     public void drawLine(double x1, double y1, double x2, double y2, ShapeStyle style) {
-        if (style.getStroke() != null) {
-            drawLine(x1, y1, x2, y2, style.getLineWidth(), style.getStroke(), style);
+        if (style.strokeValue() != null) {
+            drawLine(x1, y1, x2, y2, style.getLineWidth(), style.strokeValue(), style);
         }
     }
 
-    private void drawLine(double x1, double y1, double x2, double y2, double lineWidth, Paint color,
+    private void drawLine(double x1, double y1, double x2, double y2, double lineWidth, Object color,
             ShapeStyle style) {
         if (!(Double.isFinite(lineWidth) && lineWidth >= 0)) {
             throw new IllegalArgumentException("line width must be a finite number, at least 0");
@@ -666,8 +666,8 @@ public class Page {
             drawShape(new Shape().rect(x, y, width, height, radius), style);
             return;
         }
-        Paint stroke = style.getStroke();
-        Paint fill = style.getFill();
+        Object stroke = style.strokeValue();
+        Object fill = style.fillValue();
         if (stroke == null && fill == null) {
             return;
         }
@@ -704,8 +704,8 @@ public class Page {
         if (shape == null || shape.isEmpty()) {
             throw new IllegalArgumentException("drawShape needs a Shape with at least one subpath");
         }
-        Paint stroke = style.getStroke();
-        Paint fill = style.getFill();
+        Object stroke = style.strokeValue();
+        Object fill = style.fillValue();
         if (stroke == null && fill == null) {
             return;
         }
@@ -838,7 +838,7 @@ public class Page {
         double[] bbox = areaIn(matrix(), area());
         String resource = null;
         for (Map.Entry<String, SoftMask> e : softMasks.entrySet()) {
-            if (e.getValue().gradient() == gradient && java.util.Arrays.equals(e.getValue().bbox(), bbox)) {
+            if (e.getValue().gradient() == gradient && sameValues(e.getValue().bbox(), bbox)) {
                 resource = e.getKey();
                 break;
             }
@@ -1083,10 +1083,80 @@ public class Page {
         return states;
     }
 
-    private void paint(Paint color, boolean stroke) {
+    /** A pattern this page uses, mapped to the page by its matrix (null for none). */
+    record PatternUse(Pattern pattern, double[] matrix) {
+    }
+
+    private final Map<String, PatternUse> patterns = new LinkedHashMap<>(); // Pattern resources, in order of first use
+
+    private void paint(Object color, boolean stroke) {
+        if (color instanceof Pattern pattern) {
+            double[] m = matrix();
+            double[] matrix = sameValues(m, new double[] {1, 0, 0, 1, 0, 0}) ? null : m;
+            String resource = null;
+            for (Map.Entry<String, PatternUse> e : patterns.entrySet()) {
+                if (e.getValue().pattern() == pattern && sameValues(e.getValue().matrix(), matrix)) {
+                    resource = e.getKey();
+                    break;
+                }
+            }
+            if (resource == null) {
+                resource = "P" + (patterns.size() + 1);
+                patterns.put(resource, new PatternUse(pattern, matrix));
+            }
+            if (pattern instanceof Gradient g ? g.isCmyk() : ((TilingPattern) pattern).isCmyk()) {
+                cmyk = true;
+            }
+            if (stroke) {
+                content.setStrokePattern(resource);
+            } else {
+                content.setFillPattern(resource);
+            }
+            return;
+        }
         if (color instanceof Paint.Cmyk) {
             cmyk = true;
         }
-        content.setPaint(color, stroke);
+        content.setPaint((Paint) color, stroke);
+    }
+
+    /** Whether two lists of numbers (or both null) hold the same values, 0 and -0 alike. */
+    static boolean sameValues(double[] a, double[] b) {
+        if (a == null || b == null) {
+            return a == b;
+        }
+        if (a.length != b.length) {
+            return false;
+        }
+        for (int i = 0; i < a.length; i++) {
+            if (a[i] != b[i]) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** Whether this page strokes or fills with patterns (Pattern resources). */
+    boolean hasPatterns() {
+        return !patterns.isEmpty();
+    }
+
+    /** The Pattern resources: tiling patterns added with {@code add}, shading patterns direct. */
+    PdfDictionary patternResources(java.util.function.Function<PdfObject, PdfReference> add) {
+        PdfDictionary resources = new PdfDictionary();
+        patterns.forEach((name, use) -> {
+            if (use.pattern() instanceof TilingPattern tile) {
+                resources.put(name, add.apply(tile.toStream(use.matrix())));
+            } else {
+                PdfDictionary d = new PdfDictionary().put("Type", new PdfName("Pattern")).put("PatternType", 2)
+                        .put("Shading", ((Gradient) use.pattern()).toDictionary());
+                if (use.matrix() != null) {
+                    double[] m = use.matrix();
+                    d.put("Matrix", PdfArray.of(m[0], m[1], m[2], m[3], m[4], m[5]));
+                }
+                resources.put(name, d);
+            }
+        });
+        return resources;
     }
 }

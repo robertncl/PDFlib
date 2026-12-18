@@ -1,7 +1,7 @@
 """Shapes, colors and graphics state for drawing on pages (ISO 32000-1:2008,
 8.4 "Graphics State", 8.5 "Path Construction and Painting" and 8.6.4
 "Device Colour Spaces"; 11.3.5 "Blend Mode", 11.3.7 "Constant Opacity" and
-11.6.5 "Specifying Soft Masks").
+11.6.5 "Specifying Soft Masks"; 8.7 "Patterns").
 
 A :class:`Shape` is a path made of lines, Bézier curves, rectangles and
 ellipses: :meth:`Page.draw_shape` strokes or fills it, and :meth:`Page.clip`
@@ -27,7 +27,8 @@ from .objects import PdfDictionary, PdfName, PdfObject, PdfReference, PdfStream
 if TYPE_CHECKING:
     from .document import Page
 
-__all__ = ["Shape", "GraphicsScope", "Paint", "Gradient", "LinearGradient", "RadialGradient"]
+__all__ = ["Shape", "GraphicsScope", "Paint", "Pattern", "TilingPattern", "Gradient", "LinearGradient",
+           "RadialGradient"]
 
 #: A color: gray as a number or a 1-tuple, RGB as a 3-tuple, CMYK as a 4-tuple; components from 0 to 1.
 Paint = Union[float, Sequence[float]]
@@ -205,9 +206,98 @@ class GraphicsScope:
         self.close()
 
 
-class Gradient:
+class Pattern:
+    """What a shape can be stroked or filled with in place of a color (8.7): a
+    :class:`TilingPattern` or a gradient. Its coordinates are those in force
+    where it is used, like the shape's."""
+
+    __slots__ = ()
+
+    @property
+    def cmyk(self) -> bool:
+        raise NotImplementedError
+
+    def to_pattern(self, matrix: Matrix, add: Callable[[PdfObject], PdfReference]) -> PdfObject:
+        """The pattern object, mapped to the page by ``matrix``."""
+        raise NotImplementedError
+
+
+_IDENTITY: Matrix = (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+
+
+class TilingPattern(Pattern):
+    """A cell ``width`` by ``height`` points, repeated every ``x_step`` points
+    across and ``y_step`` up (the cell's size by default), in rows and columns
+    from the origin (a colored tiling pattern, 8.7.3.3). Draw the cell with
+    :meth:`fill` and :meth:`stroke`, in its own coordinates from (0, 0)::
+
+        checks = TilingPattern(20, 20).fill(Shape().rect(0, 0, 10, 10).rect(10, 10, 10, 10), (0.8, 0.8, 0.8))
+        page.draw_rect(72, 600, 200, 100, stroke=None, fill=checks)
+    """
+
+    __slots__ = ("width", "height", "x_step", "y_step", "content", "_cmyk")
+
+    def __init__(self, width: float, height: float, x_step: float | None = None, y_step: float | None = None) -> None:
+        self.width, self.height = float(width), float(height)
+        self.x_step = self.width if x_step is None else float(x_step)
+        self.y_step = self.height if y_step is None else float(y_step)
+        values = (self.width, self.height, self.x_step, self.y_step)
+        if not all(math.isfinite(v) and v > 0 for v in values):
+            raise ValueError("a tiling pattern's size and steps are finite numbers above 0")
+        self.content = ContentBuilder()
+        self._cmyk = False
+
+    @property
+    def cmyk(self) -> bool:
+        return self._cmyk
+
+    def _paint(self, color: Paint, stroke: bool) -> None:
+        values = check_paint(color)
+        self._cmyk |= len(values) == 4
+        set_paint(self.content, values, stroke)
+
+    def fill(self, shape: "Shape", color: Paint, even_odd: bool = False) -> "TilingPattern":
+        """Fill ``shape`` in the cell with ``color``."""
+        if not isinstance(shape, Shape) or shape.empty:
+            raise ValueError("fill needs a Shape with at least one subpath")
+        c = self.content
+        c.save_state()
+        self._paint(color, stroke=False)
+        shape.write(c)
+        c.fill_even_odd() if even_odd else c.fill()
+        c.restore_state()
+        return self
+
+    def stroke(self, shape: "Shape", color: Paint, line_width: float = 1, *, dash: Sequence[float] | None = None,
+               dash_phase: float = 0, cap: str | None = None, join: str | None = None) -> "TilingPattern":
+        """Stroke ``shape`` in the cell with ``color``; the style is as for :meth:`Page.draw_shape`."""
+        if not isinstance(shape, Shape) or shape.empty:
+            raise ValueError("stroke needs a Shape with at least one subpath")
+        c = self.content
+        c.save_state()
+        stroke_style(c, line_width, dash, dash_phase, cap, join)
+        self._paint(color, stroke=True)
+        shape.write(c)
+        c.stroke()
+        c.restore_state()
+        return self
+
+    def to_pattern(self, matrix: Matrix, add: Callable[[PdfObject], PdfReference]) -> PdfObject:
+        """The pattern stream (Table 75), added with ``add``."""
+        if not self.content.data:
+            raise ValueError("a tiling pattern needs something drawn in its cell")
+        d = PdfDictionary({"Type": PdfName("Pattern"), "PatternType": 1, "PaintType": 1, "TilingType": 1,
+                           "BBox": [0, 0, self.width, self.height], "XStep": self.x_step, "YStep": self.y_step,
+                           "Resources": PdfDictionary()})
+        if matrix != _IDENTITY:
+            d["Matrix"] = list(matrix)
+        return add(PdfStream(self.content.data, d))
+
+
+class Gradient(Pattern):
     """A smooth blend of colors (a shading, 8.7.4.5): see :class:`LinearGradient`
-    and :class:`RadialGradient`, and :meth:`Page.fill_gradient`.
+    and :class:`RadialGradient`, and :meth:`Page.fill_gradient`. A gradient is
+    also a :class:`Pattern`, to stroke or fill shapes with.
 
     ``stops`` are (offset, color) pairs: offsets from 0 to 1 in increasing
     order, and colors all gray, all RGB or all CMYK. Before the first stop the
@@ -242,6 +332,13 @@ class Gradient:
     @property
     def cmyk(self) -> bool:
         return len(self.colors[0]) == 4
+
+    def to_pattern(self, matrix: Matrix, add: Callable[[PdfObject], PdfReference]) -> PdfObject:
+        """The shading pattern dictionary (Table 76)."""
+        d = PdfDictionary({"Type": PdfName("Pattern"), "PatternType": 2, "Shading": self.to_dictionary()})
+        if matrix != _IDENTITY:
+            d["Matrix"] = list(matrix)
+        return d
 
     def to_dictionary(self) -> PdfDictionary:
         """The shading dictionary (Table 78, 80, 81), its colors blended by
@@ -291,6 +388,11 @@ class RadialGradient(Gradient):
 
     def _coords(self) -> list[float]:
         return list(self.circles)
+
+
+def patterns(used: dict[str, tuple[Pattern, Matrix]], add: Callable[[PdfObject], PdfReference]) -> PdfDictionary:
+    """The Pattern resources: tiling patterns added with ``add``, shading patterns direct."""
+    return PdfDictionary({name: pattern.to_pattern(matrix, add) for name, (pattern, matrix) in used.items()})
 
 
 def shadings(gradients: dict[str, Gradient]) -> PdfDictionary:

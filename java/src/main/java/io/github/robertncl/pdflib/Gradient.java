@@ -12,7 +12,7 @@ import java.util.List;
  * {@code extend} (the default) the colors at the ends carry on beyond them; otherwise nothing is
  * painted there.
  */
-public abstract sealed class Gradient permits LinearGradient, RadialGradient {
+public abstract sealed class Gradient implements Pattern permits LinearGradient, RadialGradient {
 
     /** A color at an offset along a gradient, from 0 to 1. */
     public record Stop(double offset, Paint color) {

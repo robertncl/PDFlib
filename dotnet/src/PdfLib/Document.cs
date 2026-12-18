@@ -524,13 +524,13 @@ public class Page
     /// </summary>
     public void DrawLine(double x1, double y1, double x2, double y2, ShapeStyle style)
     {
-        if (style.Stroke is { } stroke)
+        if (style.StrokeValue is { } stroke)
         {
             DrawLine(x1, y1, x2, y2, style.LineWidth, stroke, style);
         }
     }
 
-    private void DrawLine(double x1, double y1, double x2, double y2, double lineWidth, Paint? color, ShapeStyle? style)
+    private void DrawLine(double x1, double y1, double x2, double y2, double lineWidth, object? color, ShapeStyle? style)
     {
         if (!(double.IsFinite(lineWidth) && lineWidth >= 0))
         {
@@ -577,8 +577,8 @@ public class Page
             DrawShape(new Shape().Rect(x, y, width, height, radius), style);
             return;
         }
-        Paint? outline = style.Stroke;
-        Paint? fill = style.Fill;
+        object? outline = style.StrokeValue;
+        object? fill = style.FillValue;
         if (outline is null && fill is null)
         {
             return;
@@ -629,8 +629,8 @@ public class Page
             throw new ArgumentException("DrawShape needs a Shape with at least one subpath", nameof(shape));
         }
         style ??= new ShapeStyle();
-        Paint? outline = style.Stroke;
-        Paint? fill = style.Fill;
+        object? outline = style.StrokeValue;
+        object? fill = style.FillValue;
         if (outline is null && fill is null)
         {
             return;
@@ -778,7 +778,7 @@ public class Page
         string? resource = null;
         foreach (var (name, mask) in _softMasks)
         {
-            if (ReferenceEquals(mask.Gradient, gradient) && mask.BBox.SequenceEqual(bbox))
+            if (ReferenceEquals(mask.Gradient, gradient) && SameValues(mask.BBox, bbox))
             {
                 resource = name;
                 break;
@@ -1032,13 +1032,83 @@ public class Page
         return states;
     }
 
-    private void SetPaint(Paint paint, bool stroke)
+    private readonly List<KeyValuePair<string, (Pattern Pattern, double[]? Matrix)>> _patterns = new(); // in order of first use
+
+    private void SetPaint(object value, bool stroke)
     {
+        if (value is Pattern pattern)
+        {
+            double[] m = Matrix();
+            double[]? matrix = SameValues(m, new double[] { 1, 0, 0, 1, 0, 0 }) ? null : m;
+            string? resource = null;
+            foreach (var (name, use) in _patterns)
+            {
+                if (ReferenceEquals(use.Pattern, pattern) && SameValues(use.Matrix, matrix))
+                {
+                    resource = name;
+                    break;
+                }
+            }
+            if (resource is null)
+            {
+                resource = "P" + (_patterns.Count + 1);
+                _patterns.Add(new(resource, (pattern, matrix)));
+            }
+            if (pattern.UsesCmyk)
+            {
+                UsesCmyk = true;
+            }
+            if (stroke)
+            {
+                Content.SetStrokePattern(resource);
+            }
+            else
+            {
+                Content.SetFillPattern(resource);
+            }
+            return;
+        }
+        var paint = (Paint)value;
         if (paint.IsCmyk)
         {
             UsesCmyk = true;
         }
         Content.SetPaint(paint, stroke);
+    }
+
+    /// <summary>Whether two lists of numbers (or both null) hold the same values, 0 and -0 alike.</summary>
+    internal static bool SameValues(double[]? a, double[]? b)
+    {
+        if (a is null || b is null)
+        {
+            return a is null && b is null;
+        }
+        if (a.Length != b.Length)
+        {
+            return false;
+        }
+        for (int i = 0; i < a.Length; i++)
+        {
+            if (a[i] != b[i])
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /// <summary>Whether this page strokes or fills with patterns (Pattern resources).</summary>
+    internal bool HasPatterns => _patterns.Count > 0;
+
+    /// <summary>The Pattern resources: tiling patterns added with <paramref name="add"/>, shading patterns direct.</summary>
+    internal PdfDictionary PatternResources(Func<PdfObject, PdfReference> add)
+    {
+        var resources = new PdfDictionary();
+        foreach (var (name, use) in _patterns)
+        {
+            resources.Set(name, use.Pattern.ToPattern(use.Matrix, add));
+        }
+        return resources;
     }
 }
 
@@ -1515,6 +1585,10 @@ public sealed class Document : IPageOwner
             if (page.HasShadings)
             {
                 resources.Set("Shading", page.ShadingResources());
+            }
+            if (page.HasPatterns)
+            {
+                resources.Set("Pattern", page.PatternResources(o => writer.Add(o)));
             }
             if (page.Layers.Count > 0)
             {
