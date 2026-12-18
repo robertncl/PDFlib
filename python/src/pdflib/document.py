@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Callable, Mapping, Sequence
 
+from .barcodes import Barcode
 from .annotations import _Ink, _Line, _Markup, _New, _Note, _Shape, _Text, _box, _color, write_annotations
 from .content import ContentBuilder
 from .forms import (
@@ -470,6 +471,31 @@ class Page:
         self.images[resource] = image
         with marked(self, "Figure"):
             self.content.save_state().transform(width, 0, 0, height, x, y).draw_xobject(resource).restore_state()
+
+    def draw_barcode(self, barcode: Barcode, x: float, y: float, width: float, height: float | None = None,
+                     color: Paint = (0, 0, 0), alt: str | None = None) -> None:
+        """Draw ``barcode`` (a :class:`Code128` or :class:`QRCode`) with its
+        lower-left corner at (x, y), ``width`` points wide. ``height`` is, by
+        default, the width for a QR Code, and 15% of the width (at least 18
+        points) for Code 128. ``color`` is the dark modules' paint: a color or
+        a :class:`Pattern`. Leave the quiet zone around it clear: 10 modules on
+        either side of Code 128, 4 all round a QR Code.
+
+        In a tagged document the barcode is a ``Figure`` whose alternate
+        description is ``alt``, by default the text it encodes."""
+        if not isinstance(barcode, Barcode):
+            raise TypeError("barcode must be a Code128 or a QRCode")
+        if height is None:
+            height = width if barcode.rows > 1 else max(0.15 * width, 18)
+        shape = barcode.shape(x, y, width, height)
+        fill = _check_fill(color)
+        c = self.content
+        with marked(self, "Figure", alt if alt is not None else barcode.text):
+            c.save_state()
+            self._paint(fill, stroke=False)
+            shape.write(c)
+            c.fill()
+            c.restore_state()
 
     def draw_line(self, x1: float, y1: float, x2: float, y2: float, width: float = 1,
                   color: Paint | None = None, *, dash: Sequence[float] | None = None, dash_phase: float = 0,

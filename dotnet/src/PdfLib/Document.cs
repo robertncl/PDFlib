@@ -631,6 +631,41 @@ public class Page
     }
 
     /// <summary>
+    /// Draws <paramref name="barcode"/> (<see cref="Code128"/> or <see cref="QRCode"/>) with its
+    /// lower-left corner at (x, y), <paramref name="width"/> points wide. <paramref name="height"/>
+    /// is, by default, the width for a QR Code, and 15% of the width (at least 18 points) for Code
+    /// 128. <paramref name="color"/> (black by default) paints the dark modules. Leave the quiet zone
+    /// around it clear: 10 modules on either side of Code 128, 4 all round a QR Code. In a tagged
+    /// document the barcode is a Figure whose alternate description is <paramref name="alt"/>, or
+    /// the text it encodes.
+    /// </summary>
+    public void DrawBarcode(Barcode barcode, double x, double y, double width, double? height = null, Paint? color = null,
+        string? alt = null) =>
+        DrawBarcodeWith(barcode, x, y, width, height, color ?? Color.Black, alt);
+
+    /// <summary>
+    /// Draws <paramref name="barcode"/> like <see cref="DrawBarcode(Barcode, double, double, double, double?, Paint?, string?)"/>,
+    /// its dark modules painted with <paramref name="pattern"/>.
+    /// </summary>
+    public void DrawBarcode(Barcode barcode, double x, double y, double width, double? height, Pattern pattern,
+        string? alt = null) =>
+        DrawBarcodeWith(barcode, x, y, width, height, pattern ?? throw new ArgumentNullException(nameof(pattern)), alt);
+
+    private void DrawBarcodeWith(Barcode barcode, double x, double y, double width, double? height, object paint, string? alt)
+    {
+        ArgumentNullException.ThrowIfNull(barcode);
+        double h = height ?? (barcode.Rows > 1 ? width : Math.Max(0.15 * width, 18));
+        Shape shape = barcode.Shape(x, y, width, h);
+        bool marked = Structure.Begin(this, "Figure", alt ?? barcode.Text);
+        Content.SaveState();
+        SetPaint(paint, false);
+        shape.WriteTo(Content);
+        Content.Fill();
+        Content.RestoreState();
+        Structure.End(this, marked);
+    }
+
+    /// <summary>
     /// Strokes <paramref name="shape"/> with the style's outline (black by default) and fills it with
     /// its fill (none by default): see <see cref="ShapeStyle"/>.
     /// </summary>
