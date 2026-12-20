@@ -151,7 +151,7 @@ public final class CertificateInfo {
     }
 
     /** The text of a directory string (X.520). */
-    private static String text(Asn1.Node node) {
+    static String text(Asn1.Node node) {
         Charset codec = switch (node.tag) {
             case 0x0C -> StandardCharsets.UTF_8;
             case 0x13, 0x14, 0x16, 0x1A -> StandardCharsets.ISO_8859_1;

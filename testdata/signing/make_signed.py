@@ -23,10 +23,10 @@ ROOM = 8000  # bytes kept for the CMS message
 
 
 class _Placeholder(Signer):
-    def _contents_size(self):
+    def _contents_size(self, timestamp=None):
         return ROOM
 
-    def _cms(self, digest_value, signature=None):
+    def _cms(self, digest_value, signature=None, timestamp=None):
         return bytes(ROOM)
 
 

@@ -28,7 +28,7 @@ same calls produce byte-identical files in every language.
 | Compressed output (FlateDecode), LZWDecode reading | ✅ | ✅ | ✅ |
 | Editing: stamps, watermarks, rotation, links, info; incremental update | ✅ | ✅ | ✅ |
 | Editing encrypted files (same passwords, permissions enforced) | ✅ | ✅ | ✅ |
-| Digital signatures: sign (PAdES B-B, RSA or ECDSA on P-256/P-384/P-521) and verify | ✅ | ✅ | ✅ |
+| Digital signatures: sign (PAdES B-B, RSA or ECDSA on P-256/P-384/P-521) and verify; RFC 3161 time stamps on signatures (B-T) and documents | ✅ | ✅ | ✅ |
 | Tables: wrapped cells, column spans, repeated headers, page breaks, rows split across pages | ✅ | ✅ | ✅ |
 | Barcodes: Code 128, QR Code | ✅ | ✅ | ✅ |
 | Text extraction from predefined CJK CMaps (Shift-JIS, EUC, GBK, GB 18030, Big5, UHC, UTF-8/16/32) | ✅ | ✅ | ✅ |
@@ -980,10 +980,59 @@ or a key service and use `Signer.external`.
 - the signature must match the signer's certificate (`valid`);
 - `covers_document` is false if anything was appended after signing.
 
-It does not decide whether to trust the certificate: chains, revocation and time stamps are
-the application's business. Not yet: RSA-PSS keys, time stamps and long-term
-validation (PAdES B-T, B-LT, B-LTA), certification signatures (DocMDP), encrypted private
-keys, and reading what changed after a signature.
+It does not decide whether to trust the certificate: chains and revocation are the
+application's business. Not yet: RSA-PSS keys, long-term validation data (PAdES B-LT),
+certification signatures (DocMDP), encrypted private keys, and reading what changed after
+a signature.
+
+### Time stamps
+
+A time stamp authority (RFC 3161) vouches that data existed at a time. pdflib reaches one
+through a function you give it, which sends the request and returns the answer, so it never
+opens a connection itself and you choose the transport, proxy and credentials:
+
+```python
+import urllib.request
+from pdflib import TimestampAuthority
+
+def send(request: bytes) -> bytes:
+    post = urllib.request.Request("https://tsa.example/", data=request,
+                                  headers={"Content-Type": "application/timestamp-query"})
+    with urllib.request.urlopen(post, timeout=30) as answer:
+        return answer.read()
+
+tsa = TimestampAuthority(send)                       # digest="SHA-256", size=8192, policy=None
+editor.sign(signer, reason="I agree", timestamp=tsa)  # PAdES B-T: the signature is stamped
+...
+editor = Editor(PdfReader("contract-signed.pdf"))
+editor.timestamp(tsa)                                 # a document time stamp (PAdES B-LTA)
+editor.save("contract-stamped.pdf", incremental=True)
+```
+
+Java: `new TimestampAuthority(request -> post(request))`, `new SignatureOptions().timestamp(tsa)`,
+`editor.timestamp(tsa)`. .NET: `new TimestampAuthority(request => Post(request))`,
+`new SignatureOptions { Timestamp = tsa }`, `editor.Timestamp(tsa)`.
+
+With `timestamp=`, the authority stamps the signature value as it is made, and its token is
+kept in the signature as an unsigned attribute (RFC 3161, appendix A; PAdES B-T).
+`Editor.timestamp` adds a document time stamp (ISO 32000-2, 12.8.5): a `DocTimeStamp`
+dictionary whose `ETSI.RFC3161` token covers the whole file like a signature, in a new
+invisible field `Timestamp1` (or an empty signature field you name). Like a signature, it is
+the last change of an edit. Requests ask for the authority's certificate and carry no nonce,
+so they depend only on the data; every answer is checked before it is used: it must be
+granted, be for the data's hash and be signed by the certificate it carries. `size` is the
+room kept for the token (8 KiB by default); a token that does not fit is an error, so raise
+it for an authority whose tokens carry a long chain.
+
+Reading, `signature.timestamp` is the time stamp of a signature, and for a document time
+stamp (`sub_filter == "ETSI.RFC3161"`) the time stamp itself, whose time is also the
+`signing_time`. It is a `TimestampInfo`: `time` (UTC), `authority` (the common name of the
+authority's certificate), `policy`, `serial_number`, `digest`, `intact` (the token is for that
+data), `valid` (and its signature matches its certificate) and `problem`. As for signers,
+trusting the authority is up to the application. The tests run OpenSSL (`openssl ts -reply`)
+as the authority and check the tokens in pdflib's files with `openssl ts -verify`; recorded
+answers (`testdata/signing/make_timestamps.py`) make the stamped files byte-identical in all
+three languages.
 
 ## Merging and splitting
 

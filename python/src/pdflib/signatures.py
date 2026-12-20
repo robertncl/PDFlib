@@ -20,7 +20,7 @@ from __future__ import annotations
 import hashlib
 import math
 import secrets
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Callable, Sequence
 
@@ -38,6 +38,8 @@ _SIGNED_DATA = "1.2.840.113549.1.7.2"
 _CONTENT_TYPE = "1.2.840.113549.1.9.3"
 _MESSAGE_DIGEST = "1.2.840.113549.1.9.4"
 _SIGNING_CERTIFICATE_V2 = "1.2.840.113549.1.9.16.2.47"
+_SIGNATURE_TIME_STAMP = "1.2.840.113549.1.9.16.2.14"  # id-aa-signatureTimeStampToken (RFC 3161, A)
+_TST_INFO = "1.2.840.113549.1.9.16.1.4"  # id-ct-TSTInfo
 _RSA = "1.2.840.113549.1.1.1"
 _SUBJECT_KEY_ID = "2.5.29.14"
 _DIGESTS = {  # name -> (hashlib name, OID, OID of RSA with that digest)
@@ -334,9 +336,12 @@ class Signer:
             asn1.sequence(asn1.oid(_SIGNING_CERTIFICATE_V2),
                           asn1.set_of(asn1.sequence(asn1.sequence(ess_cert_id)))))
 
-    def _cms(self, digest_value: bytes, signature: bytes | None = None) -> bytes:
+    def _cms(self, digest_value: bytes, signature: bytes | None = None,
+             timestamp: "TimestampAuthority | None" = None) -> bytes:
         """The CMS SignedData of a detached signature; without ``signature``, signs
-        the attributes (with one, only builds the message, to learn its size)."""
+        the attributes (with one, only builds the message, to learn its size).
+        With ``timestamp``, the authority stamps the signature value, and the
+        token becomes an unsigned attribute (RFC 3161, appendix A)."""
         attributes = self._attributes(digest_value)
         cert = self.certificate
         if signature is None:
@@ -349,6 +354,10 @@ class Signer:
             signature_algorithm = asn1.sequence(asn1.oid(_RSA), asn1.null())
         else:
             signature_algorithm = asn1.sequence(asn1.oid(_ec.ECDSA_WITH[self.digest]))
+        unsigned = b""
+        if timestamp is not None:
+            token = timestamp.stamp(signature)
+            unsigned = asn1.tlv(0xA1, asn1.sequence(asn1.oid(_SIGNATURE_TIME_STAMP), asn1.set_of(token)))
         digest_algorithm = asn1.sequence(asn1.oid(_DIGESTS[self.digest][1]))
         signer_info = asn1.sequence(
             asn1.integer(1),
@@ -356,7 +365,8 @@ class Signer:
             digest_algorithm,
             asn1.tlv(0xA0, asn1.parse(attributes).content),  # [0] IMPLICIT: the SET's content
             signature_algorithm,
-            asn1.octets(signature))
+            asn1.octets(signature),
+            unsigned)
         signed_data = asn1.sequence(
             asn1.integer(1),
             asn1.set_of(digest_algorithm),
@@ -365,10 +375,12 @@ class Signer:
             asn1.set_of(signer_info))
         return asn1.sequence(asn1.oid(_SIGNED_DATA), asn1.tlv(0xA0, signed_data))
 
-    def _contents_size(self) -> int:
+    def _contents_size(self, timestamp: "TimestampAuthority | None" = None) -> int:
         """The largest size of the CMS message: it does not depend on the bytes
-        signed (an ECDSA signature may be a few bytes shorter, and is padded)."""
-        return len(self._cms(bytes(len(_hash(self.digest, b""))), bytes(self._size)))
+        signed (an ECDSA signature may be a few bytes shorter, and is padded).
+        A time stamp adds its token and the attribute around it."""
+        size = len(self._cms(bytes(len(_hash(self.digest, b""))), bytes(self._size)))
+        return size + (timestamp.size + 64 if timestamp is not None else 0)
 
 
 def pdf_date(time: datetime) -> str:
@@ -441,6 +453,135 @@ class SignatureInfo:
     problem: str | None
     certificates: tuple[CertificateInfo, ...] = field(repr=False)
     signer_certificate: CertificateInfo | None = field(repr=False)
+    #: The time stamp of the signature (PAdES B-T), or, for a document time stamp
+    #: (``sub_filter`` ``ETSI.RFC3161``), the time stamp itself; None if there is none.
+    timestamp: "TimestampInfo | None" = None
+
+
+@dataclass(frozen=True)
+class TimestampInfo:
+    """An RFC 3161 time stamp token, and what checking it found.
+
+    ``intact`` means the token is for the data it stamps (its message imprint
+    matches); ``valid`` that it is intact and signed with the key of
+    ``certificate``, the time stamp authority's. As for signatures, whether
+    that authority deserves trust is the application's business.
+    """
+
+    time: datetime | None
+    #: The common name of the authority's certificate (or its subject), "" if unknown.
+    authority: str
+    policy: str
+    serial_number: int
+    digest: str | None
+    intact: bool
+    valid: bool
+    problem: str | None
+    certificates: tuple[CertificateInfo, ...] = field(repr=False)
+    certificate: CertificateInfo | None = field(repr=False)
+
+
+def _generalized_time(node: Node) -> datetime:
+    """A GeneralizedTime in UTC, as RFC 3161 writes it: YYYYMMDDHHMMSS[.f...]Z."""
+    import re
+
+    match = re.fullmatch(rb"(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})(?:[.,](\d{1,9}))?Z", node.content)
+    if node.tag != 0x18 or match is None:
+        raise Asn1Error("bad time")
+    parts = [int(g) for g in match.groups()[:6]]
+    micro = int((match.group(7) or b"0").ljust(6, b"0")[:6])
+    try:
+        return datetime(*parts, micro, tzinfo=timezone.utc)
+    except ValueError:
+        raise Asn1Error("bad time") from None
+
+
+def check_token(token: bytes, data: bytes) -> TimestampInfo:
+    """Checks the time stamp token ``token`` (a CMS SignedData of a TSTInfo,
+    RFC 3161, 2.4.2) of ``data``."""
+    empty = TimestampInfo(None, "", "", 0, None, False, False, None, (), None)
+    try:
+        sd = _SignedData(token)
+        if sd.content_type != _TST_INFO or sd.content is None:
+            raise Asn1Error("not a time stamp token")
+        info = asn1.parse(sd.content)
+        policy = info.child(1, asn1.OID).to_oid()
+        imprint = info.child(2, asn1.SEQUENCE)
+        digest = _digest_by_oid(imprint.child(0, asn1.SEQUENCE).child(0, asn1.OID).to_oid())
+        hashed = imprint.child(1, asn1.OCTET_STRING).content
+        serial = info.child(3, asn1.INTEGER).to_int()
+        time = _generalized_time(info.child(4))
+    except (Asn1Error, IndexError) as e:
+        return replace(empty, problem=f"the time stamp token cannot be read: {e}")
+    cert = sd.cert
+    found = replace(empty, time=time, policy=policy, serial_number=serial, digest=digest,
+                    certificates=sd.certificates, certificate=cert,
+                    authority=(cert.common_name or cert.subject) if cert else "")
+    if digest is None:
+        return replace(found, problem="the time stamp's digest algorithm is not supported")
+    if _hash(digest, data) != hashed:
+        return replace(found, problem="the time stamp is for other data")
+    intact, valid, problem = sd.verify(sd.content)
+    if not valid:
+        return replace(found, intact=True, problem=f"the time stamp token is not valid: {problem}")
+    return replace(found, intact=True, valid=True)
+
+
+class TimestampAuthority:
+    """A time stamp authority (RFC 3161), reached by ``send``: a function that
+    takes a time stamp request (DER, ``application/timestamp-query``), sends it
+    to the authority (usually an HTTP POST) and returns its answer (DER,
+    ``application/timestamp-reply``). This library never opens a connection
+    itself.
+
+    ``digest`` hashes what is stamped. ``size`` is the room, in bytes, kept in
+    the file for the token: tokens that carry a long certificate chain may need
+    more. ``policy``, a dotted object identifier, asks for that policy.
+    Requests carry no nonce, so they are the same for the same data: the
+    answer is matched to its request by the hash, and checked (its status, its
+    hash and its signature) before it is used.
+    """
+
+    def __init__(self, send: Callable[[bytes], bytes], digest: str = "SHA-256", *, size: int = 8192,
+                 policy: str | None = None) -> None:
+        if not callable(send):
+            raise TypeError("send must be a function")
+        if size < 256:
+            raise ValueError("size is the room for the token, in bytes: at least 256")
+        self.send = send
+        self.digest = _digest_name(digest)
+        self.size = size
+        self.policy = policy
+        if policy is not None:
+            asn1.oid(policy)  # checks it
+
+    def request(self, data: bytes) -> bytes:
+        """The time stamp request (TimeStampReq, RFC 3161, 2.4.1) for ``data``."""
+        imprint = asn1.sequence(asn1.sequence(asn1.oid(_DIGESTS[self.digest][1])),
+                                asn1.octets(_hash(self.digest, data)))
+        policy = asn1.oid(self.policy) if self.policy is not None else b""
+        return asn1.sequence(asn1.integer(1), imprint, policy, b"\x01\x01\xff")  # certReq TRUE
+
+    def stamp(self, data: bytes) -> bytes:
+        """The time stamp token (a CMS ContentInfo) of ``data``, from the authority."""
+        answer = self.send(self.request(data))
+        try:
+            response = asn1.parse(bytes(answer))
+            status = response.child(0, asn1.SEQUENCE)
+            code = status.child(0, asn1.INTEGER).to_int()
+            if code not in (0, 1):  # granted, granted with modifications
+                texts = []
+                if len(status.children()) > 1 and status.child(1).tag == asn1.SEQUENCE:
+                    texts = [_text(t) for t in status.child(1).children()]
+                raise ValueError(f"the time stamp authority refused the request (status {code}"
+                                 + (f": {'; '.join(texts)}" if texts else "") + ")")
+            token = response.child(1, asn1.SEQUENCE).raw
+        except (Asn1Error, IndexError):
+            raise ValueError("the time stamp authority's answer cannot be read") from None
+        checked = check_token(token, data)
+        if not checked.valid:
+            raise ValueError(f"the time stamp authority's answer cannot be used: {checked.problem}")
+        return token
 
 
 def _optional_text(d: PdfDictionary, key: str, reader: "PdfReader") -> str | None:
@@ -480,10 +621,11 @@ def _check(reader: "PdfReader", name: str, d: PdfDictionary) -> SignatureInfo:
 
     def result(problem: str | None, intact: bool = False, valid: bool = False, signer: str = "",
                certificates: tuple[CertificateInfo, ...] = (), cert: CertificateInfo | None = None,
-               signed_length: int = 0, covers: bool = False) -> SignatureInfo:
-        return SignatureInfo(signer=signer, signing_time=signing_time, signed_length=signed_length,
+               signed_length: int = 0, covers: bool = False, timestamp: "TimestampInfo | None" = None,
+               time: datetime | None = None) -> SignatureInfo:
+        return SignatureInfo(signer=signer, signing_time=time or signing_time, signed_length=signed_length,
                              covers_document=covers, intact=intact, valid=valid, problem=problem,
-                             certificates=certificates, signer_certificate=cert, **details)
+                             certificates=certificates, signer_certificate=cert, timestamp=timestamp, **details)
 
     if len(ranges) != 4 or len(numbers) != 4 or ranges[0] != 0 or min(ranges) < 0:
         return result("the byte range is not two parts that start at the beginning of the file")
@@ -499,15 +641,41 @@ def _check(reader: "PdfReader", name: str, d: PdfDictionary) -> SignatureInfo:
         return result("the bytes left out of the byte range are not the signature's Contents")
     covers = not data[end:].strip(b"\r\n\t \x00\x0c")
     signed = data[:hole_start] + data[hole_end:end]
+    if sub == "ETSI.RFC3161":  # a document time stamp (ISO 32000-2, 12.8.5)
+        stamp = check_token(contents.value, signed)
+        return result(stamp.problem, intact=stamp.intact, valid=stamp.valid, signer=stamp.authority,
+                      certificates=stamp.certificates, cert=stamp.certificate, signed_length=end, covers=covers,
+                      timestamp=stamp, time=stamp.time)
     if sub not in ("adbe.pkcs7.detached", "ETSI.CAdES.detached"):
         return result(f"signatures of the kind {sub or '(none)'} are not supported", signed_length=end,
                       covers=covers)
     try:
-        cms = asn1.parse(contents.value)
+        sd = _SignedData(contents.value)
+    except (Asn1Error, IndexError) as e:
+        return result(f"the signature cannot be read: {e}", signed_length=end, covers=covers)
+    common = dict(signer=sd.cert.common_name if sd.cert else "", certificates=sd.certificates, cert=sd.cert,
+                  signed_length=end, covers=covers)
+    intact, valid, problem = sd.verify(signed)
+    stamp = None
+    if sd.timestamp_token is not None:
+        stamp = check_token(sd.timestamp_token, sd.signature)
+    return result(problem, intact=intact, valid=valid, timestamp=stamp, **common)
+
+
+class _SignedData:
+    """A CMS SignedData message (RFC 5652, 5) and its first signer, read."""
+
+    def __init__(self, der: bytes) -> None:
+        cms = asn1.parse(der)
         if cms.tag != asn1.SEQUENCE or cms.child(0, asn1.OID).to_oid() != _SIGNED_DATA:
             raise Asn1Error("not CMS signed data")
         signed_data = cms.child(1, 0xA0).child(0, asn1.SEQUENCE)
         parts = signed_data.children()
+        content_info = parts[2]
+        self.content_type = content_info.child(0, asn1.OID).to_oid()
+        self.content: bytes | None = None  # the encapsulated content, if there is one
+        if len(content_info.children()) > 1:
+            self.content = content_info.child(1, 0xA0).child(0, asn1.OCTET_STRING).content
         certificates = []
         for part in parts[3:]:
             if part.tag == 0xA0:  # [0] certificates
@@ -517,6 +685,7 @@ def _check(reader: "PdfReader", name: str, d: PdfDictionary) -> SignatureInfo:
                             certificates.append(CertificateInfo.from_der(item.raw))
                         except ValueError:
                             pass  # another kind of certificate, or a damaged one
+        self.certificates = tuple(certificates)
         infos = parts[-1]
         if infos.tag != asn1.SET or not infos.children():
             raise Asn1Error("no signer")
@@ -525,68 +694,75 @@ def _check(reader: "PdfReader", name: str, d: PdfDictionary) -> SignatureInfo:
         sid = fields[1]
         if fields[2].tag != asn1.SEQUENCE:
             raise Asn1Error("bad digest algorithm")
-        cert = None
+        self.cert = None
         for candidate in certificates:
             if sid.tag == asn1.SEQUENCE:
                 if (candidate._issuer_raw == sid.child(0).raw
                         and candidate.serial_number == sid.child(1, asn1.INTEGER).to_int()):
-                    cert = candidate
+                    self.cert = candidate
                     break
             elif sid.tag == 0x80 and candidate._key_id == sid.content:  # [0] subjectKeyIdentifier
-                cert = candidate
+                self.cert = candidate
                 break
-        digest = _digest_by_oid(fields[2].child(0, asn1.OID).to_oid())
+        self.digest = _digest_by_oid(fields[2].child(0, asn1.OID).to_oid())
         i = 3
-        attributes = None
+        self.attributes = None
         if fields[i].tag == 0xA0:
-            attributes = fields[i]
+            self.attributes = fields[i]
             i += 1
-        algorithm = fields[i].child(0, asn1.OID).to_oid()
-        signature = fields[i + 1].to_octets()
-    except (Asn1Error, IndexError) as e:
-        return result(f"the signature cannot be read: {e}", signed_length=end, covers=covers)
-    common = dict(signer=cert.common_name if cert else "", certificates=tuple(certificates), cert=cert,
-                  signed_length=end, covers=covers)
-    if digest is None:
-        return result("the digest algorithm is not supported", **common)
-    ecdsa_digest = next((name for name, oid in _ec.ECDSA_WITH.items() if oid == algorithm), None)
-    if algorithm == _ec.EC_PUBLIC_KEY:
-        ecdsa_digest = digest
-    if algorithm != _RSA and algorithm != _DIGESTS[digest][2] and ecdsa_digest is None:
-        return result(f"the signature algorithm {algorithm} is not supported", **common)
-    actual = _hash(digest, signed)
-    if attributes is not None:
-        found = None
-        try:
-            for attribute in attributes.children():
-                if attribute.child(0, asn1.OID).to_oid() == _MESSAGE_DIGEST:
-                    found = attribute.child(1, asn1.SET).child(0).to_octets()
-        except (Asn1Error, IndexError):
-            pass
-        intact = found == actual
-        message = b"\x31" + attributes.raw[1:]  # the attributes are signed as a SET (RFC 5652, 5.4)
-    else:
-        intact = None  # only the signature itself can tell
-        message = signed
-    if cert is None:
-        return result("the signer's certificate is not in the signature", intact=bool(intact), **common)
-    if ecdsa_digest is not None:
-        if cert._ec is None:
-            return result("the signer's key is not an EC key on P-256, P-384 or P-521", intact=bool(intact),
-                          **common)
-        curve, x, y = cert._ec
-        verified = _ec.verify(curve, (x, y), ecdsa_digest, message, signature)
-    elif cert._rsa is None:
-        return result("the signer's key is not an RSA key", intact=bool(intact), **common)
-    else:
-        verified = _rsa_verify(cert._rsa, digest, message, signature)
-    if intact is None:
-        intact = verified
-    if not intact:
-        return result("the document was changed after it was signed", **common)
-    if not verified:
-        return result("the signature does not match the signer's certificate", intact=True, **common)
-    return result(None, intact=True, valid=True, **common)
+        self.algorithm = fields[i].child(0, asn1.OID).to_oid()
+        self.signature = fields[i + 1].to_octets()
+        self.timestamp_token: bytes | None = None
+        for extra in fields[i + 2:]:
+            if extra.tag == 0xA1:  # [1] unsigned attributes
+                for attribute in extra.children():
+                    if attribute.child(0, asn1.OID).to_oid() == _SIGNATURE_TIME_STAMP:
+                        self.timestamp_token = attribute.child(1, asn1.SET).child(0).raw
+
+    def verify(self, content: bytes) -> tuple[bool, bool, str | None]:
+        """Whether ``content`` is what was signed (intact), whether the signature
+        matches the signer's certificate (valid), and the problem if not valid."""
+        cert, digest, algorithm, attributes = self.cert, self.digest, self.algorithm, self.attributes
+        if digest is None:
+            return False, False, "the digest algorithm is not supported"
+        ecdsa_digest = next((name for name, oid in _ec.ECDSA_WITH.items() if oid == algorithm), None)
+        if algorithm == _ec.EC_PUBLIC_KEY:
+            ecdsa_digest = digest
+        if algorithm != _RSA and algorithm != _DIGESTS[digest][2] and ecdsa_digest is None:
+            return False, False, f"the signature algorithm {algorithm} is not supported"
+        actual = _hash(digest, content)
+        intact: bool | None
+        if attributes is not None:
+            found = None
+            try:
+                for attribute in attributes.children():
+                    if attribute.child(0, asn1.OID).to_oid() == _MESSAGE_DIGEST:
+                        found = attribute.child(1, asn1.SET).child(0).to_octets()
+            except (Asn1Error, IndexError):
+                pass
+            intact = found == actual
+            message = b"\x31" + attributes.raw[1:]  # the attributes are signed as a SET (RFC 5652, 5.4)
+        else:
+            intact = None  # only the signature itself can tell
+            message = content
+        if cert is None:
+            return bool(intact), False, "the signer's certificate is not in the signature"
+        if ecdsa_digest is not None:
+            if cert._ec is None:
+                return bool(intact), False, "the signer's key is not an EC key on P-256, P-384 or P-521"
+            curve, x, y = cert._ec
+            verified = _ec.verify(curve, (x, y), ecdsa_digest, message, self.signature)
+        elif cert._rsa is None:
+            return bool(intact), False, "the signer's key is not an RSA key"
+        else:
+            verified = _rsa_verify(cert._rsa, digest, message, self.signature)
+        if intact is None:
+            intact = verified
+        if not intact:
+            return False, False, "the document was changed after it was signed"
+        if not verified:
+            return True, False, "the signature does not match the signer's certificate"
+        return True, True, None
 
 
 # -- writing ---------------------------------------------------------------------------
@@ -596,13 +772,13 @@ _PLACEHOLDER = 9_999_999_999  # wide enough for any offset in a file pdflib can 
 
 
 def signature_dictionary(signer: Signer, time: datetime, reason: str | None, location: str | None,
-                         contact_info: str | None) -> PdfDictionary:
+                         contact_info: str | None, timestamp: "TimestampAuthority | None" = None) -> PdfDictionary:
     """The signature dictionary (12.8.1, Table 252), with room for the byte range
     and the signature, which are filled in when the file is written."""
     d = PdfDictionary({
         "Type": PdfName("Sig"), "Filter": PdfName("Adobe.PPKLite"), "SubFilter": PdfName("ETSI.CAdES.detached"),
         "ByteRange": PdfArray([PdfInteger(0), *[PdfInteger(_PLACEHOLDER)] * 3]),
-        "Contents": PdfString(bytes(signer._contents_size()), hex=True),
+        "Contents": PdfString(bytes(signer._contents_size(timestamp)), hex=True),
         "M": PdfString(pdf_date(time).encode("ascii")),
     })
     if signer.certificate.common_name:
@@ -613,21 +789,48 @@ def signature_dictionary(signer: Signer, time: datetime, reason: str | None, loc
     return d
 
 
-def finish(out: bytearray, offset: int, signer: Signer) -> None:
-    """Fills in the byte range and the signature of the signature dictionary
-    written at ``offset``: everything else in ``out`` is final."""
+def timestamp_dictionary(timestamp: "TimestampAuthority") -> PdfDictionary:
+    """The dictionary of a document time stamp (ISO 32000-2, 12.8.5), with room
+    for the byte range and the token, which are filled in when the file is written."""
+    return PdfDictionary({
+        "Type": PdfName("DocTimeStamp"), "Filter": PdfName("Adobe.PPKLite"), "SubFilter": PdfName("ETSI.RFC3161"),
+        "ByteRange": PdfArray([PdfInteger(0), *[PdfInteger(_PLACEHOLDER)] * 3]),
+        "Contents": PdfString(bytes(timestamp.size), hex=True),
+    })
+
+
+def _byte_range(out: bytearray, offset: int) -> tuple[int, int, bytes]:
+    """Fills in the byte range of the signature dictionary written at ``offset``:
+    the start and end of the Contents string, and the bytes outside it."""
     marker = out.index(b"/ByteRange [", offset) + len(b"/ByteRange ")
     close = out.index(b"]", marker) + 1
     hole_start = out.index(b"/Contents <", offset) + len(b"/Contents ")
     hole_end = out.index(b">", hole_start) + 1
     ranges = b"[0 %d %d %d" % (hole_start, hole_end, len(out) - hole_end)
     out[marker:close] = ranges + b" " * (close - marker - len(ranges) - 1) + b"]"
-    digest_value = _hash(signer.digest, bytes(out[:hole_start]) + bytes(out[hole_end:]))
-    value = signer._cms(digest_value).hex().upper().encode("ascii")
+    return hole_start, hole_end, bytes(out[:hole_start]) + bytes(out[hole_end:])
+
+
+def _fill(out: bytearray, hole_start: int, hole_end: int, der: bytes, what: str) -> None:
+    value = der.hex().upper().encode("ascii")
     room = hole_end - hole_start - 2
     if len(value) > room:
-        raise ValueError("the signature does not fit the room left for it")
+        raise ValueError(f"the {what} ({len(der)} bytes) does not fit the room left for it ({room // 2} bytes)")
     out[hole_start + 1:hole_end - 1] = value + b"0" * (room - len(value))  # zeros pad a shorter one
+
+
+def finish(out: bytearray, offset: int, signer: Signer, timestamp: "TimestampAuthority | None" = None) -> None:
+    """Fills in the byte range and the signature of the signature dictionary
+    written at ``offset``: everything else in ``out`` is final."""
+    hole_start, hole_end, signed = _byte_range(out, offset)
+    _fill(out, hole_start, hole_end, signer._cms(_hash(signer.digest, signed), timestamp=timestamp),
+          "signature" if timestamp is None else "signature and its time stamp")
+
+
+def finish_timestamp(out: bytearray, offset: int, timestamp: "TimestampAuthority") -> None:
+    """Fills in the byte range and the token of the document time stamp written at ``offset``."""
+    hole_start, hole_end, signed = _byte_range(out, offset)
+    _fill(out, hole_start, hole_end, timestamp.stamp(signed), "time stamp token")
 
 
 def _shown(font, text: str) -> bytes:

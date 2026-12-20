@@ -92,8 +92,8 @@ def test_openssl_verifies(tmp_path):
 @pytest.mark.skipif(shutil.which("openssl") is None, reason="needs the openssl command")
 def test_verify_a_signature_made_by_openssl(tmp_path, monkeypatch):
     """A CMS message from OpenSSL (with a signing time and other attributes) verifies too."""
-    monkeypatch.setattr(Signer, "_contents_size", lambda self: 8000)
-    monkeypatch.setattr(Signer, "_cms", lambda self, digest, signature=None: bytes(8000))
+    monkeypatch.setattr(Signer, "_contents_size", lambda self, timestamp=None: 8000)
+    monkeypatch.setattr(Signer, "_cms", lambda self, digest, signature=None, timestamp=None: bytes(8000))
     editor = Editor(PdfReader(contract()))
     editor.sign(Signer(KEY, CERTS), time=TIME)
     data = bytearray(editor.to_bytes())

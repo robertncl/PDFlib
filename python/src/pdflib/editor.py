@@ -59,7 +59,10 @@ from .objects import (
 from .content import _num
 from .reader import _MAX_OBJECT_NUMBER, PdfReader
 from .security import Permission
-from .signatures import Signer, appearance, appearance_lines, finish, signature_dictionary
+from .signatures import (
+    Signer, TimestampAuthority, appearance, appearance_lines, finish, finish_timestamp, signature_dictionary,
+    timestamp_dictionary,
+)
 
 __all__ = ["Editor", "EditPage"]
 
@@ -162,7 +165,7 @@ class EditPage(Page):
 
 @dataclass
 class _Signing:
-    signer: Signer
+    signer: Signer | None  # None for a document time stamp
     name: str
     node: _Node | None  # the empty signature field to sign, or None for a new one
     page: int
@@ -171,6 +174,7 @@ class _Signing:
     location: str | None
     contact_info: str | None
     time: datetime
+    timestamp: TimestampAuthority | None = None
 
 
 class Editor:
@@ -303,7 +307,8 @@ class Editor:
 
     def sign(self, signer: Signer, field: str | None = None, *, page: int = 0,
              rect: tuple[float, float, float, float] | None = None, reason: str | None = None,
-             location: str | None = None, contact_info: str | None = None, time: datetime | None = None) -> None:
+             location: str | None = None, contact_info: str | None = None, time: datetime | None = None,
+             timestamp: TimestampAuthority | None = None) -> None:
         """Sign the document when it is written (12.8). The signature covers the
         whole file as written, so it is the last change: sign once an edit, and
         write incrementally to keep earlier signatures valid.
@@ -313,9 +318,30 @@ class Editor:
         ``page``. ``rect`` (x, y, width, height) makes the new field visible,
         showing who signed and when; without it the signature is invisible.
         ``time`` is the signing time (now by default; a time without a zone is
-        UTC); ``reason``, ``location`` and ``contact_info`` are recorded with it."""
+        UTC); ``reason``, ``location`` and ``contact_info`` are recorded with it.
+        With ``timestamp``, the authority stamps the signature as it is made
+        (PAdES B-T): the token proves the signature existed at that time."""
         if not isinstance(signer, Signer):
             raise TypeError("signer must be a Signer")
+        if timestamp is not None and not isinstance(timestamp, TimestampAuthority):
+            raise TypeError("timestamp must be a TimestampAuthority")
+        self._new_signature(signer, field, page, rect, reason, location, contact_info, time, timestamp)
+
+    def timestamp(self, authority: TimestampAuthority, field: str | None = None) -> None:
+        """Add a document time stamp when the document is written (ISO 32000-2,
+        12.8.5; PAdES B-LTA): the authority's token covers the whole file, as a
+        signature would, and proves it existed at that time. Like a signature,
+        it is the last change of an edit. ``field`` names an empty signature
+        field to use, or the new, invisible field to make (``Timestamp1``... by
+        default)."""
+        if not isinstance(authority, TimestampAuthority):
+            raise TypeError("authority must be a TimestampAuthority")
+        self._new_signature(None, field, 0, None, None, None, None, None, authority)
+
+    def _new_signature(self, signer: Signer | None, field: str | None, page: int,
+                       rect: tuple[float, float, float, float] | None, reason: str | None, location: str | None,
+                       contact_info: str | None, time: datetime | None,
+                       timestamp: TimestampAuthority | None) -> None:
         if self._signing is not None:
             raise ValueError("a document is signed once an edit: save it, then sign it again")
         if time is None:
@@ -333,12 +359,12 @@ class Editor:
             if node.ref is None or not node.widgets:
                 raise PdfUnsupportedError("the signature field is not an indirect object with a widget")
             self._signing = _Signing(signer, node.name, node, 0, (0.0, 0.0, 0.0, 0.0), reason, location,
-                                     contact_info, time)
+                                     contact_info, time, timestamp)
             return
         if field is None:
             number = 1
             while True:
-                field = f"Signature{number}"
+                field = f"{'Signature' if signer is not None else 'Timestamp'}{number}"
                 try:
                     self._claim_field_name(field)
                     break
@@ -349,7 +375,7 @@ class Editor:
             self._claim_field_name(field)
         box = _box(*rect) if rect is not None else (0.0, 0.0, 0.0, 0.0)
         self.page(page)._signature = True
-        self._signing = _Signing(signer, field, None, page, box, reason, location, contact_info, time)
+        self._signing = _Signing(signer, field, None, page, box, reason, location, contact_info, time, timestamp)
 
     def _claim_field_name(self, name: str) -> None:
         if self._field_names is None:
@@ -556,9 +582,14 @@ class Editor:
         # The signature: its dictionary, then its field or widgets.
         signature: PdfReference | None = None
         if signing is not None:
-            signature = add(signature_dictionary(signing.signer, signing.time, signing.reason, signing.location,
-                                                 signing.contact_info))
-            lines = appearance_lines(signing.signer, signing.time, signing.reason, signing.location)
+            if signing.signer is not None:
+                signature = add(signature_dictionary(signing.signer, signing.time, signing.reason, signing.location,
+                                                     signing.contact_info, signing.timestamp))
+                lines = appearance_lines(signing.signer, signing.time, signing.reason, signing.location)
+            else:
+                assert signing.timestamp is not None
+                signature = add(timestamp_dictionary(signing.timestamp))
+                lines = []
 
             def look(width: float, height: float) -> PdfReference:
                 if width <= 0 or height <= 0:
@@ -694,8 +725,13 @@ class Editor:
         write = self._incremental if incremental else self._whole
         out, offsets = write(start, replaced, new, info)
         if signature is not None:
-            assert self._signing is not None
-            finish(out, offsets[signature.number], self._signing.signer)
+            signing = self._signing
+            assert signing is not None
+            if signing.signer is not None:
+                finish(out, offsets[signature.number], signing.signer, signing.timestamp)
+            else:
+                assert signing.timestamp is not None
+                finish_timestamp(out, offsets[signature.number], signing.timestamp)
         return bytes(out)
 
     def save(self, path: str | os.PathLike[str], incremental: bool = False) -> None:

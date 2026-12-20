@@ -260,7 +260,7 @@ public sealed class Signer
     /// The CMS SignedData of a detached signature; without <paramref name="signature"/>, signs the
     /// attributes (with one, only builds the message, to learn its size).
     /// </summary>
-    internal byte[] Cms(byte[] digestValue, byte[]? signature = null)
+    internal byte[] Cms(byte[] digestValue, byte[]? signature = null, TimestampAuthority? timestamp = null)
     {
         byte[] attributes = Attributes(digestValue);
         CertificateInfo cert = Certificate;
@@ -280,6 +280,12 @@ public sealed class Signer
         byte[] signatureAlgorithm = cert.RsaModulus is not null
             ? Asn1.Seq(Asn1.ObjectId(CertificateInfo.Rsa), Asn1.Null())
             : Asn1.Seq(Asn1.ObjectId(Ec.EcdsaWith[Digest]));
+        byte[] unsigned = Array.Empty<byte>();
+        if (timestamp is not null) // the authority stamps the signature value (RFC 3161, appendix A)
+        {
+            byte[] token = timestamp.Stamp(signature);
+            unsigned = Asn1.Tlv(0xA1, Asn1.Seq(Asn1.ObjectId(Signatures.SignatureTimeStamp), Asn1.SetOf(token)));
+        }
         byte[] digestAlgorithm = Asn1.Seq(Asn1.ObjectId(Digests[Digest].Oid));
         byte[] signerInfo = Asn1.Seq(
             Asn1.Int(1),
@@ -287,7 +293,8 @@ public sealed class Signer
             digestAlgorithm,
             Asn1.Tlv(0xA0, Asn1.Parse(attributes).Content), // [0] IMPLICIT: the SET's content
             signatureAlgorithm,
-            Asn1.Octets(signature));
+            Asn1.Octets(signature),
+            unsigned);
         byte[] signedData = Asn1.Seq(
             Asn1.Int(1),
             Asn1.SetOf(digestAlgorithm),
@@ -301,5 +308,6 @@ public sealed class Signer
     /// The largest size of the CMS message: it does not depend on the bytes signed (an ECDSA
     /// signature may be a few bytes shorter, and is padded).
     /// </summary>
-    internal int ContentsSize() => Cms(new byte[Hash(Digest).Length], new byte[_size]).Length;
+    internal int ContentsSize(TimestampAuthority? timestamp = null) =>
+        Cms(new byte[Hash(Digest).Length], new byte[_size]).Length + (timestamp is null ? 0 : timestamp.Size + 64);
 }
