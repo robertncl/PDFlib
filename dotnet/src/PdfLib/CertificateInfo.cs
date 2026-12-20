@@ -14,13 +14,23 @@ public sealed class CertificateInfo : IEquatable<CertificateInfo>
 
     internal const string Rsa = "1.2.840.113549.1.1.1";
     private const string SubjectKeyId = "2.5.29.14";
+    private const string AuthorityInfoAccess = "1.3.6.1.5.5.7.1.1";
+    private const string CrlDistributionPoints = "2.5.29.31";
+    private const string OcspMethod = "1.3.6.1.5.5.7.48.1";
+    private const string CaIssuersMethod = "1.3.6.1.5.5.7.48.2";
 
     private readonly byte[] _der;
 
     private CertificateInfo(byte[] der, string subject, string issuer, string commonName, BigInteger serialNumber,
         byte[] issuerRaw, byte[] serialRaw, BigInteger? modulus, BigInteger? exponent, Ec.Curve? ecCurve,
-        Ec.Point? ecPoint, byte[]? keyId)
+        Ec.Point? ecPoint, byte[]? keyId, byte[] subjectRaw, byte[] keyBits, List<string> ocspUrls,
+        List<string> crlUrls, List<string> caIssuersUrls)
     {
+        SubjectRaw = subjectRaw;
+        KeyBits = keyBits;
+        OcspUrls = ocspUrls.AsReadOnly();
+        CrlUrls = crlUrls.AsReadOnly();
+        CaIssuersUrls = caIssuersUrls.AsReadOnly();
         _der = der;
         Subject = subject;
         Issuer = issuer;
@@ -61,6 +71,73 @@ public sealed class CertificateInfo : IEquatable<CertificateInfo>
     internal Ec.Point? EcPoint { get; }
 
     internal byte[]? KeyId { get; }
+
+    private byte[] SubjectRaw { get; }
+
+    /// <summary>The public key, as its BIT STRING holds it.</summary>
+    private byte[] KeyBits { get; }
+
+    /// <summary>
+    /// Where to ask whether the certificate is revoked (OCSP, RFC 6960), from its authority
+    /// information access extension (RFC 5280, 4.2.2.1).
+    /// </summary>
+    public IReadOnlyList<string> OcspUrls { get; }
+
+    /// <summary>Where its issuer's certificate revocation lists are (RFC 5280, 4.2.1.13).</summary>
+    public IReadOnlyList<string> CrlUrls { get; }
+
+    /// <summary>Where its issuer's certificate is (RFC 5280, 4.2.2.1).</summary>
+    public IReadOnlyList<string> CaIssuersUrls { get; }
+
+    /// <summary>
+    /// Whether <paramref name="issuer"/>'s subject is this certificate's issuer (by name only: the
+    /// signature on this certificate is not checked).
+    /// </summary>
+    public bool IsIssuedBy(CertificateInfo issuer) => issuer.SubjectRaw.AsSpan().SequenceEqual(IssuerRaw);
+
+    /// <summary>
+    /// An OCSP request (RFC 6960, 4.1.1) asking whether this certificate is revoked, for its
+    /// <paramref name="issuer"/>'s responder at one of <see cref="OcspUrls"/>. It has no nonce, so
+    /// it is the same each time. <paramref name="digest"/> identifies the certificate (CertID):
+    /// SHA-1, which every responder knows, SHA-256, SHA-384 or SHA-512.
+    /// </summary>
+    public byte[] OcspRequest(CertificateInfo issuer, string digest = "SHA-1")
+    {
+        ArgumentNullException.ThrowIfNull(issuer);
+        string key = digest.ToUpperInvariant().Replace('_', '-');
+        if (!key.StartsWith("SHA-", StringComparison.Ordinal))
+        {
+            int at = key.IndexOf("SHA", StringComparison.Ordinal);
+            key = at < 0 ? key : key[..at] + "SHA-" + key[(at + 3)..];
+        }
+        if (!Signer.Digests.ContainsKey(key))
+        {
+            throw new ArgumentException($"the digest is SHA-1, SHA-256, SHA-384 or SHA-512, not '{digest}'");
+        }
+        if (!IsIssuedBy(issuer))
+        {
+            throw new ArgumentException($"'{issuer.Subject}' did not issue this certificate (its issuer is '{Issuer}')");
+        }
+        byte[] certId = Asn1.Seq(Asn1.Seq(Asn1.ObjectId(Signer.Digests[key].Oid), Asn1.Null()),
+            Asn1.Octets(Signer.Hash(key, IssuerRaw)), Asn1.Octets(Signer.Hash(key, issuer.KeyBits)), SerialRaw);
+        return Asn1.Seq(Asn1.Seq(Asn1.Seq(Asn1.Seq(certId))));
+    }
+
+    /// <summary>The URIs (GeneralName uniformResourceIdentifier, [6]) anywhere in <paramref name="node"/>.</summary>
+    private static void Uris(Asn1.Node node, List<string> output)
+    {
+        if (node.Tag == 0x86)
+        {
+            output.Add(System.Text.Encoding.Latin1.GetString(node.Content));
+        }
+        else if ((node.Tag & 0x20) != 0)
+        {
+            foreach (Asn1.Node child in node.Children())
+            {
+                Uris(child, output);
+            }
+        }
+    }
 
     internal byte[] Der => _der;
 
@@ -115,6 +192,9 @@ public sealed class CertificateInfo : IEquatable<CertificateInfo>
                 exponent = key.Child(1, Asn1.Integer).ToBigInteger();
             }
             byte[]? keyId = null;
+            var ocsp = new List<string>();
+            var crls = new List<string>();
+            var issuers = new List<string>();
             foreach (Asn1.Node extra in fields.Skip(i + 6))
             {
                 if (extra.Tag != 0xA3) // [3] extensions
@@ -123,16 +203,32 @@ public sealed class CertificateInfo : IEquatable<CertificateInfo>
                 }
                 foreach (Asn1.Node extension in extra.Child(0, Asn1.Sequence).Children())
                 {
-                    if (extension.Child(0, Asn1.Oid).ToOid() == SubjectKeyId)
+                    string kind = extension.Child(0, Asn1.Oid).ToOid();
+                    Asn1.Node value = extension.Children()[^1];
+                    if (kind == SubjectKeyId)
                     {
-                        keyId = Asn1.Parse(extension.Children()[^1].ToOctets()).ToOctets();
+                        keyId = Asn1.Parse(value.ToOctets()).ToOctets();
+                    }
+                    else if (kind == AuthorityInfoAccess)
+                    {
+                        foreach (Asn1.Node access in Asn1.Parse(value.ToOctets()).Children())
+                        {
+                            string method = access.Child(0, Asn1.Oid).ToOid();
+                            Uris(access.Child(1), method == OcspMethod ? ocsp : method == CaIssuersMethod ? issuers : new List<string>());
+                        }
+                    }
+                    else if (kind == CrlDistributionPoints)
+                    {
+                        Uris(Asn1.Parse(value.ToOctets()), crls);
                     }
                 }
             }
+            byte[] keyBits = spki.Child(1, Asn1.BitString).Content;
+            keyBits = keyBits[Math.Min(1, keyBits.Length)..];
             var (subjectText, common) = Name(subject);
             var (issuerText, _) = Name(issuer);
             return new CertificateInfo(cert.Raw, subjectText, issuerText, common, serial.ToBigInteger(), issuer.Raw,
-                serial.Raw, modulus, exponent, curve, point, keyId);
+                serial.Raw, modulus, exponent, curve, point, keyId, subject.Raw, keyBits, ocsp, crls, issuers);
         }
         catch (Exception e) when (e is Asn1.Asn1Exception or ArgumentOutOfRangeException or IndexOutOfRangeException)
         {

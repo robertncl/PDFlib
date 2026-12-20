@@ -279,6 +279,12 @@ public sealed class PdfReader
     public List<Attachment> GetAttachments() => Navigation.ReadAttachments(this);
 
     /// <summary>
+    /// What the document security store (DSS) holds for long-term validation: see
+    /// <see cref="ValidationData"/>.
+    /// </summary>
+    public ValidationData GetValidationData() => Validation.Read(this);
+
+    /// <summary>
     /// The document's layers (optional content groups, 8.11), in the order the catalog lists them,
     /// as the default configuration sets them up.
     /// </summary>

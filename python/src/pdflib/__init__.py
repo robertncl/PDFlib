@@ -36,6 +36,7 @@ from .objects import (
 )
 from .outline import OutlineItem
 from .navigation import Attachment, ViewerPreferences
+from .validation import ValidationData
 from .layers import Layer, LayerInfo, LayerScope
 from .page_images import PageImage
 from .parser import Parser
@@ -79,6 +80,7 @@ __all__ = [
     "CertificateInfo",
     "TimestampAuthority",
     "TimestampInfo",
+    "ValidationData",
     "FieldWidget",
     "FormField",
     "SignatureInfo",

@@ -31,6 +31,7 @@ from .parser import Parser
 from .security import Permission, SecurityHandler
 
 if TYPE_CHECKING:
+    from .validation import ValidationData
     from .page_images import PageImage
     from .navigation import Attachment
     from .annotations import Annotation
@@ -266,6 +267,13 @@ class PdfReader:
         from .layers import read_layers
 
         return read_layers(self)
+
+    def validation_data(self) -> "ValidationData":
+        """What the document security store (DSS) holds for long-term validation:
+        see :class:`~pdflib.validation.ValidationData`."""
+        from .validation import read_validation_data
+
+        return read_validation_data(self)
 
     def attachments(self) -> list["Attachment"]:
         """The files embedded in the document (7.11.4), in name order."""

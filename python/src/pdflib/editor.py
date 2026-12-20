@@ -60,8 +60,8 @@ from .content import _num
 from .reader import _MAX_OBJECT_NUMBER, PdfReader
 from .security import Permission
 from .signatures import (
-    Signer, TimestampAuthority, appearance, appearance_lines, finish, finish_timestamp, signature_dictionary,
-    timestamp_dictionary,
+    CertificateInfo, Signer, TimestampAuthority, appearance, appearance_lines, finish, finish_timestamp,
+    signature_dictionary, timestamp_dictionary,
 )
 
 __all__ = ["Editor", "EditPage"]
@@ -198,6 +198,7 @@ class Editor:
         self._layers: list[Layer] = []
         self._radio_groups: list[list[Layer]] = []
         self._layer_changes: list[tuple[PdfReference, str, bool]] = []  # existing layers' new states, in order
+        self._validation: list[list[bytes]] = [[], [], []]  # certificates, OCSP responses, CRLs to add to the DSS
 
     @classmethod
     def open(cls, path: str | os.PathLike[str], password: str = "") -> "Editor":
@@ -298,6 +299,20 @@ class Editor:
         if not isinstance(ref, PdfReference):
             raise ValueError("the layer is a direct object, which the configuration cannot refer to")
         return ref
+
+    def add_validation_data(self, certificates: Sequence[bytes | CertificateInfo] = (),
+                            ocsp_responses: Sequence[bytes] = (), crls: Sequence[bytes] = ()) -> None:
+        """Add validation data to the document security store (DSS) for long-term
+        validation of its signatures (PAdES B-LT): certificates (DER, or as
+        :class:`CertificateInfo`), OCSP responses (RFC 6960) and certificate
+        revocation lists (RFC 5280), each DER. Each is checked to be what it
+        claims (a ValueError if not); what the DSS holds already is kept and not
+        added again. Write incrementally to keep the signatures valid; a document
+        time stamp after it (:meth:`timestamp`) then protects the data too."""
+        from .validation import prepare
+
+        for kept, items in zip(self._validation, prepare(certificates, ocsp_responses, crls)):
+            kept.extend(item for item in items if item not in kept)
 
     def flatten_fields(self) -> None:
         """Draw every form field into its page as it looks now, with the values
@@ -569,6 +584,10 @@ class Editor:
 
         if self._layers or self._layer_changes:
             self._write_layers(layer_refs, catalog_ref, current, replaced)
+        if any(self._validation):
+            from .validation import write_dss
+
+            write_dss(reader, self._validation, add, current, catalog_ref, replaced)
 
         info = reader.trailer.get("Info")
         fields = self.info.to_dictionary()
@@ -674,6 +693,8 @@ class Editor:
                           Permission.MODIFY | Permission.ANNOTATE))
         elif self._signing is not None:
             needs.append((Permission.ANNOTATE | Permission.FILL_FORMS, "sign it", None))
+        if any(self._validation):
+            needs.append((Permission.ANNOTATE | Permission.FILL_FORMS, "add validation data", None))
         for bits, what, all_of in needs:
             ok = (allowed & all_of) == all_of if all_of is not None else bool(allowed & bits)
             if not ok:

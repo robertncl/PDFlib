@@ -17,6 +17,10 @@ public final class CertificateInfo {
             "1.2.840.113549.1.9.1", "E");
     static final String RSA = "1.2.840.113549.1.1.1";
     private static final String SUBJECT_KEY_ID = "2.5.29.14";
+    private static final String AUTHORITY_INFO_ACCESS = "1.3.6.1.5.5.7.1.1";
+    private static final String CRL_DISTRIBUTION_POINTS = "2.5.29.31";
+    private static final String OCSP_METHOD = "1.3.6.1.5.5.7.48.1";
+    private static final String CA_ISSUERS_METHOD = "1.3.6.1.5.5.7.48.2";
 
     private final byte[] der;
     private final String subject;
@@ -30,10 +34,21 @@ public final class CertificateInfo {
     final Ec.Curve ecCurve; // null if the key is not an EC key on a supported curve
     final Ec.Point ecPoint;
     final byte[] keyId;
+    private final byte[] subjectRaw;
+    private final byte[] keyBits; // the public key, as its BIT STRING holds it
+    private final List<String> ocspUrls;
+    private final List<String> crlUrls;
+    private final List<String> caIssuersUrls;
 
     private CertificateInfo(byte[] der, String subject, String issuer, String commonName, BigInteger serialNumber,
             byte[] issuerRaw, byte[] serialRaw, BigInteger rsaModulus, BigInteger rsaExponent, Ec.Curve ecCurve,
-            Ec.Point ecPoint, byte[] keyId) {
+            Ec.Point ecPoint, byte[] keyId, byte[] subjectRaw, byte[] keyBits, List<String> ocspUrls,
+            List<String> crlUrls, List<String> caIssuersUrls) {
+        this.subjectRaw = subjectRaw;
+        this.keyBits = keyBits;
+        this.ocspUrls = List.copyOf(ocspUrls);
+        this.crlUrls = List.copyOf(crlUrls);
+        this.caIssuersUrls = List.copyOf(caIssuersUrls);
         this.der = der;
         this.subject = subject;
         this.issuer = issuer;
@@ -87,24 +102,107 @@ public final class CertificateInfo {
                 exponent = key.child(1, Asn1.INTEGER).toBigInteger();
             }
             byte[] keyId = null;
+            List<String> ocsp = new ArrayList<>();
+            List<String> crls = new ArrayList<>();
+            List<String> issuers = new ArrayList<>();
             for (Asn1.Node extra : fields.subList(Math.min(i + 6, fields.size()), fields.size())) {
                 if (extra.tag != 0xA3) { // [3] extensions
                     continue;
                 }
                 for (Asn1.Node extension : extra.child(0, Asn1.SEQUENCE).children()) {
-                    if (extension.child(0, Asn1.OID).toOid().equals(SUBJECT_KEY_ID)) {
-                        List<Asn1.Node> parts = extension.children();
-                        keyId = Asn1.parse(parts.get(parts.size() - 1).toOctets()).toOctets();
+                    String kind = extension.child(0, Asn1.OID).toOid();
+                    List<Asn1.Node> parts = extension.children();
+                    Asn1.Node value = parts.get(parts.size() - 1);
+                    switch (kind) {
+                        case SUBJECT_KEY_ID -> keyId = Asn1.parse(value.toOctets()).toOctets();
+                        case AUTHORITY_INFO_ACCESS -> {
+                            for (Asn1.Node access : Asn1.parse(value.toOctets()).children()) {
+                                String method = access.child(0, Asn1.OID).toOid();
+                                List<String> target = method.equals(OCSP_METHOD) ? ocsp
+                                        : method.equals(CA_ISSUERS_METHOD) ? issuers : new ArrayList<>();
+                                uris(access.child(1), target);
+                            }
+                        }
+                        case CRL_DISTRIBUTION_POINTS -> uris(Asn1.parse(value.toOctets()), crls);
+                        default -> { }
                     }
                 }
             }
+            byte[] keyBits = spki.child(1, Asn1.BIT_STRING).content;
+            keyBits = java.util.Arrays.copyOfRange(keyBits, Math.min(1, keyBits.length), keyBits.length);
             String[] subjectName = name(subject);
             String[] issuerName = name(issuer);
             return new CertificateInfo(cert.raw, subjectName[0], issuerName[0], subjectName[1],
-                    serial.toBigInteger(), issuer.raw, serial.raw, modulus, exponent, curve, point, keyId);
+                    serial.toBigInteger(), issuer.raw, serial.raw, modulus, exponent, curve, point, keyId,
+                    subject.raw, keyBits, ocsp, crls, issuers);
         } catch (Asn1.Asn1Exception | IndexOutOfBoundsException e) {
             throw new IllegalArgumentException("not an X.509 certificate: " + e.getMessage());
         }
+    }
+
+    /** The URIs (GeneralName uniformResourceIdentifier, [6]) anywhere in {@code node}. */
+    private static void uris(Asn1.Node node, List<String> out) {
+        if (node.tag == 0x86) {
+            out.add(new String(node.content, StandardCharsets.ISO_8859_1));
+        } else if ((node.tag & 0x20) != 0) {
+            for (Asn1.Node child : node.children()) {
+                uris(child, out);
+            }
+        }
+    }
+
+    /**
+     * Where to ask whether the certificate is revoked (OCSP, RFC 6960), from its authority
+     * information access extension (RFC 5280, 4.2.2.1).
+     */
+    public List<String> ocspUrls() {
+        return ocspUrls;
+    }
+
+    /** Where its issuer's certificate revocation lists are (RFC 5280, 4.2.1.13). */
+    public List<String> crlUrls() {
+        return crlUrls;
+    }
+
+    /** Where its issuer's certificate is (RFC 5280, 4.2.2.1). */
+    public List<String> caIssuersUrls() {
+        return caIssuersUrls;
+    }
+
+    /**
+     * Whether {@code issuer}'s subject is this certificate's issuer (by name only: the signature
+     * on this certificate is not checked).
+     */
+    public boolean isIssuedBy(CertificateInfo issuer) {
+        return java.util.Arrays.equals(issuer.subjectRaw, issuerRaw);
+    }
+
+    /** {@link #ocspRequest(CertificateInfo, String)} with SHA-1, which every responder knows. */
+    public byte[] ocspRequest(CertificateInfo issuer) {
+        return ocspRequest(issuer, "SHA-1");
+    }
+
+    /**
+     * An OCSP request (RFC 6960, 4.1.1) asking whether this certificate is revoked, for its
+     * {@code issuer}'s responder at one of {@link #ocspUrls()}. It has no nonce, so it is the
+     * same each time. {@code digest} identifies the certificate (CertID): SHA-1, SHA-256,
+     * SHA-384 or SHA-512.
+     */
+    public byte[] ocspRequest(CertificateInfo issuer, String digest) {
+        String key = digest.toUpperCase(java.util.Locale.ROOT).replace('_', '-');
+        if (!key.startsWith("SHA-")) {
+            key = key.replaceFirst("SHA", "SHA-");
+        }
+        if (!Signer.DIGESTS.containsKey(key)) {
+            throw new IllegalArgumentException("the digest is SHA-1, SHA-256, SHA-384 or SHA-512, not '" + digest + "'");
+        }
+        if (!isIssuedBy(issuer)) {
+            throw new IllegalArgumentException("'" + issuer.subject + "' did not issue this certificate (its issuer is '"
+                    + this.issuer + "')");
+        }
+        byte[] certId = Asn1.sequence(Asn1.sequence(Asn1.oid(Signer.DIGESTS.get(key)[0]), Asn1.nul()),
+                Asn1.octets(Signer.hash(key, issuerRaw)), Asn1.octets(Signer.hash(key, issuer.keyBits)), serialRaw);
+        return Asn1.sequence(Asn1.sequence(Asn1.sequence(Asn1.sequence(certId))));
     }
 
     /** The certificate's DER encoding. */
