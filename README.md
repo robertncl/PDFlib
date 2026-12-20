@@ -28,6 +28,7 @@ same calls produce byte-identical files in every language.
 | Compressed output (FlateDecode), LZWDecode reading | ✅ | ✅ | ✅ |
 | Editing: stamps, watermarks, rotation, links, info; incremental update | ✅ | ✅ | ✅ |
 | Editing encrypted files (same passwords, permissions enforced) | ✅ | ✅ | ✅ |
+| Redaction: text, images, paths, forms and annotations removed from areas of a page | ✅ | ✅ | ✅ |
 | Digital signatures: sign (PAdES B-B, RSA or ECDSA on P-256/P-384/P-521) and verify; RFC 3161 time stamps on signatures (B-T) and documents; validation data in a DSS (B-LT, B-LTA) | ✅ | ✅ | ✅ |
 | Tables: wrapped cells, column spans, repeated headers, page breaks, rows split across pages | ✅ | ✅ | ✅ |
 | Barcodes: Code 128, QR Code | ✅ | ✅ | ✅ |
@@ -924,6 +925,58 @@ editor.save("secret-filled.pdf", incremental=True)  # opens with the same passwo
 
 Not yet: changing a document's passwords or encryption while editing it, and
 removing pages.
+
+### Redaction
+
+`redact` takes what lies in a rectangle out of the page, not just out of sight,
+and paints over it (black unless you give another fill, or none):
+
+```python
+editor = Editor(PdfReader.open("statement.pdf"))
+editor.page(0).redact(72, 690, 200, 14)               # x, y, width, height
+editor.page(0).redact(300, 400, 120, 90, fill=None)   # remove, paint nothing
+editor.save("statement-redacted.pdf")                 # saved whole
+```
+
+Java: `page.redact(x, y, w, h)` or `page.redact(x, y, w, h, paint)`, with null
+for no fill. .NET: `page.Redact(x, y, w, h, fill: paint)` or `noFill: true`.
+
+The page's content is rewritten when the document is saved:
+
+- **Text.** Glyphs whose boxes touch an area (the advance width, and from 0.2
+  em below the baseline to 0.8 em above it) are taken out of the string. A
+  `TJ` adjustment the width of each glyph removed takes its place, so the
+  text after it stays where it was.
+- **Images.** An 8-bit image in gray, RGB or CMYK (also ICC-based, indexed,
+  separation, calibrated or Lab) gets a copy with the pixels under the area set
+  to zero, its soft mask too. Other images under an area are removed whole:
+  JPEG and JPEG 2000 images, 1-bit images and masks. So are inline images.
+- **Paths.** Subpaths whose bounds (with half the line width for strokes)
+  touch an area are removed. A filled rectangle that is not rotated or skewed
+  keeps its parts outside the areas, as up to four new rectangles. Clipping
+  paths are kept as they were.
+- **Forms.** A form XObject that reaches into an area is copied and its copy
+  redacted, under a new name (`Fm1` becomes `Fm1R1`). Other pages that draw the
+  form keep the original. An image or form drawn again in the same place is
+  copied once.
+- **Annotations** that touch an area are removed, with their pop-ups. A form
+  field under an area is an error: flatten the form (`flatten_fields`), save,
+  then redact. The page's thumbnail is removed.
+
+Images and forms that the page draws no more leave its resources, and a whole
+save writes only the objects the document still uses, so what was removed
+leaves the file unless something else still uses it. That is why a redaction
+must be saved whole: `to_bytes(incremental=True)` raises, since an incremental
+update keeps every earlier byte. Flattening and redacting in one edit is also
+refused. Redaction changes the page, so an encrypted file opened with the user
+password needs the *modify* permission.
+
+Content is read with the same limits as text extraction, and the image copies
+count against them, so hostile content cannot make the work or the output run
+away. Not changed: text in other places that says the same thing, such as
+`ActualText`, bookmarks, metadata and the document information, or form field
+values elsewhere. Check those yourself. All three languages write the same
+bytes for the same redaction.
 
 ## Digital signatures
 

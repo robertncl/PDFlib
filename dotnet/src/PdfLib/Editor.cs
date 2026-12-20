@@ -97,8 +97,42 @@ public sealed class EditPage : Page
 
     internal bool Signature { get; set; } // set by the editor when a new signature field goes on the page
 
+    internal List<double[]> Redactions { get; } = new();
+
     internal bool Changed => RotationChanged || Boxes.Count > 0 || Links.Count > 0 || Annotations.Count > 0 || Fields.Count > 0 || Flatten
-        || Signature || Content.Data.Length > 0 || _under.Content.Data.Length > 0;
+        || Signature || Content.Data.Length > 0 || _under.Content.Data.Length > 0 || Redactions.Count > 0;
+
+    /// <summary>
+    /// Removes what lies in a rectangle of the page, and paints over it with <paramref name="fill"/>
+    /// (black if not given; pass <paramref name="noFill"/> for nothing). The page's text, images and
+    /// paths in the area are taken out of the file when it is saved, not just covered: glyphs that
+    /// touch the area are taken out and the text after them keeps its place; decodable 8-bit images
+    /// have the pixels under the area set to zero and other images under it are removed; subpaths
+    /// under the area are removed, except that filled rectangles keep the parts outside it; forms
+    /// that reach into it are rewritten as new copies. Annotations in the area are removed; a form
+    /// field there is an error (flatten the form first). The document must be saved whole: an
+    /// incremental save would keep what was removed.
+    /// </summary>
+    /// <param name="x">The left edge, in default user space.</param>
+    /// <param name="y">The bottom edge.</param>
+    /// <param name="width">The width.</param>
+    /// <param name="height">The height.</param>
+    /// <param name="fill">The color painted over the area; black if null.</param>
+    /// <param name="noFill">Paint nothing over the area.</param>
+    public void Redact(double x, double y, double width, double height, Paint? fill = null, bool noFill = false)
+    {
+        if (!double.IsFinite(x) || !double.IsFinite(y) || !double.IsFinite(width) || !double.IsFinite(height))
+        {
+            throw new ArgumentException("a redaction area needs finite numbers");
+        }
+        double x0 = Math.Min(x, x + width), x1 = Math.Max(x, x + width);
+        double y0 = Math.Min(y, y + height), y1 = Math.Max(y, y + height);
+        Redactions.Add(new[] { x0, y0, x1, y1 });
+        if (!noFill)
+        {
+            DrawRect(x0, y0, x1 - x0, y1 - y0, fill: fill ?? Paint.Rgb(0, 0, 0), noStroke: true);
+        }
+    }
 }
 
 /// <summary>
@@ -587,6 +621,87 @@ public sealed class Editor : IPageOwner
         }
     }
 
+    /// <summary>
+    /// Rewrites a page's content without what lies in its redaction areas, into <paramref name="d"/>;
+    /// returns the page's annotations without those in the areas.
+    /// </summary>
+    private List<PdfObject> Redact(EditPage page, PdfDictionary d, List<PdfObject> annots, Changes c,
+        Func<PdfObject?, PdfObject> current)
+    {
+        List<double[]> areas = page.Redactions;
+        var kept = new List<PdfObject>();
+        var removed = new HashSet<int>();
+        foreach (PdfObject entry in annots)
+        {
+            if (current(entry) is not PdfDictionary annot || Reader.Resolve(annot.Get("Rect")) is not PdfArray rect
+                || rect.Count != 4)
+            {
+                kept.Add(entry);
+                continue;
+            }
+            double?[] nums = rect.Select(v => TextExtractor.Number(Reader.Resolve(v))).ToArray();
+            if (nums.Any(v => v is null))
+            {
+                kept.Add(entry);
+                continue;
+            }
+            double[] box =
+            {
+                Math.Min(nums[0]!.Value, nums[2]!.Value), Math.Min(nums[1]!.Value, nums[3]!.Value),
+                Math.Max(nums[0]!.Value, nums[2]!.Value), Math.Max(nums[1]!.Value, nums[3]!.Value),
+            };
+            if (Redactor.Hits(box, areas))
+            {
+                if (new PdfName("Widget").Equals(annot.Get("Subtype")))
+                {
+                    throw new InvalidOperationException(
+                        $"a form field lies under a redaction area on page {page.Index + 1}: flatten the form (FlattenFields), save, then redact");
+                }
+                if (entry is PdfReference reference)
+                {
+                    removed.Add(reference.Number);
+                }
+                continue;
+            }
+            kept.Add(entry);
+        }
+        // Pop-ups go with the annotations they belong to.
+        var output = kept.Where(entry => !(current(entry) is PdfDictionary annot && annot.Get("Parent") is PdfReference parent
+            && removed.Contains(parent.Number))).ToList();
+        PdfDictionary? resources = Inherited(Reader, d, "Resources") as PdfDictionary;
+        PdfObject contents = Reader.Resolve(d.Get("Contents"));
+        IEnumerable<PdfObject> streams = contents is PdfArray array ? array.Select(item => Reader.Resolve(item))
+            : new[] { contents };
+        var data = new MemoryStream();
+        bool first = true;
+        foreach (PdfObject stream in streams)
+        {
+            if (stream is PdfStream s)
+            {
+                if (!first)
+                {
+                    data.WriteByte((byte)'\n');
+                }
+                data.Write(Reader.DecodeStream(s));
+                first = false;
+            }
+        }
+        Redactor.Result result = new Redactor(Reader, areas, obj => c.Add(obj)).Run(data.ToArray(), resources,
+            TextExtractor.Identity);
+        d.Set("Contents", c.Add(new PdfStream(Filters.FlateEncode(result.Content),
+            new PdfDictionary().Set("Filter", new PdfName("FlateDecode")))));
+        if (result.Resources is not null)
+        {
+            d.Set("Resources", result.Resources);
+        }
+        else if (resources is not null)
+        {
+            d.Set("Resources", resources);
+        }
+        d.Remove("Thumb");
+        return output;
+    }
+
     private sealed class Changes
     {
         internal Changes(int start) => Start = start;
@@ -642,6 +757,11 @@ public sealed class Editor : IPageOwner
                 }
             }
             return Reader.Resolve(obj);
+        }
+        if (_flatten && _pages.Values.Any(p => p.Redactions.Count > 0))
+        {
+            throw new InvalidOperationException(
+                "a document cannot be flattened and redacted in one edit: flatten, save, then redact");
         }
         if (_flatten && _signing is not null)
         {
@@ -720,6 +840,10 @@ public sealed class Editor : IPageOwner
             if (page.Flatten)
             {
                 annots = Forms.FlattenPage(Current, annots, c.Add, draws);
+            }
+            if (page.Redactions.Count > 0)
+            {
+                annots = Redact(page, d, annots, c, Current);
             }
             var layers = new List<(Page Layer, string Prefix)>();
             if (page.Under.Content.Data.Length > 0)
@@ -806,7 +930,7 @@ public sealed class Editor : IPageOwner
                 string after = "\nQ\n" + flattened
                     + (names.TryGetValue("Over", out string? over) ? $"q /{over} Do Q\n" : "");
                 PdfObject? contents = d.Get("Contents");
-                PdfObject resolved = Reader.Resolve(contents);
+                PdfObject resolved = Current(contents);
                 var items = new List<PdfObject>();
                 if (resolved is PdfArray array)
                 {
@@ -832,7 +956,7 @@ public sealed class Editor : IPageOwner
             }
             page.PutBoxes(d);
             if (page.Links.Count > 0 || page.Annotations.Count > 0 || page.Fields.Count > 0 || page.Flatten
-                || page.Signature)
+                || page.Signature || page.Redactions.Count > 0)
             {
                 foreach (Page.Link link in page.Links)
                 {
@@ -1071,6 +1195,11 @@ public sealed class Editor : IPageOwner
     public byte[] ToBytes(bool incremental = false)
     {
         CheckPermissions();
+        if (incremental && _pages.Values.Any(p => p.Redactions.Count > 0))
+        {
+            throw new InvalidOperationException(
+                "redaction needs the document saved whole: an incremental save keeps what was removed");
+        }
         if (_pages.Values.Any(p => p.Scopes.Count > 0 || p.Under.Scopes.Count > 0))
         {
             throw new InvalidOperationException(
@@ -1109,7 +1238,7 @@ public sealed class Editor : IPageOwner
     {
         Permission allowed = Reader.Permissions;
         bool modify = _flatten || Info.ToDictionary() is not null || _layers.Count > 0 || _layerChanges.Count > 0
-            || _pages.Values.Any(p =>
+            || _pages.Values.Any(p => p.Redactions.Count > 0 ||
             p.RotationChanged || p.Boxes.Count > 0 || p.Content.Data.Length > 0 || p.Under.Content.Data.Length > 0);
         bool annotate = _pages.Values.Any(p => p.Links.Count > 0 || p.Annotations.Count > 0);
         bool newFields = _pages.Values.Any(p => p.Fields.Count > 0);

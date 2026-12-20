@@ -39,9 +39,9 @@ public final class TextExtractor {
      */
     public static final long MAX_CONTENT_BYTES = 256L * 1024 * 1024;
     static long maxContentBytes = MAX_CONTENT_BYTES; // tests lower it
-    private static final int MAX_FORM_DEPTH = 16;
-    private static final int MAX_STATE_DEPTH = 256;
-    private static final double[] IDENTITY = {1, 0, 0, 1, 0, 0};
+    static final int MAX_FORM_DEPTH = 16;
+    static final int MAX_STATE_DEPTH = 256;
+    static final double[] IDENTITY = {1, 0, 0, 1, 0, 0};
     private static final PdfName FORM = new PdfName("Form");
     private static final Map<String, String> STANDARD_ALIASES = Map.ofEntries(
             Map.entry("Arial", "Helvetica"), Map.entry("Arial,Bold", "Helvetica-Bold"),
@@ -67,6 +67,23 @@ public final class TextExtractor {
      */
     public static List<Operation> parseContent(byte[] data) {
         List<Operation> ops = new ArrayList<>();
+        for (Span span : contentOperations(data)) {
+            ops.add(span.operation());
+        }
+        return ops;
+    }
+
+    /**
+     * An operation and where it is in its content stream: from its first operand (or its
+     * operator) to the end of its operator, or of the image data for {@code BI}.
+     */
+    record Span(Operation operation, int start, int end) {
+    }
+
+    /** As {@link #parseContent}, with where each operation starts and ends. */
+    static List<Span> contentOperations(byte[] data) {
+        List<Span> ops = new ArrayList<>();
+        int start = -1;
         Parser parser = new Parser(data);
         List<PdfObject> operands = new ArrayList<>();
         int n = data.length;
@@ -76,6 +93,9 @@ public final class TextExtractor {
                 int pos = parser.getPosition();
                 if (pos >= n) {
                     return ops;
+                }
+                if (start < 0) {
+                    start = pos;
                 }
                 int c = data[pos] & 0xFF;
                 if (c == '/' || c == '(' || c == '<' || c == '[') {
@@ -101,12 +121,15 @@ public final class TextExtractor {
                     case "false" -> operands.add(PdfBoolean.FALSE);
                     case "null" -> operands.add(PdfNull.INSTANCE);
                     case "BI" -> {
-                        ops.add(new Operation("BI", List.of(inlineImage(parser, data))));
+                        PdfDictionary image = inlineImage(parser, data);
+                        ops.add(new Span(new Operation("BI", List.of(image)), start, parser.getPosition()));
                         operands = new ArrayList<>();
+                        start = -1;
                     }
                     default -> {
-                        ops.add(new Operation(token, operands));
+                        ops.add(new Span(new Operation(token, operands), start, parser.getPosition()));
                         operands = new ArrayList<>();
+                        start = -1;
                     }
                 }
             }
@@ -384,7 +407,7 @@ public final class TextExtractor {
     // -- fonts -----------------------------------------------------------------
 
     /** What extraction needs from a font: code lengths, text and widths. */
-    private static final class FontInfo {
+    static final class FontInfo {
         final boolean composite;
         CMap toUnicode;
         double scale = 0.001; // glyph space to text space; Type 3 fonts give a FontMatrix
@@ -642,7 +665,7 @@ public final class TextExtractor {
         }
     }
 
-    private static Double number(PdfObject obj) {
+    static Double number(PdfObject obj) {
         if (obj instanceof PdfInteger integer) {
             return (double) integer.getValue();
         }
@@ -654,7 +677,7 @@ public final class TextExtractor {
 
     // -- running content --------------------------------------------------------
 
-    private static final class TextState {
+    static final class TextState {
         FontInfo font;
         double size;
         double charSpacing;
@@ -679,7 +702,7 @@ public final class TextExtractor {
     private record SavedState(double[] ctm, TextState text) {
     }
 
-    private static double[] multiply(double[] m, double[] n) {
+    static double[] multiply(double[] m, double[] n) {
         return new double[] {
             m[0] * n[0] + m[1] * n[2], m[0] * n[1] + m[1] * n[3],
             m[2] * n[0] + m[3] * n[2], m[2] * n[1] + m[3] * n[3],
@@ -687,7 +710,7 @@ public final class TextExtractor {
         };
     }
 
-    private static double[] translate(double tx, double ty) {
+    static double[] translate(double tx, double ty) {
         return new double[] {1, 0, 0, 1, tx, ty};
     }
 
@@ -700,7 +723,7 @@ public final class TextExtractor {
         }
     }
 
-    private static final class Extractor {
+    static final class Extractor {
         final PdfReader reader;
         final List<TextChunk> chunks = new ArrayList<>();
         long operations;
@@ -900,7 +923,7 @@ public final class TextExtractor {
             return tm;
         }
 
-        private FontInfo font(PdfDictionary resources, String name) {
+        FontInfo font(PdfDictionary resources, String name) {
             if (resources == null || !(reader.resolve(resources.get("Font")) instanceof PdfDictionary fontsDict)) {
                 return null;
             }
@@ -959,7 +982,7 @@ public final class TextExtractor {
         }
     }
 
-    private static double[] numbers(List<PdfObject> args, int count) {
+    static double[] numbers(List<PdfObject> args, int count) {
         if (args.size() < count) {
             return null;
         }
@@ -974,7 +997,7 @@ public final class TextExtractor {
         return values;
     }
 
-    private static double[] matrix(List<PdfObject> args) {
+    static double[] matrix(List<PdfObject> args) {
         return numbers(args, 6);
     }
 

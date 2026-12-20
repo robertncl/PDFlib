@@ -44,7 +44,8 @@ from .parser import Parser, _OUT_OF_RANGE, _parse_number
 if TYPE_CHECKING:
     from .reader import PdfReader
 
-__all__ = ["TextChunk", "extract_text", "extract_chunks", "parse_content", "MAX_OPERATIONS", "MAX_CONTENT_BYTES"]
+__all__ = ["TextChunk", "extract_text", "extract_chunks", "parse_content", "content_operations", "MAX_OPERATIONS",
+           "MAX_CONTENT_BYTES"]
 
 #: The most content operators run to extract one page's text.
 MAX_OPERATIONS = 2_000_000
@@ -75,14 +76,25 @@ def parse_content(data: bytes) -> Iterator[tuple[str, list[PdfObject]]]:
     whose operand is the image dictionary; the image data is skipped. Parsing
     stops quietly at malformed data, as viewers do, keeping what came before.
     """
+    for op, operands, _, _ in content_operations(data):
+        yield op, operands
+
+
+def content_operations(data: bytes) -> Iterator[tuple[str, list[PdfObject], int, int]]:
+    """As :func:`parse_content`, with where each operation starts and ends in
+    ``data``: from its first operand (or its operator) to the end of its
+    operator, or of the image data for ``BI``."""
     parser = Parser(data)
     operands: list[PdfObject] = []
     n = len(data)
+    start = -1
     while True:
         try:
             parser.skip_whitespace()
             if parser.pos >= n:
                 return
+            if start < 0:
+                start = parser.pos
             c = data[parser.pos]
             if c in b"/(<[":
                 operands.append(parser.parse_object())
@@ -104,10 +116,11 @@ def parse_content(data: bytes) -> Iterator[tuple[str, list[PdfObject]]]:
                 continue
             if operator == "BI":
                 image = _inline_image(parser)
-                yield "BI", [image]
+                yield "BI", [image], start, parser.pos
             else:
-                yield operator, operands
+                yield operator, operands, start, parser.pos
             operands = []
+            start = -1
         except PdfError:
             return
 

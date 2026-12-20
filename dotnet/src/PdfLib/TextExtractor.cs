@@ -44,9 +44,9 @@ public static class TextExtractor
     /// </summary>
     public const long MaxContentBytes = 256L * 1024 * 1024;
     internal static long ContentByteLimit = MaxContentBytes; // tests lower it
-    private const int MaxFormDepth = 16;
-    private const int MaxStateDepth = 256;
-    private static readonly double[] Identity = { 1, 0, 0, 1, 0, 0 };
+    internal const int MaxFormDepth = 16;
+    internal const int MaxStateDepth = 256;
+    internal static readonly double[] Identity = { 1, 0, 0, 1, 0, 0 };
     private static readonly PdfName Form = new("Form");
     private static readonly Dictionary<string, string> StandardAliases = new()
     {
@@ -68,6 +68,24 @@ public static class TextExtractor
     public static List<ContentOperation> ParseContent(byte[] data)
     {
         var ops = new List<ContentOperation>();
+        foreach (Span span in ContentOperations(data))
+        {
+            ops.Add(span.Operation);
+        }
+        return ops;
+    }
+
+    /// <summary>
+    /// An operation and where it is in its content stream: from its first operand (or its
+    /// operator) to the end of its operator, or of the image data for <c>BI</c>.
+    /// </summary>
+    internal readonly record struct Span(ContentOperation Operation, int Start, int End);
+
+    /// <summary>As <see cref="ParseContent"/>, with where each operation starts and ends.</summary>
+    internal static List<Span> ContentOperations(byte[] data)
+    {
+        var ops = new List<Span>();
+        int start = -1;
         var parser = new Parser(data);
         var operands = new List<PdfObject>();
         int n = data.Length;
@@ -80,6 +98,10 @@ public static class TextExtractor
                 if (pos >= n)
                 {
                     return ops;
+                }
+                if (start < 0)
+                {
+                    start = pos;
                 }
                 int c = data[pos];
                 if (c is '/' or '(' or '<' or '[')
@@ -116,12 +138,15 @@ public static class TextExtractor
                         operands.Add(PdfNull.Instance);
                         break;
                     case "BI":
-                        ops.Add(new ContentOperation("BI", new PdfObject[] { InlineImage(parser, data) }));
+                        PdfDictionary image = InlineImage(parser, data);
+                        ops.Add(new Span(new ContentOperation("BI", new PdfObject[] { image }), start, parser.Position));
                         operands = new List<PdfObject>();
+                        start = -1;
                         break;
                     default:
-                        ops.Add(new ContentOperation(token, operands));
+                        ops.Add(new Span(new ContentOperation(token, operands), start, parser.Position));
                         operands = new List<PdfObject>();
+                        start = -1;
                         break;
                 }
             }
@@ -432,7 +457,7 @@ public static class TextExtractor
     // -- fonts -----------------------------------------------------------------
 
     /// <summary>What extraction needs from a font: code lengths, text and widths.</summary>
-    private sealed class FontInfo
+    internal sealed class FontInfo
     {
         internal readonly bool Composite;
         internal readonly CMap? ToUnicode;
@@ -724,7 +749,7 @@ public static class TextExtractor
         internal static bool IsSpace(int size, long code) => size == 1 && code == 32;
     }
 
-    private static double? Number(PdfObject? obj) => obj switch
+    internal static double? Number(PdfObject? obj) => obj switch
     {
         PdfInteger integer => integer.Value,
         PdfReal real => real.Value,
@@ -733,7 +758,7 @@ public static class TextExtractor
 
     // -- running content --------------------------------------------------------
 
-    private sealed class TextState
+    internal sealed class TextState
     {
         internal FontInfo? Font;
         internal double Size;
@@ -746,14 +771,14 @@ public static class TextExtractor
         internal TextState Copy() => (TextState)MemberwiseClone();
     }
 
-    private static double[] Multiply(double[] m, double[] n) => new[]
+    internal static double[] Multiply(double[] m, double[] n) => new[]
     {
         m[0] * n[0] + m[1] * n[2], m[0] * n[1] + m[1] * n[3],
         m[2] * n[0] + m[3] * n[2], m[2] * n[1] + m[3] * n[3],
         m[4] * n[0] + m[5] * n[2] + n[4], m[4] * n[1] + m[5] * n[3] + n[5],
     };
 
-    private static double[] Translate(double tx, double ty) => new[] { 1, 0, 0, 1, tx, ty };
+    internal static double[] Translate(double tx, double ty) => new[] { 1, 0, 0, 1, tx, ty };
 
     /// <summary>An embedded CMap; null if it cannot be read.</summary>
     private static CMap? ParseCMap(PdfReader reader, PdfStream stream)
@@ -768,11 +793,11 @@ public static class TextExtractor
         }
     }
 
-    private sealed class Extractor
+    internal sealed class Extractor
     {
         private readonly PdfReader _reader;
         internal readonly List<TextChunk> Chunks = new();
-        private long _operations;
+        internal long Operations;
         private readonly Dictionary<PdfDictionary, FontInfo?> _fonts = new(ReferenceEqualityComparer.Instance);
         private readonly Stack<int> _formStack = new();
         private long _contentBytes;
@@ -785,7 +810,7 @@ public static class TextExtractor
             _reader = reader;
         }
 
-        private void CountBytes(long size)
+        internal void CountBytes(long size)
         {
             _contentBytes += size;
             if (_contentBytes > ContentByteLimit)
@@ -794,7 +819,7 @@ public static class TextExtractor
             }
         }
 
-        private byte[]? Decoded(PdfStream stream)
+        internal byte[]? Decoded(PdfStream stream)
         {
             if (!_decoded.TryGetValue(stream, out byte[]? data))
             {
@@ -830,7 +855,7 @@ public static class TextExtractor
             CountBytes(data.Length);
             foreach (ContentOperation operation in ParseContent(data))
             {
-                if (++_operations > OperationLimit)
+                if (++Operations > OperationLimit)
                 {
                     throw new PdfSyntaxException($"page content runs more than {OperationLimit} operators");
                 }
@@ -987,7 +1012,7 @@ public static class TextExtractor
             return tm;
         }
 
-        private FontInfo? GetFont(PdfDictionary? resources, string name)
+        internal FontInfo? GetFont(PdfDictionary? resources, string name)
         {
             if (resources is null || _reader.Resolve(resources.Get("Font")) is not PdfDictionary fonts
                 || _reader.Resolve(fonts.Get(name)) is not PdfDictionary font)
@@ -1049,7 +1074,7 @@ public static class TextExtractor
         }
     }
 
-    private static double[]? Numbers(IReadOnlyList<PdfObject> args, int count)
+    internal static double[]? Numbers(IReadOnlyList<PdfObject> args, int count)
     {
         if (args.Count < count)
         {
