@@ -3,7 +3,6 @@ every language: see PIXELS_SHA256 and pixel_digest()."""
 
 import hashlib
 import struct
-import time
 from pathlib import Path
 
 import pytest
@@ -172,12 +171,35 @@ def test_truncated_files_never_read_past_the_end():
                 pass
 
 
-def test_big_image_from_few_bytes_is_bounded():
-    # A 4000 x 4000 GIF in a few bytes: decoded to its declared size and no further, quickly.
-    started = time.perf_counter()
-    image = Image.from_bytes(gif(4000, 4000, pack_codes([4, 5], [3, 3])))
-    assert len(decoded(image.xobject)) == 16_000_000
-    assert time.perf_counter() - started < 10
+def test_big_image_from_few_bytes_is_refused():
+    # 4000 x 4000 pixels from 2 bytes: LZW cannot encode that, so the image is refused
+    # rather than filled with 16 MB of zeros (a 35-byte file could otherwise claim 256 MB).
+    with pytest.raises(ImageFormatError, match="too short"):
+        Image.from_bytes(gif(4000, 4000, pack_codes([4, 5], [3, 3])))
+    # Short data is still fine while LZW could have encoded the pixels in it.
+    image = Image.from_bytes(gif(120, 120, pack_codes([4, 5], [3, 3])))
+    assert decoded(image.xobject) == bytes(120 * 120)
+
+
+def bmp32(pixels, masks, width):
+    """A 32-bit BITFIELDS BMP, top-down, with a 56-byte header holding four channel masks."""
+    info = struct.pack("<IiiHHIIiiII", 56, width, -(len(pixels) // 4 // width), 1, 32, 3, len(pixels), 0, 0, 0, 0)
+    info += struct.pack("<IIII", *masks)
+    return b"BM" + struct.pack("<IHHI", 70 + len(pixels), 0, 0, 70) + info + pixels
+
+
+@pytest.mark.parametrize("order", ["RGBA", "ABGR", "BGRA", "ARGB", "RGBX"])
+def test_byte_channels_in_any_order(order):
+    # Each channel a whole byte, in any order: the same pixels as the general path gives.
+    colors = [(10, 20, 30, 40), (200, 100, 50, 255), (0, 255, 128, 0)]
+    masks = [0xFF << 8 * order.index(c) if c in order else 0 for c in "RGBA"]
+    pixels = b"".join(bytes(v[("RGBA".index(c))] if c in "RGBA" else 0 for c in order) for v in colors)
+    image = Image.from_bytes(bmp32(pixels, masks, 3))
+    assert decoded(image.xobject) == bytes(v for c in colors for v in c[:3])
+    if "A" in order:
+        assert decoded(image.smask) == bytes(c[3] for c in colors)
+    else:
+        assert image.smask is None
 
 
 def test_documents():
