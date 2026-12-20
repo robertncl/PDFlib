@@ -90,6 +90,10 @@ final class Asn1 {
         return tlv(INTEGER, BigInteger.valueOf(value).toByteArray());
     }
 
+    static byte[] integer(BigInteger value) {
+        return tlv(INTEGER, value.toByteArray());
+    }
+
     static byte[] octets(byte[] value) {
         return tlv(OCTET_STRING, value);
     }

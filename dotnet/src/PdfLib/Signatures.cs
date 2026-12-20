@@ -12,7 +12,8 @@ namespace PdfLib;
 /// A signature covers every byte of the file except its own value: the signature dictionary's
 /// ByteRange lists the two parts that are signed, around the Contents hexadecimal string that holds
 /// the signature, a CMS SignedData message (RFC 5652). Signatures written here are
-/// ETSI.CAdES.detached (PAdES baseline B-B): RSA PKCS #1 v1.5 (RFC 8017) over signed attributes
+/// ETSI.CAdES.detached (PAdES baseline B-B): RSA PKCS #1 v1.5 (RFC 8017), or ECDSA on P-256, P-384 or
+/// P-521 with deterministic nonces (RFC 6979), over signed attributes
 /// holding the content type, the message digest and the signing certificate (RFC 5035).
 /// </remarks>
 internal static class Signatures
@@ -309,7 +310,12 @@ internal static class Signatures
         {
             return Done("the digest algorithm is not supported", false, false);
         }
-        if (algorithm != CertificateInfo.Rsa && algorithm != Signer.Digests[digest].RsaOid)
+        string? ecdsaDigest = Ec.EcdsaWith.FirstOrDefault(entry => entry.Value == algorithm).Key;
+        if (algorithm == Ec.EcPublicKey)
+        {
+            ecdsaDigest = digest;
+        }
+        if (algorithm != CertificateInfo.Rsa && algorithm != Signer.Digests[digest].RsaOid && ecdsaDigest is null)
         {
             return Done($"the signature algorithm {algorithm} is not supported", false, false);
         }
@@ -346,11 +352,23 @@ internal static class Signatures
         {
             return Done("the signer's certificate is not in the signature", intact == true, false);
         }
-        if (cert.RsaModulus is not BigInteger modulus || cert.RsaExponent is not BigInteger exponent)
+        bool verified;
+        if (ecdsaDigest is not null)
+        {
+            if (cert.EcCurve is not Ec.Curve curve || cert.EcPoint is not Ec.Point point)
+            {
+                return Done("the signer's key is not an EC key on P-256, P-384 or P-521", intact == true, false);
+            }
+            verified = Ec.Verify(curve, point, ecdsaDigest, message, signature);
+        }
+        else if (cert.RsaModulus is not BigInteger modulus || cert.RsaExponent is not BigInteger exponent)
         {
             return Done("the signer's key is not an RSA key", intact == true, false);
         }
-        bool verified = RsaVerify(modulus, exponent, digest, message, signature);
+        else
+        {
+            verified = RsaVerify(modulus, exponent, digest, message, signature);
+        }
         intact ??= verified;
         if (intact != true)
         {
@@ -423,11 +441,13 @@ internal static class Signatures
         text.CopyTo(output, marker);
         byte[] digestValue = Signer.Hash(signer.Digest, output[..holeStart], output[holeEnd..]);
         byte[] value = Encoding.ASCII.GetBytes(Convert.ToHexString(signer.Cms(digestValue)));
-        if (value.Length != holeEnd - holeStart - 2)
+        int room = holeEnd - holeStart - 2;
+        if (value.Length > room)
         {
             throw new InvalidOperationException("the signature does not fit the room left for it");
         }
         value.CopyTo(output, holeStart + 1);
+        output.AsSpan(holeStart + 1 + value.Length, room - value.Length).Fill((byte)'0'); // zeros pad a shorter one
     }
 
     /// <summary><paramref name="text"/> in a standard font's encoding, with ? for what it cannot show.</summary>

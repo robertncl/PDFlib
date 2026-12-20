@@ -27,10 +27,13 @@ public final class CertificateInfo {
     final byte[] serialRaw;
     final BigInteger rsaModulus; // null if the key is not an RSA key
     final BigInteger rsaExponent;
+    final Ec.Curve ecCurve; // null if the key is not an EC key on a supported curve
+    final Ec.Point ecPoint;
     final byte[] keyId;
 
     private CertificateInfo(byte[] der, String subject, String issuer, String commonName, BigInteger serialNumber,
-            byte[] issuerRaw, byte[] serialRaw, BigInteger rsaModulus, BigInteger rsaExponent, byte[] keyId) {
+            byte[] issuerRaw, byte[] serialRaw, BigInteger rsaModulus, BigInteger rsaExponent, Ec.Curve ecCurve,
+            Ec.Point ecPoint, byte[] keyId) {
         this.der = der;
         this.subject = subject;
         this.issuer = issuer;
@@ -40,6 +43,8 @@ public final class CertificateInfo {
         this.serialRaw = serialRaw;
         this.rsaModulus = rsaModulus;
         this.rsaExponent = rsaExponent;
+        this.ecCurve = ecCurve;
+        this.ecPoint = ecPoint;
         this.keyId = keyId;
     }
 
@@ -56,7 +61,23 @@ public final class CertificateInfo {
             Asn1.Node spki = tbs.child(i + 5, Asn1.SEQUENCE);
             BigInteger modulus = null;
             BigInteger exponent = null;
-            if (spki.child(0, Asn1.SEQUENCE).child(0, Asn1.OID).toOid().equals(RSA)) {
+            Ec.Curve curve = null;
+            Ec.Point point = null;
+            String keyAlgorithm = spki.child(0, Asn1.SEQUENCE).child(0, Asn1.OID).toOid();
+            if (keyAlgorithm.equals(Ec.EC_PUBLIC_KEY)) {
+                try {
+                    Ec.Curve named = Ec.curveOf(spki.child(0, Asn1.SEQUENCE).child(1));
+                    byte[] bits = spki.child(1, Asn1.BIT_STRING).content;
+                    if (bits.length == 0 || bits[0] != 0) {
+                        throw new Asn1.Asn1Exception("bad public key");
+                    }
+                    point = Ec.decodePoint(named, java.util.Arrays.copyOfRange(bits, 1, bits.length));
+                    curve = named;
+                } catch (IllegalArgumentException e) {
+                    point = null; // another curve, or a bad point: the certificate is still readable
+                }
+            }
+            if (keyAlgorithm.equals(RSA)) {
                 byte[] bits = spki.child(1, Asn1.BIT_STRING).content;
                 if (bits.length == 0 || bits[0] != 0) {
                     throw new Asn1.Asn1Exception("bad public key");
@@ -80,7 +101,7 @@ public final class CertificateInfo {
             String[] subjectName = name(subject);
             String[] issuerName = name(issuer);
             return new CertificateInfo(cert.raw, subjectName[0], issuerName[0], subjectName[1],
-                    serial.toBigInteger(), issuer.raw, serial.raw, modulus, exponent, keyId);
+                    serial.toBigInteger(), issuer.raw, serial.raw, modulus, exponent, curve, point, keyId);
         } catch (Asn1.Asn1Exception | IndexOutOfBoundsException e) {
             throw new IllegalArgumentException("not an X.509 certificate: " + e.getMessage());
         }

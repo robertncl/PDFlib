@@ -19,8 +19,8 @@ import java.util.Map;
  * <p>A signature covers every byte of the file except its own value: the signature dictionary's
  * ByteRange lists the two parts that are signed, around the Contents hexadecimal string that holds
  * the signature, a CMS SignedData message (RFC 5652). Signatures written here are {@code
- * ETSI.CAdES.detached} (PAdES baseline B-B): RSA PKCS #1 v1.5 (RFC 8017) over signed attributes
- * holding the content type, the message digest and the signing certificate (RFC 5035).
+ * ETSI.CAdES.detached} (PAdES baseline B-B): RSA PKCS #1 v1.5 (RFC 8017), or ECDSA on P-256, P-384
+ * or P-521 with deterministic nonces (RFC 6979), over signed attributes holding the content type, the message digest and the signing certificate (RFC 5035).
  */
 final class Signatures {
 
@@ -315,7 +315,17 @@ final class Signatures {
         if (digest == null) {
             return r.done("the digest algorithm is not supported", false, false);
         }
-        if (!algorithm.equals(CertificateInfo.RSA) && !algorithm.equals(Signer.DIGESTS.get(digest)[1])) {
+        String ecdsaDigest = null;
+        for (Map.Entry<String, String> entry : Ec.ECDSA_WITH.entrySet()) {
+            if (entry.getValue().equals(algorithm)) {
+                ecdsaDigest = entry.getKey();
+            }
+        }
+        if (algorithm.equals(Ec.EC_PUBLIC_KEY)) {
+            ecdsaDigest = digest;
+        }
+        if (!algorithm.equals(CertificateInfo.RSA) && !algorithm.equals(Signer.DIGESTS.get(digest)[1])
+                && ecdsaDigest == null) {
             return r.done("the signature algorithm " + algorithm + " is not supported", false, false);
         }
         byte[] actual = Signer.hash(digest, signed);
@@ -342,10 +352,18 @@ final class Signatures {
         if (cert == null) {
             return r.done("the signer's certificate is not in the signature", Boolean.TRUE.equals(intact), false);
         }
-        if (cert.rsaModulus == null) {
+        boolean verified;
+        if (ecdsaDigest != null) {
+            if (cert.ecCurve == null) {
+                return r.done("the signer's key is not an EC key on P-256, P-384 or P-521",
+                        Boolean.TRUE.equals(intact), false);
+            }
+            verified = Ec.verify(cert.ecCurve, cert.ecPoint, ecdsaDigest, message, signature);
+        } else if (cert.rsaModulus == null) {
             return r.done("the signer's key is not an RSA key", Boolean.TRUE.equals(intact), false);
+        } else {
+            verified = rsaVerify(cert.rsaModulus, cert.rsaExponent, digest, message, signature);
         }
-        boolean verified = rsaVerify(cert.rsaModulus, cert.rsaExponent, digest, message, signature);
         if (intact == null) {
             intact = verified;
         }
@@ -420,10 +438,12 @@ final class Signatures {
                 Arrays.copyOfRange(out, holeEnd, out.length));
         byte[] value = HexFormat.of().withUpperCase().formatHex(signer.cms(digestValue, null))
                 .getBytes(StandardCharsets.US_ASCII);
-        if (value.length != holeEnd - holeStart - 2) {
+        int room = holeEnd - holeStart - 2;
+        if (value.length > room) {
             throw new IllegalStateException("the signature does not fit the room left for it");
         }
         System.arraycopy(value, 0, out, holeStart + 1, value.length);
+        Arrays.fill(out, holeStart + 1 + value.length, holeEnd - 1, (byte) '0'); // zeros pad a shorter one
     }
 
     /** {@code text} in a standard font's encoding, with {@code ?} for what it cannot show. */

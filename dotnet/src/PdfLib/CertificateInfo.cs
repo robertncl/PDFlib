@@ -18,7 +18,8 @@ public sealed class CertificateInfo : IEquatable<CertificateInfo>
     private readonly byte[] _der;
 
     private CertificateInfo(byte[] der, string subject, string issuer, string commonName, BigInteger serialNumber,
-        byte[] issuerRaw, byte[] serialRaw, BigInteger? modulus, BigInteger? exponent, byte[]? keyId)
+        byte[] issuerRaw, byte[] serialRaw, BigInteger? modulus, BigInteger? exponent, Ec.Curve? ecCurve,
+        Ec.Point? ecPoint, byte[]? keyId)
     {
         _der = der;
         Subject = subject;
@@ -29,6 +30,8 @@ public sealed class CertificateInfo : IEquatable<CertificateInfo>
         SerialRaw = serialRaw;
         RsaModulus = modulus;
         RsaExponent = exponent;
+        EcCurve = ecCurve;
+        EcPoint = ecPoint;
         KeyId = keyId;
     }
 
@@ -52,6 +55,11 @@ public sealed class CertificateInfo : IEquatable<CertificateInfo>
 
     internal BigInteger? RsaExponent { get; }
 
+    /// <summary>The curve of the key, if it is an EC key on P-256, P-384 or P-521.</summary>
+    internal Ec.Curve? EcCurve { get; }
+
+    internal Ec.Point? EcPoint { get; }
+
     internal byte[]? KeyId { get; }
 
     internal byte[] Der => _der;
@@ -74,7 +82,28 @@ public sealed class CertificateInfo : IEquatable<CertificateInfo>
             Asn1.Node spki = tbs.Child(i + 5, Asn1.Sequence);
             BigInteger? modulus = null;
             BigInteger? exponent = null;
-            if (spki.Child(0, Asn1.Sequence).Child(0, Asn1.Oid).ToOid() == Rsa)
+            Ec.Curve? curve = null;
+            Ec.Point? point = null;
+            string keyAlgorithm = spki.Child(0, Asn1.Sequence).Child(0, Asn1.Oid).ToOid();
+            if (keyAlgorithm == Ec.EcPublicKey)
+            {
+                try
+                {
+                    Ec.Curve named = Ec.CurveOf(spki.Child(0, Asn1.Sequence).Child(1));
+                    byte[] bits = spki.Child(1, Asn1.BitString).Content;
+                    if (bits.Length == 0 || bits[0] != 0)
+                    {
+                        throw new Asn1.Asn1Exception("bad public key");
+                    }
+                    point = Ec.DecodePoint(named, bits[1..]);
+                    curve = named;
+                }
+                catch (ArgumentException e) when (e is not ArgumentOutOfRangeException)
+                {
+                    point = null; // another curve, or a bad point: the certificate is still readable
+                }
+            }
+            if (keyAlgorithm == Rsa)
             {
                 byte[] bits = spki.Child(1, Asn1.BitString).Content;
                 if (bits.Length == 0 || bits[0] != 0)
@@ -103,7 +132,7 @@ public sealed class CertificateInfo : IEquatable<CertificateInfo>
             var (subjectText, common) = Name(subject);
             var (issuerText, _) = Name(issuer);
             return new CertificateInfo(cert.Raw, subjectText, issuerText, common, serial.ToBigInteger(), issuer.Raw,
-                serial.Raw, modulus, exponent, keyId);
+                serial.Raw, modulus, exponent, curve, point, keyId);
         }
         catch (Exception e) when (e is Asn1.Asn1Exception or ArgumentOutOfRangeException or IndexOutOfRangeException)
         {

@@ -28,7 +28,7 @@ same calls produce byte-identical files in every language.
 | Compressed output (FlateDecode), LZWDecode reading | ✅ | ✅ | ✅ |
 | Editing: stamps, watermarks, rotation, links, info; incremental update | ✅ | ✅ | ✅ |
 | Editing encrypted files (same passwords, permissions enforced) | ✅ | ✅ | ✅ |
-| Digital signatures: sign (PAdES B-B, RSA) and verify | ✅ | ✅ | ✅ |
+| Digital signatures: sign (PAdES B-B, RSA or ECDSA on P-256/P-384/P-521) and verify | ✅ | ✅ | ✅ |
 | Tables: wrapped cells, column spans, repeated headers, page breaks, rows split across pages | ✅ | ✅ | ✅ |
 | Barcodes: Code 128, QR Code | ✅ | ✅ | ✅ |
 | Text extraction from predefined CJK CMaps (Shift-JIS, EUC, GBK, GB 18030, Big5, UHC, UTF-8/16/32) | ✅ | ✅ | ✅ |
@@ -953,11 +953,24 @@ A signature covers the whole file except its own value, so it is the last change
 makes a new field (invisible, or visible with a rectangle showing who signed and when) or
 signs an empty signature field the document already has. The signature is
 `ETSI.CAdES.detached`, PAdES baseline B-B (ETSI EN 319 142-1): a CMS SignedData message
-(RFC 5652), signed with RSA PKCS #1 v1.5 over SHA-256, SHA-384 or SHA-512. Its signed
+(RFC 5652), signed over SHA-256, SHA-384 or SHA-512 with RSA PKCS #1 v1.5 or with ECDSA on
+P-256, P-384 or P-521 (FIPS 186-4). Its signed
 attributes are the content type, the message digest and the signing certificate (RFC 5035).
 The signing time goes in the signature dictionary. Signatures in encrypted files work too:
 their value stays unencrypted, as readers expect. Signing is deterministic, so all three
-languages write the same bytes. OpenSSL verifies them in the tests.
+languages write the same bytes: ECDSA takes its nonces from the key and the message
+(RFC 6979), not from a random source. An ECDSA signature is a few bytes shorter than the
+room kept for it at times, and the rest of `Contents` is zeros. OpenSSL verifies the
+signatures in the tests; the tests also check the RFC 6979 test vector, Java's and .NET's own
+ECDSA, and (in Python) pyca/cryptography's deterministic ECDSA.
+
+EC keys are read in SEC 1 (`EC PRIVATE KEY`) or PKCS #8 form, on named curves only. A function
+given to `Signer.external` for an EC certificate may return DER or r and s side by side, as
+PKCS #11 tokens do. Java's `Signer.of` and .NET's `Signer.FromCertificate` sign with
+RFC 6979 when they can read the key's scalar, and otherwise through the platform (random
+nonces, still valid). The elliptic curve and RSA arithmetic here is not constant-time: where a
+key must resist timing attacks from other programs on the same machine, keep it in a token
+or a key service and use `Signer.external`.
 
 `signatures()` checks every signature it finds, `adbe.pkcs7.detached` or
 `ETSI.CAdES.detached`:
@@ -968,7 +981,7 @@ languages write the same bytes. OpenSSL verifies them in the tests.
 - `covers_document` is false if anything was appended after signing.
 
 It does not decide whether to trust the certificate: chains, revocation and time stamps are
-the application's business. Not yet: ECDSA and RSA-PSS keys, time stamps and long-term
+the application's business. Not yet: RSA-PSS keys, time stamps and long-term
 validation (PAdES B-T, B-LT, B-LTA), certification signatures (DocMDP), encrypted private
 keys, and reading what changed after a signature.
 

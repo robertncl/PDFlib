@@ -4,7 +4,8 @@ A signature covers every byte of the file except its own value: the
 signature dictionary's ``ByteRange`` lists the two parts that are signed,
 around the ``Contents`` hexadecimal string that holds the signature, a CMS
 SignedData message (RFC 5652). pdflib writes ``ETSI.CAdES.detached``
-signatures (PAdES baseline B-B): RSA PKCS #1 v1.5 (RFC 8017) over signed
+signatures (PAdES baseline B-B): RSA PKCS #1 v1.5 (RFC 8017), or ECDSA on
+P-256, P-384 or P-521 with deterministic nonces (RFC 6979), over signed
 attributes holding the content type, the message digest and the signing
 certificate (RFC 5035). The signing time is the dictionary's ``M`` entry.
 
@@ -24,6 +25,7 @@ from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Callable, Sequence
 
 from . import _asn1 as asn1
+from . import _ec
 from ._asn1 import Asn1Error, Node
 from .objects import PdfArray, PdfDictionary, PdfInteger, PdfName, PdfString
 
@@ -123,6 +125,7 @@ class CertificateInfo:
     _issuer_raw: bytes = field(repr=False, compare=False)
     _serial_raw: bytes = field(repr=False, compare=False)
     _rsa: tuple[int, int] | None = field(repr=False, compare=False)  # modulus, exponent
+    _ec: tuple[_ec.Curve, int, int] | None = field(repr=False, compare=False)  # curve, x, y
     _key_id: bytes | None = field(repr=False, compare=False)
 
     @classmethod
@@ -137,13 +140,19 @@ class CertificateInfo:
             issuer = tbs.child(i + 2, asn1.SEQUENCE)
             subject = tbs.child(i + 4, asn1.SEQUENCE)
             spki = tbs.child(i + 5, asn1.SEQUENCE)
-            rsa = None
-            if spki.child(0, asn1.SEQUENCE).child(0, asn1.OID).to_oid() == _RSA:
+            rsa = ec = None
+            key_algorithm = spki.child(0, asn1.SEQUENCE).child(0, asn1.OID).to_oid()
+            if key_algorithm == _RSA:
                 bits = spki.child(1, asn1.BIT_STRING).content
                 if bits[:1] != b"\x00":
                     raise Asn1Error("bad public key")
                 key = asn1.parse(bits[1:])
                 rsa = (key.child(0, asn1.INTEGER).to_int(), key.child(1, asn1.INTEGER).to_int())
+            elif key_algorithm == _ec.EC_PUBLIC_KEY:
+                try:
+                    ec = _ec.public_key(spki)
+                except ValueError:
+                    pass  # another curve, or a bad point: the certificate is still readable
             key_id = None
             for extra in fields[i + 6:]:
                 if extra.tag != 0xA3:  # [3] extensions
@@ -153,7 +162,8 @@ class CertificateInfo:
                         key_id = asn1.parse(extension.children()[-1].to_octets()).to_octets()
             subject_text, common = _name(subject)
             issuer_text, _ = _name(issuer)
-            return cls(der, subject_text, issuer_text, common, serial.to_int(), issuer.raw, serial.raw, rsa, key_id)
+            return cls(der, subject_text, issuer_text, common, serial.to_int(), issuer.raw, serial.raw, rsa, ec,
+                       key_id)
         except (Asn1Error, IndexError) as e:
             raise ValueError(f"not an X.509 certificate: {e}") from None
 
@@ -197,7 +207,7 @@ class _RsaKey:
             node = asn1.parse(der)
             if node.child(1).tag == asn1.SEQUENCE:  # PKCS #8 PrivateKeyInfo (RFC 5208)
                 if node.child(1).child(0, asn1.OID).to_oid() != _RSA:
-                    raise ValueError("only RSA keys can sign for now")
+                    raise ValueError("the private key does not belong to the first certificate (not an RSA key)")
                 node = asn1.parse(node.child(2).to_octets())
             n, e, d, p, q, dp, dq, qi = (node.child(i, asn1.INTEGER).to_int() for i in range(1, 9))
         except (Asn1Error, IndexError):
@@ -242,7 +252,7 @@ def _rsa_verify(key: tuple[int, int], digest: str, message: bytes, signature: by
 def _private_key(source: bytes | str) -> bytes:
     if isinstance(source, str) or b"-----BEGIN" in source:
         for label, der in asn1.pem_blocks(source):
-            if label in ("PRIVATE KEY", "RSA PRIVATE KEY"):
+            if label in ("PRIVATE KEY", "RSA PRIVATE KEY", "EC PRIVATE KEY"):
                 return der
             if label == "ENCRYPTED PRIVATE KEY":
                 raise ValueError("the private key is encrypted: decrypt it first, for example with "
@@ -256,40 +266,61 @@ def _private_key(source: bytes | str) -> bytes:
 
 class Signer:
     """What makes a signature: the signer's certificate (first), the
-    certificates of its issuers, and either the RSA private key of the
-    signer's certificate or a function that signs with it.
+    certificates of its issuers, and either the private key of the signer's
+    certificate or a function that signs with it.
 
     ``key`` and ``certificates`` are PEM text or DER bytes; PEM text may hold
-    several certificates. The key is an RSA key in PKCS #1 or unencrypted
-    PKCS #8 form. ``digest`` is ``"SHA-256"``, ``"SHA-384"`` or ``"SHA-512"``.
+    several certificates. The key is an RSA key (PKCS #1 or unencrypted
+    PKCS #8) or an EC key on P-256, P-384 or P-521 (SEC 1 or unencrypted
+    PKCS #8), and must belong to the first certificate. ``digest`` is
+    ``"SHA-256"``, ``"SHA-384"`` or ``"SHA-512"``. ECDSA signatures use the
+    deterministic nonces of RFC 6979, so signing the same bytes twice gives
+    the same file.
     """
 
     def __init__(self, key: bytes | str, certificates: bytes | str | Sequence[bytes],
                  digest: str = "SHA-256") -> None:
         self._setup(certificates, digest)
-        private = _RsaKey(_private_key(key))
-        if self.certificate._rsa is None or self.certificate._rsa[0] != private.n:
-            raise ValueError("the private key does not belong to the first certificate")
-        self._sign: Callable[[bytes], bytes] = lambda data: private.sign(self.digest, data)
+        der = _private_key(key)
+        cert = self.certificate
+        if cert._rsa is not None:
+            rsa = _RsaKey(der)
+            if cert._rsa[0] != rsa.n:
+                raise ValueError("the private key does not belong to the first certificate")
+            self._sign: Callable[[bytes], bytes] = lambda data: rsa.sign(self.digest, data)
+        else:
+            assert cert._ec is not None
+            try:
+                ec = _ec.EcKey(der)
+            except ValueError as e:
+                raise ValueError(f"the private key does not belong to the first certificate ({e})") from None
+            if ec.curve is not cert._ec[0] or ec.public() != cert._ec[1:]:
+                raise ValueError("the private key does not belong to the first certificate")
+            self._sign = lambda data: ec.sign(self.digest, data)
 
     @classmethod
     def external(cls, certificates: bytes | str | Sequence[bytes], sign: Callable[[bytes], bytes],
                  digest: str = "SHA-256") -> "Signer":
         """A signer whose key is elsewhere, such as in a hardware token: ``sign``
-        gets the bytes to sign and returns their RSA PKCS #1 v1.5 signature
-        with ``digest`` (it hashes them itself)."""
+        gets the bytes to sign and returns their signature with ``digest`` (it
+        hashes them itself): RSA PKCS #1 v1.5 for an RSA certificate; for an EC
+        certificate ECDSA, either DER or r and s side by side (as PKCS #11 gives it)."""
         signer = cls.__new__(cls)
         signer._setup(certificates, digest)
-        signer._sign = sign
+        ec = signer.certificate._ec
+        signer._sign = sign if ec is None else (lambda data: _ec.normalize_signature(ec[0], sign(data)))
         return signer
 
     def _setup(self, certificates: bytes | str | Sequence[bytes], digest: str) -> None:
         self.certificates = tuple(_certificates(certificates))
         self.certificate = self.certificates[0]
         self.digest = _digest_name(digest)
-        if self.certificate._rsa is None:
-            raise ValueError("only RSA keys can sign for now")
-        self._size = (self.certificate._rsa[0].bit_length() + 7) // 8
+        if self.certificate._rsa is not None:
+            self._size = (self.certificate._rsa[0].bit_length() + 7) // 8
+        elif self.certificate._ec is not None:
+            self._size = _ec.max_signature_size(self.certificate._ec[0])  # DER: the longest it can be
+        else:
+            raise ValueError("the certificate's key is neither RSA nor EC on P-256, P-384 or P-521")
 
     def _attributes(self, digest_value: bytes) -> bytes:
         """The signed attributes, as the SET that is signed (RFC 5652, 5.4)."""
@@ -307,18 +338,24 @@ class Signer:
         """The CMS SignedData of a detached signature; without ``signature``, signs
         the attributes (with one, only builds the message, to learn its size)."""
         attributes = self._attributes(digest_value)
+        cert = self.certificate
         if signature is None:
             signature = self._sign(attributes)
-            if len(signature) != self._size:
+            if cert._rsa is not None and len(signature) != self._size:
                 raise ValueError(f"the signature is {len(signature)} bytes, not the {self._size} of the key")
-        cert = self.certificate
+            if len(signature) > self._size:
+                raise ValueError(f"the signature is {len(signature)} bytes, more than the {self._size} allowed")
+        if cert._rsa is not None:
+            signature_algorithm = asn1.sequence(asn1.oid(_RSA), asn1.null())
+        else:
+            signature_algorithm = asn1.sequence(asn1.oid(_ec.ECDSA_WITH[self.digest]))
         digest_algorithm = asn1.sequence(asn1.oid(_DIGESTS[self.digest][1]))
         signer_info = asn1.sequence(
             asn1.integer(1),
             asn1.sequence(cert._issuer_raw, cert._serial_raw),
             digest_algorithm,
             asn1.tlv(0xA0, asn1.parse(attributes).content),  # [0] IMPLICIT: the SET's content
-            asn1.sequence(asn1.oid(_RSA), asn1.null()),
+            signature_algorithm,
             asn1.octets(signature))
         signed_data = asn1.sequence(
             asn1.integer(1),
@@ -329,7 +366,8 @@ class Signer:
         return asn1.sequence(asn1.oid(_SIGNED_DATA), asn1.tlv(0xA0, signed_data))
 
     def _contents_size(self) -> int:
-        """The size of the CMS message: it does not depend on the bytes signed."""
+        """The largest size of the CMS message: it does not depend on the bytes
+        signed (an ECDSA signature may be a few bytes shorter, and is padded)."""
         return len(self._cms(bytes(len(_hash(self.digest, b""))), bytes(self._size)))
 
 
@@ -511,7 +549,10 @@ def _check(reader: "PdfReader", name: str, d: PdfDictionary) -> SignatureInfo:
                   signed_length=end, covers=covers)
     if digest is None:
         return result("the digest algorithm is not supported", **common)
-    if algorithm != _RSA and algorithm != _DIGESTS[digest][2]:
+    ecdsa_digest = next((name for name, oid in _ec.ECDSA_WITH.items() if oid == algorithm), None)
+    if algorithm == _ec.EC_PUBLIC_KEY:
+        ecdsa_digest = digest
+    if algorithm != _RSA and algorithm != _DIGESTS[digest][2] and ecdsa_digest is None:
         return result(f"the signature algorithm {algorithm} is not supported", **common)
     actual = _hash(digest, signed)
     if attributes is not None:
@@ -529,9 +570,16 @@ def _check(reader: "PdfReader", name: str, d: PdfDictionary) -> SignatureInfo:
         message = signed
     if cert is None:
         return result("the signer's certificate is not in the signature", intact=bool(intact), **common)
-    if cert._rsa is None:
+    if ecdsa_digest is not None:
+        if cert._ec is None:
+            return result("the signer's key is not an EC key on P-256, P-384 or P-521", intact=bool(intact),
+                          **common)
+        curve, x, y = cert._ec
+        verified = _ec.verify(curve, (x, y), ecdsa_digest, message, signature)
+    elif cert._rsa is None:
         return result("the signer's key is not an RSA key", intact=bool(intact), **common)
-    verified = _rsa_verify(cert._rsa, digest, message, signature)
+    else:
+        verified = _rsa_verify(cert._rsa, digest, message, signature)
     if intact is None:
         intact = verified
     if not intact:
@@ -576,9 +624,10 @@ def finish(out: bytearray, offset: int, signer: Signer) -> None:
     out[marker:close] = ranges + b" " * (close - marker - len(ranges) - 1) + b"]"
     digest_value = _hash(signer.digest, bytes(out[:hole_start]) + bytes(out[hole_end:]))
     value = signer._cms(digest_value).hex().upper().encode("ascii")
-    if len(value) != hole_end - hole_start - 2:
+    room = hole_end - hole_start - 2
+    if len(value) > room:
         raise ValueError("the signature does not fit the room left for it")
-    out[hole_start + 1:hole_end - 1] = value
+    out[hole_start + 1:hole_end - 1] = value + b"0" * (room - len(value))  # zeros pad a shorter one
 
 
 def _shown(font, text: str) -> bytes:

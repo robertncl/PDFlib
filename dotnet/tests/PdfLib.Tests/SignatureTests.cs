@@ -12,13 +12,13 @@ namespace PdfLib.Tests;
 public class SignatureTests
 {
     private const string SignedSha256 = "3d1df98e1efaac5eea9996d285cb88bf0e801d34fe15d60e8a04e2d5fea9486c";
-    private static readonly DateTimeOffset Time = new(2026, 12, 14, 12, 0, 0, TimeSpan.Zero);
+    internal static readonly DateTimeOffset Time = new(2026, 12, 14, 12, 0, 0, TimeSpan.Zero);
 
-    private static string Text(string name) => File.ReadAllText(TestData(Path.Combine("signing", name)));
+    internal static string Text(string name) => File.ReadAllText(TestData(Path.Combine("signing", name)));
 
     private static Signer MakeSigner() => Signer.FromPem(Text("signer-key.pem"), Text("signer.pem") + Text("ca.pem"));
 
-    private static byte[] Contract()
+    internal static byte[] Contract()
     {
         var doc = new Document();
         Page page = doc.AddPage();
@@ -37,7 +37,7 @@ public class SignatureTests
         return editor.ToBytes(incremental: true);
     }
 
-    private static int IndexOf(byte[] data, string text) => Encoding.Latin1.GetString(data).IndexOf(text, StringComparison.Ordinal);
+    internal static int IndexOf(byte[] data, string text) => Encoding.Latin1.GetString(data).IndexOf(text, StringComparison.Ordinal);
 
     [Fact]
     public void IdenticalAcrossLanguages() =>
