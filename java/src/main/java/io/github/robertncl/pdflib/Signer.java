@@ -17,8 +17,10 @@ import java.util.function.Function;
 
 /**
  * What makes a signature: the signer's certificate (first), the certificates of its issuers, and
- * either the RSA private key of the signer's certificate or a function that signs with it. The
- * digest is SHA-256, SHA-384 or SHA-512.
+ * either the private key of the signer's certificate or a function that signs with it. The key is
+ * RSA, or EC on P-256, P-384 or P-521; the digest is SHA-256, SHA-384 or SHA-512. ECDSA signatures
+ * made from a key given here use the deterministic nonces of RFC 6979, so signing the same bytes
+ * twice gives the same file.
  */
 public final class Signer {
 
@@ -45,16 +47,24 @@ public final class Signer {
         }
         this.certificates = List.copyOf(certificates);
         this.digest = digestName(digest);
-        if (certificate().rsaModulus == null) {
-            throw new IllegalArgumentException("only RSA keys can sign for now");
+        CertificateInfo cert = certificate();
+        if (cert.rsaModulus != null) {
+            this.size = (cert.rsaModulus.bitLength() + 7) / 8;
+            this.sign = sign;
+        } else if (cert.ecCurve != null) {
+            this.size = Ec.maxSignatureSize(cert.ecCurve); // DER: the longest it can be
+            this.sign = data -> {
+                byte[] signature = sign.apply(data);
+                return signature == null ? null : Ec.normalizeSignature(cert.ecCurve, signature);
+            };
+        } else {
+            throw new IllegalArgumentException("the certificate's key is neither RSA nor EC on P-256, P-384 or P-521");
         }
-        this.size = (certificate().rsaModulus.bitLength() + 7) / 8;
-        this.sign = sign;
     }
 
     /**
-     * A signer from PEM text: an RSA private key (PKCS #1 or unencrypted PKCS #8) and the
-     * certificates, the signer's first. The digest is SHA-256.
+     * A signer from PEM text: a private key (RSA in PKCS #1, EC in SEC 1, or either in unencrypted
+     * PKCS #8) and the certificates, the signer's first. The digest is SHA-256.
      */
     public static Signer fromPem(String key, String certificates) {
         return fromPem(key, certificates, "SHA-256");
@@ -63,7 +73,8 @@ public final class Signer {
     public static Signer fromPem(String key, String certificates, String digest) {
         byte[] der = null;
         for (Asn1.PemBlock block : Asn1.pemBlocks(key)) {
-            if (block.label().equals("PRIVATE KEY") || block.label().equals("RSA PRIVATE KEY")) {
+            if (block.label().equals("PRIVATE KEY") || block.label().equals("RSA PRIVATE KEY")
+                    || block.label().equals("EC PRIVATE KEY")) {
                 der = block.der();
                 break;
             }
@@ -86,8 +97,28 @@ public final class Signer {
 
     /** A signer from DER: the private key and the certificates, the signer's first. */
     public static Signer fromDer(byte[] key, List<byte[]> certificates, String digest) {
+        List<CertificateInfo> certs = parse(certificates);
+        if (!certs.isEmpty() && certs.get(0).ecCurve != null) {
+            Ec.Key ec;
+            try {
+                ec = Ec.Key.fromDer(key);
+            } catch (IllegalArgumentException e) {
+                throw new IllegalArgumentException("the private key does not belong to the first certificate ("
+                        + e.getMessage() + ")");
+            }
+            return withEcKey(ec, certs, digest);
+        }
         PrivateKey privateKey = rsaKey(key);
-        return withKey(privateKey, parse(certificates), digest);
+        return withKey(privateKey, certs, digest);
+    }
+
+    private static Signer withEcKey(Ec.Key key, List<CertificateInfo> certificates, String digest) {
+        String name = digestName(digest);
+        CertificateInfo cert = certificates.get(0);
+        if (key.curve != cert.ecCurve || !key.publicPoint().equals(cert.ecPoint)) {
+            throw new IllegalArgumentException("the private key does not belong to the first certificate");
+        }
+        return new Signer(certificates, name, data -> key.sign(name, data));
     }
 
     /**
@@ -108,7 +139,19 @@ public final class Signer {
 
     private static Signer withKey(PrivateKey key, List<CertificateInfo> certificates, String digest) {
         String name = digestName(digest);
-        String algorithm = name.replace("-", "") + "withRSA";
+        if (!certificates.isEmpty() && certificates.get(0).ecCurve != null) {
+            if (key instanceof java.security.interfaces.ECPrivateKey ec && ec.getS() != null) {
+                Ec.Curve curve = certificates.get(0).ecCurve;
+                return withEcKey(new Ec.Key(curve, ec.getS()), certificates, name);
+            }
+            if (!key.getAlgorithm().equals("EC")) {
+                throw new IllegalArgumentException("the private key does not belong to the first certificate");
+            }
+        } else if (!key.getAlgorithm().equals("RSA") && !(key instanceof RSAKey)) {
+            throw new IllegalArgumentException("the private key does not belong to the first certificate");
+        }
+        // A key that cannot be read (in a token, say) signs through its provider.
+        String algorithm = name.replace("-", "") + (key.getAlgorithm().equals("EC") ? "withECDSA" : "withRSA");
         Signer signer = new Signer(certificates, digest, data -> {
             try {
                 java.security.Signature s = java.security.Signature.getInstance(algorithm);
@@ -127,8 +170,9 @@ public final class Signer {
 
     /**
      * A signer whose key is elsewhere, such as in a hardware token: {@code sign} gets the bytes to
-     * sign and returns their RSA PKCS #1 v1.5 signature with {@code digest} (it hashes them itself).
-     * The certificates are DER-encoded, the signer's first.
+     * sign and returns their signature with {@code digest} (it hashes them itself): RSA PKCS #1 v1.5
+     * for an RSA certificate; for an EC certificate ECDSA, either DER or r and s side by side (as
+     * PKCS #11 gives it). The certificates are DER-encoded, the signer's first.
      */
     public static Signer external(List<byte[]> certificates, Function<byte[], byte[]> sign, String digest) {
         return new Signer(parse(certificates), digest, sign);
@@ -148,7 +192,8 @@ public final class Signer {
             Asn1.Node node = Asn1.parse(der);
             if (node.child(1).tag == Asn1.SEQUENCE) { // PKCS #8 PrivateKeyInfo (RFC 5208)
                 if (!node.child(1).child(0, Asn1.OID).toOid().equals(CertificateInfo.RSA)) {
-                    throw new IllegalArgumentException("only RSA keys can sign for now");
+                    throw new IllegalArgumentException(
+                            "the private key does not belong to the first certificate (not an RSA key)");
                 }
                 pkcs8 = node.raw;
             } else { // PKCS #1 RSAPrivateKey: wrapped as PKCS #8
@@ -218,21 +263,29 @@ public final class Signer {
      */
     byte[] cms(byte[] digestValue, byte[] signature) {
         byte[] attributes = attributes(digestValue);
+        CertificateInfo cert = certificate();
         if (signature == null) {
             signature = sign.apply(attributes);
-            if (signature == null || signature.length != size) {
-                throw new IllegalArgumentException("the signature is " + (signature == null ? 0 : signature.length)
-                        + " bytes, not the " + size + " of the key");
+            int length = signature == null ? 0 : signature.length;
+            if (cert.rsaModulus != null && length != size) {
+                throw new IllegalArgumentException("the signature is " + length + " bytes, not the " + size
+                        + " of the key");
+            }
+            if (signature == null || length > size) {
+                throw new IllegalArgumentException("the signature is " + length + " bytes, more than the " + size
+                        + " allowed");
             }
         }
-        CertificateInfo cert = certificate();
+        byte[] signatureAlgorithm = cert.rsaModulus != null
+                ? Asn1.sequence(Asn1.oid(CertificateInfo.RSA), Asn1.nul())
+                : Asn1.sequence(Asn1.oid(Ec.ECDSA_WITH.get(digest)));
         byte[] digestAlgorithm = Asn1.sequence(Asn1.oid(DIGESTS.get(digest)[0]));
         byte[] signerInfo = Asn1.sequence(
                 Asn1.integer(1),
                 Asn1.sequence(cert.issuerRaw, cert.serialRaw),
                 digestAlgorithm,
                 Asn1.tlv(0xA0, Asn1.parse(attributes).content), // [0] IMPLICIT: the SET's content
-                Asn1.sequence(Asn1.oid(CertificateInfo.RSA), Asn1.nul()),
+                signatureAlgorithm,
                 Asn1.octets(signature));
         List<byte[]> ders = new ArrayList<>();
         for (CertificateInfo c : certificates) {
@@ -247,12 +300,15 @@ public final class Signer {
         return Asn1.sequence(Asn1.oid(SIGNED_DATA), Asn1.tlv(0xA0, signedData));
     }
 
-    /** The size of the CMS message: it does not depend on the bytes signed. */
+    /**
+     * The largest size of the CMS message: it does not depend on the bytes signed (an ECDSA
+     * signature may be a few bytes shorter, and is padded).
+     */
     int contentsSize() {
         return cms(new byte[hash(digest).length], new byte[size]).length;
     }
 
-    /** The size of a signature, in bytes: that of the key's modulus. */
+    /** The largest size of a signature, in bytes: that of the key's modulus for RSA. */
     int signatureSize() {
         return size;
     }

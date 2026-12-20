@@ -3,6 +3,9 @@ independent CMS implementation (its message has a signing time and S/MIME
 capabilities, and lists the CA's certificate). The test suites check that
 pdflib reads and verifies it. Needs pdflib (python/src) and the openssl
 command. Run from this directory: python3 make_signed.py
+
+With the argument "ec" it writes openssl-ec-signed.pdf instead: the same,
+signed with ECDSA (P-256, SHA-384) by ec-signer.pem.
 """
 
 import re
@@ -27,19 +30,23 @@ class _Placeholder(Signer):
         return bytes(ROOM)
 
 
+EC = sys.argv[1:] == ["ec"]
+KEY, CERT, CA, MD, OUT = (("ec-signer-key.pem", "ec-signer.pem", "ec-ca.pem", "sha384", "openssl-ec-signed.pdf") if EC
+                          else ("signer-key.pem", "signer.pem", "ca.pem", "sha256", "openssl-signed.pdf"))
+
 doc = Document()
 doc.add_page().draw_text("Signed by OpenSSL", 72, 720)
 editor = Editor(PdfReader(doc.to_bytes()))
-signer = _Placeholder(Path("signer-key.pem").read_text(), Path("signer.pem").read_text())
+signer = _Placeholder(Path(KEY).read_text(), Path(CERT).read_text())
 editor.sign(signer, rect=(72, 600, 220, 40), reason="Test", time=datetime(2026, 12, 14, tzinfo=timezone.utc))
 data = bytearray(editor.to_bytes())
 a, b, c = (int(g) for g in re.search(rb"/ByteRange \[0 (\d+) (\d+) (\d+) *\]", data).groups())
 with tempfile.TemporaryDirectory() as tmp:
     content = Path(tmp) / "content"
     content.write_bytes(data[:a] + data[b:b + c])
-    subprocess.run(["openssl", "cms", "-sign", "-binary", "-outform", "DER", "-in", content, "-signer", "signer.pem",
-                    "-inkey", "signer-key.pem", "-certfile", "ca.pem", "-md", "sha256", "-out", Path(tmp) / "cms"],
+    subprocess.run(["openssl", "cms", "-sign", "-binary", "-outform", "DER", "-in", content, "-signer", CERT,
+                    "-inkey", KEY, "-certfile", CA, "-md", MD, "-out", Path(tmp) / "cms"],
                    check=True)
     cms = (Path(tmp) / "cms").read_bytes().hex().upper().encode()
 data[a + 1:a + 1 + len(cms)] = cms
-Path("openssl-signed.pdf").write_bytes(data)
+Path(OUT).write_bytes(data)

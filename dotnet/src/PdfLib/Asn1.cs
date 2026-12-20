@@ -81,6 +81,8 @@ internal static class Asn1
 
     internal static byte[] Int(long value) => Tlv(Integer, new BigInteger(value).ToByteArray(isBigEndian: true));
 
+    internal static byte[] Int(BigInteger value) => Tlv(Integer, value.ToByteArray(isBigEndian: true));
+
     internal static byte[] Octets(byte[] value) => Tlv(OctetString, value);
 
     internal static byte[] Null() => new byte[] { 0x05, 0x00 };

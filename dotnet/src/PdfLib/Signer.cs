@@ -6,8 +6,10 @@ namespace PdfLib;
 
 /// <summary>
 /// What makes a signature: the signer's certificate (first), the certificates of its issuers, and
-/// either the RSA private key of the signer's certificate or a function that signs with it. The
-/// digest is SHA-256, SHA-384 or SHA-512.
+/// either the private key of the signer's certificate or a function that signs with it. The key is
+/// RSA, or EC on P-256, P-384 or P-521; the digest is SHA-256, SHA-384 or SHA-512. ECDSA signatures
+/// made from a key given here use the deterministic nonces of RFC 6979, so signing the same bytes
+/// twice gives the same file.
 /// </summary>
 public sealed class Signer
 {
@@ -37,12 +39,21 @@ public sealed class Signer
         }
         Certificates = certificates.ToList();
         Digest = DigestName(digest);
-        if (Certificate.RsaModulus is not BigInteger modulus)
+        CertificateInfo cert = Certificate;
+        if (cert.RsaModulus is BigInteger modulus)
         {
-            throw new ArgumentException("only RSA keys can sign for now");
+            _size = (int)((modulus.GetBitLength() + 7) / 8);
+            _sign = sign;
         }
-        _size = (int)((modulus.GetBitLength() + 7) / 8);
-        _sign = sign;
+        else if (cert.EcCurve is Ec.Curve curve)
+        {
+            _size = Ec.MaxSignatureSize(curve); // DER: the longest it can be
+            _sign = data => sign(data) is byte[] signature ? Ec.NormalizeSignature(curve, signature) : null!;
+        }
+        else
+        {
+            throw new ArgumentException("the certificate's key is neither RSA nor EC on P-256, P-384 or P-521");
+        }
     }
 
     /// <summary>The signer's certificate.</summary>
@@ -55,15 +66,15 @@ public sealed class Signer
     public string Digest { get; }
 
     /// <summary>
-    /// A signer from PEM text: an RSA private key (PKCS #1 or unencrypted PKCS #8) and the
-    /// certificates, the signer's first.
+    /// A signer from PEM text: a private key (RSA in PKCS #1, EC in SEC 1, or either in unencrypted
+    /// PKCS #8) and the certificates, the signer's first.
     /// </summary>
     public static Signer FromPem(string key, string certificates, string digest = "SHA-256")
     {
         byte[]? der = null;
         foreach (var (label, block) in Asn1.PemBlocks(key))
         {
-            if (label is "PRIVATE KEY" or "RSA PRIVATE KEY")
+            if (label is "PRIVATE KEY" or "RSA PRIVATE KEY" or "EC PRIVATE KEY")
             {
                 der = block;
                 break;
@@ -84,27 +95,79 @@ public sealed class Signer
     }
 
     /// <summary>A signer from DER: the private key and the certificates, the signer's first.</summary>
-    public static Signer FromDer(byte[] key, IEnumerable<byte[]> certificates, string digest = "SHA-256") =>
-        WithKey(RsaKey(key), Parse(certificates), digest);
+    public static Signer FromDer(byte[] key, IEnumerable<byte[]> certificates, string digest = "SHA-256")
+    {
+        List<CertificateInfo> certs = Parse(certificates);
+        if (certs.Count > 0 && certs[0].EcCurve is not null)
+        {
+            Ec.Key ec;
+            try
+            {
+                ec = Ec.Key.FromDer(key);
+            }
+            catch (ArgumentException e)
+            {
+                throw new ArgumentException($"the private key does not belong to the first certificate ({e.Message})");
+            }
+            return WithEcKey(ec, certs, digest);
+        }
+        return WithKey(RsaKey(key), certs, digest);
+    }
+
+    private static Signer WithEcKey(Ec.Key key, IReadOnlyList<CertificateInfo> certificates, string digest)
+    {
+        string name = DigestName(digest);
+        CertificateInfo cert = certificates[0];
+        if (!ReferenceEquals(key.Curve, cert.EcCurve) || key.PublicPoint() != cert.EcPoint)
+        {
+            throw new ArgumentException("the private key does not belong to the first certificate");
+        }
+        return new Signer(certificates, name, data => key.Sign(name, data));
+    }
 
     /// <summary>
-    /// A signer from a certificate that has its RSA private key (from a PKCS #12 file, say), and the
-    /// certificates of its issuers.
+    /// A signer from a certificate that has its private key, RSA or EC (from a PKCS #12 file, say), and
+    /// the certificates of its issuers. An EC key that can be exported signs with the nonces of RFC
+    /// 6979; one that cannot (in a token, say) signs through .NET, with random nonces.
     /// </summary>
     public static Signer FromCertificate(X509Certificate2 certificate, IEnumerable<X509Certificate2>? chain = null,
         string digest = "SHA-256")
     {
-        RSA key = certificate.GetRSAPrivateKey()
-            ?? throw new ArgumentException("the certificate has no RSA private key");
         var ders = new List<byte[]> { certificate.RawData };
         ders.AddRange((chain ?? Array.Empty<X509Certificate2>()).Select(c => c.RawData));
-        return WithKey(key, Parse(ders), digest);
+        List<CertificateInfo> certs = Parse(ders);
+        if (certificate.GetECDsaPrivateKey() is ECDsa ecdsa)
+        {
+            Ec.Curve curve = certs[0].EcCurve
+                ?? throw new ArgumentException("the certificate's key is neither RSA nor EC on P-256, P-384 or P-521");
+            byte[]? d = null;
+            try
+            {
+                d = ecdsa.ExportParameters(true).D;
+            }
+            catch (CryptographicException)
+            {
+                // not exportable: sign through .NET
+            }
+            if (d is not null)
+            {
+                return WithEcKey(new Ec.Key(curve, new BigInteger(d, isUnsigned: true, isBigEndian: true)), certs, digest);
+            }
+            string name = DigestName(digest);
+            var hash = new HashAlgorithmName(name.Replace("-", ""));
+            return new Signer(certs, name,
+                data => ecdsa.SignData(data, hash, DSASignatureFormat.Rfc3279DerSequence));
+        }
+        RSA key = certificate.GetRSAPrivateKey()
+            ?? throw new ArgumentException("the certificate has no RSA or EC private key");
+        return WithKey(key, certs, digest);
     }
 
     /// <summary>
     /// A signer whose key is elsewhere, such as in a hardware token: <paramref name="sign"/> gets
-    /// the bytes to sign and returns their RSA PKCS #1 v1.5 signature with <paramref name="digest"/>
-    /// (it hashes them itself). The certificates are DER-encoded, the signer's first.
+    /// the bytes to sign and returns their signature with <paramref name="digest"/> (it hashes them
+    /// itself): RSA PKCS #1 v1.5 for an RSA certificate; for an EC certificate ECDSA, either DER or r
+    /// and s side by side (as PKCS #11 gives it). The certificates are DER-encoded, the signer's first.
     /// </summary>
     public static Signer External(IEnumerable<byte[]> certificates, Func<byte[], byte[]> sign, string digest = "SHA-256") =>
         new(Parse(certificates), digest, sign);
@@ -135,7 +198,8 @@ public sealed class Signer
             {
                 if (node.Child(1).Child(0, Asn1.Oid).ToOid() != CertificateInfo.Rsa)
                 {
-                    throw new ArgumentException("only RSA keys can sign for now");
+                    throw new ArgumentException(
+                        "the private key does not belong to the first certificate (not an RSA key)");
                 }
                 rsa.ImportPkcs8PrivateKey(node.Raw, out _);
             }
@@ -199,23 +263,30 @@ public sealed class Signer
     internal byte[] Cms(byte[] digestValue, byte[]? signature = null)
     {
         byte[] attributes = Attributes(digestValue);
+        CertificateInfo cert = Certificate;
         if (signature is null)
         {
             signature = _sign(attributes);
-            if (signature is null || signature.Length != _size)
+            int length = signature?.Length ?? 0;
+            if (cert.RsaModulus is not null && length != _size)
             {
-                throw new ArgumentException(
-                    $"the signature is {signature?.Length ?? 0} bytes, not the {_size} of the key");
+                throw new ArgumentException($"the signature is {length} bytes, not the {_size} of the key");
+            }
+            if (signature is null || length > _size)
+            {
+                throw new ArgumentException($"the signature is {length} bytes, more than the {_size} allowed");
             }
         }
-        CertificateInfo cert = Certificate;
+        byte[] signatureAlgorithm = cert.RsaModulus is not null
+            ? Asn1.Seq(Asn1.ObjectId(CertificateInfo.Rsa), Asn1.Null())
+            : Asn1.Seq(Asn1.ObjectId(Ec.EcdsaWith[Digest]));
         byte[] digestAlgorithm = Asn1.Seq(Asn1.ObjectId(Digests[Digest].Oid));
         byte[] signerInfo = Asn1.Seq(
             Asn1.Int(1),
             Asn1.Seq(cert.IssuerRaw, cert.SerialRaw),
             digestAlgorithm,
             Asn1.Tlv(0xA0, Asn1.Parse(attributes).Content), // [0] IMPLICIT: the SET's content
-            Asn1.Seq(Asn1.ObjectId(CertificateInfo.Rsa), Asn1.Null()),
+            signatureAlgorithm,
             Asn1.Octets(signature));
         byte[] signedData = Asn1.Seq(
             Asn1.Int(1),
@@ -226,6 +297,9 @@ public sealed class Signer
         return Asn1.Seq(Asn1.ObjectId(SignedData), Asn1.Tlv(0xA0, signedData));
     }
 
-    /// <summary>The size of the CMS message: it does not depend on the bytes signed.</summary>
+    /// <summary>
+    /// The largest size of the CMS message: it does not depend on the bytes signed (an ECDSA
+    /// signature may be a few bytes shorter, and is padded).
+    /// </summary>
     internal int ContentsSize() => Cms(new byte[Hash(Digest).Length], new byte[_size]).Length;
 }
