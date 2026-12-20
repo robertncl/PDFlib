@@ -165,6 +165,16 @@ public class BitmapTests
         Assert.Contains("corrupt", Assert.Throws<ImageFormatException>(() => Image.FromBytes(Gif(4, 1, bad))).Message);
     }
 
+    [Fact]
+    public void GifDataMustBeAbleToHoldItsPixels()
+    {
+        // 4000 x 4000 pixels from 2 bytes: LZW cannot encode that, so the image is refused.
+        byte[] tiny = PackCodes(new[] { 4, 5 }, new[] { 3, 3 });
+        Assert.Contains("too short", Assert.Throws<ImageFormatException>(() => Image.FromBytes(Gif(4000, 4000, tiny))).Message);
+        // Short data is still fine while LZW could have encoded the pixels in it.
+        Assert.Equal(new byte[120 * 120], Decoded(Image.FromBytes(Gif(120, 120, tiny)).XObject));
+    }
+
     private static byte[] BmpHeader(int width, int height, int bits, int compression, int extra = 0)
     {
         var data = new byte[54 + extra];

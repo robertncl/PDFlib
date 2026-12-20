@@ -227,7 +227,9 @@ masks), stored either way up, with any header from OS/2 1.x to version 5. A BMP
 alpha channel that is not fully opaque goes into a soft mask; channels narrower
 than 8 bits are scaled up and rounded. An image larger than 256 MiB decoded is
 refused before anything is decoded, and so is a GIF or BMP that names a feature
-this library does not read. Decoding is the same in all three languages: tests
+this library does not read. A GIF whose image data ends early is decoded with the
+missing pixels 0, but only while its data could have held them (LZW gives at most
+10,922 pixels a byte): a few bytes cannot claim a 256 MiB image. Decoding is the same in all three languages: tests
 in each check the same SHA-256 of the decoded pixels, and Java's tests also
 compare every pixel with Java's own decoder (ImageIO).
 

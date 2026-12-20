@@ -189,6 +189,16 @@ class BitmapTest {
         assertTrue(assertThrows(ImageFormatException.class, () -> Image.fromBytes(gif(4, 1, bad))).getMessage().contains("corrupt"));
     }
 
+    @Test
+    void gifDataMustBeAbleToHoldItsPixels() {
+        // 4000 x 4000 pixels from 2 bytes: LZW cannot encode that, so the image is refused.
+        byte[] tiny = packCodes(new int[] {4, 5}, new int[] {3, 3});
+        assertTrue(assertThrows(ImageFormatException.class, () -> Image.fromBytes(gif(4000, 4000, tiny)))
+                .getMessage().contains("too short"));
+        // Short data is still fine while LZW could have encoded the pixels in it.
+        assertArrayEquals(new byte[120 * 120], ImageTest.decoded(Image.fromBytes(gif(120, 120, tiny)).getXObject()));
+    }
+
     private static byte[] bmpHeader(int width, int height, int bits, int compression, int extra) {
         return ByteBuffer.allocate(54 + extra).order(ByteOrder.LITTLE_ENDIAN).put((byte) 'B').put((byte) 'M')
                 .putInt(0).putInt(0).putInt(54).putInt(40).putInt(width).putInt(height).putShort((short) 1)

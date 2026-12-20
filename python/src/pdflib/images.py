@@ -324,6 +324,11 @@ def _check_size(width: int, height: int, bytes_per_pixel: int, kind: str) -> Non
 
 # -- GIF -------------------------------------------------------------------
 
+# The most pixels one byte of LZW data can give: a code has 3 bits or more, and
+# stands for 4096 pixels at most.
+_GIF_PIXELS_PER_BYTE = 4096 * 8 // 3
+
+
 def _sub_blocks(data: bytes, pos: int) -> tuple[bytes, int]:
     """The data sub-blocks from ``pos`` joined, and the position after their terminator."""
     parts = []
@@ -442,6 +447,9 @@ def _gif(data: bytes) -> Image:
         if not 2 <= min_size <= 8:
             raise ImageFormatError(f"bad GIF LZW code size {min_size}")
         body, pos = _sub_blocks(data, pos + 1)
+        # Missing pixels are 0, but not so many that a few bytes could claim the largest image.
+        if width * height > len(body) * _GIF_PIXELS_PER_BYTE + 4096:
+            raise ImageFormatError(f"GIF image data is too short for a {width}x{height} image")
         indexes = _lzw_gif(body, min_size, width * height)
         if image_flags & 0x40:  # interlaced: rows 0, 8, ...; 4, 12, ...; 2, 6, ...; 1, 3, ...
             rows = [y for start, step in ((0, 8), (4, 8), (2, 4), (1, 2)) for y in range(start, height, step)]
@@ -546,15 +554,17 @@ def _bmp(data: bytes) -> Image:
             color[base : base + width * 3 : 3] = line[2::3]
             color[base + 1 : base + width * 3 : 3] = line[1::3]
             color[base + 2 : base + width * 3 : 3] = line[0::3]
-    elif masks in ([0xFF0000, 0xFF00, 0xFF, 0], [0xFF0000, 0xFF00, 0xFF, 0xFF000000]):  # BGRX or BGRA bytes
+    elif bits == 32 and all(m in _BYTE_MASKS for m in masks if m):  # each channel a whole byte, in any order
+        assert masks is not None
+        at = [_BYTE_MASKS.get(m) for m in masks]
+        zeros = bytes(width)
         for y, row in enumerate(rows):
             line = row[: width * 4]
             base = y * width * 3
-            color[base : base + width * 3 : 3] = line[2::4]
-            color[base + 1 : base + width * 3 : 3] = line[1::4]
-            color[base + 2 : base + width * 3 : 3] = line[0::4]
+            for c in range(3):
+                color[base + c : base + width * 3 : 3] = zeros if at[c] is None else line[at[c]::4]
             if alpha is not None:
-                alpha[y * width : (y + 1) * width] = line[3::4]
+                alpha[y * width : (y + 1) * width] = line[at[3]::4]
     elif bits == 16:  # every value through a table of all 65536
         assert masks is not None
         channels = [_channel(m) for m in masks]
@@ -586,6 +596,9 @@ def _bmp(data: bytes) -> Image:
         soft["Filter"] = PdfName("FlateDecode")
         smask = PdfStream(zlib.compress(bytes(alpha)), soft)
     return Image(width, height, PdfStream(zlib.compress(bytes(color)), d), smask)
+
+
+_BYTE_MASKS = {0xFF << 8 * i: i for i in range(4)}  # a channel that is one whole byte -> that byte
 
 
 def _channel(mask: int) -> tuple[int, int, int]:

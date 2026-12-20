@@ -46,6 +46,16 @@ final class Bitmaps {
 
     // -- GIF ----------------------------------------------------------------
 
+    /** The most pixels one byte of LZW data can give: a code has 3 bits or more, and stands for 4096 pixels at most. */
+    static final long GIF_PIXELS_PER_BYTE = 4096L * 8 / 3;
+
+    /** Missing pixels are 0, but not so many that a few bytes could claim the largest image. */
+    private static void checkGifData(long width, long height, int length) {
+        if (width * height > length * GIF_PIXELS_PER_BYTE + 4096) {
+            throw new ImageFormatException("GIF image data is too short for a " + width + "x" + height + " image");
+        }
+    }
+
     /** The data sub-blocks from {@code pos} joined, and the position after their terminator. */
     private static byte[] subBlocks(byte[] data, int[] pos) {
         Parser.ByteBuilder out = new Parser.ByteBuilder();
@@ -217,6 +227,7 @@ final class Bitmaps {
             }
             int[] at = {pos + 1};
             byte[] body = subBlocks(data, at);
+            checkGifData(width, height, body.length);
             byte[] indexes = lzw(body, minSize, width * height);
             if ((imageFlags & 0x40) != 0) { // interlaced: rows 0, 8, ...; 4, 12, ...; 2, 6, ...; 1, 3, ...
                 byte[] ordered = new byte[indexes.length];
