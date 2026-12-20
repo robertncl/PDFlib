@@ -20,7 +20,7 @@ same calls produce byte-identical files in every language.
 | Pages, text and standard 14 fonts | ✅ | ✅ | ✅ |
 | Images (JPEG, PNG, GIF, BMP) | ✅ | ✅ | ✅ |
 | Merge and split (bookmarks kept) | ✅ | ✅ | ✅ |
-| Encryption (passwords: RC4, AES-128, AES-256) | ✅ | ✅ | ✅ |
+| Encryption (passwords: RC4, AES-128, AES-256; certificates: public-key handler) | ✅ | ✅ | ✅ |
 | Text extraction | ✅ | ✅ | ✅ |
 | Links and bookmarks (write and read) | ✅ | ✅ | ✅ |
 | Annotations: notes, markup, shapes, ink, free text, stamps (write and read) | ✅ | ✅ | ✅ |
@@ -1134,8 +1134,7 @@ Java: `doc.encrypt("open me", "admin", Permission.PRINT | Permission.COPY)` and
 Reading works with the standard security handler, revisions 2 to 6: RC4 with
 40 to 128-bit keys, AES-128 and AES-256. Either password opens a file; a wrong
 one raises `PdfPasswordError` (`PdfPasswordException` in Java and .NET). Other
-security handlers, such as certificate-based encryption, raise
-`PdfUnsupportedError`.
+security handlers raise `PdfUnsupportedError`, except the public-key one (below).
 
 Writing always uses AES-256 (revision 6), the only method ISO 32000-2 does not
 deprecate. `encrypt` works on `Document`, `Assembler` and `PdfWriter`. Without
@@ -1147,6 +1146,49 @@ Permissions are advisory. The spec asks readers to respect them; nothing
 enforces them. `reader.permissions` reports them so applications can choose to.
 `Assembler` does not check them either: it copies pages from a file opened with
 the user password even if that file forbids copying or assembly.
+
+### Encryption for certificates
+
+A document can also be encrypted for certificates instead of a password (the public-key
+security handler, ISO 32000-2, 7.6.5): it opens with the private key of any of them, and
+each can get its own permissions.
+
+```python
+from pdflib import CertificateKey, Document, Permission, PdfReader
+
+doc = Document()
+doc.add_page().draw_text("For Eve and Fay", 72, 700)
+doc.encrypt_for(open("eve.pem").read(), Permission.PRINT)   # PEM, DER or CertificateInfo; or a list
+doc.encrypt_for(open("fay.pem").read())                     # call again for other permissions
+doc.save("for-them.pdf")
+
+reader = PdfReader("for-them.pdf", CertificateKey(open("eve-key.pem").read(), open("eve.pem").read()))
+print(reader.permissions)                                   # Permission.PRINT
+```
+
+Java: `doc.encryptFor(List.of(eve), Permission.PRINT)` and
+`new PdfReader(data, CertificateKey.fromPem(key, cert))`. .NET:
+`doc.EncryptFor(new object[] { eve }, Permission.Print)` and
+`new PdfReader(data, CertificateKey.FromPem(key, cert))`; certificates are
+`CertificateInfo` or DER there.
+
+Writing uses SubFilter `adbe.pkcs7.s5` with AES-256 (V 5). The file key is the SHA-256 of a
+random seed and of the recipients: one CMS EnvelopedData (RFC 5652) per set of permissions,
+holding the seed and the permissions, its content encrypted with AES-256-CBC and its key
+with each recipient's RSA key (RSAES-PKCS1-v1_5, the key transport every reader knows).
+Recipients need RSA certificates; EC key agreement is not supported. `encrypt_for` works on
+`Document` and `PdfWriter`, and replaces password encryption (and the other way round).
+
+Reading takes `adbe.pkcs7.s3`, `s4` and `s5` with RC4 (40 to 128 bits), AES-128 and
+AES-256, recipients in the encryption dictionary or in the crypt filter, identified by
+issuer and serial number or by subject key identifier, with envelopes in AES-128, AES-192
+or AES-256. RSA decryption uses the platform's implementation in Java and .NET, and a
+blinded, self-checked one in Python; a key that does not match any recipient raises
+`PdfPasswordError` without saying more. Files edited after opening with a `CertificateKey`
+stay encrypted for the same recipients. The tests check the envelopes with OpenSSL both
+ways (`openssl cms -decrypt` opens pdflib's, pdflib opens `openssl cms -encrypt`'s) and
+open files that pyHanko encrypted with RC4-40, AES-128 and AES-256
+(`testdata/signing/make_pyhanko.py`); pyHanko also opens pdflib's.
 
 Notes:
 - Python has no AES in its standard library, so the Python package includes its

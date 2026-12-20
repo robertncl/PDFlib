@@ -24,6 +24,7 @@ import java.util.Map;
 public final class Document implements PageOwner {
 
     private Object[] encryption; // user password, owner password, permissions
+    private final List<SecurityHandler.Group> recipients = new ArrayList<>();
 
     private final String version;
     private boolean compress;
@@ -423,6 +424,20 @@ public final class Document implements PageOwner {
      */
     public void encrypt(String userPassword, String ownerPassword, int permissions) {
         encryption = new Object[] {userPassword == null ? "" : userPassword, ownerPassword, permissions};
+        recipients.clear();
+    }
+
+    /**
+     * Encrypts the file when it is written for certificates, with AES-256; see
+     * {@link PdfWriter#encryptFor(List, int)}. Call it again to add certificates with other
+     * permissions. It replaces password encryption ({@link #encrypt}).
+     */
+    public void encryptFor(List<?> certificates, int permissions) {
+        List<CertificateInfo> checked = Recipients.recipientCertificates(certificates);
+        if (recipients.isEmpty()) {
+            encryption = null;
+        }
+        recipients.add(new SecurityHandler.Group(checked, permissions));
     }
 
     /**
@@ -448,7 +463,7 @@ public final class Document implements PageOwner {
             }
         }
         if (pdfa != null) {
-            Pdfa.check(pdfa, version, encryption != null, fonts.keySet(), pages, imageOrder);
+            Pdfa.check(pdfa, version, encryption != null || !recipients.isEmpty(), fonts.keySet(), pages, imageOrder);
             if (!files.isEmpty() && pdfa.startsWith("2")) {
                 throw new IllegalStateException(
                         "PDF/A-2 allows only PDF/A files as attachments, which this library cannot check; use PDF/A-3");
@@ -656,6 +671,9 @@ public final class Document implements PageOwner {
         PdfReference infoRef = infoDict == null ? null : writer.add(infoDict);
         if (encryption != null) {
             writer.encrypt((String) encryption[0], (String) encryption[1], (Integer) encryption[2]);
+        }
+        for (SecurityHandler.Group group : recipients) {
+            writer.encryptFor(group.certificates(), group.permissions());
         }
         return writer.toBytes(root, infoRef);
     }

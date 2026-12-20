@@ -62,6 +62,7 @@ from .navigation import (
 from .writer import PdfWriter
 
 if TYPE_CHECKING:
+    from .signatures import CertificateInfo
     from .tables import Table, TableResult
 
 __all__ = ["Bookmark", "Document", "Page", "PageSize", "DocumentInfo", "wrap_text"]
@@ -959,6 +960,7 @@ class Document:
         self._field_names: set[str] = set()
         self._images: dict[int, tuple[str, Image]] = {}  # id(image) -> (resource name, image)
         self._encryption: tuple[str, str | None, int] | None = None
+        self._recipients: list[tuple[object, int]] = []
         self.bookmarks: list[Bookmark] = []
         #: The natural language of the text, such as ``"en-US"`` (BCP 47; the catalog's Lang, 14.9.2).
         self.language: str | None = None
@@ -1293,6 +1295,19 @@ class Document:
         """Encrypt the file when it is written, with AES-256; see :meth:`PdfWriter.encrypt`.
         New keys are made each time the file is written."""
         self._encryption = (user_password, owner_password, permissions)
+        self._recipients: list[tuple[object, int]] = []
+
+    def encrypt_for(self, certificates: "bytes | str | CertificateInfo | Sequence[bytes | str | CertificateInfo]",
+                    permissions: int = Permission.ALL) -> None:
+        """Encrypt the file when it is written for certificates, with AES-256; see
+        :meth:`PdfWriter.encrypt_for`. Call it again to add certificates with other
+        permissions. It replaces password encryption (:meth:`encrypt`)."""
+        from .recipients import recipient_certificates
+
+        recipient_certificates(certificates)  # checked now
+        if not self._recipients:
+            self._encryption = None
+        self._recipients.append((certificates, permissions))
 
     def to_bytes(self) -> bytes:
         if not self.pages:
@@ -1310,6 +1325,8 @@ class Document:
         writer, root, info = self._build()
         if self._encryption is not None:
             writer.encrypt(*self._encryption)
+        for certificates, permissions in self._recipients:
+            writer.encrypt_for(certificates, permissions)  # type: ignore[arg-type]
         return writer.to_bytes(root, info)
 
     def save(self, path: str) -> None:

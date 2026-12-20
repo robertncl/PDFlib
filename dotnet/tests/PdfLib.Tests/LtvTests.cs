@@ -9,7 +9,7 @@ public class LtvTests
     /// <summary>The same bytes in the Python and Java suites.</summary>
     private const string LtvSha256 = "114541331384446c76066ac0f23295a7cf7bb41c6b0020d394b3b2e0723bc96b";
 
-    private static CertificateInfo Certificate(string name) =>
+    internal static CertificateInfo Certificate(string name) =>
         CertificateInfo.FromDer(Convert.FromBase64String(string.Concat(Text(name).Split('\n')
             .Where(line => !line.StartsWith("-----", StringComparison.Ordinal)).Select(line => line.Trim()))));
 

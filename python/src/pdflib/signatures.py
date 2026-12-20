@@ -278,8 +278,8 @@ class _RsaKey:
         self.n, self.e, self.d, self.p, self.q, self.dp, self.dq, self.qi = n, e, d, p, q, dp, dq, qi
         self.size = (n.bit_length() + 7) // 8
 
-    def sign(self, digest: str, message: bytes) -> bytes:
-        m = int.from_bytes(_pkcs1(_digest_info(digest, _hash(digest, message)), self.size), "big")
+    def _private(self, m: int) -> int:
+        """m^d mod n, checked: a faulty computation must not leak the key."""
         # Blinding (r^e m)^d = r m^d hides the private exponent from timing.
         while True:
             r = secrets.randbelow(self.n - 2) + 2
@@ -289,9 +289,25 @@ class _RsaKey:
         s1 = pow(blinded, self.dp, self.p)
         s2 = pow(blinded, self.dq, self.q)
         s = (s2 + (self.qi * (s1 - s2) % self.p) * self.q) * pow(r, -1, self.n) % self.n
-        if pow(s, self.e, self.n) != m:  # a faulty computation must not leak the key
-            raise ValueError("RSA signing failed a self-check")
-        return s.to_bytes(self.size, "big")
+        if pow(s, self.e, self.n) != m:
+            raise ValueError("an RSA computation failed a self-check")
+        return s
+
+    def sign(self, digest: str, message: bytes) -> bytes:
+        m = int.from_bytes(_pkcs1(_digest_info(digest, _hash(digest, message)), self.size), "big")
+        return self._private(m).to_bytes(self.size, "big")
+
+    def decrypt(self, data: bytes) -> bytes | None:
+        """RSAES-PKCS1-v1_5 decryption (RFC 8017, 7.2.2); None if ``data`` was not
+        encrypted for this key."""
+        c = int.from_bytes(data, "big")
+        if len(data) != self.size or c >= self.n:
+            return None
+        em = self._private(c).to_bytes(self.size, "big")
+        separator = em.find(b"\0", 2)
+        if em[:2] != b"\0\2" or separator < 10:  # at least 8 bytes of padding
+            return None
+        return em[separator + 1:]
 
 
 def _rsa_verify(key: tuple[int, int], digest: str, message: bytes, signature: bytes) -> bool:

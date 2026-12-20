@@ -16,7 +16,8 @@ import enum
 import hashlib
 import hmac
 import os
-from typing import Callable
+from collections.abc import Sequence
+from typing import TYPE_CHECKING, Callable
 
 from ._aes import AES, cbc_decrypt, cbc_encrypt
 from .errors import PdfPasswordError, PdfSyntaxError, PdfUnsupportedError
@@ -30,6 +31,10 @@ from .objects import (
     PdfStream,
     PdfString,
 )
+
+if TYPE_CHECKING:
+    from .recipients import CertificateKey
+    from .signatures import CertificateInfo
 
 __all__ = ["Permission", "SecurityHandler"]
 
@@ -162,12 +167,17 @@ class SecurityHandler:
     # -- opening -----------------------------------------------------------
 
     @classmethod
-    def open(cls, encrypt: PdfDictionary, file_id: bytes, password: str) -> "SecurityHandler":
+    def open(cls, encrypt: PdfDictionary, file_id: bytes, password: "str | CertificateKey") -> "SecurityHandler":
         """Check ``password`` against the encryption dictionary and return the handler.
 
         Raises PdfPasswordError if the password is neither the user nor the owner password.
+        ``password`` is a CertificateKey for a document encrypted for certificates.
         """
         handler_name = encrypt.get("Filter")
+        if handler_name == PdfName("Adobe.PubSec"):
+            return cls._open_public_key(encrypt, password)
+        if not isinstance(password, str):
+            raise PdfPasswordError("the document is encrypted with a password, not for a certificate")
         if handler_name != PdfName("Standard"):
             raise PdfUnsupportedError(f"security handler {handler_name!r} is not supported")
         version = _int(encrypt, "V", 0)
@@ -218,6 +228,61 @@ class SecurityHandler:
             key = cbc_decrypt(intermediate, bytes(16), wrapped)
         permissions = int(Permission.ALL) if owner else p & int(Permission.ALL)
         return cls(key, revision, string_method, stream_method, filters, permissions, encrypt_metadata)
+
+    @classmethod
+    def _open_public_key(cls, encrypt: PdfDictionary, key: "str | CertificateKey") -> "SecurityHandler":
+        """The public-key security handler (7.6.5): the file key comes from the seed in the
+        envelope made for ``key``'s certificate."""
+        from .recipients import CertificateKey
+
+        if not isinstance(key, CertificateKey):
+            raise PdfPasswordError("the document is encrypted for certificates: open it with a CertificateKey")
+        sub_filter = encrypt.get("SubFilter")
+        version = _int(encrypt, "V", 0)
+        filter_dict: PdfDictionary = encrypt
+        known = sub_filter in (PdfName("adbe.pkcs7.s3"), PdfName("adbe.pkcs7.s4"), PdfName("adbe.pkcs7.s5"))
+        in_filters = "Recipients" not in encrypt and isinstance(encrypt.get("CF"), PdfDictionary)
+        if known and version in (1, 2, 4, 5) and in_filters:
+            string_method, stream_method, filters = cls._crypt_filters(encrypt, ("V2", "AESV2", "AESV3"))
+            name = encrypt.get("StmF")
+            cf = encrypt.get("CF")
+            chosen = cf.get(name.value) if isinstance(cf, PdfDictionary) and isinstance(name, PdfName) else None
+            if not isinstance(chosen, PdfDictionary):
+                raise PdfSyntaxError("the crypt filter with the recipients is missing")
+            filter_dict = chosen
+            methods = {string_method, stream_method} - {"None"}
+            if methods == {"AESV3"}:
+                digest, n = hashlib.sha256, 32
+            elif "AESV3" in methods:
+                raise PdfUnsupportedError("AES-256 mixed with other crypt filters is not supported")
+            else:
+                digest = hashlib.sha1
+                length = _int(filter_dict, "Length", _int(encrypt, "Length", 128 if version >= 4 else 40))
+                n = 16 if "AESV2" in methods else max(5, min(16, length // 8 if length > 16 else length))
+        elif known and version in (1, 2):  # the recipients are in the encryption dictionary
+            length = _int(encrypt, "Length", 40) if version == 2 else 40
+            if length % 8 or not 40 <= length <= 128:
+                raise PdfSyntaxError(f"bad key length {length}")
+            string_method, stream_method, filters, digest, n = "V2", "V2", {}, hashlib.sha1, length // 8
+        else:
+            raise PdfUnsupportedError(f"public-key security handler {sub_filter!r} version {version} is not supported")
+        recipients = filter_dict.get("Recipients")
+        if not isinstance(recipients, PdfArray) or not all(isinstance(r, PdfString) for r in recipients):
+            raise PdfSyntaxError("the recipients of the public-key security handler are missing")
+        items = [r.value for r in recipients if isinstance(r, PdfString)][:4096]
+        seed = None
+        for item in items:
+            content = key.open_envelope(item)
+            if content is not None and len(content) >= 24:
+                seed, p = content[:20], int.from_bytes(content[20:24], "big")
+                break
+        if seed is None:
+            raise PdfPasswordError("the document is not encrypted for this certificate")
+        flag = filter_dict.get("EncryptMetadata", encrypt.get("EncryptMetadata"))
+        encrypt_metadata = flag != PdfBoolean(False)
+        file_key = digest(seed + b"".join(items) + (b"" if encrypt_metadata else b"\xff" * 4)).digest()[:n]
+        return cls(file_key, 6 if n == 32 else 4, string_method, stream_method, filters, p & int(Permission.ALL),
+                   encrypt_metadata)
 
     @staticmethod
     def _crypt_filters(encrypt: PdfDictionary, allowed: tuple[str, ...]) -> tuple[str, str, dict[str, str]]:
@@ -334,6 +399,35 @@ class SecurityHandler:
             "UE": PdfString(ue, hex=True),
             "Perms": PdfString(perms, hex=True),
             "P": p - (1 << 32) if p >= 1 << 31 else p,
+        })
+        handler.file_id = random_bytes(16)
+        return handler
+
+    @classmethod
+    def create_for(cls, groups: Sequence[tuple[Sequence[CertificateInfo], int]]) -> "SecurityHandler":
+        """Make keys for a new document encrypted for certificates (7.6.5): AES-256,
+        SubFilter adbe.pkcs7.s5. Each group of certificates gets its permissions."""
+        from .recipients import envelope
+
+        seed = random_bytes(20)
+        recipients = []
+        for certificates, permissions in groups:
+            p = (_P_FIXED | (int(permissions) & int(Permission.ALL))) & 0xFFFFFFFF
+            recipients.append(envelope(certificates, seed + p.to_bytes(4, "big")))
+        key = hashlib.sha256(seed + b"".join(recipients)).digest()
+        handler = cls(key, 6, "AESV3", "AESV3", {"DefaultCryptFilter": "AESV3", "Identity": "None"},
+                      int(Permission.ALL), True)
+        handler.dictionary = PdfDictionary({
+            "Filter": PdfName("Adobe.PubSec"),
+            "SubFilter": PdfName("adbe.pkcs7.s5"),
+            "V": 5,
+            "Length": 256,
+            "CF": {"DefaultCryptFilter": {
+                "CFM": PdfName("AESV3"), "AuthEvent": PdfName("DocOpen"), "Length": 32,
+                "Recipients": PdfArray([PdfString(r, hex=True) for r in recipients]),
+            }},
+            "StmF": PdfName("DefaultCryptFilter"),
+            "StrF": PdfName("DefaultCryptFilter"),
         })
         handler.file_id = random_bytes(16)
         return handler

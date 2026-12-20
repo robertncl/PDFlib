@@ -250,13 +250,22 @@ internal sealed class SecurityHandler
     // -- opening -----------------------------------------------------------------
 
     /// <summary>
-    /// Checks <paramref name="password"/> against the encryption dictionary and returns the
-    /// handler. Throws <see cref="PdfPasswordException"/> if it is neither the user nor the owner
-    /// password.
+    /// Checks <paramref name="credential"/> (a password, or a <see cref="CertificateKey"/> for a
+    /// document encrypted for certificates) against the encryption dictionary and returns the
+    /// handler. Throws <see cref="PdfPasswordException"/> if a password is neither the user nor
+    /// the owner password, or the document is not encrypted for the key's certificate.
     /// </summary>
-    internal static SecurityHandler Open(PdfDictionary encrypt, byte[] fileId, string password)
+    internal static SecurityHandler Open(PdfDictionary encrypt, byte[] fileId, object credential)
     {
         PdfObject? handlerName = encrypt.Get("Filter");
+        if (new PdfName("Adobe.PubSec").Equals(handlerName))
+        {
+            return OpenPublicKey(encrypt, credential);
+        }
+        if (credential is not string password)
+        {
+            throw new PdfPasswordException("the document is encrypted with a password, not for a certificate");
+        }
         if (!new PdfName("Standard").Equals(handlerName))
         {
             throw new PdfUnsupportedException($"security handler {handlerName} is not supported");
@@ -340,6 +349,99 @@ internal sealed class SecurityHandler
         }
         Permission granted = owner ? Permission.All : (Permission)(p & (uint)Permission.All);
         return new SecurityHandler(key, revision, methods[0], methods[1], filters, granted, encryptMetadata);
+    }
+
+    /// <summary>
+    /// The public-key security handler (7.6.5): the file key comes from the seed in the envelope
+    /// made for <paramref name="credential"/>'s certificate.
+    /// </summary>
+    private static SecurityHandler OpenPublicKey(PdfDictionary encrypt, object credential)
+    {
+        if (credential is not CertificateKey key)
+        {
+            throw new PdfPasswordException("the document is encrypted for certificates: open it with a CertificateKey");
+        }
+        PdfObject? subFilter = encrypt.Get("SubFilter");
+        long version = Integer(encrypt, "V", 0);
+        bool known = new PdfName("adbe.pkcs7.s3").Equals(subFilter) || new PdfName("adbe.pkcs7.s4").Equals(subFilter)
+            || new PdfName("adbe.pkcs7.s5").Equals(subFilter);
+        bool inFilters = !encrypt.ContainsKey("Recipients") && encrypt.Get("CF") is PdfDictionary;
+        PdfDictionary filterDict = encrypt;
+        string[] methods;
+        Dictionary<string, string> filters;
+        bool sha256;
+        int n;
+        if (known && version is 1 or 2 or 4 or 5 && inFilters)
+        {
+            filters = ReadCryptFilters(encrypt, "V2", "AESV2", "AESV3");
+            methods = Chosen(encrypt, filters);
+            PdfObject? chosen = encrypt.Get("StmF") is PdfName name ? ((PdfDictionary)encrypt.Get("CF")!).Get(name.Value) : null;
+            if (chosen is not PdfDictionary d)
+            {
+                throw new PdfSyntaxException("the crypt filter with the recipients is missing");
+            }
+            filterDict = d;
+            var used = new HashSet<string>(methods);
+            used.Remove("None");
+            if (used.SetEquals(new[] { "AESV3" }))
+            {
+                sha256 = true;
+                n = 32;
+            }
+            else if (used.Contains("AESV3"))
+            {
+                throw new PdfUnsupportedException("AES-256 mixed with other crypt filters is not supported");
+            }
+            else
+            {
+                sha256 = false;
+                long length = Integer(filterDict, "Length", Integer(encrypt, "Length", version >= 4 ? 128 : 40));
+                n = used.Contains("AESV2") ? 16 : (int)Math.Max(5, Math.Min(16, length > 16 ? length / 8 : length));
+            }
+        }
+        else if (known && version is 1 or 2) // the recipients are in the encryption dictionary
+        {
+            long length = version == 2 ? Integer(encrypt, "Length", 40) : 40;
+            if (length % 8 != 0 || length < 40 || length > 128)
+            {
+                throw new PdfSyntaxException($"bad key length {length}");
+            }
+            methods = new[] { "V2", "V2" };
+            filters = new Dictionary<string, string>();
+            sha256 = false;
+            n = (int)(length / 8);
+        }
+        else
+        {
+            throw new PdfUnsupportedException($"public-key security handler {subFilter} version {version} is not supported");
+        }
+        if (filterDict.Get("Recipients") is not PdfArray recipients || recipients.Any(r => r is not PdfString))
+        {
+            throw new PdfSyntaxException("the recipients of the public-key security handler are missing");
+        }
+        List<byte[]> items = recipients.Take(4096).Select(r => ((PdfString)r).Value.ToArray()).ToList();
+        byte[]? seed = null;
+        uint p = 0;
+        foreach (byte[] item in items)
+        {
+            byte[]? content = key.OpenEnvelope(item);
+            if (content is { Length: >= 24 })
+            {
+                seed = content[..20];
+                p = (uint)(content[20] << 24 | content[21] << 16 | content[22] << 8 | content[23]);
+                break;
+            }
+        }
+        if (seed is null)
+        {
+            throw new PdfPasswordException("the document is not encrypted for this certificate");
+        }
+        PdfObject? flag = filterDict.ContainsKey("EncryptMetadata") ? filterDict.Get("EncryptMetadata") : encrypt.Get("EncryptMetadata");
+        bool encryptMetadata = !(flag is PdfBoolean b && !b.Value);
+        byte[] all = Concat(seed, Concat(items.ToArray()), encryptMetadata ? Array.Empty<byte>() : new byte[] { 0xFF, 0xFF, 0xFF, 0xFF });
+        byte[] fileKey = (sha256 ? SHA256.HashData(all) : SHA1.HashData(all))[..n];
+        return new SecurityHandler(fileKey, n == 32 ? 6 : 4, methods[0], methods[1], filters,
+            (Permission)(p & (uint)Permission.All), encryptMetadata);
     }
 
     private static Dictionary<string, string> ReadCryptFilters(PdfDictionary encrypt, params string[] allowed)
@@ -482,6 +584,39 @@ internal sealed class SecurityHandler
     }
 
     // -- creating ------------------------------------------------------------------
+
+    /// <summary>
+    /// Makes keys for a new document encrypted for certificates (7.6.5): AES-256, SubFilter
+    /// adbe.pkcs7.s5. Each group of certificates gets its permissions.
+    /// </summary>
+    internal static SecurityHandler CreateFor(IReadOnlyList<(List<CertificateInfo> Certificates, Permission Permissions)> groups)
+    {
+        byte[] seed = RandomBytes(20);
+        var recipients = new List<byte[]>();
+        foreach (var (certificates, permissions) in groups)
+        {
+            uint p = PFixed | ((uint)permissions & (uint)Permission.All);
+            recipients.Add(Recipients.Envelope(certificates,
+                Concat(seed, new[] { (byte)(p >> 24), (byte)(p >> 16), (byte)(p >> 8), (byte)p })));
+        }
+        byte[] key = SHA256.HashData(Concat(seed, Concat(recipients.ToArray())));
+        var handler = new SecurityHandler(key, 6, "AESV3", "AESV3",
+            new Dictionary<string, string> { ["DefaultCryptFilter"] = "AESV3", ["Identity"] = "None" }, Permission.All, true);
+        handler.Dictionary = new PdfDictionary()
+            .Set("Filter", new PdfName("Adobe.PubSec"))
+            .Set("SubFilter", new PdfName("adbe.pkcs7.s5"))
+            .Set("V", 5)
+            .Set("Length", 256)
+            .Set("CF", new PdfDictionary().Set("DefaultCryptFilter", new PdfDictionary()
+                .Set("CFM", new PdfName("AESV3"))
+                .Set("AuthEvent", new PdfName("DocOpen"))
+                .Set("Length", 32)
+                .Set("Recipients", new PdfArray(recipients.Select(r => (object?)new PdfString(r, hex: true))))))
+            .Set("StmF", new PdfName("DefaultCryptFilter"))
+            .Set("StrF", new PdfName("DefaultCryptFilter"));
+        handler.FileId = RandomBytes(16);
+        return handler;
+    }
 
     /// <summary>
     /// Makes keys for a new document: revision 6, AES-256. Without an owner password (null), a

@@ -6,11 +6,15 @@ or, more compactly, object streams (7.5.7) and a cross-reference stream (7.5.8).
 from __future__ import annotations
 
 import hashlib
-from typing import Any, BinaryIO
+from collections.abc import Sequence
+from typing import TYPE_CHECKING, Any, BinaryIO
 
 from .filters import flate_encode
 from .objects import PdfDictionary, PdfName, PdfObject, PdfReference, PdfStream, PdfString, to_pdf
 from .security import Permission, SecurityHandler
+
+if TYPE_CHECKING:
+    from .signatures import CertificateInfo
 
 __all__ = ["PdfWriter", "SUPPORTED_VERSIONS"]
 
@@ -57,6 +61,7 @@ class PdfWriter:
         self.identify = False
         self._objects: list[PdfObject | None] = []
         self._security: SecurityHandler | None = None
+        self._recipients: list[tuple[list[CertificateInfo], int]] = []
 
     def reserve(self) -> PdfReference:
         """Allocate an object number now and supply its object later with :meth:`set`.
@@ -103,6 +108,22 @@ class PdfWriter:
         if _version(self.version) < (1, 7):
             raise ValueError("AES-256 encryption needs PDF 1.7 or later")
         self._security = SecurityHandler.create(user_password, owner_password, permissions)
+        self._recipients = []
+
+    def encrypt_for(self, certificates: "bytes | str | CertificateInfo | Sequence[bytes | str | CertificateInfo]",
+                    permissions: int = Permission.ALL) -> None:
+        """Encrypt the file for certificates, with AES-256 (the public-key security
+        handler, adbe.pkcs7.s5): it opens with the private key of any of them,
+        with ``permissions``. Call it again to add certificates with other
+        permissions. Certificates are PEM text, DER bytes or
+        :class:`~pdflib.CertificateInfo`, and must have RSA keys. Needs PDF 1.7 or
+        later. It replaces password encryption (:meth:`encrypt`)."""
+        from .recipients import recipient_certificates
+
+        if _version(self.version) < (1, 7):
+            raise ValueError("AES-256 encryption needs PDF 1.7 or later")
+        self._recipients.append((recipient_certificates(certificates), int(permissions)))
+        self._security = SecurityHandler.create_for(self._recipients)
 
     def to_bytes(self, root: PdfReference, info: PdfReference | None = None) -> bytes:
         """Return the complete file. ``root`` is the document catalog."""
