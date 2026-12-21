@@ -45,6 +45,7 @@ same calls produce byte-identical files in every language.
 | File attachments (embedded files; PDF/A-3 associated files) | ✅ | ✅ | ✅ |
 | Vector graphics: paths, circles, ellipses, polygons, rounded rectangles, dashes, caps, joins; gray, RGB and CMYK; opacity, blend modes and soft masks; transforms; clipping; linear and radial gradients; tiling and gradient patterns | ✅ | ✅ | ✅ |
 | Layers (optional content): visibility, printing, locking, nesting, radio groups; annotations and fields in layers; on new and edited documents; an existing file's layers shown, hidden or locked; read | ✅ | ✅ | ✅ |
+| SVG drawn as vector graphics: shapes, paths and arcs, groups, `use` and symbols, viewports, transforms, colors, gradients, dashes, opacity, clipping, text, `data:` images, CSS | ✅ | ✅ | ✅ |
 
 ## Reading
 
@@ -499,6 +500,56 @@ Not supported: floats, positioning, flex and grid layout, borders and padding dr
 justified text, `rowspan`, rich text inside table cells (each cell is plain text in one style),
 backgrounds behind tables, scripts, forms, and CSS selectors beyond the simple ones above. A table
 row taller than a page is split between pages, as `add_table` does.
+
+## SVG
+
+```python
+svg = Svg.open("logo.svg")              # or Svg(text) / Svg(data)
+page = doc.add_page()
+page.draw_svg(svg, 72, 600)             # at its own size: svg.width × svg.height points
+page.draw_svg(svg, 72, 300, width=200)  # the height follows from the aspect ratio
+```
+
+Java: `Svg.open(path)`, `new Svg(bytes)` or `Svg.fromString(text)`, and `page.drawSvg(svg, x, y)` or
+`page.drawSvg(svg, x, y, width, height)` with either one null. .NET: `Svg.Open(path)`, `new Svg(text)`
+or `new Svg(bytes)`, and `page.DrawSvg(svg, x, y, width: 200)`. It works on edited pages too.
+
+An SVG is drawn as PDF paths, text and images, not as a picture of itself, so it stays sharp and its
+text can be selected. A CSS pixel is 0.75 point. With both a width and a height, the SVG's
+`preserveAspectRatio` decides how it fits. The three languages write the same bytes: even arcs and
+rotations, which are worked out with arithmetic each language rounds the same way.
+
+What is drawn:
+
+- **Shapes.** `rect` (with rounded corners), `circle`, `ellipse`, `line`, `polyline`, `polygon` and
+  `path` with every command, arcs included.
+- **Structure.** Groups, nested `svg` elements, `symbol` and `use` (`href` or `xlink:href`), `switch`
+  (its first child), `transform`, `viewBox` and `preserveAspectRatio`.
+- **Paint.** Fill and stroke as colors (names, `#rgb`, `#rrggbb` and with alpha, `rgb()`, `rgba()`,
+  `hsl()`, `hsla()`, `currentColor`), and linear and radial gradients (stops, `gradientUnits`,
+  `gradientTransform`, `href` to another gradient). `fill-rule`, stroke width, caps, joins, dashes,
+  `opacity`, `fill-opacity` and `stroke-opacity`.
+- **Clipping.** `clip-path` with a `clipPath` of shapes, in user space or object bounding box units.
+- **Text.** `text` and `tspan` in the standard fonts (sans-serif families as Helvetica, serif as
+  Times, monospace as Courier, with bold and italic), `x`, `y`, `dx`, `dy`, `text-anchor` and
+  `font-size`.
+- **Images.** `image` with a `data:` URI (JPEG, PNG, GIF or BMP).
+- **Styles.** Presentation attributes, `style` attributes and `<style>` sheets with type, class and
+  id selectors, in order of specificity; `display` and `visibility`.
+
+Not drawn: filters, masks, patterns, markers, `textPath`, and images that are not `data:` URIs:
+nothing is read from files or the network. Text uses the first `x` and `y` of a run, not one for each
+character, and characters the standard fonts cannot show become `?`. `opacity` on a group applies to
+each thing in it rather than to the group as a whole, gradients spread as `pad`, and `stop-opacity`
+and the `font` shorthand are ignored.
+
+Hostile SVG is safe to read. The XML parser reads no DTD and expands no entities but the five
+predefined ones and character references, so there is no entity expansion and nothing external is
+read. Nesting is limited to 128 levels, chains of `use` to 32. Before anything is drawn, the work
+of drawing (elements, `use` copies, characters, and style rules tried) is counted, and an SVG over
+50 million steps is refused. A `use` of itself or of an element it is in draws nothing. Malformed
+SVG raises `ValueError` (`IllegalArgumentException` in Java, `ArgumentException` in .NET);
+malformed values in a well-formed SVG are ignored, as browsers do.
 
 ## Tables
 

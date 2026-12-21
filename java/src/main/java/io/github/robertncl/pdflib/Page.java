@@ -653,6 +653,23 @@ public class Page {
         Structure.end(this, marked);
     }
 
+    /** Draws {@code svg} as vector graphics at its own size, with its lower-left corner at (x, y). */
+    public void drawSvg(Svg svg, double x, double y) {
+        drawSvg(svg, x, y, null, null);
+    }
+
+    /**
+     * Draws {@code svg} as vector graphics with its lower-left corner at (x, y). With a null
+     * width and height it is drawn at its own size; with only one of them null, the other
+     * follows from its aspect ratio; with both, its {@code preserveAspectRatio} decides how it fits.
+     */
+    public void drawSvg(Svg svg, double x, double y, Double width, Double height) {
+        if (svg == null) {
+            throw new NullPointerException("drawSvg needs an Svg");
+        }
+        svg.draw(this, x, y, width, height);
+    }
+
     /** Draws {@code image} at (x, y), one point per pixel. */
     public void drawImage(Image image, double x, double y) {
         drawImage(image, x, y, null, null);

@@ -383,6 +383,17 @@ public class Page
     public IReadOnlyList<KeyValuePair<string, Image>> Images => _images;
 
     /// <summary>
+    /// Draws <paramref name="svg"/> as vector graphics with its lower-left corner at (x, y). Without
+    /// a width and height it is drawn at its own size; with only one of them, the other follows from
+    /// its aspect ratio; with both, its <c>preserveAspectRatio</c> decides how it fits.
+    /// </summary>
+    public void DrawSvg(Svg svg, double x, double y, double? width = null, double? height = null)
+    {
+        ArgumentNullException.ThrowIfNull(svg);
+        svg.Draw(this, x, y, width, height);
+    }
+
+    /// <summary>
     /// Draws <paramref name="image"/> with its lower-left corner at (x, y). Without a width and
     /// height, each pixel is one point; with only one of them, the other follows from the image's
     /// aspect ratio. An image drawn several times, on any pages, is stored once.

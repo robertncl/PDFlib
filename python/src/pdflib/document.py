@@ -63,6 +63,7 @@ from .writer import PdfWriter
 
 if TYPE_CHECKING:
     from .signatures import CertificateInfo
+    from .svg import Svg
     from .tables import Table, TableResult
 
 __all__ = ["Bookmark", "Document", "Page", "PageSize", "DocumentInfo", "wrap_text"]
@@ -481,6 +482,18 @@ class Page:
         self.images[resource] = image
         with marked(self, "Figure"):
             self.content.save_state().transform(width, 0, 0, height, x, y).draw_xobject(resource).restore_state()
+
+    def draw_svg(self, svg: "Svg", x: float, y: float, width: float | None = None,
+                 height: float | None = None) -> None:
+        """Draw ``svg`` (an :class:`Svg`) as vector graphics with its lower-left
+        corner at (x, y). Without ``width`` and ``height`` it is drawn at its own
+        size; with only one of them, the other follows from its aspect ratio;
+        with both, its ``preserveAspectRatio`` decides how it fits."""
+        from .svg import Svg
+
+        if not isinstance(svg, Svg):
+            raise TypeError("draw_svg needs an Svg")
+        svg.draw(self, x, y, width, height)
 
     def draw_barcode(self, barcode: Barcode, x: float, y: float, width: float, height: float | None = None,
                      color: Paint = (0, 0, 0), alt: str | None = None) -> None:

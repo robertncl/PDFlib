@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="300" height="200" viewBox="0 0 300 200">
+  <path d="M10,10h50v30H10z m60,0 l50,0 0,30 -50,0 z" fill="teal" stroke="black" stroke-width="3" stroke-linejoin="round"/>
+  <path d="M140 10 C 160 -10 200 50 220 10 S 260 40 280 10" fill="none" stroke="crimson" stroke-width="4" stroke-linecap="square"/>
+  <path d="M10 60 Q 40 100 70 60 T 130 60 T 190 60" fill="none" stroke="navy" stroke-width="2"/>
+  <path d="M200 60 a30 20 0 1 0 60 0 a30 20 0 1 0 -60 0z" fill="orange" fill-opacity="0.6" stroke="black"/>
+  <path d="M10 120a25 25 0 1 1 50 0 25 25 0 1 1 -50 0" fill="plum"/>
+  <path d="M80 100 l40 60 l40 -60z M80 160 l40 -60 l40 60z" fill="seagreen" fill-rule="evenodd"/>
+  <path d="M180 100 l40 60 l40 -60z M180 160 l40 -60 l40 60z" fill="seagreen" fill-rule="nonzero"/>
+  <polyline points="10,190 40,170 70,190 100,170 130,190" fill="none" stroke="#f0a" stroke-width="5" stroke-dasharray="10 5 2" stroke-dashoffset="3" stroke-linejoin="bevel"/>
+  <line x1="150" y1="190" x2="290" y2="170" stroke="rgba(0,0,255,0.5)" stroke-width="8" stroke-linecap="round"/>
+  <path d="M265 120 a 15 25 45 0 1 20 20 a1,1 0 00 -5,5" stroke="black" fill="none"/>
+</svg>
