@@ -70,7 +70,23 @@ public sealed class PdfReader
     /// <see cref="PdfPasswordException"/> is thrown if it is neither.
     /// </summary>
     public PdfReader(byte[] data, string password = "")
+        : this(data, (object)(password ?? ""), 0)
     {
+    }
+
+    /// <summary>
+    /// Reads a document encrypted for certificates (the public-key security handler), with the
+    /// private key of one of them. <see cref="PdfPasswordException"/> is thrown if the document is
+    /// not encrypted for the key's certificate.
+    /// </summary>
+    public PdfReader(byte[] data, CertificateKey key)
+        : this(data, (object)key, 0)
+    {
+    }
+
+    private PdfReader(byte[] data, object credential, int unused)
+    {
+        _ = unused;
         _data = (byte[])data.Clone();
         int header = Parser.IndexOf(_data, Encoding.ASCII.GetBytes("%PDF-"), 0);
         if (header is < 0 or > 1024)
@@ -100,7 +116,7 @@ public sealed class PdfReader
         }
         if (Trailer.ContainsKey("Encrypt"))
         {
-            OpenSecurity(password ?? "");
+            OpenSecurity(credential);
         }
     }
 
@@ -113,7 +129,7 @@ public sealed class PdfReader
     /// <summary>Reads the PDF file at <paramref name="path"/>; see <see cref="PdfReader(byte[], string)"/> for the password.</summary>
     public static PdfReader Open(string path, string password = "") => new(File.ReadAllBytes(path), password);
 
-    private void OpenSecurity(string password)
+    private void OpenSecurity(object credential)
     {
         PdfObject? encryptRef = Trailer.Get("Encrypt");
         if (encryptRef is PdfReference reference)
@@ -129,7 +145,7 @@ public sealed class PdfReader
         {
             fileId = first.Value.ToArray();
         }
-        _security = SecurityHandler.Open(encrypt, fileId, password);
+        _security = SecurityHandler.Open(encrypt, fileId, credential);
         // Objects read so far (to find the catalog or the encryption dictionary) were not decrypted.
         _cache.Clear();
         ClearObjectStreams();

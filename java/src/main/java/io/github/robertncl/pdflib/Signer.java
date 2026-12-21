@@ -186,7 +186,7 @@ public final class Signer {
         return out;
     }
 
-    private static PrivateKey rsaKey(byte[] der) {
+    static PrivateKey rsaKey(byte[] der) {
         byte[] pkcs8;
         try {
             Asn1.Node node = Asn1.parse(der);

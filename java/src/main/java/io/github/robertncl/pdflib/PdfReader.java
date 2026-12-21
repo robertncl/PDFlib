@@ -103,6 +103,24 @@ public final class PdfReader {
      * @throws PdfPasswordException if the document is encrypted and the password opens neither
      */
     public PdfReader(byte[] data, String password) {
+        this(data, (Object) (password == null ? "" : password));
+    }
+
+    /**
+     * Reads a document encrypted for certificates (the public-key security handler), with the
+     * private key of one of them.
+     *
+     * @throws PdfPasswordException if the document is not encrypted for the key's certificate
+     */
+    public PdfReader(byte[] data, CertificateKey key) {
+        this(data, (Object) key);
+    }
+
+    public PdfReader(Path path, CertificateKey key) throws IOException {
+        this(Files.readAllBytes(path), key);
+    }
+
+    private PdfReader(byte[] data, Object credential) {
         this.data = data.clone();
         int header = Parser.indexOf(this.data, "%PDF-".getBytes(StandardCharsets.US_ASCII), 0);
         if (header < 0 || header > 1024) {
@@ -130,7 +148,7 @@ public final class PdfReader {
             rebuild();
         }
         if (trailer.containsKey("Encrypt")) {
-            openSecurity(password == null ? "" : password);
+            openSecurity(credential);
         }
     }
 
@@ -150,7 +168,7 @@ public final class PdfReader {
         this(input.readAllBytes(), password);
     }
 
-    private void openSecurity(String password) {
+    private void openSecurity(Object credential) {
         PdfObject encryptRef = trailer.get("Encrypt");
         if (encryptRef instanceof PdfReference ref) {
             encryptNumber = ref.getNumber();
@@ -163,7 +181,7 @@ public final class PdfReader {
                 && ids.items().get(0) instanceof PdfString first) {
             fileId = first.getValue();
         }
-        security = SecurityHandler.open(encrypt, fileId, password);
+        security = SecurityHandler.open(encrypt, fileId, credential);
         // Objects read so far (to find the catalog or the encryption dictionary) were not decrypted.
         cache.clear();
         clearObjectStreams();

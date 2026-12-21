@@ -155,7 +155,7 @@ def check(doc: "Document") -> None:
     level = doc.pdfa
     if _version(doc.version) > (1, 7):
         raise ValueError(f"PDF/A-{level} is based on PDF 1.7; the document is version {doc.version}")
-    if doc._encryption is not None:
+    if doc._encryption is not None or doc._recipients:
         raise ValueError("PDF/A does not allow encryption")
     standard = sorted(key for key in doc._fonts if isinstance(key, str))
     if standard:

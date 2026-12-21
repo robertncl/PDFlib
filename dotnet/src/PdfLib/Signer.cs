@@ -188,7 +188,7 @@ public sealed class Signer
     private static List<CertificateInfo> Parse(IEnumerable<byte[]> certificates) =>
         certificates.Select(CertificateInfo.FromDer).ToList();
 
-    private static RSA RsaKey(byte[] der)
+    internal static RSA RsaKey(byte[] der)
     {
         try
         {

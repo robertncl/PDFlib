@@ -1218,6 +1218,7 @@ public sealed class Document : IPageOwner
         }
     }
     private (string User, string? Owner, Permission Permissions)? _encryption;
+    private readonly List<(List<CertificateInfo> Certificates, Permission Permissions)> _recipients = new();
     private bool _tagged;
     private string? _pdfa;
     private readonly Structure.Element _structure = new("Document", null);
@@ -1510,6 +1511,22 @@ public sealed class Document : IPageOwner
     public void Encrypt(string userPassword = "", string? ownerPassword = null, Permission permissions = Permission.All)
     {
         _encryption = (userPassword ?? "", ownerPassword, permissions);
+        _recipients.Clear();
+    }
+
+    /// <summary>
+    /// Encrypts the file when it is written for certificates, with AES-256; see
+    /// <see cref="PdfWriter.EncryptFor"/>. Call it again to add certificates with other
+    /// permissions. It replaces password encryption (<see cref="Encrypt"/>).
+    /// </summary>
+    public void EncryptFor(IEnumerable<object> certificates, Permission permissions = Permission.All)
+    {
+        List<CertificateInfo> checkedCertificates = Recipients.RecipientCertificates(certificates);
+        if (_recipients.Count == 0)
+        {
+            _encryption = null;
+        }
+        _recipients.Add((checkedCertificates, permissions));
     }
 
     /// <summary>
@@ -1538,7 +1555,7 @@ public sealed class Document : IPageOwner
         }
         if (_pdfa is not null)
         {
-            Pdfa.Check(_pdfa, Version, _encryption is not null, _fonts, _pages, _images);
+            Pdfa.Check(_pdfa, Version, _encryption is not null || _recipients.Count > 0, _fonts, _pages, _images);
             if (_files.Count > 0 && _pdfa.StartsWith('2'))
             {
                 throw new InvalidOperationException(
@@ -1785,6 +1802,10 @@ public sealed class Document : IPageOwner
         if (_encryption is var (user, owner, permissions))
         {
             writer.Encrypt(user, owner, permissions);
+        }
+        foreach (var (certificates, recipientPermissions) in _recipients)
+        {
+            writer.EncryptFor(certificates, recipientPermissions);
         }
         return writer.ToBytes(root, info);
     }

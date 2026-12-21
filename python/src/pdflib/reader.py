@@ -31,6 +31,7 @@ from .parser import Parser
 from .security import Permission, SecurityHandler
 
 if TYPE_CHECKING:
+    from .recipients import CertificateKey
     from .validation import ValidationData
     from .page_images import PageImage
     from .navigation import Attachment
@@ -72,11 +73,13 @@ class PdfReader:
         title = reader.info.get("Title") if reader.info else None
     """
 
-    def __init__(self, source: Source, password: str = "") -> None:
+    def __init__(self, source: Source, password: "str | CertificateKey" = "") -> None:
         """Read a document from bytes, a path or a binary file object.
 
         An encrypted document is opened with ``password``, which may be its
-        user or its owner password; PdfPasswordError if it is neither.
+        user or its owner password; PdfPasswordError if it is neither. A
+        document encrypted for certificates opens with a
+        :class:`~pdflib.CertificateKey` instead.
         """
         self.data = _read_source(source)
         header = self.data.find(b"%PDF-")
@@ -120,7 +123,7 @@ class PdfReader:
         if "Encrypt" in self.trailer:
             self._open_security(password)
 
-    def _open_security(self, password: str) -> None:
+    def _open_security(self, password: "str | CertificateKey") -> None:
         encrypt_ref = self.trailer.get("Encrypt")
         if isinstance(encrypt_ref, PdfReference):
             self._encrypt_number = encrypt_ref.number

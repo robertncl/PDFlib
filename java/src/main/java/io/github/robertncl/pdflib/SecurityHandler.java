@@ -1,5 +1,6 @@
 package io.github.robertncl.pdflib;
 
+import java.io.ByteArrayOutputStream;
 import java.math.BigInteger;
 import java.nio.charset.CharacterCodingException;
 import java.nio.charset.CodingErrorAction;
@@ -8,8 +9,10 @@ import java.security.GeneralSecurityException;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.security.SecureRandom;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.function.IntFunction;
 import javax.crypto.Cipher;
@@ -242,8 +245,14 @@ final class SecurityHandler {
      *
      * @throws PdfPasswordException if the password is neither the user nor the owner password
      */
-    static SecurityHandler open(PdfDictionary encrypt, byte[] fileId, String password) {
+    static SecurityHandler open(PdfDictionary encrypt, byte[] fileId, Object credential) {
         PdfObject handlerName = encrypt.get("Filter");
+        if (new PdfName("Adobe.PubSec").equals(handlerName)) {
+            return openPublicKey(encrypt, credential);
+        }
+        if (!(credential instanceof String password)) {
+            throw new PdfPasswordException("the document is encrypted with a password, not for a certificate");
+        }
         if (!new PdfName("Standard").equals(handlerName)) {
             throw new PdfUnsupportedException("security handler " + handlerName + " is not supported");
         }
@@ -312,6 +321,98 @@ final class SecurityHandler {
         }
         int granted = owner ? Permission.ALL : (int) (p & Permission.ALL);
         return new SecurityHandler(key, revision, methods[0], methods[1], filters, granted, encryptMetadata);
+    }
+
+    /**
+     * The public-key security handler (7.6.5): the file key comes from the seed in the envelope
+     * made for {@code credential}'s certificate.
+     */
+    private static SecurityHandler openPublicKey(PdfDictionary encrypt, Object credential) {
+        if (!(credential instanceof CertificateKey key)) {
+            throw new PdfPasswordException("the document is encrypted for certificates: open it with a CertificateKey");
+        }
+        PdfObject subFilter = encrypt.get("SubFilter");
+        long version = integer(encrypt, "V", 0L);
+        boolean known = new PdfName("adbe.pkcs7.s3").equals(subFilter) || new PdfName("adbe.pkcs7.s4").equals(subFilter)
+                || new PdfName("adbe.pkcs7.s5").equals(subFilter);
+        boolean inFilters = !encrypt.containsKey("Recipients") && encrypt.get("CF") instanceof PdfDictionary;
+        PdfDictionary filterDict = encrypt;
+        String[] methods;
+        Map<String, String> filters;
+        String digest;
+        int n;
+        if (known && (version == 1 || version == 2 || version == 4 || version == 5) && inFilters) {
+            filters = cryptFilters(encrypt, "V2", "AESV2", "AESV3");
+            methods = chosen(encrypt, filters);
+            PdfObject chosenFilter = encrypt.get("StmF") instanceof PdfName name
+                    ? ((PdfDictionary) encrypt.get("CF")).get(name.getValue()) : null;
+            if (!(chosenFilter instanceof PdfDictionary d)) {
+                throw new PdfSyntaxException("the crypt filter with the recipients is missing");
+            }
+            filterDict = d;
+            java.util.Set<String> used = new java.util.HashSet<>(Arrays.asList(methods));
+            used.remove("None");
+            if (used.equals(java.util.Set.of("AESV3"))) {
+                digest = "SHA-256";
+                n = 32;
+            } else if (used.contains("AESV3")) {
+                throw new PdfUnsupportedException("AES-256 mixed with other crypt filters is not supported");
+            } else {
+                digest = "SHA-1";
+                long length = integer(filterDict, "Length", integer(encrypt, "Length", version >= 4 ? 128L : 40L));
+                n = used.contains("AESV2") ? 16
+                        : (int) Math.max(5, Math.min(16, length > 16 ? length / 8 : length));
+            }
+        } else if (known && (version == 1 || version == 2)) { // the recipients are in the encryption dictionary
+            long length = version == 2 ? integer(encrypt, "Length", 40L) : 40;
+            if (length % 8 != 0 || length < 40 || length > 128) {
+                throw new PdfSyntaxException("bad key length " + length);
+            }
+            methods = new String[] {"V2", "V2"};
+            filters = new LinkedHashMap<>();
+            digest = "SHA-1";
+            n = (int) (length / 8);
+        } else {
+            throw new PdfUnsupportedException("public-key security handler " + subFilter + " version " + version
+                    + " is not supported");
+        }
+        List<byte[]> items = new ArrayList<>();
+        if (!(filterDict.get("Recipients") instanceof PdfArray recipients)) {
+            throw new PdfSyntaxException("the recipients of the public-key security handler are missing");
+        }
+        for (PdfObject item : recipients.items()) {
+            if (!(item instanceof PdfString string)) {
+                throw new PdfSyntaxException("the recipients of the public-key security handler are missing");
+            }
+            if (items.size() < 4096) {
+                items.add(string.getValue());
+            }
+        }
+        byte[] seed = null;
+        long p = 0;
+        for (byte[] item : items) {
+            byte[] content = key.openEnvelope(item);
+            if (content != null && content.length >= 24) {
+                seed = Arrays.copyOf(content, 20);
+                p = new java.math.BigInteger(1, Arrays.copyOfRange(content, 20, 24)).longValue();
+                break;
+            }
+        }
+        if (seed == null) {
+            throw new PdfPasswordException("the document is not encrypted for this certificate");
+        }
+        PdfObject flag = filterDict.containsKey("EncryptMetadata") ? filterDict.get("EncryptMetadata")
+                : encrypt.get("EncryptMetadata");
+        boolean encryptMetadata = !(flag instanceof PdfBoolean b && !b.getValue());
+        ByteArrayOutputStream all = new ByteArrayOutputStream();
+        all.writeBytes(seed);
+        items.forEach(all::writeBytes);
+        if (!encryptMetadata) {
+            all.writeBytes(new byte[] {-1, -1, -1, -1});
+        }
+        byte[] fileKey = Arrays.copyOf(digest(digest, all.toByteArray()), n);
+        return new SecurityHandler(fileKey, n == 32 ? 6 : 4, methods[0], methods[1], filters,
+                (int) (p & Permission.ALL), encryptMetadata);
     }
 
     private static Map<String, String> cryptFilters(PdfDictionary encrypt, String... allowed) {
@@ -436,6 +537,47 @@ final class SecurityHandler {
     }
 
     // -- creating ----------------------------------------------------------------
+
+    /** A group of certificates that get the same permissions. */
+    record Group(List<CertificateInfo> certificates, int permissions) {
+    }
+
+    /**
+     * Makes keys for a new document encrypted for certificates (7.6.5): AES-256, SubFilter
+     * adbe.pkcs7.s5. Each group of certificates gets its permissions.
+     */
+    static SecurityHandler createFor(List<Group> groups) {
+        byte[] seed = randomBytes.apply(20);
+        List<PdfObject> recipients = new ArrayList<>();
+        ByteArrayOutputStream all = new ByteArrayOutputStream();
+        all.writeBytes(seed);
+        for (Group group : groups) {
+            long p = (P_FIXED | (group.permissions() & Permission.ALL)) & 0xFFFFFFFFL;
+            byte[] envelope = Recipients.envelope(group.certificates(), concat(seed,
+                    new byte[] {(byte) (p >>> 24), (byte) (p >>> 16), (byte) (p >>> 8), (byte) p}));
+            all.writeBytes(envelope);
+            recipients.add(new PdfString(envelope, true));
+        }
+        byte[] key = digest("SHA-256", all.toByteArray());
+        Map<String, String> filters = new LinkedHashMap<>();
+        filters.put("DefaultCryptFilter", "AESV3");
+        filters.put("Identity", "None");
+        SecurityHandler handler = new SecurityHandler(key, 6, "AESV3", "AESV3", filters, Permission.ALL, true);
+        handler.dictionary = new PdfDictionary()
+                .put("Filter", new PdfName("Adobe.PubSec"))
+                .put("SubFilter", new PdfName("adbe.pkcs7.s5"))
+                .put("V", 5)
+                .put("Length", 256)
+                .put("CF", new PdfDictionary().put("DefaultCryptFilter", new PdfDictionary()
+                        .put("CFM", new PdfName("AESV3"))
+                        .put("AuthEvent", new PdfName("DocOpen"))
+                        .put("Length", 32)
+                        .put("Recipients", new PdfArray(recipients))))
+                .put("StmF", new PdfName("DefaultCryptFilter"))
+                .put("StrF", new PdfName("DefaultCryptFilter"));
+        handler.fileId = randomBytes.apply(16);
+        return handler;
+    }
 
     /**
      * Makes keys for a new document: revision 6, AES-256. Without an owner password (null), a
