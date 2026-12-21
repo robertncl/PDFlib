@@ -299,6 +299,8 @@ public sealed class Editor : IPageOwner
     private readonly List<Layer> _layers = new();
     private readonly List<List<Layer>> _radioGroups = new();
     private readonly List<OptionalContent.StateChange> _layerChanges = new(); // existing layers' new states, in order
+    // Certificates, OCSP responses and CRLs to add to the DSS.
+    private readonly List<byte[]>[] _validation = { new(), new(), new() };
 
     /// <summary>
     /// Adds a layer to the document, after any it has; draw in it with <see cref="Page.Layer"/>.
@@ -514,6 +516,73 @@ public sealed class Editor : IPageOwner
         }
         if (!catalog.Equals(original))
         {
+            c.Replaced[catalogRef.Number] = (catalogRef, catalog);
+        }
+    }
+
+    /// <summary>
+    /// Adds validation data to the document security store (DSS) for long-term validation of its
+    /// signatures (PAdES B-LT): certificates (<see cref="CertificateInfo"/>, or DER), OCSP responses
+    /// (RFC 6960) and certificate revocation lists (RFC 5280), each DER. Each is checked to be what
+    /// it claims (an ArgumentException if not); what the DSS holds already is kept and not added
+    /// again. Write incrementally to keep the signatures valid; a document time stamp after it
+    /// (<see cref="Timestamp"/>) then protects the data too.
+    /// </summary>
+    public void AddValidationData(IEnumerable<object>? certificates = null, IEnumerable<byte[]>? ocspResponses = null,
+        IEnumerable<byte[]>? crls = null)
+    {
+        List<byte[]>[] items = Validation.Prepare(certificates ?? Array.Empty<object>(),
+            ocspResponses ?? Array.Empty<byte[]>(), crls ?? Array.Empty<byte[]>());
+        for (int i = 0; i < 3; i++)
+        {
+            List<byte[]> unique = Validation.Unique(_validation[i].Concat(items[i]));
+            _validation[i].Clear();
+            _validation[i].AddRange(unique);
+        }
+    }
+
+    /// <summary>Adds the validation data to the document's DSS, after what it already holds.</summary>
+    private void WriteDss(Changes c, PdfReference catalogRef, Func<PdfObject?, PdfObject> current)
+    {
+        PdfDictionary catalog = Copy((PdfDictionary)current(catalogRef));
+        PdfObject? entry = catalog.Get("DSS");
+        PdfObject existing = current(entry);
+        PdfDictionary dss = existing is PdfDictionary d ? Copy(d) : new PdfDictionary().Set("Type", new PdfName("DSS"));
+        for (int i = 0; i < 3; i++)
+        {
+            string key = Validation.Keys[i];
+            var array = new List<object?>();
+            var held = new HashSet<byte[]>(Validation.Bytes.Comparer);
+            if (existing is PdfDictionary old)
+            {
+                if (Reader.Resolve(old.Get(key)) is PdfArray whole)
+                {
+                    array.AddRange(whole); // kept whole, even past MaxItems
+                }
+                foreach (var (_, data) in Validation.Entries(Reader, old, key))
+                {
+                    held.Add(data);
+                }
+            }
+            foreach (byte[] der in _validation[i])
+            {
+                if (held.Add(der))
+                {
+                    array.Add(c.Add(new PdfStream(der, new PdfDictionary())));
+                }
+            }
+            if (array.Count > 0)
+            {
+                dss.Set(key, new PdfArray(array));
+            }
+        }
+        if (entry is PdfReference reference && existing is PdfDictionary)
+        {
+            c.Replaced[reference.Number] = (reference, dss);
+        }
+        else
+        {
+            catalog.Set("DSS", dss);
             c.Replaced[catalogRef.Number] = (catalogRef, catalog);
         }
     }
@@ -846,6 +915,10 @@ public sealed class Editor : IPageOwner
         {
             WriteLayers(c, layerRefs, rootRef, Current);
         }
+        if (_validation.Any(items => items.Count > 0))
+        {
+            WriteDss(c, rootRef, Current);
+        }
 
         c.Info = Reader.Trailer.Get("Info");
         PdfDictionary? fields = Info.ToDictionary();
@@ -1065,6 +1138,10 @@ public sealed class Editor : IPageOwner
         else if (_signing is { Node: not null } && (allowed & (Permission.Annotate | Permission.FillForms)) == 0)
         {
             refused = "sign it";
+        }
+        else if (_validation.Any(items => items.Count > 0) && (allowed & (Permission.Annotate | Permission.FillForms)) == 0)
+        {
+            refused = "add validation data";
         }
         if (refused is not null)
         {

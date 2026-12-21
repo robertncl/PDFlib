@@ -42,6 +42,10 @@ _SIGNATURE_TIME_STAMP = "1.2.840.113549.1.9.16.2.14"  # id-aa-signatureTimeStamp
 _TST_INFO = "1.2.840.113549.1.9.16.1.4"  # id-ct-TSTInfo
 _RSA = "1.2.840.113549.1.1.1"
 _SUBJECT_KEY_ID = "2.5.29.14"
+_AUTHORITY_INFO_ACCESS = "1.3.6.1.5.5.7.1.1"
+_CRL_DISTRIBUTION_POINTS = "2.5.29.31"
+_OCSP_METHOD = "1.3.6.1.5.5.7.48.1"
+_CA_ISSUERS_METHOD = "1.3.6.1.5.5.7.48.2"
 _DIGESTS = {  # name -> (hashlib name, OID, OID of RSA with that digest)
     "SHA-1": ("sha1", "1.3.14.3.2.26", "1.2.840.113549.1.1.5"),
     "SHA-256": ("sha256", "2.16.840.1.101.3.4.2.1", "1.2.840.113549.1.1.11"),
@@ -124,7 +128,16 @@ class CertificateInfo:
     #: The subject's common name (CN), or "" if it has none.
     common_name: str
     serial_number: int
+    #: Where to ask whether the certificate is revoked (OCSP, RFC 6960), from its
+    #: authority information access extension (RFC 5280, 4.2.2.1).
+    ocsp_urls: tuple[str, ...] = field(repr=False, compare=False)
+    #: Where its issuer's certificate revocation lists are (RFC 5280, 4.2.1.13).
+    crl_urls: tuple[str, ...] = field(repr=False, compare=False)
+    #: Where its issuer's certificate is (RFC 5280, 4.2.2.1).
+    ca_issuers_urls: tuple[str, ...] = field(repr=False, compare=False)
     _issuer_raw: bytes = field(repr=False, compare=False)
+    _subject_raw: bytes = field(repr=False, compare=False)
+    _key_bits: bytes = field(repr=False, compare=False)  # the public key, as its BIT STRING holds it
     _serial_raw: bytes = field(repr=False, compare=False)
     _rsa: tuple[int, int] | None = field(repr=False, compare=False)  # modulus, exponent
     _ec: tuple[_ec.Curve, int, int] | None = field(repr=False, compare=False)  # curve, x, y
@@ -156,18 +169,64 @@ class CertificateInfo:
                 except ValueError:
                     pass  # another curve, or a bad point: the certificate is still readable
             key_id = None
+            ocsp: list[str] = []
+            crls: list[str] = []
+            issuers: list[str] = []
             for extra in fields[i + 6:]:
                 if extra.tag != 0xA3:  # [3] extensions
                     continue
                 for extension in extra.child(0, asn1.SEQUENCE).children():
-                    if extension.child(0, asn1.OID).to_oid() == _SUBJECT_KEY_ID:
+                    kind = extension.child(0, asn1.OID).to_oid()
+                    if kind == _SUBJECT_KEY_ID:
                         key_id = asn1.parse(extension.children()[-1].to_octets()).to_octets()
+                    elif kind == _AUTHORITY_INFO_ACCESS:
+                        for access in asn1.parse(extension.children()[-1].to_octets()).children():
+                            method = access.child(0, asn1.OID).to_oid()
+                            target = ocsp if method == _OCSP_METHOD else issuers if method == _CA_ISSUERS_METHOD else []
+                            target.extend(_uris(access.child(1)))
+                    elif kind == _CRL_DISTRIBUTION_POINTS:
+                        crls.extend(_uris(asn1.parse(extension.children()[-1].to_octets())))
             subject_text, common = _name(subject)
             issuer_text, _ = _name(issuer)
-            return cls(der, subject_text, issuer_text, common, serial.to_int(), issuer.raw, serial.raw, rsa, ec,
-                       key_id)
+            key_bits = spki.child(1, asn1.BIT_STRING).content[1:]
+            return cls(der=der, subject=subject_text, issuer=issuer_text, common_name=common,
+                       serial_number=serial.to_int(), ocsp_urls=tuple(ocsp), crl_urls=tuple(crls),
+                       ca_issuers_urls=tuple(issuers), _issuer_raw=issuer.raw, _subject_raw=subject.raw,
+                       _key_bits=key_bits, _serial_raw=serial.raw, _rsa=rsa, _ec=ec, _key_id=key_id)
         except (Asn1Error, IndexError) as e:
             raise ValueError(f"not an X.509 certificate: {e}") from None
+
+    def is_issued_by(self, issuer: "CertificateInfo") -> bool:
+        """Whether ``issuer``'s subject is this certificate's issuer (by name only:
+        the signature on this certificate is not checked)."""
+        return issuer._subject_raw == self._issuer_raw
+
+    def ocsp_request(self, issuer: "CertificateInfo", digest: str = "SHA-1") -> bytes:
+        """An OCSP request (RFC 6960, 4.1.1) asking whether this certificate is
+        revoked, for its ``issuer``'s responder at one of :attr:`ocsp_urls`. It
+        has no nonce, so it is the same each time. ``digest`` identifies the
+        certificate (CertID); SHA-1 is what every responder knows."""
+        key = digest.upper().replace("_", "-")
+        if not key.startswith("SHA-"):
+            key = key.replace("SHA", "SHA-", 1)
+        if key not in _DIGESTS:
+            raise ValueError(f"the digest is SHA-1, SHA-256, SHA-384 or SHA-512, not {digest!r}")
+        if not self.is_issued_by(issuer):
+            raise ValueError(f"{issuer.subject!r} did not issue this certificate (its issuer is {self.issuer!r})")
+        cert_id = asn1.sequence(asn1.sequence(asn1.oid(_DIGESTS[key][1]), asn1.null()),
+                                asn1.octets(_hash(key, self._issuer_raw)),
+                                asn1.octets(_hash(key, issuer._key_bits)),
+                                self._serial_raw)
+        return asn1.sequence(asn1.sequence(asn1.sequence(asn1.sequence(cert_id))))
+
+
+def _uris(node: Node) -> list[str]:
+    """The URIs (GeneralName uniformResourceIdentifier, [6]) anywhere in ``node``."""
+    if node.tag == 0x86:
+        return [node.content.decode("latin-1")]
+    if node.tag & 0x20:
+        return [uri for child in node.children() for uri in _uris(child)]
+    return []
 
 
 def _certificates(source: bytes | str | Sequence[bytes]) -> list[CertificateInfo]:

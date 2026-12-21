@@ -73,6 +73,8 @@ public final class Editor implements PageOwner {
     private final List<Layer> layers = new ArrayList<>();
     private final List<List<Layer>> radioGroups = new ArrayList<>();
     private final List<Layers.StateChange> layerChanges = new ArrayList<>(); // existing layers' new states, in order
+    // Certificates, OCSP responses and CRLs to add to the DSS.
+    private final List<List<byte[]>> validation = List.of(new ArrayList<>(), new ArrayList<>(), new ArrayList<>());
     private int highestReference = -1; // found when first needed
 
     /** A signature to make: see {@link #sign(Signer, SignatureOptions)}. */
@@ -282,6 +284,26 @@ public final class Editor implements PageOwner {
     }
 
     /**
+     * Adds validation data to the document security store (DSS) for long-term validation of its
+     * signatures (PAdES B-LT): certificates ({@link CertificateInfo}, or DER), OCSP responses (RFC
+     * 6960) and certificate revocation lists (RFC 5280), each DER. Each is checked to be what it
+     * claims (an IllegalArgumentException if not); what the DSS holds already is kept and not
+     * added again. Write incrementally to keep the signatures valid; a document time stamp after
+     * it ({@link #timestamp}) then protects the data too.
+     */
+    public void addValidationData(List<?> certificates, List<byte[]> ocspResponses, List<byte[]> crls) {
+        List<List<byte[]>> items = Validation.prepare(certificates, ocspResponses, crls);
+        for (int i = 0; i < 3; i++) {
+            List<byte[]> kept = validation.get(i);
+            List<byte[]> all = new ArrayList<>(kept);
+            all.addAll(items.get(i));
+            List<byte[]> unique = Validation.unique(all);
+            kept.clear();
+            kept.addAll(unique);
+        }
+    }
+
+    /**
      * Draws every form field into its page as it looks now, with the values set by
      * {@link #setField}, and removes the form: the result can no longer be filled in. Hidden
      * widgets are dropped.
@@ -433,6 +455,44 @@ public final class Editor implements PageOwner {
             catalog.put("Version", new PdfName("1.5")); // optional content is PDF 1.5 (7.7.2)
         }
         if (!catalog.equals(original)) {
+            c.replaced.put(catalogRef.getNumber(), new Replaced(catalogRef, catalog));
+        }
+    }
+
+    /** Adds the validation data to the document's DSS, after what it already holds. */
+    private void writeDss(Changes c, PdfReference catalogRef, Function<PdfObject, PdfObject> current) {
+        PdfDictionary catalog = new PdfDictionary(((PdfDictionary) current.apply(catalogRef)).entries());
+        PdfObject entry = catalog.get("DSS");
+        PdfObject existing = current.apply(entry);
+        PdfDictionary dss = existing instanceof PdfDictionary d ? new PdfDictionary(d.entries()) : new PdfDictionary();
+        if (!(existing instanceof PdfDictionary)) {
+            dss.put("Type", new PdfName("DSS"));
+        }
+        for (int i = 0; i < 3; i++) {
+            String key = Validation.KEYS[i];
+            List<PdfObject> array = new ArrayList<>();
+            java.util.Set<java.nio.ByteBuffer> held = new java.util.HashSet<>();
+            if (existing instanceof PdfDictionary old) {
+                if (reader.resolve(old.get(key)) instanceof PdfArray whole) {
+                    array.addAll(whole.items()); // kept whole, even past MAX_ITEMS
+                }
+                for (Validation.Entry e : Validation.entries(reader, old, key)) {
+                    held.add(java.nio.ByteBuffer.wrap(e.data()));
+                }
+            }
+            for (byte[] der : validation.get(i)) {
+                if (held.add(java.nio.ByteBuffer.wrap(der))) {
+                    array.add(c.add(new PdfStream(der, new PdfDictionary())));
+                }
+            }
+            if (!array.isEmpty()) {
+                dss.put(key, new PdfArray(array));
+            }
+        }
+        if (entry instanceof PdfReference ref && existing instanceof PdfDictionary) {
+            c.replaced.put(ref.getNumber(), new Replaced(ref, dss));
+        } else {
+            catalog.put("DSS", dss);
             c.replaced.put(catalogRef.getNumber(), new Replaced(catalogRef, catalog));
         }
     }
@@ -737,6 +797,9 @@ public final class Editor implements PageOwner {
         if (!layers.isEmpty() || !layerChanges.isEmpty()) {
             writeLayers(c, layerRefs, (PdfReference) catalogRef, current);
         }
+        if (validation.stream().anyMatch(items -> !items.isEmpty())) {
+            writeDss(c, (PdfReference) catalogRef, current);
+        }
 
         c.info = reader.getTrailer().get("Info");
         PdfDictionary fields = info.toDictionary();
@@ -925,6 +988,9 @@ public final class Editor implements PageOwner {
         } else if (signing != null && signing.node() != null
                 && (allowed & (Permission.ANNOTATE | Permission.FILL_FORMS)) == 0) {
             refused = "sign it";
+        } else if (validation.stream().anyMatch(items -> !items.isEmpty())
+                && (allowed & (Permission.ANNOTATE | Permission.FILL_FORMS)) == 0) {
+            refused = "add validation data";
         }
         if (refused != null) {
             throw new PdfPermissionException("the document's permissions do not allow you to " + refused

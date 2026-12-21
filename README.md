@@ -28,7 +28,7 @@ same calls produce byte-identical files in every language.
 | Compressed output (FlateDecode), LZWDecode reading | ✅ | ✅ | ✅ |
 | Editing: stamps, watermarks, rotation, links, info; incremental update | ✅ | ✅ | ✅ |
 | Editing encrypted files (same passwords, permissions enforced) | ✅ | ✅ | ✅ |
-| Digital signatures: sign (PAdES B-B, RSA or ECDSA on P-256/P-384/P-521) and verify; RFC 3161 time stamps on signatures (B-T) and documents | ✅ | ✅ | ✅ |
+| Digital signatures: sign (PAdES B-B, RSA or ECDSA on P-256/P-384/P-521) and verify; RFC 3161 time stamps on signatures (B-T) and documents; validation data in a DSS (B-LT, B-LTA) | ✅ | ✅ | ✅ |
 | Tables: wrapped cells, column spans, repeated headers, page breaks, rows split across pages | ✅ | ✅ | ✅ |
 | Barcodes: Code 128, QR Code | ✅ | ✅ | ✅ |
 | Text extraction from predefined CJK CMaps (Shift-JIS, EUC, GBK, GB 18030, Big5, UHC, UTF-8/16/32) | ✅ | ✅ | ✅ |
@@ -981,7 +981,7 @@ or a key service and use `Signer.external`.
 - `covers_document` is false if anything was appended after signing.
 
 It does not decide whether to trust the certificate: chains and revocation are the
-application's business. Not yet: RSA-PSS keys, long-term validation data (PAdES B-LT),
+application's business. Not yet: RSA-PSS keys,
 certification signatures (DocMDP), encrypted private keys, and reading what changed after
 a signature.
 
@@ -1033,6 +1033,49 @@ trusting the authority is up to the application. The tests run OpenSSL (`openssl
 as the authority and check the tokens in pdflib's files with `openssl ts -verify`; recorded
 answers (`testdata/signing/make_timestamps.py`) make the stamped files byte-identical in all
 three languages.
+
+### Long-term validation
+
+Years after signing, the signer's certificate will have expired and its CA's responders may
+be gone. To keep a signature checkable, PAdES B-LT puts what a verifier needs into the
+document's security store (DSS; ISO 32000-2, 12.8.4.3): the certificates of the chain, and
+OCSP responses (RFC 6960) or certificate revocation lists (RFC 5280) showing they were not
+revoked when signed. A document time stamp over all of that (B-LTA) protects it in turn.
+As with time stamps, pdflib gives you the requests and the addresses, and you fetch the
+answers:
+
+```python
+reader = PdfReader("contract-signed.pdf")
+[signature] = reader.signatures()
+signer = signature.signer_certificate
+issuer = next(c for c in signature.certificates if signer.is_issued_by(c))
+request = signer.ocsp_request(issuer)         # RFC 6960; SHA-1 CertID, no nonce
+answer = post(signer.ocsp_urls[0], request, "application/ocsp-request")
+crl = get(signer.crl_urls[0])                  # or a CRL instead; signer.ca_issuers_urls: the issuer
+
+editor = Editor(reader)
+editor.add_validation_data(certificates=signature.certificates, ocsp_responses=[answer], crls=[crl])
+editor.timestamp(tsa)                          # optional: B-LTA
+editor.save("contract-ltv.pdf", incremental=True)
+
+reader.validation_data()                       # ValidationData(certificates, ocsp_responses, crls)
+```
+
+Java: `cert.ocspUrls()`, `cert.ocspRequest(issuer)`, `editor.addValidationData(certs, ocsps, crls)`,
+`reader.getValidationData()`. .NET: `cert.OcspUrls`, `cert.OcspRequest(issuer)`,
+`editor.AddValidationData(certs, ocsps, crls)`, `reader.GetValidationData()`.
+
+`add_validation_data` checks that each item is what it claims to be (a certificate, a
+*successful* OCSP response, a CRL) but not what it says: whether the response is signed by
+someone you trust, says "good" and is fresh is for the application or the verifier to
+judge. It keeps what the DSS holds and adds each item once. Adding validation data needs
+the "fill forms" or "annotate" permission in an encrypted document, as signing does; the
+items are encrypted like every other new object. Reading caps each DSS array at 4096
+entries and decodes a stream once however often it is listed. Per-signature VRI
+dictionaries are not written: PAdES does not require them, and verifiers look in the DSS
+arrays. The test files come from OpenSSL (`testdata/signing/make_ltv.sh`): a CA, a signer
+whose certificate names an OCSP responder, a CRL and a CA issuer, OpenSSL's own OCSP request
+for it (pdflib's is byte-identical) and its responder's answer.
 
 ## Merging and splitting
 
