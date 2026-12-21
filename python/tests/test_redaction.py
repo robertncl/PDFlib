@@ -1,0 +1,178 @@
+"""Redaction: what lies in an area is taken out of the file, not just covered."""
+
+import hashlib
+import io
+from pathlib import Path
+
+import pypdf
+import pytest
+
+from pdflib import Document, Editor, Image, PdfReader
+from pdflib.errors import PdfError
+from pdflib.objects import PdfArray, PdfStream
+from pdflib.text import extract_chunks
+
+SAMPLE = Path(__file__).parent.parent.parent / "testdata" / "redaction" / "sample.pdf"
+AREAS = [(205, 716, 75, 12), (113, 697, 31.5, 10), (200, 590, 180, 105)]
+
+# The same bytes in the Java and .NET suites.
+REDACTED_SHA256 = "48e8b5fc66e358ef88b1d5fd68ce308abbf83da85ed3ba86082de3c30d645417"
+
+
+def redacted() -> bytes:
+    editor = Editor(PdfReader(SAMPLE.read_bytes()))
+    for area in AREAS:
+        editor.page(0).redact(*area)
+    return editor.to_bytes()
+
+
+def all_bytes(data: bytes) -> bytes:
+    """The file with every stream decoded, to look for what should be gone."""
+    reader = PdfReader(data)
+    out = bytearray(data)
+    for obj in _objects(reader):
+        if isinstance(obj, PdfStream):
+            try:
+                out += reader.decode_stream(obj)
+            except PdfError:
+                pass  # a stream that cannot be decoded holds nothing readable
+    return bytes(out)
+
+
+def _objects(reader):
+    seen = set()
+    stack = [reader.trailer]
+    while stack:
+        obj = stack.pop()
+        if hasattr(obj, "number") and hasattr(obj, "generation"):
+            if obj.number in seen:
+                continue
+            seen.add(obj.number)
+            stack.append(reader.resolve(obj))
+        elif isinstance(obj, PdfStream):
+            yield obj
+            stack.extend(obj.dictionary.values())
+        elif isinstance(obj, dict) or hasattr(obj, "values") and not isinstance(obj, PdfStream):
+            stack.extend(obj.values())
+        elif isinstance(obj, (list, PdfArray)):
+            stack.extend(obj)
+
+
+def test_identical_across_languages():
+    assert hashlib.sha256(redacted()).hexdigest() == REDACTED_SHA256
+
+
+def test_text_is_removed_and_the_rest_keeps_its_place():
+    original = PdfReader(SAMPLE.read_bytes())
+    before = {c.text: (c.x, c.y) for c in extract_chunks(original, original.pages[0])}
+    reader = PdfReader(redacted())
+    chunks = extract_chunks(reader, reader.pages[0])
+    texts = [c.text for c in chunks]
+    assert texts == ["Name: John Smith, SSN", "Kerned", "words", "Next line via quote: hid", "Spaced words with",
+                     "Form text: "]
+    words = next(c for c in chunks if c.text == "words")
+    assert (words.x, words.y) == pytest.approx(before["words"])  # where it was
+    everything = all_bytes(redacted())
+    for secret in (b"123-45", b"6789", b"hidden", b"Secret note", b"inside", b"\xff\xd8"):
+        assert secret not in everything
+        assert secret.hex().upper().encode() not in everything
+    # Page 1 and its copy of the form no longer hold "secret"; page 2 still draws the original form.
+    page = reader.pages[0]
+    xobjects = reader.resolve(reader.resolve(page["Resources"])["XObject"])
+    drawn = b"".join(reader.decode_stream(reader.resolve(c)) for c in reader.resolve(page["Contents"]))
+    drawn += reader.decode_stream(reader.resolve(xobjects["Fm1R1"]))
+    for secret in (b"secret", b"4711"):
+        assert secret not in drawn and secret.hex().upper().encode() not in drawn
+    # Page 2 draws the original form, untouched.
+    assert "secret code 4711" in reader.extract_text(1)
+
+
+def test_images_paths_and_annotations():
+    reader = PdfReader(redacted())
+    page = reader.pages[0]
+    xobjects = reader.resolve(reader.resolve(page["Resources"])["XObject"])
+    blanked = reader.resolve(xobjects["Im1R1"])
+    pixels = reader.decode_stream(blanked)
+    sample = PdfReader(SAMPLE.read_bytes())
+    original = sample.decode_stream(sample.resolve(sample.resolve(sample.resolve(sample.pages[0]["Resources"])["XObject"])["Im1"]))
+    assert set(xobjects) == {"Im1R1", "Fm1R1", "Over1"}  # what is drawn no more left the resources
+    # The image covers 260..320 x 560..620; the area starts at y 590: the top half of it is zeroed.
+    top, bottom = pixels[: 16 * 32 * 3], pixels[16 * 32 * 3:]
+    assert set(top) == {0} and bottom == original[16 * 32 * 3:]
+    content = reader.decode_stream(reader.resolve(reader.resolve(page["Contents"])[1]))
+    assert b"/Jp1 Do" not in content and b"BI" not in content and b"/Im1 Do" not in content
+    assert b"60 600 m" not in content and b" c\n" not in content and b"60 520 m" in content
+    assert b"50 500 400 90 re" in content  # the background, around the areas
+    annots = [reader.resolve(a)["Subtype"].value for a in reader.resolve(page["Annots"])]
+    assert annots == ["Link"]
+    assert "Thumb" not in page
+    pypdf.PdfReader(io.BytesIO(redacted()), strict=True).pages[0].extract_text()
+
+
+def test_refusals():
+    editor = Editor(PdfReader(SAMPLE.read_bytes()))
+    editor.page(0).redact(*AREAS[0])
+    with pytest.raises(ValueError, match="saved whole"):
+        editor.to_bytes(incremental=True)
+    editor.flatten_fields()
+    with pytest.raises(ValueError, match="flattened and redacted"):
+        editor.to_bytes()
+    with pytest.raises(ValueError, match="finite"):
+        Editor(PdfReader(SAMPLE.read_bytes())).page(0).redact(0, 0, float("nan"), 1)
+    doc = Document()
+    page = doc.add_page()
+    page.add_text_field("name", 72, 700, 200, 20, value="Secret value")
+    editor = Editor(PdfReader(doc.to_bytes()))
+    editor.page(0).redact(100, 690, 50, 40)
+    with pytest.raises(ValueError, match="form field"):
+        editor.to_bytes()
+
+
+def test_no_fill_and_nothing_under_the_area():
+    editor = Editor(PdfReader(SAMPLE.read_bytes()))
+    editor.page(1).redact(400, 100, 50, 50, fill=None)
+    out = PdfReader(editor.to_bytes())
+    assert "secret code 4711" in out.extract_text(1)
+    content = out.decode_stream(out.resolve(out.pages[1]["Contents"])) if not isinstance(
+        out.resolve(out.pages[1]["Contents"]), PdfArray) else b""
+    assert b"/Fm1 Do" in content
+
+
+def test_hostile_content():
+    # A form that draws itself, and deep nesting: drawn no more where they reach an area.
+    doc = Document()
+    doc.add_page()
+    data = doc.to_bytes()
+    reader = PdfReader(data)
+    from pdflib.redaction import Redactor
+    from pdflib.objects import PdfDictionary, PdfName, PdfReference
+
+    added = []
+
+    def add(obj):
+        added.append(obj)
+        return PdfReference(10000 + len(added))
+
+    looping = PdfStream(b"/Me Do", PdfDictionary({"Subtype": PdfName("Form"), "BBox": [0, 0, 100, 100]}))
+    resources = PdfDictionary({"XObject": PdfDictionary({"Me": looping})})
+    looping.dictionary["Resources"] = resources
+    _, changed = Redactor(reader, [(0, 0, 50, 50)], add).run(b"/Me Do", resources, (1, 0, 0, 1, 0, 0))
+    assert changed is not None and len(added) <= 20
+    # Garbage content: no exception.
+    for junk in (b"BT ) Tj ET", b"1 2 3 re f [ (a) TJ", b"BI /W 1 ID \x00", b"q " * 1000 + b"Q" * 5):
+        Redactor(reader, [(0, 0, 50, 50)], add).run(junk, PdfDictionary(), (1, 0, 0, 1, 0, 0))
+
+
+def test_an_image_drawn_again_is_copied_once():
+    doc = Document()
+    page = doc.add_page()
+    image = Image.open(Path(__file__).parents[2] / "testdata" / "adam7-rgb.png")
+    for _ in range(500):
+        page.draw_image(image, 100, 100, 50, 50)
+    editor = Editor(PdfReader(doc.to_bytes()))
+    editor.page(0).redact(90, 90, 30, 30)
+    out = editor.to_bytes()
+    reader = PdfReader(out)
+    xobjects = reader.resolve(reader.resolve(reader.pages[0]["Resources"])["XObject"])
+    assert len([n for n in xobjects if n != "Over1"]) == 1
+    assert len(out) < 4 * len(doc.to_bytes()) + 10000

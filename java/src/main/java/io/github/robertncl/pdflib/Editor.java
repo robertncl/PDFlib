@@ -497,6 +497,86 @@ public final class Editor implements PageOwner {
         }
     }
 
+    /**
+     * Rewrites a page's content without what lies in its redaction areas, into {@code d}; returns
+     * the page's annotations without those in the areas.
+     */
+    private List<PdfObject> redact(EditPage page, PdfDictionary d, List<PdfObject> annots, Changes c,
+            Function<PdfObject, PdfObject> current) {
+        List<double[]> areas = page.redactions;
+        List<PdfObject> kept = new ArrayList<>();
+        java.util.Set<Integer> removed = new java.util.HashSet<>();
+        for (PdfObject entry : annots) {
+            if (!(current.apply(entry) instanceof PdfDictionary annot)
+                    || !(reader.resolve(annot.get("Rect")) instanceof PdfArray rect) || rect.size() != 4) {
+                kept.add(entry);
+                continue;
+            }
+            Double[] nums = new Double[4];
+            boolean all = true;
+            for (int i = 0; i < 4; i++) {
+                nums[i] = number(reader.resolve(rect.items().get(i)));
+                all &= nums[i] != null;
+            }
+            if (!all) {
+                kept.add(entry);
+                continue;
+            }
+            double[] box = {Math.min(nums[0], nums[2]), Math.min(nums[1], nums[3]), Math.max(nums[0], nums[2]),
+                Math.max(nums[1], nums[3])};
+            if (Redactor.hits(box, areas)) {
+                if (new PdfName("Widget").equals(annot.get("Subtype"))) {
+                    throw new IllegalStateException("a form field lies under a redaction area on page "
+                            + (page.getIndex() + 1) + ": flatten the form (flattenFields), save, then redact");
+                }
+                if (entry instanceof PdfReference ref) {
+                    removed.add(ref.getNumber());
+                }
+                continue;
+            }
+            kept.add(entry);
+        }
+        // Pop-ups go with the annotations they belong to.
+        List<PdfObject> out = new ArrayList<>();
+        for (PdfObject entry : kept) {
+            if (current.apply(entry) instanceof PdfDictionary annot && annot.get("Parent") instanceof PdfReference parent
+                    && removed.contains(parent.getNumber())) {
+                continue;
+            }
+            out.add(entry);
+        }
+        PdfDictionary resources = inherited(reader, d, "Resources") instanceof PdfDictionary r ? r : null;
+        PdfObject contents = reader.resolve(d.get("Contents"));
+        List<PdfObject> streams = new ArrayList<>();
+        if (contents instanceof PdfArray array) {
+            array.forEach(item -> streams.add(reader.resolve(item)));
+        } else {
+            streams.add(contents);
+        }
+        java.io.ByteArrayOutputStream data = new java.io.ByteArrayOutputStream();
+        boolean first = true;
+        for (PdfObject stream : streams) {
+            if (stream instanceof PdfStream s) {
+                if (!first) {
+                    data.write('\n');
+                }
+                data.writeBytes(reader.decodeStream(s));
+                first = false;
+            }
+        }
+        Redactor.Result result = new Redactor(reader, areas, c::add).run(data.toByteArray(), resources,
+                TextExtractor.IDENTITY);
+        d.put("Contents", c.add(new PdfStream(Filters.flateEncode(result.content()),
+                new PdfDictionary().put("Filter", new PdfName("FlateDecode")))));
+        if (result.resources() != null) {
+            d.put("Resources", result.resources());
+        } else if (resources != null) {
+            d.put("Resources", resources);
+        }
+        d.remove("Thumb");
+        return out;
+    }
+
     private static final class Changes {
         final int start;
         final TreeMap<Integer, Replaced> replaced = new TreeMap<>();
@@ -548,6 +628,10 @@ public final class Editor implements PageOwner {
             }
             return reader.resolve(obj);
         };
+        if (flatten && pages.values().stream().anyMatch(p -> !p.redactions.isEmpty())) {
+            throw new IllegalStateException(
+                    "a document cannot be flattened and redacted in one edit: flatten, save, then redact");
+        }
         if (flatten && signing != null) {
             throw new IllegalStateException(
                     "a document cannot be flattened and signed in one edit: flatten, save, then sign");
@@ -640,6 +724,9 @@ public final class Editor implements PageOwner {
             if (page.flatten) {
                 annots = Forms.flattenPage(current, annots, c::add, draws);
             }
+            if (!page.redactions.isEmpty()) {
+                annots = redact(page, d, annots, c, current);
+            }
             List<Page> layers = new ArrayList<>();
             List<String> prefixes = new ArrayList<>();
             if (page.getUnder().getContent().getData().length > 0) {
@@ -712,7 +799,7 @@ public final class Editor implements PageOwner {
                 String after = "\nQ\n" + flattened
                         + (names.containsKey("Over") ? "q /" + names.get("Over") + " Do Q\n" : "");
                 PdfObject contents = d.get("Contents");
-                PdfObject resolved = reader.resolve(contents);
+                PdfObject resolved = current.apply(contents);
                 List<PdfObject> items = new ArrayList<>();
                 if (resolved instanceof PdfArray array) {
                     for (PdfObject item : array) {
@@ -733,7 +820,7 @@ public final class Editor implements PageOwner {
             }
             page.putBoxes(d);
             if (!page.getLinks().isEmpty() || !page.getAnnotations().isEmpty() || !page.getFields().isEmpty()
-                    || page.flatten || page.signature) {
+                    || page.flatten || page.signature || !page.redactions.isEmpty()) {
                 for (Page.Link link : page.getLinks()) {
                     double[] r = link.rect();
                     PdfDictionary annot = new PdfDictionary()
@@ -929,6 +1016,10 @@ public final class Editor implements PageOwner {
      */
     public byte[] toBytes(boolean incremental) {
         checkPermissions();
+        if (incremental && pages.values().stream().anyMatch(p -> !p.redactions.isEmpty())) {
+            throw new IllegalStateException(
+                    "redaction needs the document saved whole: an incremental save keeps what was removed");
+        }
         for (EditPage page : pages.values()) {
             if (!page.scopes.isEmpty() || !page.getUnder().scopes.isEmpty()) {
                 throw new IllegalStateException(
@@ -963,7 +1054,8 @@ public final class Editor implements PageOwner {
      */
     private void checkPermissions() {
         int allowed = reader.getPermissions();
-        boolean modify = flatten || info.toDictionary() != null || !layers.isEmpty() || !layerChanges.isEmpty();
+        boolean modify = flatten || info.toDictionary() != null || !layers.isEmpty() || !layerChanges.isEmpty()
+                || pages.values().stream().anyMatch(p -> !p.redactions.isEmpty());
         boolean annotate = false;
         boolean newFields = false;
         for (EditPage page : pages.values()) {

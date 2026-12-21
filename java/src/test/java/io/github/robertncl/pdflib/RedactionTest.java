@@ -1,0 +1,172 @@
+package io.github.robertncl.pdflib;
+
+import static io.github.robertncl.pdflib.SignatureTest.sha256;
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.Arrays;
+import java.util.HexFormat;
+import java.util.List;
+import java.util.Set;
+import org.junit.jupiter.api.Test;
+
+class RedactionTest {
+
+    static final Path SAMPLE = Path.of("..", "testdata", "redaction", "sample.pdf");
+    static final double[][] AREAS = {{205, 716, 75, 12}, {113, 697, 31.5, 10}, {200, 590, 180, 105}};
+
+    /** The same bytes in the Python and .NET suites. */
+    static final String REDACTED_SHA256 = "48e8b5fc66e358ef88b1d5fd68ce308abbf83da85ed3ba86082de3c30d645417";
+
+    static byte[] redacted() throws Exception {
+        Editor editor = new Editor(new PdfReader(Files.readAllBytes(SAMPLE)));
+        for (double[] a : AREAS) {
+            editor.page(0).redact(a[0], a[1], a[2], a[3]);
+        }
+        return editor.toBytes(false);
+    }
+
+    static boolean contains(byte[] data, String text) {
+        return new String(data, StandardCharsets.ISO_8859_1).contains(text);
+    }
+
+    @Test
+    void identicalAcrossLanguages() throws Exception {
+        assertEquals(REDACTED_SHA256, sha256(redacted()));
+    }
+
+    @Test
+    void textIsRemovedAndTheRestKeepsItsPlace() throws Exception {
+        PdfReader original = new PdfReader(Files.readAllBytes(SAMPLE));
+        TextChunk before = TextExtractor.extractChunks(original, original.getPages().get(0)).stream()
+                .filter(c -> c.text().equals("words")).findFirst().orElseThrow();
+        PdfReader reader = new PdfReader(redacted());
+        List<TextChunk> chunks = TextExtractor.extractChunks(reader, reader.getPages().get(0));
+        assertEquals(List.of("Name: John Smith, SSN", "Kerned", "words", "Next line via quote: hid", "Spaced words with",
+                "Form text: "), chunks.stream().map(TextChunk::text).toList());
+        TextChunk words = chunks.get(2);
+        assertEquals(before.x(), words.x(), 1e-9);
+        assertEquals(before.y(), words.y(), 1e-9);
+        PdfDictionary page = reader.getPages().get(0);
+        PdfDictionary xobjects = (PdfDictionary) reader.resolve(((PdfDictionary) reader.resolve(page.get("Resources")))
+                .get("XObject"));
+        assertEquals(Set.of("Im1R1", "Fm1R1", "Over1"), xobjects.keySet());
+        java.io.ByteArrayOutputStream drawn = new java.io.ByteArrayOutputStream();
+        for (PdfObject item : ((PdfArray) reader.resolve(page.get("Contents"))).items()) {
+            drawn.writeBytes(reader.decodeStream((PdfStream) reader.resolve(item)));
+        }
+        drawn.writeBytes(reader.decodeStream((PdfStream) reader.resolve(xobjects.get("Fm1R1"))));
+        for (String secret : List.of("secret", "4711", "123-45", "hidden", "inside")) {
+            String hex = HexFormat.of().withUpperCase().formatHex(secret.getBytes(StandardCharsets.ISO_8859_1));
+            assertFalse(contains(drawn.toByteArray(), secret) || contains(drawn.toByteArray(), hex), secret);
+        }
+        assertTrue(reader.extractText(1).contains("secret code 4711")); // page 2 draws the original form
+    }
+
+    @Test
+    void imagesPathsAndAnnotations() throws Exception {
+        PdfReader reader = new PdfReader(redacted());
+        PdfDictionary page = reader.getPages().get(0);
+        PdfDictionary xobjects = (PdfDictionary) reader.resolve(((PdfDictionary) reader.resolve(page.get("Resources")))
+                .get("XObject"));
+        byte[] pixels = reader.decodeStream((PdfStream) reader.resolve(xobjects.get("Im1R1")));
+        PdfReader sample = new PdfReader(Files.readAllBytes(SAMPLE));
+        PdfDictionary sampleXObjects = (PdfDictionary) sample.resolve(((PdfDictionary) sample.resolve(
+                sample.getPages().get(0).get("Resources"))).get("XObject"));
+        byte[] original = sample.decodeStream((PdfStream) sample.resolve(sampleXObjects.get("Im1")));
+        int half = 16 * 32 * 3;
+        for (int i = 0; i < half; i++) {
+            assertEquals(0, pixels[i]);
+        }
+        assertArrayEquals(Arrays.copyOfRange(original, half, original.length), Arrays.copyOfRange(pixels, half, pixels.length));
+        byte[] content = reader.decodeStream((PdfStream) reader.resolve(
+                ((PdfArray) reader.resolve(page.get("Contents"))).items().get(1)));
+        assertFalse(contains(content, "/Jp1 Do") || contains(content, "BI") || contains(content, "/Im1 Do"));
+        assertFalse(contains(content, "60 600 m") || contains(content, " c\n"));
+        assertTrue(contains(content, "60 520 m") && contains(content, "50 500 400 90 re"));
+        List<PdfObject> annots = ((PdfArray) reader.resolve(page.get("Annots"))).items();
+        assertEquals(1, annots.size());
+        assertEquals(new PdfName("Link"), ((PdfDictionary) reader.resolve(annots.get(0))).get("Subtype"));
+        assertFalse(contains(redacted(), "\u00ff\u00d8")); // the "JPEG" left the file
+    }
+
+    @Test
+    void refusals() throws Exception {
+        Editor editor = new Editor(new PdfReader(Files.readAllBytes(SAMPLE)));
+        editor.page(0).redact(205, 716, 75, 12);
+        assertTrue(assertThrows(IllegalStateException.class, () -> editor.toBytes(true)).getMessage()
+                .contains("saved whole"));
+        editor.flattenFields();
+        assertTrue(assertThrows(IllegalStateException.class, () -> editor.toBytes(false)).getMessage()
+                .contains("flattened and redacted"));
+        assertThrows(IllegalArgumentException.class,
+                () -> new Editor(new PdfReader(Files.readAllBytes(SAMPLE))).page(0).redact(0, 0, Double.NaN, 1));
+        Document doc = new Document();
+        doc.addPage().addTextField("name", 72, 700, 200, 20, "Secret value");
+        Editor withField = new Editor(new PdfReader(doc.toBytes()));
+        withField.page(0).redact(100, 690, 50, 40);
+        assertTrue(assertThrows(IllegalStateException.class, () -> withField.toBytes(false)).getMessage()
+                .contains("form field"));
+    }
+
+    @Test
+    void noFillAndNothingUnderTheArea() throws Exception {
+        Editor editor = new Editor(new PdfReader(Files.readAllBytes(SAMPLE)));
+        editor.page(1).redact(400, 100, 50, 50, null);
+        PdfReader reader = new PdfReader(editor.toBytes(false));
+        assertTrue(reader.extractText(1).contains("secret code 4711"));
+        PdfObject contents = reader.resolve(reader.getPages().get(1).get("Contents"));
+        byte[] content = contents instanceof PdfStream stream ? reader.decodeStream(stream) : new byte[0];
+        assertTrue(contains(content, "/Fm1 Do"));
+    }
+
+    @Test
+    void hostileContent() throws Exception {
+        // A form that draws itself, and deep nesting: drawn no more where they reach an area.
+        Document doc = new Document();
+        doc.addPage();
+        PdfReader reader = new PdfReader(doc.toBytes());
+        java.util.List<PdfObject> added = new java.util.ArrayList<>();
+        java.util.function.Function<PdfObject, PdfReference> add = obj -> {
+            added.add(obj);
+            return new PdfReference(10000 + added.size(), 0);
+        };
+        PdfStream looping = new PdfStream("/Me Do".getBytes(StandardCharsets.ISO_8859_1),
+                new PdfDictionary().put("Subtype", new PdfName("Form")).put("BBox", PdfArray.of(0, 0, 100, 100)));
+        PdfDictionary resources = new PdfDictionary().put("XObject", new PdfDictionary().put("Me", looping));
+        looping.getDictionary().put("Resources", resources);
+        List<double[]> areas = List.of(new double[] {0, 0, 50, 50});
+        double[] identity = {1, 0, 0, 1, 0, 0};
+        Redactor.Result result = new Redactor(reader, areas, add).run("/Me Do".getBytes(StandardCharsets.ISO_8859_1),
+                resources, identity);
+        assertTrue(result.resources() != null && added.size() <= 20);
+        for (String junk : List.of("BT ) Tj ET", "1 2 3 re f [ (a) TJ", "BI /W 1 ID \0", "q ".repeat(1000) + "QQQQQ")) {
+            new Redactor(reader, areas, add).run(junk.getBytes(StandardCharsets.ISO_8859_1), new PdfDictionary(), identity);
+        }
+    }
+
+    @Test
+    void anImageDrawnAgainIsCopiedOnce() throws Exception {
+        Document doc = new Document();
+        Page page = doc.addPage();
+        Image image = Image.open(Path.of("..", "testdata", "adam7-rgb.png"));
+        for (int i = 0; i < 500; i++) {
+            page.drawImage(image, 100, 100, 50.0, 50.0);
+        }
+        byte[] original = doc.toBytes();
+        Editor editor = new Editor(new PdfReader(original));
+        editor.page(0).redact(90, 90, 30, 30);
+        byte[] out = editor.toBytes(false);
+        PdfReader reader = new PdfReader(out);
+        PdfDictionary xobjects = (PdfDictionary) reader.resolve(((PdfDictionary) reader.resolve(
+                reader.getPages().get(0).get("Resources"))).get("XObject"));
+        assertEquals(1, xobjects.keySet().stream().filter(n -> !n.equals("Over1")).count());
+        assertTrue(out.length < 4 * original.length + 10000);
+    }
+}

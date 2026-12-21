@@ -1,0 +1,158 @@
+using System.Security.Cryptography;
+using System.Text;
+using static PdfLib.Tests.TestUtil;
+
+namespace PdfLib.Tests;
+
+public class RedactionTests
+{
+    /// <summary>The same bytes in the Python and Java suites.</summary>
+    private const string RedactedSha256 = "48e8b5fc66e358ef88b1d5fd68ce308abbf83da85ed3ba86082de3c30d645417";
+
+    private static readonly double[][] Areas = { new[] { 205, 716, 75, 12.0 }, new[] { 113, 697, 31.5, 10 }, new[] { 200, 590, 180, 105.0 } };
+
+    private static byte[] Sample() => File.ReadAllBytes(TestData(Path.Combine("redaction", "sample.pdf")));
+
+    private static byte[] Redacted()
+    {
+        var editor = new Editor(new PdfReader(Sample()));
+        foreach (double[] a in Areas)
+        {
+            editor.Page(0).Redact(a[0], a[1], a[2], a[3]);
+        }
+        return editor.ToBytes();
+    }
+
+    private static bool Contains(byte[] data, string text) => Encoding.Latin1.GetString(data).Contains(text, StringComparison.Ordinal);
+
+    private static PdfDictionary XObjects(PdfReader reader, int page) =>
+        (PdfDictionary)reader.Resolve(((PdfDictionary)reader.Resolve(reader.Pages[page].Get("Resources"))).Get("XObject"));
+
+    [Fact]
+    public void IdenticalAcrossLanguages()
+    {
+        Assert.Equal(RedactedSha256, Convert.ToHexString(SHA256.HashData(Redacted())).ToLowerInvariant());
+    }
+
+    [Fact]
+    public void TextIsRemovedAndTheRestKeepsItsPlace()
+    {
+        var original = new PdfReader(Sample());
+        TextChunk before = TextExtractor.ExtractChunks(original, original.Pages[0]).First(c => c.Text == "words");
+        var reader = new PdfReader(Redacted());
+        List<TextChunk> chunks = TextExtractor.ExtractChunks(reader, reader.Pages[0]);
+        Assert.Equal(new[] { "Name: John Smith, SSN", "Kerned", "words", "Next line via quote: hid", "Spaced words with", "Form text: " },
+            chunks.Select(c => c.Text));
+        Assert.Equal(before.X, chunks[2].X, 9);
+        Assert.Equal(before.Y, chunks[2].Y, 9);
+        PdfDictionary xobjects = XObjects(reader, 0);
+        Assert.Equal(new[] { "Fm1R1", "Im1R1", "Over1" }, xobjects.Keys.Order());
+        var drawn = new MemoryStream();
+        foreach (PdfObject item in (PdfArray)reader.Resolve(reader.Pages[0].Get("Contents")))
+        {
+            drawn.Write(reader.DecodeStream((PdfStream)reader.Resolve(item)));
+        }
+        drawn.Write(reader.DecodeStream((PdfStream)reader.Resolve(xobjects.Get("Fm1R1"))));
+        foreach (string secret in new[] { "secret", "4711", "123-45", "hidden", "inside" })
+        {
+            Assert.False(Contains(drawn.ToArray(), secret) || Contains(drawn.ToArray(), Convert.ToHexString(Encoding.Latin1.GetBytes(secret))), secret);
+        }
+        Assert.Contains("secret code 4711", reader.ExtractText(1)); // page 2 draws the original form
+    }
+
+    [Fact]
+    public void ImagesPathsAndAnnotations()
+    {
+        byte[] redacted = Redacted();
+        var reader = new PdfReader(redacted);
+        byte[] pixels = reader.DecodeStream((PdfStream)reader.Resolve(XObjects(reader, 0).Get("Im1R1")));
+        var sample = new PdfReader(Sample());
+        byte[] original = sample.DecodeStream((PdfStream)sample.Resolve(XObjects(sample, 0).Get("Im1")));
+        int half = 16 * 32 * 3;
+        Assert.All(pixels[..half], b => Assert.Equal(0, b));
+        Assert.Equal(original[half..], pixels[half..]);
+        byte[] content = reader.DecodeStream((PdfStream)reader.Resolve(((PdfArray)reader.Resolve(reader.Pages[0].Get("Contents")))[1]));
+        Assert.False(Contains(content, "/Jp1 Do") || Contains(content, "BI") || Contains(content, "/Im1 Do"));
+        Assert.False(Contains(content, "60 600 m") || Contains(content, " c\n"));
+        Assert.True(Contains(content, "60 520 m") && Contains(content, "50 500 400 90 re"));
+        var annots = (PdfArray)reader.Resolve(reader.Pages[0].Get("Annots"));
+        Assert.Single(annots);
+        Assert.Equal(new PdfName("Link"), ((PdfDictionary)reader.Resolve(annots[0])).Get("Subtype"));
+        Assert.False(Contains(redacted, "\u00ff\u00d8")); // the "JPEG" left the file
+    }
+
+    [Fact]
+    public void Refusals()
+    {
+        var editor = new Editor(new PdfReader(Sample()));
+        editor.Page(0).Redact(205, 716, 75, 12);
+        Assert.Contains("saved whole", Assert.Throws<InvalidOperationException>(() => editor.ToBytes(incremental: true)).Message);
+        editor.FlattenFields();
+        Assert.Contains("flattened and redacted", Assert.Throws<InvalidOperationException>(() => editor.ToBytes()).Message);
+        Assert.Throws<ArgumentException>(() => new Editor(new PdfReader(Sample())).Page(0).Redact(0, 0, double.NaN, 1));
+        var doc = new Document();
+        doc.AddPage().AddTextField("name", 72, 700, 200, 20, "Secret value");
+        var withField = new Editor(new PdfReader(doc.ToBytes()));
+        withField.Page(0).Redact(100, 690, 50, 40);
+        Assert.Contains("form field", Assert.Throws<InvalidOperationException>(() => withField.ToBytes()).Message);
+    }
+
+    [Fact]
+    public void NoFillAndNothingUnderTheArea()
+    {
+        var editor = new Editor(new PdfReader(Sample()));
+        editor.Page(1).Redact(400, 100, 50, 50, noFill: true);
+        var reader = new PdfReader(editor.ToBytes());
+        Assert.Contains("secret code 4711", reader.ExtractText(1));
+        PdfObject contents = reader.Resolve(reader.Pages[1].Get("Contents"));
+        byte[] content = contents is PdfStream stream ? reader.DecodeStream(stream) : Array.Empty<byte>();
+        Assert.True(Contains(content, "/Fm1 Do"));
+    }
+
+    [Fact]
+    public void HostileContent()
+    {
+        // A form that draws itself, and deep nesting: drawn no more where they reach an area.
+        var doc = new Document();
+        doc.AddPage();
+        var reader = new PdfReader(doc.ToBytes());
+        var added = new List<PdfObject>();
+        PdfReference Add(PdfObject obj)
+        {
+            added.Add(obj);
+            return new PdfReference(10000 + added.Count, 0);
+        }
+        var looping = new PdfStream(Encoding.ASCII.GetBytes("/Me Do"),
+            new PdfDictionary().Set("Subtype", new PdfName("Form")).Set("BBox", PdfArray.Of(0, 0, 100, 100)));
+        var resources = new PdfDictionary().Set("XObject", new PdfDictionary().Set("Me", looping));
+        looping.Dictionary.Set("Resources", resources);
+        var areas = new List<double[]> { new double[] { 0, 0, 50, 50 } };
+        double[] identity = { 1, 0, 0, 1, 0, 0 };
+        Redactor.Result result = new Redactor(reader, areas, Add).Run(Encoding.ASCII.GetBytes("/Me Do"), resources, identity);
+        Assert.NotNull(result.Resources);
+        Assert.True(added.Count <= 20);
+        foreach (string junk in new[] { "BT ) Tj ET", "1 2 3 re f [ (a) TJ", "BI /W 1 ID \0", string.Concat(Enumerable.Repeat("q ", 1000)) + "QQQQQ" })
+        {
+            new Redactor(reader, areas, Add).Run(Encoding.Latin1.GetBytes(junk), new PdfDictionary(), identity);
+        }
+    }
+
+    [Fact]
+    public void AnImageDrawnAgainIsCopiedOnce()
+    {
+        var doc = new Document();
+        Page page = doc.AddPage();
+        Image image = Image.Open(TestData("adam7-rgb.png"));
+        for (int i = 0; i < 500; i++)
+        {
+            page.DrawImage(image, 100, 100, 50, 50);
+        }
+        byte[] original = doc.ToBytes();
+        var editor = new Editor(new PdfReader(original));
+        editor.Page(0).Redact(90, 90, 30, 30);
+        byte[] output = editor.ToBytes();
+        var reader = new PdfReader(output);
+        Assert.Single(XObjects(reader, 0).Keys.Where(n => n != "Over1"));
+        Assert.True(output.Length < 4 * original.Length + 10000);
+    }
+}

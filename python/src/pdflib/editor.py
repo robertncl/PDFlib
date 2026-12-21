@@ -34,6 +34,7 @@ or "fill forms". Otherwise :class:`PdfPermissionError` is raised.
 
 from __future__ import annotations
 
+import math
 import os
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -46,7 +47,8 @@ from .forms import (
     write_fields,
 )
 from .document import DocumentInfo, Page, _destination, _use_font, _write_font
-from .graphics import ext_gstates, patterns, shadings
+from .filters import flate_encode
+from .graphics import Paint, ext_gstates, patterns, shadings
 from .errors import PdfPermissionError, PdfSyntaxError, PdfUnsupportedError
 from .fonts import StandardFont
 from .truetype import TrueTypeFont
@@ -133,6 +135,7 @@ class EditPage(Page):
         self._rotated = False
         self._flatten = False  # set by the editor when the page's fields are flattened
         self._signature = False  # set by the editor when a new signature field goes on the page
+        self._redactions: list[tuple[float, float, float, float]] = []
         #: Draws under the page's content.
         self.under = _Under(self)
 
@@ -160,7 +163,24 @@ class EditPage(Page):
 
     def _changed(self) -> bool:
         return bool(self._rotated or self._boxes or self.links or self.annotations or self.fields or self._flatten
-                    or self._signature or self.content.data or self.under.content.data)
+                    or self._signature or self.content.data or self.under.content.data or self._redactions)
+
+    def redact(self, x: float, y: float, width: float, height: float,
+               fill: Paint | None = (0, 0, 0)) -> None:
+        """Remove what lies in a rectangle of the page, and paint over it with
+        ``fill`` (None for nothing). The page's text, images and paths in the
+        area are taken out of the file when it is saved, not just covered; see
+        :mod:`pdflib.redaction` for how. Annotations in the area are removed;
+        a form field there is an error (flatten the form first). The document
+        must be saved whole: an incremental save would keep what was removed."""
+        values = [float(v) for v in (x, y, width, height)]
+        if not all(math.isfinite(v) for v in values):
+            raise ValueError("a redaction area needs finite numbers")
+        x0, x1 = sorted((values[0], values[0] + values[2]))
+        y0, y1 = sorted((values[1], values[1] + values[3]))
+        self._redactions.append((x0, y0, x1, y1))
+        if fill is not None:
+            self.draw_rect(x0, y0, x1 - x0, y1 - y0, stroke=None, fill=fill)
 
 
 @dataclass
@@ -440,6 +460,8 @@ class Editor:
             return reader.resolve(obj)
 
         signing = self._signing
+        if self._flatten and any(p._redactions for p in self._pages.values()):
+            raise ValueError("a document cannot be flattened and redacted in one edit: flatten, save, then redact")
         if self._flatten and signing is not None:
             raise ValueError("a document cannot be flattened and signed in one edit: flatten, save, then sign")
         signature_widget: PdfReference | None = None
@@ -484,6 +506,8 @@ class Editor:
             draws: list[tuple[PdfReference, list[float]]] = []
             if page._flatten:
                 annots, draws = flatten_page(current, annots, add)
+            if page._redactions:
+                annots = self._redact(page, d, annots, add, current)
             layers = [(layer, prefix) for layer, prefix in ((page.under, "Under"), (page, "Over"))
                       if layer.content.data]
             if layers or draws:
@@ -526,7 +550,7 @@ class Editor:
                 before = b"q /%s Do Q\nq\n" % names["Under"].encode() if "Under" in names else b"q\n"
                 after = b"\nQ\n" + bytes(flattened) + (b"q /%s Do Q\n" % names["Over"].encode() if "Over" in names else b"")
                 contents = d.get("Contents")
-                resolved = reader.resolve(contents)
+                resolved = current(contents)
                 if isinstance(resolved, PdfArray):
                     items = list(resolved)
                 elif isinstance(resolved, PdfStream):
@@ -538,7 +562,7 @@ class Editor:
             if page._rotated:
                 d["Rotate"] = page.rotation
             page._put_boxes(d)
-            if page.links or page.annotations or page.fields or page._flatten or page._signature:
+            if page.links or page.annotations or page.fields or page._flatten or page._signature or page._redactions:
                 for rect, uri, target, top, layer in page.links:
                     annot: dict = {"Type": PdfName("Annot"), "Subtype": PdfName("Link"), "Rect": list(rect),
                                    "Border": [0, 0, 0]}
@@ -672,6 +696,58 @@ class Editor:
         if catalog != current(catalog_ref):
             replaced[catalog_ref.number] = (catalog_ref, catalog)
 
+    def _redact(self, page: EditPage, d: PdfDictionary, annots: list[PdfObject],
+                add: Callable[[object], PdfReference], current: Callable[[PdfObject | None], PdfObject]
+                ) -> list[PdfObject]:
+        """Rewrite a page's content without what lies in its redaction areas, into ``d``;
+        the page's annotations without those in the areas."""
+        from .redaction import _hits, redact_page
+
+        reader = self.reader
+        areas = page._redactions
+        kept: list[PdfObject] = []
+        removed: set[int] = set()
+        for entry in annots:
+            annot = current(entry)
+            if not isinstance(annot, PdfDictionary):
+                kept.append(entry)
+                continue
+            rect = reader.resolve(annot.get("Rect"))
+            nums = [_number(reader.resolve(v)) for v in rect] if isinstance(rect, PdfArray) else []
+            if len(nums) != 4 or any(v is None for v in nums):
+                kept.append(entry)
+                continue
+            box = (min(nums[0], nums[2]), min(nums[1], nums[3]), max(nums[0], nums[2]), max(nums[1], nums[3]))  # type: ignore
+            if _hits(box, areas):
+                if annot.get("Subtype") == PdfName("Widget"):
+                    raise ValueError(f"a form field lies under a redaction area on page {page.index + 1}: "
+                                     "flatten the form (flatten_fields), save, then redact")
+                if isinstance(entry, PdfReference):
+                    removed.add(entry.number)
+                continue
+            kept.append(entry)
+        # Pop-ups go with the annotations they belong to.
+        annots = []
+        for entry in kept:
+            annot = current(entry)
+            parent = annot.get("Parent") if isinstance(annot, PdfDictionary) else None
+            if isinstance(parent, PdfReference) and parent.number in removed:
+                continue
+            annots.append(entry)
+        resources = _inherited(reader, d, "Resources")
+        resources = resources if isinstance(resources, PdfDictionary) else None
+        contents = reader.resolve(d.get("Contents"))
+        streams = [reader.resolve(c) for c in contents] if isinstance(contents, PdfArray) else [contents]
+        data = b"\n".join(reader.decode_stream(s) for s in streams if isinstance(s, PdfStream))
+        content, changed = redact_page(reader, data, resources, areas, add)
+        d["Contents"] = add(PdfStream(flate_encode(content), PdfDictionary({"Filter": PdfName("FlateDecode")})))
+        if changed is not None:
+            d["Resources"] = changed
+        elif resources is not None:
+            d["Resources"] = resources
+        d.pop("Thumb", None)
+        return annots
+
     def _check_permissions(self) -> None:
         """Raises PdfPermissionError if the changes need a permission the document
         does not give (it gives every one to its owner and when not encrypted)."""
@@ -679,6 +755,7 @@ class Editor:
         pages = list(self._pages.values())
         needs = []
         if (self._flatten or self.info.to_dictionary() is not None or self._layers or self._layer_changes
+                or any(p._redactions for p in pages)
                 or any(p._rotated or p._boxes or p.content.data or p.under.content.data for p in pages)):
             needs.append((Permission.MODIFY, "change its content", Permission.MODIFY))
         if any(p.links or p.annotations for p in pages):
@@ -736,6 +813,8 @@ class Editor:
         which keeps earlier versions and signatures intact; otherwise the
         document is written anew, with only the objects it still uses."""
         self._check_permissions()
+        if incremental and any(p._redactions for p in self._pages.values()):
+            raise ValueError("redaction needs the document saved whole: an incremental save keeps what was removed")
         for page in self._pages.values():
             if page._scopes or page.under._scopes:
                 raise ValueError("a scope (opacity, transform, clip or layer) is still open on a page; close it first")
