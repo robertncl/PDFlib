@@ -165,7 +165,8 @@ def _png(data: bytes) -> Image:
     width = int.from_bytes(header[0:4], "big")
     height = int.from_bytes(header[4:8], "big")
     depth, color_type, compression, filter_method, interlace = header[8:13]
-    if color_type not in _CHANNELS or compression != 0 or filter_method != 0 or width == 0 or height == 0:
+    if (color_type not in _CHANNELS or compression != 0 or filter_method != 0 or width == 0 or height == 0
+            or width > 0x7FFFFFFF or height > 0x7FFFFFFF):  # PNG's limit (11.2.2)
         raise ImageFormatError("unsupported PNG header values")
     allowed = {0: (1, 2, 4, 8, 16), 2: (8, 16), 3: (1, 2, 4, 8), 4: (8, 16), 6: (8, 16)}
     if depth not in allowed[color_type]:
