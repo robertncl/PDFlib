@@ -1111,25 +1111,26 @@ public class Page
 
     private readonly List<KeyValuePair<string, (Pattern Pattern, double[]? Matrix)>> _patterns = new(); // in order of first use
 
+    // The resource of each pattern drawn with each matrix (empty for none), to find it again at once.
+    private readonly Dictionary<Pattern, Dictionary<string, string>> _patternNames = new(ReferenceEqualityComparer.Instance);
+
     private void SetPaint(object value, bool stroke)
     {
         if (value is Pattern pattern)
         {
             double[] m = Matrix();
             double[]? matrix = SameValues(m, new double[] { 1, 0, 0, 1, 0, 0 }) ? null : m;
-            string? resource = null;
-            foreach (var (name, use) in _patterns)
+            // The exact values (-0.0 as 0.0, as == has it), as the bits of each.
+            string key = matrix is null ? "" : string.Join(",", matrix.Select(v => BitConverter.DoubleToInt64Bits(v + 0.0)));
+            if (!_patternNames.TryGetValue(pattern, out Dictionary<string, string>? names))
             {
-                if (ReferenceEquals(use.Pattern, pattern) && SameValues(use.Matrix, matrix))
-                {
-                    resource = name;
-                    break;
-                }
+                _patternNames[pattern] = names = new Dictionary<string, string>(StringComparer.Ordinal);
             }
-            if (resource is null)
+            if (!names.TryGetValue(key, out string? resource))
             {
                 resource = "P" + (_patterns.Count + 1);
                 _patterns.Add(new(resource, (pattern, matrix)));
+                names[key] = resource;
             }
             if (pattern.UsesCmyk)
             {

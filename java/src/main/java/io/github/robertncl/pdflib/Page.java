@@ -1163,21 +1163,25 @@ public class Page {
     }
 
     private final Map<String, PatternUse> patterns = new LinkedHashMap<>(); // Pattern resources, in order of first use
+    // The resource of each pattern drawn with each matrix (null for none), to find it again at once.
+    private final Map<Pattern, Map<java.util.List<Double>, String>> patternNames = new java.util.IdentityHashMap<>();
 
     private void paint(Object color, boolean stroke) {
         if (color instanceof Pattern pattern) {
             double[] m = matrix();
             double[] matrix = sameValues(m, new double[] {1, 0, 0, 1, 0, 0}) ? null : m;
-            String resource = null;
-            for (Map.Entry<String, PatternUse> e : patterns.entrySet()) {
-                if (e.getValue().pattern() == pattern && sameValues(e.getValue().matrix(), matrix)) {
-                    resource = e.getKey();
-                    break;
+            java.util.List<Double> key = new java.util.ArrayList<>();
+            if (matrix != null) {
+                for (double v : matrix) {
+                    key.add(v + 0.0); // -0.0 is 0.0, as == has it
                 }
             }
+            Map<java.util.List<Double>, String> names = patternNames.computeIfAbsent(pattern, p -> new java.util.HashMap<>());
+            String resource = names.get(key);
             if (resource == null) {
                 resource = "P" + (patterns.size() + 1);
                 patterns.put(resource, new PatternUse(pattern, matrix));
+                names.put(key, resource);
             }
             if (pattern instanceof Gradient g ? g.isCmyk() : ((TilingPattern) pattern).isCmyk()) {
                 cmyk = true;
