@@ -77,7 +77,8 @@ public final class Editor implements PageOwner {
 
     /** A signature to make: see {@link #sign(Signer, SignatureOptions)}. */
     private record Signing(Signer signer, String name, Forms.Node node, int page, double[] rect, String reason,
-            String location, String contactInfo, OffsetDateTime time) {
+            String location, String contactInfo, OffsetDateTime time, TimestampAuthority timestamp) {
+        // signer is null for a document time stamp
     }
 
     public Editor(PdfReader reader) {
@@ -306,6 +307,28 @@ public final class Editor implements PageOwner {
      */
     public void sign(Signer signer, SignatureOptions options) {
         java.util.Objects.requireNonNull(signer, "signer");
+        newSignature(signer, options);
+    }
+
+    /**
+     * Adds a document time stamp when the document is written (ISO 32000-2, 12.8.5; PAdES B-LTA):
+     * the authority's token covers the whole file, as a signature would, and proves it existed at
+     * that time. Like a signature, it is the last change of an edit. It goes in a new, invisible
+     * field (Timestamp1, Timestamp2...).
+     */
+    public void timestamp(TimestampAuthority authority) {
+        timestamp(authority, null);
+    }
+
+    /** A document time stamp in the empty signature field {@code field}, or a new field of that name. */
+    public void timestamp(TimestampAuthority authority, String field) {
+        java.util.Objects.requireNonNull(authority, "authority");
+        SignatureOptions options = new SignatureOptions().timestamp(authority);
+        options.field = field;
+        newSignature(null, options);
+    }
+
+    private void newSignature(Signer signer, SignatureOptions options) {
         if (signing != null) {
             throw new IllegalStateException("a document is signed once an edit: save it, then sign it again");
         }
@@ -327,14 +350,15 @@ public final class Editor implements PageOwner {
                 throw new PdfUnsupportedException("the signature field is not an indirect object with a widget");
             }
             signing = new Signing(signer, node.name, node, 0, new double[4], options.reason, options.location,
-                    options.contactInfo, time);
+                    options.contactInfo, time, options.timestamp);
             return;
         }
         if (field == null) {
+            String prefix = signer != null ? "Signature" : "Timestamp";
             for (int number = 1; ; number++) {
                 try {
-                    claimFieldName("Signature" + number);
-                    field = "Signature" + number;
+                    claimFieldName(prefix + number);
+                    field = prefix + number;
                     break;
                 } catch (IllegalArgumentException e) {
                     // taken: try the next number
@@ -346,7 +370,7 @@ public final class Editor implements PageOwner {
         }
         page(options.page).signature = true;
         signing = new Signing(signer, field, null, options.page, options.rect != null ? options.rect : new double[4],
-                options.reason, options.location, options.contactInfo, time);
+                options.reason, options.location, options.contactInfo, time, options.timestamp);
     }
 
     @Override
@@ -725,10 +749,16 @@ public final class Editor implements PageOwner {
 
         // The signature: its dictionary, then its field or widgets.
         if (signing != null) {
-            c.signature = c.add(Signatures.signatureDictionary(signing.signer(), signing.time(), signing.reason(),
-                    signing.location(), signing.contactInfo()));
-            List<String> lines = Signatures.appearanceLines(signing.signer(), signing.time(), signing.reason(),
-                    signing.location());
+            List<String> lines;
+            if (signing.signer() != null) {
+                c.signature = c.add(Signatures.signatureDictionary(signing.signer(), signing.time(), signing.reason(),
+                        signing.location(), signing.contactInfo(), signing.timestamp()));
+                lines = Signatures.appearanceLines(signing.signer(), signing.time(), signing.reason(),
+                        signing.location());
+            } else {
+                c.signature = c.add(Signatures.timestampDictionary(signing.timestamp()));
+                lines = List.of();
+            }
             if (signing.node() == null) {
                 double[] r = signing.rect();
                 c.set(c.signatureWidget, new PdfDictionary()
@@ -851,7 +881,11 @@ public final class Editor implements PageOwner {
         Map<Integer, Integer> offsets = new HashMap<>();
         byte[] out = incremental ? incremental(c, offsets) : whole(c, offsets);
         if (c.signature != null) {
-            Signatures.finish(out, offsets.get(c.signature.getNumber()), signing.signer());
+            if (signing.signer() != null) {
+                Signatures.finish(out, offsets.get(c.signature.getNumber()), signing.signer(), signing.timestamp());
+            } else {
+                Signatures.finishTimestamp(out, offsets.get(c.signature.getNumber()), signing.timestamp());
+            }
         }
         return out;
     }

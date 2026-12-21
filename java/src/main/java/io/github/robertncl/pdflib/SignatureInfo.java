@@ -15,9 +15,11 @@ import java.util.List;
  * @param signer the signer's common name, or "" if the signer's certificate is not in the signature
  * @param signingTime the time in the signature dictionary's M entry, or null
  * @param problem why the signature is not valid, or null if it is
+ * @param timestamp the time stamp of the signature (PAdES B-T), or, for a document time stamp
+ *     ({@code subFilter} {@code ETSI.RFC3161}), the time stamp itself; null if there is none
  */
 public record SignatureInfo(String name, String signer, OffsetDateTime signingTime, String reason, String location,
         String contactInfo, String subFilter, List<Long> byteRange, long signedLength, boolean coversDocument,
         boolean intact, boolean valid, String problem, List<CertificateInfo> certificates,
-        CertificateInfo signerCertificate) {
+        CertificateInfo signerCertificate, TimestampInfo timestamp) {
 }

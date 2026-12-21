@@ -349,8 +349,9 @@ public sealed class Editor : IPageOwner
     }
 
     /// <summary>A signature to make: see <see cref="Sign(PdfLib.Signer, SignatureOptions?)"/>.</summary>
-    private sealed record Signing(Signer Signer, string Name, Forms.Node? Node, int Page, double[] Rect,
-        string? Reason, string? Location, string? ContactInfo, DateTimeOffset Time);
+    /// <remarks>Signer is null for a document time stamp.</remarks>
+    private sealed record Signing(Signer? Signer, string Name, Forms.Node? Node, int Page, double[] Rect,
+        string? Reason, string? Location, string? ContactInfo, DateTimeOffset Time, TimestampAuthority? Timestamp);
 
     private Signing? _signing;
 
@@ -368,7 +369,23 @@ public sealed class Editor : IPageOwner
     public void Sign(Signer signer, SignatureOptions? options = null)
     {
         ArgumentNullException.ThrowIfNull(signer);
-        options ??= new SignatureOptions();
+        NewSignature(signer, options ?? new SignatureOptions());
+    }
+
+    /// <summary>
+    /// Adds a document time stamp when the document is written (ISO 32000-2, 12.8.5; PAdES B-LTA):
+    /// the authority's token covers the whole file, as a signature would, and proves it existed at
+    /// that time. Like a signature, it is the last change of an edit. <paramref name="field"/> names
+    /// an empty signature field to use, or the new, invisible field to make (Timestamp1... by default).
+    /// </summary>
+    public void Timestamp(TimestampAuthority authority, string? field = null)
+    {
+        ArgumentNullException.ThrowIfNull(authority);
+        NewSignature(null, new SignatureOptions { Field = field, Timestamp = authority });
+    }
+
+    private void NewSignature(Signer? signer, SignatureOptions options)
+    {
         if (_signing is not null)
         {
             throw new InvalidOperationException("a document is signed once an edit: save it, then sign it again");
@@ -396,18 +413,19 @@ public sealed class Editor : IPageOwner
                 throw new PdfUnsupportedException("the signature field is not an indirect object with a widget");
             }
             _signing = new Signing(signer, node.Name, node, 0, new double[4], options.Reason, options.Location,
-                options.ContactInfo, time);
+                options.ContactInfo, time, options.Timestamp);
             return;
         }
         IPageOwner owner = this;
         if (field is null)
         {
+            string prefix = signer is not null ? "Signature" : "Timestamp";
             for (int number = 1; ; number++)
             {
                 try
                 {
-                    owner.ClaimFieldName("Signature" + number);
-                    field = "Signature" + number;
+                    owner.ClaimFieldName(prefix + number);
+                    field = prefix + number;
                     break;
                 }
                 catch (ArgumentException)
@@ -424,7 +442,7 @@ public sealed class Editor : IPageOwner
         double[] rect = options.Rect is var (x, y, w, h) ? Annotation.Box(x, y, w, h) : new double[4];
         Page(options.Page).Signature = true;
         _signing = new Signing(signer, field, null, options.Page, rect, options.Reason, options.Location,
-            options.ContactInfo, time);
+            options.ContactInfo, time, options.Timestamp);
     }
 
     void IPageOwner.ClaimFieldName(string name)
@@ -844,9 +862,18 @@ public sealed class Editor : IPageOwner
         // The signature: its dictionary, then its field or widgets.
         if (_signing is Signing signing)
         {
-            c.Signature = c.Add(Signatures.SignatureDictionary(signing.Signer, signing.Time, signing.Reason,
-                signing.Location, signing.ContactInfo));
-            List<string> lines = Signatures.AppearanceLines(signing.Signer, signing.Time, signing.Reason, signing.Location);
+            List<string> lines;
+            if (signing.Signer is Signer signer)
+            {
+                c.Signature = c.Add(Signatures.SignatureDictionary(signer, signing.Time, signing.Reason,
+                    signing.Location, signing.ContactInfo, signing.Timestamp));
+                lines = Signatures.AppearanceLines(signer, signing.Time, signing.Reason, signing.Location);
+            }
+            else
+            {
+                c.Signature = c.Add(Signatures.TimestampDictionary(signing.Timestamp!));
+                lines = new List<string>();
+            }
             if (signing.Node is null)
             {
                 double[] r = signing.Rect;
@@ -986,7 +1013,14 @@ public sealed class Editor : IPageOwner
         byte[] output = incremental ? Incremental(c, offsets) : Whole(c, offsets);
         if (c.Signature is PdfReference signature)
         {
-            Signatures.Finish(output, (int)offsets[signature.Number], _signing!.Signer);
+            if (_signing!.Signer is Signer signer)
+            {
+                Signatures.Finish(output, (int)offsets[signature.Number], signer, _signing.Timestamp);
+            }
+            else
+            {
+                Signatures.FinishTimestamp(output, (int)offsets[signature.Number], _signing.Timestamp!);
+            }
         }
         return output;
     }

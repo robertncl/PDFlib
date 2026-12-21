@@ -141,7 +141,7 @@ public sealed class CertificateInfo : IEquatable<CertificateInfo>
     }
 
     /// <summary>The text of a directory string (X.520).</summary>
-    private static string Text(Asn1.Node node)
+    internal static string Text(Asn1.Node node)
     {
         Encoding? codec = node.Tag switch
         {
@@ -242,10 +242,34 @@ public sealed class CertificateInfo : IEquatable<CertificateInfo>
 /// <param name="Problem">Why the signature is not valid, or null if it is.</param>
 /// <param name="Certificates">The certificates the signature carries.</param>
 /// <param name="SignerCertificate">The signer's certificate, or null if it is not among them.</param>
+/// <param name="Timestamp">
+/// The time stamp of the signature (PAdES B-T), or, for a document time stamp (SubFilter
+/// ETSI.RFC3161), the time stamp itself; null if there is none.
+/// </param>
 public sealed record SignatureInfo(string Name, string Signer, DateTimeOffset? SigningTime, string? Reason,
     string? Location, string? ContactInfo, string SubFilter, IReadOnlyList<long> ByteRange, long SignedLength,
     bool CoversDocument, bool Intact, bool Valid, string? Problem, IReadOnlyList<CertificateInfo> Certificates,
-    CertificateInfo? SignerCertificate);
+    CertificateInfo? SignerCertificate, TimestampInfo? Timestamp = null);
+
+/// <summary>
+/// An RFC 3161 time stamp token, and what checking it found. <see cref="Intact"/> means the token
+/// is for the data it stamps (its message imprint matches); <see cref="Valid"/> that it is intact
+/// and signed with the key of <see cref="Certificate"/>, the time stamp authority's. As for
+/// signatures, whether that authority deserves trust is the application's business.
+/// </summary>
+/// <param name="Time">The time the authority stamped, in UTC, or null if the token cannot be read.</param>
+/// <param name="Authority">The common name of the authority's certificate (or its subject), "" if unknown.</param>
+/// <param name="Policy">The authority's policy, a dotted object identifier.</param>
+/// <param name="SerialNumber">The token's serial number.</param>
+/// <param name="Digest">The digest of the message imprint, or null if it is not supported.</param>
+/// <param name="Intact">Whether the token is for the data.</param>
+/// <param name="Valid">Whether the token is intact and its signature matches its certificate.</param>
+/// <param name="Problem">Why the time stamp is not valid, or null if it is.</param>
+/// <param name="Certificates">The certificates the token carries.</param>
+/// <param name="Certificate">The authority's certificate, if the token carries it.</param>
+public sealed record TimestampInfo(DateTimeOffset? Time, string Authority, string Policy, BigInteger SerialNumber,
+    string? Digest, bool Intact, bool Valid, string? Problem, IReadOnlyList<CertificateInfo> Certificates,
+    CertificateInfo? Certificate);
 
 /// <summary>
 /// How <see cref="Editor.Sign(PdfLib.Signer, SignatureOptions?)"/> signs: the field, where a new
@@ -289,4 +313,10 @@ public sealed class SignatureOptions
 
     /// <summary>The signing time; now by default.</summary>
     public DateTimeOffset? Time { get; init; }
+
+    /// <summary>
+    /// Has the authority stamp the signature as it is made (PAdES B-T): the token proves the
+    /// signature existed at that time.
+    /// </summary>
+    public TimestampAuthority? Timestamp { get; init; }
 }

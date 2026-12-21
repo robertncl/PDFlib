@@ -15,6 +15,7 @@ public final class SignatureOptions {
     String location;
     String contactInfo;
     OffsetDateTime time;
+    TimestampAuthority timestamp;
 
     /**
      * An empty signature field of the document to sign, or the new field to make; by default a new
@@ -55,6 +56,15 @@ public final class SignatureOptions {
     /** The signing time; now by default. */
     public SignatureOptions time(OffsetDateTime time) {
         this.time = time;
+        return this;
+    }
+
+    /**
+     * Has the authority stamp the signature as it is made (PAdES B-T): the token proves the
+     * signature existed at that time.
+     */
+    public SignatureOptions timestamp(TimestampAuthority authority) {
+        this.timestamp = authority;
         return this;
     }
 }

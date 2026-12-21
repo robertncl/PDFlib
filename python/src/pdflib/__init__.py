@@ -3,7 +3,7 @@
 from .annotations import Annotation
 from .barcodes import Barcode, Code128, QRCode
 from .forms import FieldWidget, FormField
-from .signatures import CertificateInfo, SignatureInfo, Signer
+from .signatures import CertificateInfo, SignatureInfo, Signer, TimestampAuthority, TimestampInfo
 from .structure import MarkedContent, StructureGroup
 from .tables import Cell, Table, TableResult
 from .assembler import Assembler, merge, split
@@ -77,6 +77,8 @@ __all__ = [
     "Editor",
     "Cell",
     "CertificateInfo",
+    "TimestampAuthority",
+    "TimestampInfo",
     "FieldWidget",
     "FormField",
     "SignatureInfo",

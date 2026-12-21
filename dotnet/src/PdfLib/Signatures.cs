@@ -194,10 +194,11 @@ internal static class Signatures
         CertificateInfo? cert = null;
         long signedLength = 0;
         bool covers = false;
+        TimestampInfo? timestamp = null;
         DateTimeOffset? signingTime = string.IsNullOrEmpty(timeText) ? null : ParsePdfDate(timeText);
         SignatureInfo Done(string? problem, bool intact, bool valid) => new(name, signer, signingTime,
             OptionalText(reader, d, "Reason"), OptionalText(reader, d, "Location"), OptionalText(reader, d, "ContactInfo"),
-            sub, ranges.ToArray(), signedLength, covers, intact, valid, problem, certificates, cert);
+            sub, ranges.ToArray(), signedLength, covers, intact, valid, problem, certificates, cert, timestamp);
 
         if (ranges.Count != 4 || count != 4 || ranges[0] != 0 || ranges.Any(v => v < 0))
         {
@@ -222,45 +223,75 @@ internal static class Signatures
         covers = data.AsSpan((int)end).ToArray().All(Blank);
         signedLength = end;
         byte[] signed = Asn1.Concat(data[..(int)holeStart], data[(int)holeEnd..(int)end]);
+        if (sub == "ETSI.RFC3161") // a document time stamp (ISO 32000-2, 12.8.5)
+        {
+            TimestampInfo stamp = CheckToken(contents.Value.ToArray(), signed);
+            signer = stamp.Authority;
+            certificates = stamp.Certificates;
+            cert = stamp.Certificate;
+            timestamp = stamp;
+            signingTime = stamp.Time;
+            return Done(stamp.Problem, stamp.Intact, stamp.Valid);
+        }
         if (sub is not ("adbe.pkcs7.detached" or "ETSI.CAdES.detached"))
         {
             return Done($"signatures of the kind {(sub.Length == 0 ? "(none)" : sub)} are not supported", false, false);
         }
-        string? digest;
-        Asn1.Node? attributes = null;
-        string algorithm;
-        byte[] signature;
-        var found = new List<CertificateInfo>();
+        SignedDataInfo sd;
         try
         {
-            Asn1.Node cms = Asn1.Parse(contents.Value.ToArray());
-            if (cms.Tag != Asn1.Sequence || cms.Child(0, Asn1.Oid).ToOid() != Signer.SignedData)
+            sd = new SignedDataInfo(contents.Value.ToArray());
+        }
+        catch (Exception e) when (e is Asn1.Asn1Exception or ArgumentOutOfRangeException or IndexOutOfRangeException)
+        {
+            return Done("the signature cannot be read: " + e.Message, false, false);
+        }
+        signer = sd.Cert?.CommonName ?? "";
+        certificates = sd.Certificates;
+        cert = sd.Cert;
+        if (sd.TimestampToken is not null)
+        {
+            timestamp = CheckToken(sd.TimestampToken, sd.Signature);
+        }
+        var (intact, valid, problem) = sd.Verify(signed);
+        return Done(problem, intact, valid);
+    }
+
+    /// <summary>A CMS SignedData message (RFC 5652, 5) and its first signer, read.</summary>
+    internal sealed class SignedDataInfo
+    {
+        internal SignedDataInfo(byte[] der)
+        {
+            Asn1.Node cms = Asn1.Parse(der);
+            if (cms.Tag != Asn1.Sequence || cms.Child(0, Asn1.Oid).ToOid() != PdfLib.Signer.SignedData)
             {
                 throw new Asn1.Asn1Exception("not CMS signed data");
             }
             Asn1.Node signedData = cms.Child(1, 0xA0).Child(0, Asn1.Sequence);
             List<Asn1.Node> parts = signedData.Children();
+            Asn1.Node contentInfo = parts[2];
+            ContentType = contentInfo.Child(0, Asn1.Oid).ToOid();
+            Content = contentInfo.Children().Count > 1 ? contentInfo.Child(1, 0xA0).Child(0, Asn1.OctetString).Content : null;
+            var found = new List<CertificateInfo>();
             foreach (Asn1.Node part in parts.Skip(3))
             {
                 if (part.Tag != 0xA0) // [0] certificates
                 {
                     continue;
                 }
-                foreach (Asn1.Node item in part.Children())
+                foreach (Asn1.Node item in part.Children().Where(item => item.Tag == Asn1.Sequence))
                 {
-                    if (item.Tag == Asn1.Sequence)
+                    try
                     {
-                        try
-                        {
-                            found.Add(CertificateInfo.FromDer(item.Raw));
-                        }
-                        catch (ArgumentException)
-                        {
-                            // another kind of certificate, or a damaged one
-                        }
+                        found.Add(CertificateInfo.FromDer(item.Raw));
+                    }
+                    catch (ArgumentException)
+                    {
+                        // another kind of certificate, or a damaged one
                     }
                 }
             }
+            Certificates = found;
             Asn1.Node infos = parts[^1];
             if (infos.Tag != Asn1.Set || infos.Children().Count == 0)
             {
@@ -279,106 +310,212 @@ internal static class Signatures
                     if (candidate.IssuerRaw.AsSpan().SequenceEqual(sid.Child(0).Raw)
                         && candidate.SerialNumber == sid.Child(1, Asn1.Integer).ToBigInteger())
                     {
-                        cert = candidate;
+                        Cert = candidate;
                         break;
                     }
                 }
                 else if (sid.Tag == 0x80 && candidate.KeyId is byte[] keyId && keyId.AsSpan().SequenceEqual(sid.Content))
                 {
-                    cert = candidate; // [0] subjectKeyIdentifier
+                    Cert = candidate; // [0] subjectKeyIdentifier
                     break;
                 }
             }
-            digest = DigestByOid(fields[2].Child(0, Asn1.Oid).ToOid());
-            int at = 3;
-            if (fields[at].Tag == 0xA0)
+            Digest = DigestByOid(fields[2].Child(0, Asn1.Oid).ToOid());
+            int i = 3;
+            if (fields[i].Tag == 0xA0)
             {
-                attributes = fields[at];
-                at++;
+                Attributes = fields[i];
+                i++;
             }
-            algorithm = fields[at].Child(0, Asn1.Oid).ToOid();
-            signature = fields[at + 1].ToOctets();
-        }
-        catch (Exception e) when (e is Asn1.Asn1Exception or ArgumentOutOfRangeException or IndexOutOfRangeException)
-        {
-            cert = null;
-            return Done("the signature cannot be read: " + e.Message, false, false);
-        }
-        signer = cert?.CommonName ?? "";
-        certificates = found;
-        if (digest is null)
-        {
-            return Done("the digest algorithm is not supported", false, false);
-        }
-        string? ecdsaDigest = Ec.EcdsaWith.FirstOrDefault(entry => entry.Value == algorithm).Key;
-        if (algorithm == Ec.EcPublicKey)
-        {
-            ecdsaDigest = digest;
-        }
-        if (algorithm != CertificateInfo.Rsa && algorithm != Signer.Digests[digest].RsaOid && ecdsaDigest is null)
-        {
-            return Done($"the signature algorithm {algorithm} is not supported", false, false);
-        }
-        byte[] actual = Signer.Hash(digest, signed);
-        bool? intact;
-        byte[] message;
-        if (attributes is not null)
-        {
-            byte[]? value = null;
-            try
+            Algorithm = fields[i].Child(0, Asn1.Oid).ToOid();
+            Signature = fields[i + 1].ToOctets();
+            foreach (Asn1.Node extra in fields.Skip(i + 2).Where(extra => extra.Tag == 0xA1)) // [1] unsigned attributes
             {
-                foreach (Asn1.Node attribute in attributes.Children())
+                foreach (Asn1.Node attribute in extra.Children())
                 {
-                    if (attribute.Child(0, Asn1.Oid).ToOid() == Signer.MessageDigest)
+                    if (attribute.Child(0, Asn1.Oid).ToOid() == SignatureTimeStamp)
                     {
-                        value = attribute.Child(1, Asn1.Set).Child(0).ToOctets();
+                        TimestampToken = attribute.Child(1, Asn1.Set).Child(0).Raw;
                     }
                 }
             }
-            catch (Exception e) when (e is Asn1.Asn1Exception or ArgumentOutOfRangeException)
+        }
+
+        internal string ContentType { get; }
+
+        /// <summary>The encapsulated content, or null.</summary>
+        internal byte[]? Content { get; }
+
+        internal IReadOnlyList<CertificateInfo> Certificates { get; }
+
+        internal CertificateInfo? Cert { get; }
+
+        internal string? Digest { get; }
+
+        internal Asn1.Node? Attributes { get; }
+
+        internal string Algorithm { get; }
+
+        internal byte[] Signature { get; }
+
+        internal byte[]? TimestampToken { get; }
+
+        /// <summary>Whether the content is what was signed, whether the signature matches, and why not.</summary>
+        internal (bool Intact, bool Valid, string? Problem) Verify(byte[] signed)
+        {
+            if (Digest is not string digest)
             {
-                // no readable digest: not intact
+                return (false, false, "the digest algorithm is not supported");
             }
-            intact = value is not null && value.AsSpan().SequenceEqual(actual);
-            message = (byte[])attributes.Raw.Clone();
-            message[0] = Asn1.Set; // the attributes are signed as a SET (RFC 5652, 5.4)
-        }
-        else
-        {
-            intact = null; // only the signature itself can tell
-            message = signed;
-        }
-        if (cert is null)
-        {
-            return Done("the signer's certificate is not in the signature", intact == true, false);
-        }
-        bool verified;
-        if (ecdsaDigest is not null)
-        {
-            if (cert.EcCurve is not Ec.Curve curve || cert.EcPoint is not Ec.Point point)
+            string? ecdsaDigest = Ec.EcdsaWith.FirstOrDefault(entry => entry.Value == Algorithm).Key;
+            if (Algorithm == Ec.EcPublicKey)
             {
-                return Done("the signer's key is not an EC key on P-256, P-384 or P-521", intact == true, false);
+                ecdsaDigest = digest;
             }
-            verified = Ec.Verify(curve, point, ecdsaDigest, message, signature);
+            if (Algorithm != CertificateInfo.Rsa && Algorithm != PdfLib.Signer.Digests[digest].RsaOid && ecdsaDigest is null)
+            {
+                return (false, false, $"the signature algorithm {Algorithm} is not supported");
+            }
+            byte[] actual = PdfLib.Signer.Hash(digest, signed);
+            bool? intact;
+            byte[] message;
+            if (Attributes is not null)
+            {
+                byte[]? found = null;
+                try
+                {
+                    foreach (Asn1.Node attribute in Attributes.Children())
+                    {
+                        if (attribute.Child(0, Asn1.Oid).ToOid() == PdfLib.Signer.MessageDigest)
+                        {
+                            found = attribute.Child(1, Asn1.Set).Child(0).ToOctets();
+                        }
+                    }
+                }
+                catch (Exception e) when (e is Asn1.Asn1Exception or ArgumentOutOfRangeException or IndexOutOfRangeException)
+                {
+                    // no readable digest: not intact
+                }
+                intact = found is not null && found.AsSpan().SequenceEqual(actual);
+                message = (byte[])Attributes.Raw.Clone();
+                message[0] = Asn1.Set; // the attributes are signed as a SET (RFC 5652, 5.4)
+            }
+            else
+            {
+                intact = null; // only the signature itself can tell
+                message = signed;
+            }
+            if (Cert is not CertificateInfo cert)
+            {
+                return (intact == true, false, "the signer's certificate is not in the signature");
+            }
+            bool verified;
+            if (ecdsaDigest is not null)
+            {
+                if (cert.EcCurve is not Ec.Curve curve || cert.EcPoint is not Ec.Point point)
+                {
+                    return (intact == true, false, "the signer's key is not an EC key on P-256, P-384 or P-521");
+                }
+                verified = Ec.Verify(curve, point, ecdsaDigest, message, Signature);
+            }
+            else if (cert.RsaModulus is not BigInteger modulus || cert.RsaExponent is not BigInteger exponent)
+            {
+                return (intact == true, false, "the signer's key is not an RSA key");
+            }
+            else
+            {
+                verified = RsaVerify(modulus, exponent, digest, message, Signature);
+            }
+            intact ??= verified;
+            if (intact != true)
+            {
+                return (false, false, "the document was changed after it was signed");
+            }
+            if (!verified)
+            {
+                return (true, false, "the signature does not match the signer's certificate");
+            }
+            return (true, true, null);
         }
-        else if (cert.RsaModulus is not BigInteger modulus || cert.RsaExponent is not BigInteger exponent)
+    }
+
+    // -- time stamps -----------------------------------------------------------------------
+
+    internal const string SignatureTimeStamp = "1.2.840.113549.1.9.16.2.14"; // id-aa-signatureTimeStampToken
+    internal const string TstInfo = "1.2.840.113549.1.9.16.1.4"; // id-ct-TSTInfo
+
+    private static readonly System.Text.RegularExpressions.Regex GeneralizedTimePattern = new(
+        @"^(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})(?:[.,](\d{1,9}))?Z$", System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+
+    /// <summary>A GeneralizedTime in UTC, as RFC 3161 writes it: YYYYMMDDHHMMSS[.f...]Z.</summary>
+    private static DateTimeOffset GeneralizedTime(Asn1.Node node)
+    {
+        var m = GeneralizedTimePattern.Match(Encoding.Latin1.GetString(node.Content));
+        if (node.Tag != 0x18 || !m.Success)
         {
-            return Done("the signer's key is not an RSA key", intact == true, false);
+            throw new Asn1.Asn1Exception("bad time");
         }
-        else
+        int Part(int i) => int.Parse(m.Groups[i].Value, CultureInfo.InvariantCulture);
+        string fraction = m.Groups[7].Success ? m.Groups[7].Value : "0";
+        int micro = int.Parse((fraction + "000000")[..6], CultureInfo.InvariantCulture);
+        try
         {
-            verified = RsaVerify(modulus, exponent, digest, message, signature);
+            return new DateTimeOffset(Part(1), Part(2), Part(3), Part(4), Part(5), Part(6), TimeSpan.Zero).AddTicks(micro * 10L);
         }
-        intact ??= verified;
-        if (intact != true)
+        catch (ArgumentOutOfRangeException)
         {
-            return Done("the document was changed after it was signed", false, false);
+            throw new Asn1.Asn1Exception("bad time");
         }
-        if (!verified)
+    }
+
+    /// <summary>Checks the time stamp token <paramref name="token"/> (RFC 3161, 2.4.2) of <paramref name="data"/>.</summary>
+    internal static TimestampInfo CheckToken(byte[] token, byte[] data)
+    {
+        SignedDataInfo sd;
+        string policy;
+        string? digest;
+        byte[] hashed;
+        BigInteger serial;
+        DateTimeOffset time;
+        try
         {
-            return Done("the signature does not match the signer's certificate", true, false);
+            sd = new SignedDataInfo(token);
+            if (sd.ContentType != TstInfo || sd.Content is null)
+            {
+                throw new Asn1.Asn1Exception("not a time stamp token");
+            }
+            Asn1.Node info = Asn1.Parse(sd.Content);
+            policy = info.Child(1, Asn1.Oid).ToOid();
+            Asn1.Node imprint = info.Child(2, Asn1.Sequence);
+            digest = DigestByOid(imprint.Child(0, Asn1.Sequence).Child(0, Asn1.Oid).ToOid());
+            hashed = imprint.Child(1, Asn1.OctetString).Content;
+            serial = info.Child(3, Asn1.Integer).ToBigInteger();
+            time = GeneralizedTime(info.Child(4));
         }
-        return Done(null, true, true);
+        catch (Exception e) when (e is Asn1.Asn1Exception or ArgumentOutOfRangeException or IndexOutOfRangeException)
+        {
+            return new TimestampInfo(null, "", "", BigInteger.Zero, null, false, false,
+                "the time stamp token cannot be read: " + e.Message, Array.Empty<CertificateInfo>(), null);
+        }
+        CertificateInfo? cert = sd.Cert;
+        string authority = cert is null ? "" : cert.CommonName.Length > 0 ? cert.CommonName : cert.Subject;
+        if (digest is null)
+        {
+            return new TimestampInfo(time, authority, policy, serial, null, false, false,
+                "the time stamp's digest algorithm is not supported", sd.Certificates, cert);
+        }
+        if (!PdfLib.Signer.Hash(digest, data).AsSpan().SequenceEqual(hashed))
+        {
+            return new TimestampInfo(time, authority, policy, serial, digest, false, false,
+                "the time stamp is for other data", sd.Certificates, cert);
+        }
+        var (_, valid, problem) = sd.Verify(sd.Content);
+        if (!valid)
+        {
+            return new TimestampInfo(time, authority, policy, serial, digest, true, false,
+                "the time stamp token is not valid: " + problem, sd.Certificates, cert);
+        }
+        return new TimestampInfo(time, authority, policy, serial, digest, true, true, null, sd.Certificates, cert);
     }
 
     // -- writing ---------------------------------------------------------------------------
@@ -388,14 +525,14 @@ internal static class Signatures
     /// signature, which are filled in when the file is written.
     /// </summary>
     internal static PdfDictionary SignatureDictionary(Signer signer, DateTimeOffset time, string? reason,
-        string? location, string? contactInfo)
+        string? location, string? contactInfo, TimestampAuthority? timestamp = null)
     {
         PdfDictionary d = new PdfDictionary()
             .Set("Type", new PdfName("Sig"))
             .Set("Filter", new PdfName("Adobe.PPKLite"))
             .Set("SubFilter", new PdfName("ETSI.CAdES.detached"))
             .Set("ByteRange", new PdfArray(new object[] { 0L, Placeholder, Placeholder, Placeholder }))
-            .Set("Contents", new PdfString(new byte[signer.ContentsSize()], hex: true))
+            .Set("Contents", new PdfString(new byte[signer.ContentsSize(timestamp)], hex: true))
             .Set("M", new PdfString(Encoding.ASCII.GetBytes(PdfDate(time))));
         if (signer.Certificate.CommonName.Length > 0)
         {
@@ -427,10 +564,21 @@ internal static class Signatures
     }
 
     /// <summary>
-    /// Fills in the byte range and the signature of the signature dictionary written at
-    /// <paramref name="offset"/>: everything else in <paramref name="output"/> is final.
+    /// The dictionary of a document time stamp (ISO 32000-2, 12.8.5), with room for the byte range
+    /// and the token, which are filled in when the file is written.
     /// </summary>
-    internal static void Finish(byte[] output, int offset, Signer signer)
+    internal static PdfDictionary TimestampDictionary(TimestampAuthority timestamp) => new PdfDictionary()
+        .Set("Type", new PdfName("DocTimeStamp"))
+        .Set("Filter", new PdfName("Adobe.PPKLite"))
+        .Set("SubFilter", new PdfName("ETSI.RFC3161"))
+        .Set("ByteRange", new PdfArray(new object[] { 0L, Placeholder, Placeholder, Placeholder }))
+        .Set("Contents", new PdfString(new byte[timestamp.Size], hex: true));
+
+    /// <summary>
+    /// Fills in the byte range of the signature dictionary written at <paramref name="offset"/>;
+    /// returns the start and end of the Contents string.
+    /// </summary>
+    private static (int Start, int End) ByteRange(byte[] output, int offset)
     {
         int marker = IndexOf(output, "/ByteRange [", offset) + "/ByteRange ".Length;
         int close = IndexOf(output, "]", marker) + 1;
@@ -439,15 +587,39 @@ internal static class Signatures
         string ranges = $"[0 {holeStart} {holeEnd} {output.Length - holeEnd}";
         byte[] text = Encoding.ASCII.GetBytes(ranges + new string(' ', close - marker - ranges.Length - 1) + "]");
         text.CopyTo(output, marker);
-        byte[] digestValue = Signer.Hash(signer.Digest, output[..holeStart], output[holeEnd..]);
-        byte[] value = Encoding.ASCII.GetBytes(Convert.ToHexString(signer.Cms(digestValue)));
-        int room = holeEnd - holeStart - 2;
+        return (holeStart, holeEnd);
+    }
+
+    private static void Fill(byte[] output, (int Start, int End) hole, byte[] der, string what)
+    {
+        byte[] value = Encoding.ASCII.GetBytes(Convert.ToHexString(der));
+        int room = hole.End - hole.Start - 2;
         if (value.Length > room)
         {
-            throw new InvalidOperationException("the signature does not fit the room left for it");
+            throw new InvalidOperationException(
+                $"the {what} ({der.Length} bytes) does not fit the room left for it ({room / 2} bytes)");
         }
-        value.CopyTo(output, holeStart + 1);
-        output.AsSpan(holeStart + 1 + value.Length, room - value.Length).Fill((byte)'0'); // zeros pad a shorter one
+        value.CopyTo(output, hole.Start + 1);
+        output.AsSpan(hole.Start + 1 + value.Length, room - value.Length).Fill((byte)'0'); // zeros pad a shorter one
+    }
+
+    /// <summary>
+    /// Fills in the byte range and the signature of the signature dictionary written at
+    /// <paramref name="offset"/>: everything else in <paramref name="output"/> is final.
+    /// </summary>
+    internal static void Finish(byte[] output, int offset, Signer signer, TimestampAuthority? timestamp = null)
+    {
+        var hole = ByteRange(output, offset);
+        byte[] digestValue = Signer.Hash(signer.Digest, output[..hole.Start], output[hole.End..]);
+        Fill(output, hole, signer.Cms(digestValue, null, timestamp),
+            timestamp is null ? "signature" : "signature and its time stamp");
+    }
+
+    /// <summary>Fills in the byte range and the token of the document time stamp written at <paramref name="offset"/>.</summary>
+    internal static void FinishTimestamp(byte[] output, int offset, TimestampAuthority timestamp)
+    {
+        var hole = ByteRange(output, offset);
+        Fill(output, hole, timestamp.Stamp(Asn1.Concat(output[..hole.Start], output[hole.End..])), "time stamp token");
     }
 
     /// <summary><paramref name="text"/> in a standard font's encoding, with ? for what it cannot show.</summary>

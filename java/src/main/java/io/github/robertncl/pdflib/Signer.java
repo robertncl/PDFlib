@@ -262,6 +262,14 @@ public final class Signer {
      * attributes (with one, only builds the message, to learn its size).
      */
     byte[] cms(byte[] digestValue, byte[] signature) {
+        return cms(digestValue, signature, null);
+    }
+
+    /**
+     * The CMS SignedData, as above; with {@code timestamp}, the authority stamps the signature value,
+     * and the token becomes an unsigned attribute (RFC 3161, appendix A).
+     */
+    byte[] cms(byte[] digestValue, byte[] signature, TimestampAuthority timestamp) {
         byte[] attributes = attributes(digestValue);
         CertificateInfo cert = certificate();
         if (signature == null) {
@@ -279,6 +287,11 @@ public final class Signer {
         byte[] signatureAlgorithm = cert.rsaModulus != null
                 ? Asn1.sequence(Asn1.oid(CertificateInfo.RSA), Asn1.nul())
                 : Asn1.sequence(Asn1.oid(Ec.ECDSA_WITH.get(digest)));
+        byte[] unsigned = new byte[0];
+        if (timestamp != null) {
+            byte[] token = timestamp.stamp(signature);
+            unsigned = Asn1.tlv(0xA1, Asn1.sequence(Asn1.oid(Signatures.SIGNATURE_TIME_STAMP), Asn1.setOf(token)));
+        }
         byte[] digestAlgorithm = Asn1.sequence(Asn1.oid(DIGESTS.get(digest)[0]));
         byte[] signerInfo = Asn1.sequence(
                 Asn1.integer(1),
@@ -286,7 +299,8 @@ public final class Signer {
                 digestAlgorithm,
                 Asn1.tlv(0xA0, Asn1.parse(attributes).content), // [0] IMPLICIT: the SET's content
                 signatureAlgorithm,
-                Asn1.octets(signature));
+                Asn1.octets(signature),
+                unsigned);
         List<byte[]> ders = new ArrayList<>();
         for (CertificateInfo c : certificates) {
             ders.add(c.der());
@@ -305,7 +319,13 @@ public final class Signer {
      * signature may be a few bytes shorter, and is padded).
      */
     int contentsSize() {
-        return cms(new byte[hash(digest).length], new byte[size]).length;
+        return contentsSize(null);
+    }
+
+    /** The same, with room for a time stamp token and the attribute around it. */
+    int contentsSize(TimestampAuthority timestamp) {
+        int base = cms(new byte[hash(digest).length], new byte[size]).length;
+        return base + (timestamp != null ? timestamp.size() + 64 : 0);
     }
 
     /** The largest size of a signature, in bytes: that of the key's modulus for RSA. */

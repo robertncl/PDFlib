@@ -183,6 +183,8 @@ final class Signatures {
         CertificateInfo cert;
         long signedLength;
         boolean covers;
+        TimestampInfo timestamp;
+        OffsetDateTime time; // the time stamp's, for a document time stamp
 
         Result(String name, String reason, String location, String contactInfo, String subFilter,
                 List<Long> byteRange, OffsetDateTime signingTime) {
@@ -196,8 +198,8 @@ final class Signatures {
         }
 
         SignatureInfo done(String problem, boolean intact, boolean valid) {
-            return new SignatureInfo(name, signer, signingTime, reason, location, contactInfo, subFilter, byteRange,
-                    signedLength, covers, intact, valid, problem, certificates, cert);
+            return new SignatureInfo(name, signer, time != null ? time : signingTime, reason, location, contactInfo,
+                    subFilter, byteRange, signedLength, covers, intact, valid, problem, certificates, cert, timestamp);
         }
     }
 
@@ -247,29 +249,69 @@ final class Signatures {
         signedBytes.write(data, 0, (int) holeStart);
         signedBytes.write(data, (int) holeEnd, (int) (end - holeEnd));
         byte[] signed = signedBytes.toByteArray();
+        if (sub.equals("ETSI.RFC3161")) { // a document time stamp (ISO 32000-2, 12.8.5)
+            TimestampInfo stamp = checkToken(contents.getValue(), signed);
+            r.signer = stamp.authority();
+            r.certificates = stamp.certificates();
+            r.cert = stamp.certificate();
+            r.timestamp = stamp;
+            r.time = stamp.time();
+            return r.done(stamp.problem(), stamp.intact(), stamp.valid());
+        }
         if (!sub.equals("adbe.pkcs7.detached") && !sub.equals("ETSI.CAdES.detached")) {
             return r.done("signatures of the kind " + (sub.isEmpty() ? "(none)" : sub) + " are not supported",
                     false, false);
         }
-        String digest;
-        Asn1.Node attributes = null;
-        String algorithm;
-        byte[] signature;
-        List<CertificateInfo> certificates = new ArrayList<>();
-        CertificateInfo cert = null;
+        SignedData sd;
         try {
-            Asn1.Node cms = Asn1.parse(contents.getValue());
+            sd = new SignedData(contents.getValue());
+        } catch (Asn1.Asn1Exception | IndexOutOfBoundsException e) {
+            return r.done("the signature cannot be read: " + e.getMessage(), false, false);
+        }
+        r.signer = sd.cert != null ? sd.cert.commonName() : "";
+        r.certificates = sd.certificates;
+        r.cert = sd.cert;
+        if (sd.timestampToken != null) {
+            r.timestamp = checkToken(sd.timestampToken, sd.signature);
+        }
+        Verdict v = sd.verify(signed);
+        return r.done(v.problem, v.intact, v.valid);
+    }
+
+    /** Whether the content is what was signed, whether the signature matches, and why not. */
+    record Verdict(boolean intact, boolean valid, String problem) {
+    }
+
+    /** A CMS SignedData message (RFC 5652, 5) and its first signer, read. */
+    static final class SignedData {
+        final String contentType;
+        final byte[] content; // the encapsulated content, or null
+        final List<CertificateInfo> certificates;
+        final CertificateInfo cert;
+        final String digest;
+        final Asn1.Node attributes;
+        final String algorithm;
+        final byte[] signature;
+        final byte[] timestampToken;
+
+        SignedData(byte[] der) {
+            Asn1.Node cms = Asn1.parse(der);
             if (cms.tag != Asn1.SEQUENCE || !cms.child(0, Asn1.OID).toOid().equals(Signer.SIGNED_DATA)) {
                 throw new Asn1.Asn1Exception("not CMS signed data");
             }
             Asn1.Node signedData = cms.child(1, 0xA0).child(0, Asn1.SEQUENCE);
             List<Asn1.Node> parts = signedData.children();
+            Asn1.Node contentInfo = parts.get(2);
+            contentType = contentInfo.child(0, Asn1.OID).toOid();
+            content = contentInfo.children().size() > 1
+                    ? contentInfo.child(1, 0xA0).child(0, Asn1.OCTET_STRING).content : null;
+            List<CertificateInfo> found = new ArrayList<>();
             for (Asn1.Node part : parts.subList(Math.min(3, parts.size()), parts.size())) {
                 if (part.tag == 0xA0) { // [0] certificates
                     for (Asn1.Node item : part.children()) {
                         if (item.tag == Asn1.SEQUENCE) {
                             try {
-                                certificates.add(CertificateInfo.fromDer(item.raw));
+                                found.add(CertificateInfo.fromDer(item.raw));
                             } catch (IllegalArgumentException e) {
                                 // another kind of certificate, or a damaged one
                             }
@@ -277,6 +319,7 @@ final class Signatures {
                     }
                 }
             }
+            certificates = List.copyOf(found);
             Asn1.Node infos = parts.get(parts.size() - 1);
             if (infos.tag != Asn1.SET || infos.children().isEmpty()) {
                 throw new Asn1.Asn1Exception("no signer");
@@ -286,94 +329,173 @@ final class Signatures {
             if (fields.get(2).tag != Asn1.SEQUENCE) {
                 throw new Asn1.Asn1Exception("bad digest algorithm");
             }
+            CertificateInfo match = null;
             for (CertificateInfo candidate : certificates) {
                 if (sid.tag == Asn1.SEQUENCE) {
                     if (Arrays.equals(candidate.issuerRaw, sid.child(0).raw)
                             && candidate.serialNumber().equals(sid.child(1, Asn1.INTEGER).toBigInteger())) {
-                        cert = candidate;
+                        match = candidate;
                         break;
                     }
                 } else if (sid.tag == 0x80 && candidate.keyId != null && Arrays.equals(candidate.keyId, sid.content)) {
-                    cert = candidate; // [0] subjectKeyIdentifier
+                    match = candidate; // [0] subjectKeyIdentifier
                     break;
                 }
             }
+            cert = match;
             digest = digestByOid(fields.get(2).child(0, Asn1.OID).toOid());
             int i = 3;
+            Asn1.Node signed = null;
             if (fields.get(i).tag == 0xA0) {
-                attributes = fields.get(i);
+                signed = fields.get(i);
                 i++;
             }
+            attributes = signed;
             algorithm = fields.get(i).child(0, Asn1.OID).toOid();
             signature = fields.get(i + 1).toOctets();
-        } catch (Asn1.Asn1Exception | IndexOutOfBoundsException e) {
-            return r.done("the signature cannot be read: " + e.getMessage(), false, false);
-        }
-        r.signer = cert != null ? cert.commonName() : "";
-        r.certificates = List.copyOf(certificates);
-        r.cert = cert;
-        if (digest == null) {
-            return r.done("the digest algorithm is not supported", false, false);
-        }
-        String ecdsaDigest = null;
-        for (Map.Entry<String, String> entry : Ec.ECDSA_WITH.entrySet()) {
-            if (entry.getValue().equals(algorithm)) {
-                ecdsaDigest = entry.getKey();
-            }
-        }
-        if (algorithm.equals(Ec.EC_PUBLIC_KEY)) {
-            ecdsaDigest = digest;
-        }
-        if (!algorithm.equals(CertificateInfo.RSA) && !algorithm.equals(Signer.DIGESTS.get(digest)[1])
-                && ecdsaDigest == null) {
-            return r.done("the signature algorithm " + algorithm + " is not supported", false, false);
-        }
-        byte[] actual = Signer.hash(digest, signed);
-        Boolean intact;
-        byte[] message;
-        if (attributes != null) {
-            byte[] found = null;
-            try {
-                for (Asn1.Node attribute : attributes.children()) {
-                    if (attribute.child(0, Asn1.OID).toOid().equals(Signer.MESSAGE_DIGEST)) {
-                        found = attribute.child(1, Asn1.SET).child(0).toOctets();
+            byte[] token = null;
+            for (Asn1.Node extra : fields.subList(i + 2, fields.size())) {
+                if (extra.tag == 0xA1) { // [1] unsigned attributes
+                    for (Asn1.Node attribute : extra.children()) {
+                        if (attribute.child(0, Asn1.OID).toOid().equals(SIGNATURE_TIME_STAMP)) {
+                            token = attribute.child(1, Asn1.SET).child(0).raw;
+                        }
                     }
                 }
-            } catch (Asn1.Asn1Exception | IndexOutOfBoundsException e) {
-                // no readable digest: not intact
             }
-            intact = found != null && Arrays.equals(found, actual);
-            message = attributes.raw.clone();
-            message[0] = Asn1.SET; // the attributes are signed as a SET (RFC 5652, 5.4)
-        } else {
-            intact = null; // only the signature itself can tell
-            message = signed;
+            timestampToken = token;
         }
-        if (cert == null) {
-            return r.done("the signer's certificate is not in the signature", Boolean.TRUE.equals(intact), false);
-        }
-        boolean verified;
-        if (ecdsaDigest != null) {
-            if (cert.ecCurve == null) {
-                return r.done("the signer's key is not an EC key on P-256, P-384 or P-521",
-                        Boolean.TRUE.equals(intact), false);
+
+        Verdict verify(byte[] signed) {
+            if (digest == null) {
+                return new Verdict(false, false, "the digest algorithm is not supported");
             }
-            verified = Ec.verify(cert.ecCurve, cert.ecPoint, ecdsaDigest, message, signature);
-        } else if (cert.rsaModulus == null) {
-            return r.done("the signer's key is not an RSA key", Boolean.TRUE.equals(intact), false);
-        } else {
-            verified = rsaVerify(cert.rsaModulus, cert.rsaExponent, digest, message, signature);
+            String ecdsaDigest = null;
+            for (Map.Entry<String, String> entry : Ec.ECDSA_WITH.entrySet()) {
+                if (entry.getValue().equals(algorithm)) {
+                    ecdsaDigest = entry.getKey();
+                }
+            }
+            if (algorithm.equals(Ec.EC_PUBLIC_KEY)) {
+                ecdsaDigest = digest;
+            }
+            if (!algorithm.equals(CertificateInfo.RSA) && !algorithm.equals(Signer.DIGESTS.get(digest)[1])
+                    && ecdsaDigest == null) {
+                return new Verdict(false, false, "the signature algorithm " + algorithm + " is not supported");
+            }
+            byte[] actual = Signer.hash(digest, signed);
+            Boolean intact;
+            byte[] message;
+            if (attributes != null) {
+                byte[] found = null;
+                try {
+                    for (Asn1.Node attribute : attributes.children()) {
+                        if (attribute.child(0, Asn1.OID).toOid().equals(Signer.MESSAGE_DIGEST)) {
+                            found = attribute.child(1, Asn1.SET).child(0).toOctets();
+                        }
+                    }
+                } catch (Asn1.Asn1Exception | IndexOutOfBoundsException e) {
+                    // no readable digest: not intact
+                }
+                intact = found != null && Arrays.equals(found, actual);
+                message = attributes.raw.clone();
+                message[0] = Asn1.SET; // the attributes are signed as a SET (RFC 5652, 5.4)
+            } else {
+                intact = null; // only the signature itself can tell
+                message = signed;
+            }
+            if (cert == null) {
+                return new Verdict(Boolean.TRUE.equals(intact), false, "the signer's certificate is not in the signature");
+            }
+            boolean verified;
+            if (ecdsaDigest != null) {
+                if (cert.ecCurve == null) {
+                    return new Verdict(Boolean.TRUE.equals(intact), false,
+                            "the signer's key is not an EC key on P-256, P-384 or P-521");
+                }
+                verified = Ec.verify(cert.ecCurve, cert.ecPoint, ecdsaDigest, message, signature);
+            } else if (cert.rsaModulus == null) {
+                return new Verdict(Boolean.TRUE.equals(intact), false, "the signer's key is not an RSA key");
+            } else {
+                verified = rsaVerify(cert.rsaModulus, cert.rsaExponent, digest, message, signature);
+            }
+            if (intact == null) {
+                intact = verified;
+            }
+            if (!intact) {
+                return new Verdict(false, false, "the document was changed after it was signed");
+            }
+            if (!verified) {
+                return new Verdict(true, false, "the signature does not match the signer's certificate");
+            }
+            return new Verdict(true, true, null);
         }
-        if (intact == null) {
-            intact = verified;
+    }
+
+    // -- time stamps -------------------------------------------------------------------------
+
+    static final String SIGNATURE_TIME_STAMP = "1.2.840.113549.1.9.16.2.14"; // id-aa-signatureTimeStampToken
+    static final String TST_INFO = "1.2.840.113549.1.9.16.1.4"; // id-ct-TSTInfo
+    private static final java.util.regex.Pattern GENERALIZED_TIME = java.util.regex.Pattern.compile(
+            "(\\d{4})(\\d{2})(\\d{2})(\\d{2})(\\d{2})(\\d{2})(?:[.,](\\d{1,9}))?Z");
+
+    /** A GeneralizedTime in UTC, as RFC 3161 writes it: YYYYMMDDHHMMSS[.f...]Z. */
+    private static OffsetDateTime generalizedTime(Asn1.Node node) {
+        java.util.regex.Matcher m = GENERALIZED_TIME.matcher(new String(node.content, StandardCharsets.ISO_8859_1));
+        if (node.tag != 0x18 || !m.matches()) {
+            throw new Asn1.Asn1Exception("bad time");
         }
-        if (!intact) {
-            return r.done("the document was changed after it was signed", false, false);
+        String fraction = m.group(7) == null ? "0" : m.group(7);
+        int micro = Integer.parseInt((fraction + "000000").substring(0, 6));
+        try {
+            return OffsetDateTime.of(Integer.parseInt(m.group(1)), Integer.parseInt(m.group(2)),
+                    Integer.parseInt(m.group(3)), Integer.parseInt(m.group(4)), Integer.parseInt(m.group(5)),
+                    Integer.parseInt(m.group(6)), micro * 1000, ZoneOffset.UTC);
+        } catch (DateTimeException e) {
+            throw new Asn1.Asn1Exception("bad time");
         }
-        if (!verified) {
-            return r.done("the signature does not match the signer's certificate", true, false);
+    }
+
+    /** Checks the time stamp token {@code token} (RFC 3161, 2.4.2) of {@code data}. */
+    static TimestampInfo checkToken(byte[] token, byte[] data) {
+        SignedData sd;
+        String policy;
+        String digest;
+        byte[] hashed;
+        java.math.BigInteger serial;
+        OffsetDateTime time;
+        try {
+            sd = new SignedData(token);
+            if (!sd.contentType.equals(TST_INFO) || sd.content == null) {
+                throw new Asn1.Asn1Exception("not a time stamp token");
+            }
+            Asn1.Node info = Asn1.parse(sd.content);
+            policy = info.child(1, Asn1.OID).toOid();
+            Asn1.Node imprint = info.child(2, Asn1.SEQUENCE);
+            digest = digestByOid(imprint.child(0, Asn1.SEQUENCE).child(0, Asn1.OID).toOid());
+            hashed = imprint.child(1, Asn1.OCTET_STRING).content;
+            serial = info.child(3, Asn1.INTEGER).toBigInteger();
+            time = generalizedTime(info.child(4));
+        } catch (Asn1.Asn1Exception | IndexOutOfBoundsException e) {
+            return new TimestampInfo(null, "", "", java.math.BigInteger.ZERO, null, false, false,
+                    "the time stamp token cannot be read: " + e.getMessage(), List.of(), null);
         }
-        return r.done(null, true, true);
+        CertificateInfo cert = sd.cert;
+        String authority = cert == null ? "" : cert.commonName().isEmpty() ? cert.subject() : cert.commonName();
+        if (digest == null) {
+            return new TimestampInfo(time, authority, policy, serial, null, false, false,
+                    "the time stamp's digest algorithm is not supported", sd.certificates, cert);
+        }
+        if (!Arrays.equals(Signer.hash(digest, data), hashed)) {
+            return new TimestampInfo(time, authority, policy, serial, digest, false, false,
+                    "the time stamp is for other data", sd.certificates, cert);
+        }
+        Verdict v = sd.verify(sd.content);
+        if (!v.valid) {
+            return new TimestampInfo(time, authority, policy, serial, digest, true, false,
+                    "the time stamp token is not valid: " + v.problem, sd.certificates, cert);
+        }
+        return new TimestampInfo(time, authority, policy, serial, digest, true, true, null, sd.certificates, cert);
     }
 
     // -- writing ---------------------------------------------------------------------------
@@ -383,14 +505,14 @@ final class Signatures {
      * signature, which are filled in when the file is written.
      */
     static PdfDictionary signatureDictionary(Signer signer, OffsetDateTime time, String reason, String location,
-            String contactInfo) {
+            String contactInfo, TimestampAuthority timestamp) {
         PdfDictionary d = new PdfDictionary()
                 .put("Type", new PdfName("Sig"))
                 .put("Filter", new PdfName("Adobe.PPKLite"))
                 .put("SubFilter", new PdfName("ETSI.CAdES.detached"))
                 .put("ByteRange", new PdfArray(List.of(new PdfInteger(0), new PdfInteger(PLACEHOLDER),
                         new PdfInteger(PLACEHOLDER), new PdfInteger(PLACEHOLDER))))
-                .put("Contents", new PdfString(new byte[signer.contentsSize()], true))
+                .put("Contents", new PdfString(new byte[signer.contentsSize(timestamp)], true))
                 .put("M", new PdfString(pdfDate(time).getBytes(StandardCharsets.US_ASCII)));
         if (!signer.certificate().commonName().isEmpty()) {
             d.put("Name", PdfString.text(signer.certificate().commonName()));
@@ -425,7 +547,25 @@ final class Signatures {
      * Fills in the byte range and the signature of the signature dictionary written at {@code
      * offset}: everything else in {@code out} is final.
      */
-    static void finish(byte[] out, int offset, Signer signer) {
+    /**
+     * The dictionary of a document time stamp (ISO 32000-2, 12.8.5), with room for the byte range
+     * and the token, which are filled in when the file is written.
+     */
+    static PdfDictionary timestampDictionary(TimestampAuthority timestamp) {
+        return new PdfDictionary()
+                .put("Type", new PdfName("DocTimeStamp"))
+                .put("Filter", new PdfName("Adobe.PPKLite"))
+                .put("SubFilter", new PdfName("ETSI.RFC3161"))
+                .put("ByteRange", new PdfArray(List.of(new PdfInteger(0), new PdfInteger(PLACEHOLDER),
+                        new PdfInteger(PLACEHOLDER), new PdfInteger(PLACEHOLDER))))
+                .put("Contents", new PdfString(new byte[timestamp.size()], true));
+    }
+
+    /**
+     * Fills in the byte range of the signature dictionary written at {@code offset}; returns the
+     * start and end of the Contents string.
+     */
+    private static int[] byteRange(byte[] out, int offset) {
         int marker = indexOf(out, "/ByteRange [", offset) + "/ByteRange ".length();
         int close = indexOf(out, "]", marker) + 1;
         int holeStart = indexOf(out, "/Contents <", offset) + "/Contents ".length();
@@ -434,16 +574,41 @@ final class Signatures {
         byte[] text = (ranges + " ".repeat(close - marker - ranges.length() - 1) + "]")
                 .getBytes(StandardCharsets.US_ASCII);
         System.arraycopy(text, 0, out, marker, text.length);
-        byte[] digestValue = Signer.hash(signer.digest(), Arrays.copyOfRange(out, 0, holeStart),
-                Arrays.copyOfRange(out, holeEnd, out.length));
-        byte[] value = HexFormat.of().withUpperCase().formatHex(signer.cms(digestValue, null))
-                .getBytes(StandardCharsets.US_ASCII);
-        int room = holeEnd - holeStart - 2;
+        return new int[] {holeStart, holeEnd};
+    }
+
+    private static byte[] outside(byte[] out, int[] hole) {
+        byte[] signed = Arrays.copyOf(out, hole[0] + out.length - hole[1]);
+        System.arraycopy(out, hole[1], signed, hole[0], out.length - hole[1]);
+        return signed;
+    }
+
+    private static void fill(byte[] out, int[] hole, byte[] der, String what) {
+        byte[] value = HexFormat.of().withUpperCase().formatHex(der).getBytes(StandardCharsets.US_ASCII);
+        int room = hole[1] - hole[0] - 2;
         if (value.length > room) {
-            throw new IllegalStateException("the signature does not fit the room left for it");
+            throw new IllegalStateException("the " + what + " (" + der.length
+                    + " bytes) does not fit the room left for it (" + room / 2 + " bytes)");
         }
-        System.arraycopy(value, 0, out, holeStart + 1, value.length);
-        Arrays.fill(out, holeStart + 1 + value.length, holeEnd - 1, (byte) '0'); // zeros pad a shorter one
+        System.arraycopy(value, 0, out, hole[0] + 1, value.length);
+        Arrays.fill(out, hole[0] + 1 + value.length, hole[1] - 1, (byte) '0'); // zeros pad a shorter one
+    }
+
+    /**
+     * Fills in the byte range and the signature of the signature dictionary written at {@code
+     * offset}: everything else in {@code out} is final.
+     */
+    static void finish(byte[] out, int offset, Signer signer, TimestampAuthority timestamp) {
+        int[] hole = byteRange(out, offset);
+        byte[] digestValue = Signer.hash(signer.digest(), outside(out, hole));
+        fill(out, hole, signer.cms(digestValue, null, timestamp),
+                timestamp == null ? "signature" : "signature and its time stamp");
+    }
+
+    /** Fills in the byte range and the token of the document time stamp written at {@code offset}. */
+    static void finishTimestamp(byte[] out, int offset, TimestampAuthority timestamp) {
+        int[] hole = byteRange(out, offset);
+        fill(out, hole, timestamp.stamp(outside(out, hole)), "time stamp token");
     }
 
     /** {@code text} in a standard font's encoding, with {@code ?} for what it cannot show. */
