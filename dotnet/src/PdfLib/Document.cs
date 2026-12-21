@@ -383,6 +383,17 @@ public class Page
     public IReadOnlyList<KeyValuePair<string, Image>> Images => _images;
 
     /// <summary>
+    /// Draws <paramref name="svg"/> as vector graphics with its lower-left corner at (x, y). Without
+    /// a width and height it is drawn at its own size; with only one of them, the other follows from
+    /// its aspect ratio; with both, its <c>preserveAspectRatio</c> decides how it fits.
+    /// </summary>
+    public void DrawSvg(Svg svg, double x, double y, double? width = null, double? height = null)
+    {
+        ArgumentNullException.ThrowIfNull(svg);
+        svg.Draw(this, x, y, width, height);
+    }
+
+    /// <summary>
     /// Draws <paramref name="image"/> with its lower-left corner at (x, y). Without a width and
     /// height, each pixel is one point; with only one of them, the other follows from the image's
     /// aspect ratio. An image drawn several times, on any pages, is stored once.
@@ -1111,25 +1122,26 @@ public class Page
 
     private readonly List<KeyValuePair<string, (Pattern Pattern, double[]? Matrix)>> _patterns = new(); // in order of first use
 
+    // The resource of each pattern drawn with each matrix (empty for none), to find it again at once.
+    private readonly Dictionary<Pattern, Dictionary<string, string>> _patternNames = new(ReferenceEqualityComparer.Instance);
+
     private void SetPaint(object value, bool stroke)
     {
         if (value is Pattern pattern)
         {
             double[] m = Matrix();
             double[]? matrix = SameValues(m, new double[] { 1, 0, 0, 1, 0, 0 }) ? null : m;
-            string? resource = null;
-            foreach (var (name, use) in _patterns)
+            // The exact values (-0.0 as 0.0, as == has it), as the bits of each.
+            string key = matrix is null ? "" : string.Join(",", matrix.Select(v => BitConverter.DoubleToInt64Bits(v + 0.0)));
+            if (!_patternNames.TryGetValue(pattern, out Dictionary<string, string>? names))
             {
-                if (ReferenceEquals(use.Pattern, pattern) && SameValues(use.Matrix, matrix))
-                {
-                    resource = name;
-                    break;
-                }
+                _patternNames[pattern] = names = new Dictionary<string, string>(StringComparer.Ordinal);
             }
-            if (resource is null)
+            if (!names.TryGetValue(key, out string? resource))
             {
                 resource = "P" + (_patterns.Count + 1);
                 _patterns.Add(new(resource, (pattern, matrix)));
+                names[key] = resource;
             }
             if (pattern.UsesCmyk)
             {

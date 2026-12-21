@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE svg [ <!ENTITY lol "lololol"> ]>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="200" height="120" viewBox="0 0 200 120">
+  <style><![CDATA[ .warm { fill: tomato; stroke: #333; stroke-width: 2 } #big { opacity: .5 } ]]></style>
+  <defs>
+    <linearGradient id="g1" x1="0" x2="1"><stop offset="0" stop-color="gold"/><stop offset="100%" stop-color="rgb(0,128,255)"/></linearGradient>
+    <radialGradient id="g2"><stop offset="0" stop-color="white"/><stop offset="1" stop-color="navy"/></radialGradient>
+    <clipPath id="c"><circle cx="160" cy="60" r="30"/></clipPath>
+    <symbol id="s" viewBox="0 0 10 10"><path d="M0 0 L10 10 M10 0 L0 10" stroke="black"/></symbol>
+  </defs>
+  <rect x="5" y="5" width="190" height="110" rx="10" fill="url(#g1)"/>
+  <circle class="warm" cx="40" cy="40" r="25"/>
+  <ellipse id="big" cx="100" cy="40" rx="30" ry="15" fill="url(#g2)"/>
+  <path d="M10 100 q 20 -30 40 0 t 40 0 a20 10 30 1 1 30 0" fill="none" stroke="purple" stroke-dasharray="4 2" stroke-linecap="round"/>
+  <g transform="translate(130 30) rotate(15)"><polygon points="0,0 20,0 10,15" fill="hsl(120, 60%, 40%)" stroke="black"/></g>
+  <rect x="130" y="30" width="60" height="60" fill="green" clip-path="url(#c)"/>
+  <use xlink:href="#s" x="170" y="95" width="20" height="20"/>
+  <text x="100" y="80" font-family="Times New Roman" font-size="14" text-anchor="middle" fill="#202020">Hello <tspan font-weight="bold" fill="red">SVG</tspan> &amp; PDF &lol;</text>
+</svg>

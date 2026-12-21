@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="300" height="120">
+  <image x="10" y="10" width="100" height="100" href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACgAAAAUCAIAAABwJOjsAAAALUlEQVR4nGP4z8AwIGhgbB21mK4W41fw/z8DjdCoxaMWj1o8avGoxaMWDz6LAWbT3VtBpJ2IAAAAAElFTkSuQmCC"/>
+  <image x="120" y="10" width="160" height="60" preserveAspectRatio="xMaxYMid meet" href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACgAAAAUCAIAAABwJOjsAAAALUlEQVR4nGP4z8AwIGhgbB21mK4W41fw/z8DjdCoxaMWj1o8avGoxaMWDz6LAWbT3VtBpJ2IAAAAAElFTkSuQmCC"/>
+  <image x="120" y="75" width="160" height="40" preserveAspectRatio="xMidYMid slice" href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACgAAAAUCAIAAABwJOjsAAAALUlEQVR4nGP4z8AwIGhgbB21mK4W41fw/z8DjdCoxaMWj1o8avGoxaMWDz6LAWbT3VtBpJ2IAAAAAElFTkSuQmCC" opacity="0.5"/>
+  <image x="0" y="0" width="10" height="10" href="https://example.com/logo.png"/>
+  <image x="0" y="0" width="10" height="10" href="logo.png"/>
+</svg>

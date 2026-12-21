@@ -63,6 +63,7 @@ from .writer import PdfWriter
 
 if TYPE_CHECKING:
     from .signatures import CertificateInfo
+    from .svg import Svg
     from .tables import Table, TableResult
 
 __all__ = ["Bookmark", "Document", "Page", "PageSize", "DocumentInfo", "wrap_text"]
@@ -147,6 +148,8 @@ class Page:
         self.shadings: dict[str, Gradient] = {}
         #: Pattern resources (8.7.3) this page uses: resource name -> (pattern, its matrix), in order of first use.
         self.patterns: dict[str, tuple[Pattern, Matrix]] = {}
+        # The resource of each pattern drawn with each matrix, to find it again at once.
+        self._pattern_names: dict[tuple[int, Matrix], str] = {}
         self._scopes: list[GraphicsScope] = []  # opacity, transformation, clipping and layers, innermost last
         #: Layers (optional content groups) this page draws in: resource name -> layer, in order of first use.
         self.properties: dict[str, Layer] = {}
@@ -480,6 +483,18 @@ class Page:
         with marked(self, "Figure"):
             self.content.save_state().transform(width, 0, 0, height, x, y).draw_xobject(resource).restore_state()
 
+    def draw_svg(self, svg: "Svg", x: float, y: float, width: float | None = None,
+                 height: float | None = None) -> None:
+        """Draw ``svg`` (an :class:`Svg`) as vector graphics with its lower-left
+        corner at (x, y). Without ``width`` and ``height`` it is drawn at its own
+        size; with only one of them, the other follows from its aspect ratio;
+        with both, its ``preserveAspectRatio`` decides how it fits."""
+        from .svg import Svg
+
+        if not isinstance(svg, Svg):
+            raise TypeError("draw_svg needs an Svg")
+        svg.draw(self, x, y, width, height)
+
     def draw_barcode(self, barcode: Barcode, x: float, y: float, width: float, height: float | None = None,
                      color: Paint = (0, 0, 0), alt: str | None = None) -> None:
         """Draw ``barcode`` (a :class:`Code128` or :class:`QRCode`) with its
@@ -764,10 +779,12 @@ class Page:
     def _paint(self, color: "Paint | Pattern", stroke: bool) -> None:
         if isinstance(color, Pattern):
             matrix = self._matrix()
-            resource = next((name for name, (p, m) in self.patterns.items() if p is color and m == matrix), None)
+            key = (id(color), matrix)  # the pattern stays alive in self.patterns, so its id is its own
+            resource = self._pattern_names.get(key)
             if resource is None:
                 resource = f"P{len(self.patterns) + 1}"
                 self.patterns[resource] = (color, matrix)
+                self._pattern_names[key] = resource
             if color.cmyk:
                 self._cmyk = True
             (self.content.set_stroke_pattern if stroke else self.content.set_fill_pattern)(resource)

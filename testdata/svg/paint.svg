@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="300" height="200" viewBox="0 0 300 200">
+  <defs>
+    <linearGradient id="a" x1="0%" y1="0%" x2="0%" y2="100%"><stop offset="0" stop-color="#ff0"/><stop offset="0.5" stop-color="#f00"/><stop offset="0.5" stop-color="#00f"/><stop offset="1" stop-color="#0ff"/></linearGradient>
+    <linearGradient id="b" xlink:href="#a" gradientTransform="rotate(45 .5 .5)"/>
+    <linearGradient id="u" gradientUnits="userSpaceOnUse" x1="200" y1="0" x2="300" y2="0"><stop offset="0" style="stop-color:green"/><stop offset="1" style="stop-color:white"/></linearGradient>
+    <radialGradient id="r" cx="0.3" cy="0.3" r="0.7" fx="0.2" fy="0.2"><stop offset="0" stop-color="white"/><stop offset="1" stop-color="darkred"/></radialGradient>
+    <clipPath id="bb" clipPathUnits="objectBoundingBox"><circle cx="0.5" cy="0.5" r="0.5"/></clipPath>
+    <clipPath id="two"><rect x="10" y="110" width="40" height="80"/><rect x="60" y="110" width="40" height="80" transform="rotate(10 80 150)"/></clipPath>
+  </defs>
+  <rect x="10" y="10" width="80" height="80" fill="url(#a)"/>
+  <rect x="110" y="10" width="80" height="80" fill="url(#b)" stroke="url(#u) black" stroke-width="6"/>
+  <rect x="200" y="10" width="90" height="80" fill="url(#u)"/>
+  <circle cx="160" cy="150" r="40" fill="url(#r)"/>
+  <rect x="210" y="110" width="80" height="80" fill="purple" clip-path="url(#bb)"/>
+  <g clip-path="url(#two)"><rect x="0" y="100" width="120" height="100" fill="url(#r)"/></g>
+  <g fill="currentColor" color="olive" style="opacity:0.8"><rect x="125" y="95" width="20" height="10"/></g>
+  <rect x="5" y="95" width="10" height="10" fill="url(#missing) magenta"/>
+  <rect x="20" y="95" width="10" height="10" fill="#0f08"/>
+</svg>

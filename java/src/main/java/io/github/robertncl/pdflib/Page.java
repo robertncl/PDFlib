@@ -653,6 +653,23 @@ public class Page {
         Structure.end(this, marked);
     }
 
+    /** Draws {@code svg} as vector graphics at its own size, with its lower-left corner at (x, y). */
+    public void drawSvg(Svg svg, double x, double y) {
+        drawSvg(svg, x, y, null, null);
+    }
+
+    /**
+     * Draws {@code svg} as vector graphics with its lower-left corner at (x, y). With a null
+     * width and height it is drawn at its own size; with only one of them null, the other
+     * follows from its aspect ratio; with both, its {@code preserveAspectRatio} decides how it fits.
+     */
+    public void drawSvg(Svg svg, double x, double y, Double width, Double height) {
+        if (svg == null) {
+            throw new NullPointerException("drawSvg needs an Svg");
+        }
+        svg.draw(this, x, y, width, height);
+    }
+
     /** Draws {@code image} at (x, y), one point per pixel. */
     public void drawImage(Image image, double x, double y) {
         drawImage(image, x, y, null, null);
@@ -1163,21 +1180,25 @@ public class Page {
     }
 
     private final Map<String, PatternUse> patterns = new LinkedHashMap<>(); // Pattern resources, in order of first use
+    // The resource of each pattern drawn with each matrix (null for none), to find it again at once.
+    private final Map<Pattern, Map<java.util.List<Double>, String>> patternNames = new java.util.IdentityHashMap<>();
 
     private void paint(Object color, boolean stroke) {
         if (color instanceof Pattern pattern) {
             double[] m = matrix();
             double[] matrix = sameValues(m, new double[] {1, 0, 0, 1, 0, 0}) ? null : m;
-            String resource = null;
-            for (Map.Entry<String, PatternUse> e : patterns.entrySet()) {
-                if (e.getValue().pattern() == pattern && sameValues(e.getValue().matrix(), matrix)) {
-                    resource = e.getKey();
-                    break;
+            java.util.List<Double> key = new java.util.ArrayList<>();
+            if (matrix != null) {
+                for (double v : matrix) {
+                    key.add(v + 0.0); // -0.0 is 0.0, as == has it
                 }
             }
+            Map<java.util.List<Double>, String> names = patternNames.computeIfAbsent(pattern, p -> new java.util.HashMap<>());
+            String resource = names.get(key);
             if (resource == null) {
                 resource = "P" + (patterns.size() + 1);
                 patterns.put(resource, new PatternUse(pattern, matrix));
+                names.put(key, resource);
             }
             if (pattern instanceof Gradient g ? g.isCmyk() : ((TilingPattern) pattern).isCmyk()) {
                 cmyk = true;

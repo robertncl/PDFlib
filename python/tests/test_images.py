@@ -107,6 +107,15 @@ def test_png_too_large_to_split_alpha():
         Image.from_bytes(data)
 
 
+def test_png_sizes_past_the_format_limit_are_refused():
+    # PNG allows at most 2^31 - 1 pixels a side, as do the Java and .NET readers.
+    header = (44).to_bytes(4, "big") + (0xC0000014).to_bytes(4, "big") + bytes([8, 2, 0, 0, 0])
+    data = (b"\x89PNG\r\n\x1a\n" + png_chunk(b"IHDR", header) + png_chunk(b"IDAT", zlib.compress(b"\x00"))
+            + png_chunk(b"IEND", b""))
+    with pytest.raises(ImageFormatError, match="unsupported PNG header"):
+        Image.from_bytes(data)
+
+
 def png_chunk(kind, data):
     return len(data).to_bytes(4, "big") + kind + data + zlib.crc32(kind + data).to_bytes(4, "big")
 
