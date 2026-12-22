@@ -9,7 +9,9 @@ namespace PdfLib;
 /// either the private key of the signer's certificate or a function that signs with it. The key is
 /// RSA, or EC on P-256, P-384 or P-521; the digest is SHA-256, SHA-384 or SHA-512. ECDSA signatures
 /// made from a key given here use the deterministic nonces of RFC 6979, so signing the same bytes
-/// twice gives the same file.
+/// twice gives the same file. An RSA key signs with PKCS #1 v1.5, or with RSA-PSS (RFC 8017, 8.1)
+/// after <see cref="WithPss"/> or if the certificate says its key is for that only; RSA-PSS takes a
+/// random salt, so each signature is different.
 /// </summary>
 public sealed class Signer
 {
@@ -31,7 +33,10 @@ public sealed class Signer
     private readonly Func<byte[], byte[]> _sign;
     private readonly int _size;
 
-    private Signer(IReadOnlyList<CertificateInfo> certificates, string digest, Func<byte[], byte[]> sign)
+    private readonly Func<byte[], byte[]> _signPss; // the same, for RSA-PSS
+
+    private Signer(IReadOnlyList<CertificateInfo> certificates, string digest, Func<byte[], byte[]> sign,
+        Func<byte[], byte[]>? signPss = null, bool pss = false)
     {
         if (certificates.Count == 0)
         {
@@ -54,7 +59,35 @@ public sealed class Signer
         {
             throw new ArgumentException("the certificate's key is neither RSA nor EC on P-256, P-384 or P-521");
         }
+        if (pss && cert.RsaModulus is null)
+        {
+            throw new ArgumentException("RSA-PSS needs an RSA key");
+        }
+        _signPss = signPss ?? sign;
+        IsPss = pss || cert.PssOnly;
+        if (IsPss)
+        {
+            Pss.Parameters p = Pss.Of(Digest);
+            if (!Pss.Allowed(cert, p))
+            {
+                throw new ArgumentException($"the certificate does not let its key sign with {Digest}");
+            }
+            if ((cert.RsaModulus!.Value.GetBitLength() + 6) / 8 < 2 * p.Salt + 2)
+            {
+                throw new ArgumentException("the RSA key is too short for this digest");
+            }
+        }
     }
+
+    /// <summary>
+    /// This signer, making RSA-PSS signatures (RFC 8017, 8.1): MGF1 of the same digest, and a salt
+    /// as long as the digest. The function of an <see cref="External"/> signer must then sign that way.
+    /// </summary>
+    /// <exception cref="ArgumentException">The key is not an RSA key, or too short for the digest.</exception>
+    public Signer WithPss() => new(Certificates, Digest, _sign, _signPss, true);
+
+    /// <summary>Whether signatures are RSA-PSS.</summary>
+    public bool IsPss { get; }
 
     /// <summary>The signer's certificate.</summary>
     public CertificateInfo Certificate => Certificates[0];
@@ -176,7 +209,8 @@ public sealed class Signer
     {
         string name = DigestName(digest);
         var algorithm = new HashAlgorithmName(name.Replace("-", ""));
-        var signer = new Signer(certificates, digest, data => key.SignData(data, algorithm, RSASignaturePadding.Pkcs1));
+        var signer = new Signer(certificates, digest, data => key.SignData(data, algorithm, RSASignaturePadding.Pkcs1),
+            data => key.SignData(data, algorithm, RSASignaturePadding.Pss));
         byte[] modulus = key.ExportParameters(false).Modulus!;
         if (new BigInteger(modulus, isUnsigned: true, isBigEndian: true) != signer.Certificate.RsaModulus)
         {
@@ -196,12 +230,20 @@ public sealed class Signer
             RSA rsa = RSA.Create();
             if (node.Child(1).Tag == Asn1.Sequence) // PKCS #8 PrivateKeyInfo (RFC 5208)
             {
-                if (node.Child(1).Child(0, Asn1.Oid).ToOid() != CertificateInfo.Rsa)
+                string kind = node.Child(1).Child(0, Asn1.Oid).ToOid();
+                if (kind is not (CertificateInfo.Rsa or CertificateInfo.RsassaPss))
                 {
                     throw new ArgumentException(
                         "the private key does not belong to the first certificate (not an RSA key)");
                 }
-                rsa.ImportPkcs8PrivateKey(node.Raw, out _);
+                if (kind == CertificateInfo.RsassaPss) // the same key: read it as any other
+                {
+                    rsa.ImportRSAPrivateKey(node.Child(2).ToOctets(), out _);
+                }
+                else
+                {
+                    rsa.ImportPkcs8PrivateKey(node.Raw, out _);
+                }
             }
             else // PKCS #1 RSAPrivateKey
             {
@@ -266,7 +308,7 @@ public sealed class Signer
         CertificateInfo cert = Certificate;
         if (signature is null)
         {
-            signature = _sign(attributes);
+            signature = (IsPss ? _signPss : _sign)(attributes);
             int length = signature?.Length ?? 0;
             if (cert.RsaModulus is not null && length != _size)
             {
@@ -277,7 +319,7 @@ public sealed class Signer
                 throw new ArgumentException($"the signature is {length} bytes, more than the {_size} allowed");
             }
         }
-        byte[] signatureAlgorithm = cert.RsaModulus is not null
+        byte[] signatureAlgorithm = IsPss ? Pss.Algorithm(Digest) : cert.RsaModulus is not null
             ? Asn1.Seq(Asn1.ObjectId(CertificateInfo.Rsa), Asn1.Null())
             : Asn1.Seq(Asn1.ObjectId(Ec.EcdsaWith[Digest]));
         byte[] unsigned = Array.Empty<byte>();

@@ -129,6 +129,6 @@ def recipient_certificates(source: bytes | str | CertificateInfo | Sequence[byte
     if not out:
         raise ValueError("no certificate given")
     for cert in out:
-        if cert._rsa is None:
+        if cert._rsa is None or cert._pss_only:
             raise ValueError(f"only certificates with RSA keys can be recipients, not {cert.subject!r}")
     return out

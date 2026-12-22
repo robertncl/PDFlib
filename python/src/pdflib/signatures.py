@@ -41,6 +41,8 @@ _SIGNING_CERTIFICATE_V2 = "1.2.840.113549.1.9.16.2.47"
 _SIGNATURE_TIME_STAMP = "1.2.840.113549.1.9.16.2.14"  # id-aa-signatureTimeStampToken (RFC 3161, A)
 _TST_INFO = "1.2.840.113549.1.9.16.1.4"  # id-ct-TSTInfo
 _RSA = "1.2.840.113549.1.1.1"
+_RSASSA_PSS = "1.2.840.113549.1.1.10"
+_MGF1 = "1.2.840.113549.1.1.8"
 _SUBJECT_KEY_ID = "2.5.29.14"
 _AUTHORITY_INFO_ACCESS = "1.3.6.1.5.5.7.1.1"
 _CRL_DISTRIBUTION_POINTS = "2.5.29.31"
@@ -142,6 +144,9 @@ class CertificateInfo:
     _rsa: tuple[int, int] | None = field(repr=False, compare=False)  # modulus, exponent
     _ec: tuple[_ec.Curve, int, int] | None = field(repr=False, compare=False)  # curve, x, y
     _key_id: bytes | None = field(repr=False, compare=False)
+    _pss_only: bool = field(repr=False, compare=False)  # an RSA key for RSA-PSS only (RFC 4055, 1.2)
+    # The digests and shortest salt it names: ("", "", 0) if none, None if they are not supported.
+    _pss: tuple[str, str, int] | None = field(repr=False, compare=False)
 
     @classmethod
     def from_der(cls, der: bytes) -> "CertificateInfo":
@@ -155,9 +160,12 @@ class CertificateInfo:
             issuer = tbs.child(i + 2, asn1.SEQUENCE)
             subject = tbs.child(i + 4, asn1.SEQUENCE)
             spki = tbs.child(i + 5, asn1.SEQUENCE)
-            rsa = ec = None
+            rsa = ec = pss = None
             key_algorithm = spki.child(0, asn1.SEQUENCE).child(0, asn1.OID).to_oid()
-            if key_algorithm == _RSA:
+            if key_algorithm in (_RSA, _RSASSA_PSS):
+                if key_algorithm == _RSASSA_PSS:  # a key for RSA-PSS only (RFC 4055, 1.2 and 3.1)
+                    given = spki.child(0, asn1.SEQUENCE).children()
+                    pss = _pss_parameters(given[1]) if len(given) > 1 else ("", "", 0)
                 bits = spki.child(1, asn1.BIT_STRING).content
                 if bits[:1] != b"\x00":
                     raise Asn1Error("bad public key")
@@ -192,9 +200,17 @@ class CertificateInfo:
             return cls(der=der, subject=subject_text, issuer=issuer_text, common_name=common,
                        serial_number=serial.to_int(), ocsp_urls=tuple(ocsp), crl_urls=tuple(crls),
                        ca_issuers_urls=tuple(issuers), _issuer_raw=issuer.raw, _subject_raw=subject.raw,
-                       _key_bits=key_bits, _serial_raw=serial.raw, _rsa=rsa, _ec=ec, _key_id=key_id)
+                       _key_bits=key_bits, _serial_raw=serial.raw, _rsa=rsa, _ec=ec, _key_id=key_id,
+                       _pss_only=key_algorithm == _RSASSA_PSS, _pss=pss)
         except (Asn1Error, IndexError) as e:
             raise ValueError(f"not an X.509 certificate: {e}") from None
+
+    def _allows_pss(self, parameters: tuple[str, str, int]) -> bool:
+        """Whether the key may be used for RSA-PSS with ``parameters``: a key for
+        RSA-PSS only may name its digests and the shortest salt (RFC 4055, 3.3)."""
+        if not self._pss_only or self._pss == ("", "", 0):
+            return True
+        return (self._pss is not None and self._pss[:2] == parameters[:2] and parameters[2] >= self._pss[2])
 
     def is_issued_by(self, issuer: "CertificateInfo") -> bool:
         """Whether ``issuer``'s subject is this certificate's issuer (by name only:
@@ -267,7 +283,7 @@ class _RsaKey:
         try:
             node = asn1.parse(der)
             if node.child(1).tag == asn1.SEQUENCE:  # PKCS #8 PrivateKeyInfo (RFC 5208)
-                if node.child(1).child(0, asn1.OID).to_oid() != _RSA:
+                if node.child(1).child(0, asn1.OID).to_oid() not in (_RSA, _RSASSA_PSS):
                     raise ValueError("the private key does not belong to the first certificate (not an RSA key)")
                 node = asn1.parse(node.child(2).to_octets())
             n, e, d, p, q, dp, dq, qi = (node.child(i, asn1.INTEGER).to_int() for i in range(1, 9))
@@ -297,6 +313,12 @@ class _RsaKey:
         m = int.from_bytes(_pkcs1(_digest_info(digest, _hash(digest, message)), self.size), "big")
         return self._private(m).to_bytes(self.size, "big")
 
+    def sign_pss(self, digest: str, message: bytes) -> bytes:
+        """RSASSA-PSS (RFC 8017, 8.1.1), with a random salt as long as the digest."""
+        value = _hash(digest, message)
+        em = _pss_encode(digest, value, secrets.token_bytes(len(value)), self.n.bit_length() - 1)
+        return self._private(int.from_bytes(em, "big")).to_bytes(self.size, "big")
+
     def decrypt(self, data: bytes) -> bytes | None:
         """RSAES-PKCS1-v1_5 decryption (RFC 8017, 7.2.2); None if ``data`` was not
         encrypted for this key."""
@@ -308,6 +330,96 @@ class _RsaKey:
         if em[:2] != b"\0\2" or separator < 10:  # at least 8 bytes of padding
             return None
         return em[separator + 1:]
+
+
+def _mgf1(digest: str, seed: bytes, length: int) -> bytes:
+    """The mask generation function MGF1 (RFC 8017, B.2.1)."""
+    out = b""
+    counter = 0
+    while len(out) < length:
+        out += _hash(digest, seed + counter.to_bytes(4, "big"))
+        counter += 1
+    return out[:length]
+
+
+def _xor(a: bytes, b: bytes) -> bytes:
+    return bytes(x ^ y for x, y in zip(a, b))
+
+
+def _pss_encode(digest: str, value: bytes, salt: bytes, bits: int) -> bytes:
+    """EMSA-PSS (RFC 8017, 9.1.1) of a message whose digest is ``value``, in ``bits`` bits."""
+    size = (bits + 7) // 8
+    if size < len(value) + len(salt) + 2:
+        raise ValueError("the RSA key is too short for this digest")
+    h = _hash(digest, bytes(8) + value + salt)
+    db = bytes(size - len(salt) - len(h) - 2) + b"\x01" + salt
+    masked = bytearray(_xor(db, _mgf1(digest, h, len(db))))
+    masked[0] &= 0xFF >> (8 * size - bits)
+    return bytes(masked) + h + b"\xbc"
+
+
+def _pss_algorithm(digest: str) -> bytes:
+    """The AlgorithmIdentifier of RSASSA-PSS as this module signs (RFC 4055, 3.1)."""
+    hashed = asn1.sequence(asn1.oid(_DIGESTS[digest][1]), asn1.null())
+    return asn1.sequence(asn1.oid(_RSASSA_PSS), asn1.sequence(
+        asn1.tlv(0xA0, hashed), asn1.tlv(0xA1, asn1.sequence(asn1.oid(_MGF1), hashed)),
+        asn1.tlv(0xA2, asn1.integer(len(_hash(digest, b""))))))
+
+
+def _pss_parameters(node: Node) -> tuple[str, str, int] | None:
+    """RSASSA-PSS-params (RFC 4055, 3.1): the digest, that of MGF1 and the salt's
+    length; None for others than this module can check."""
+    digest: str | None = "SHA-1"
+    mask: str | None = "SHA-1"
+    salt, trailer = 20, 1
+    try:
+        if node.tag != asn1.SEQUENCE:
+            return None
+        for part in node.children():
+            if part.tag == 0xA0:
+                digest = _digest_by_oid(part.child(0, asn1.SEQUENCE).child(0, asn1.OID).to_oid())
+            elif part.tag == 0xA1:
+                function = part.child(0, asn1.SEQUENCE)
+                if function.child(0, asn1.OID).to_oid() != _MGF1:
+                    return None
+                mask = _digest_by_oid(function.child(1, asn1.SEQUENCE).child(0, asn1.OID).to_oid())
+            elif part.tag == 0xA2:
+                salt = part.child(0, asn1.INTEGER).to_int()
+            elif part.tag == 0xA3:
+                trailer = part.child(0, asn1.INTEGER).to_int()
+            else:
+                return None
+    except (Asn1Error, IndexError):
+        return None
+    if digest is None or mask is None or not 0 <= salt <= _MAX_RSA_BITS or trailer != 1:
+        return None
+    return digest, mask, salt
+
+
+def _pss_verify(key: tuple[int, int], parameters: tuple[str, str, int], message: bytes, signature: bytes) -> bool:
+    """RSASSA-PSS (RFC 8017, 8.1.2 and 9.1.2)."""
+    digest, mask, salt_length = parameters
+    n, e = key
+    bits = n.bit_length() - 1
+    size = (bits + 7) // 8
+    value = _hash(digest, message)
+    if (n.bit_length() > _MAX_RSA_BITS or e.bit_length() > _MAX_RSA_BITS or e < 3
+            or len(signature) != (n.bit_length() + 7) // 8 or size < len(value) + salt_length + 2):
+        return False
+    s = int.from_bytes(signature, "big")
+    if s >= n:
+        return False
+    m = pow(s, e, n)
+    if m.bit_length() > bits:
+        return False
+    em = m.to_bytes(size, "big")
+    split = size - len(value) - 1
+    h = em[split:-1]
+    db = bytearray(_xor(em[:split], _mgf1(mask, h, split)))
+    db[0] &= 0xFF >> (8 * size - bits)
+    zeros = split - salt_length - 1
+    return (em[-1] == 0xBC and not any(db[:zeros]) and db[zeros] == 1
+            and _hash(digest, bytes(8) + value + bytes(db[zeros + 1:])) == h)
 
 
 def _rsa_verify(key: tuple[int, int], digest: str, message: bytes, signature: bytes) -> bool:
@@ -353,18 +465,23 @@ class Signer:
     ``"SHA-256"``, ``"SHA-384"`` or ``"SHA-512"``. ECDSA signatures use the
     deterministic nonces of RFC 6979, so signing the same bytes twice gives
     the same file.
+
+    An RSA key signs with PKCS #1 v1.5, or with RSA-PSS (RFC 8017, 8.1) if
+    ``pss`` is true or the certificate says its key is for that only. RSA-PSS
+    takes a random salt, so each signature is different.
     """
 
     def __init__(self, key: bytes | str, certificates: bytes | str | Sequence[bytes],
-                 digest: str = "SHA-256") -> None:
-        self._setup(certificates, digest)
+                 digest: str = "SHA-256", *, pss: bool = False) -> None:
+        self._setup(certificates, digest, pss)
         der = _private_key(key)
         cert = self.certificate
         if cert._rsa is not None:
             rsa = _RsaKey(der)
             if cert._rsa[0] != rsa.n:
                 raise ValueError("the private key does not belong to the first certificate")
-            self._sign: Callable[[bytes], bytes] = lambda data: rsa.sign(self.digest, data)
+            self._sign: Callable[[bytes], bytes] = (
+                lambda data: (rsa.sign_pss if self.pss else rsa.sign)(self.digest, data))
         else:
             assert cert._ec is not None
             try:
@@ -377,18 +494,19 @@ class Signer:
 
     @classmethod
     def external(cls, certificates: bytes | str | Sequence[bytes], sign: Callable[[bytes], bytes],
-                 digest: str = "SHA-256") -> "Signer":
+                 digest: str = "SHA-256", *, pss: bool = False) -> "Signer":
         """A signer whose key is elsewhere, such as in a hardware token: ``sign``
         gets the bytes to sign and returns their signature with ``digest`` (it
-        hashes them itself): RSA PKCS #1 v1.5 for an RSA certificate; for an EC
-        certificate ECDSA, either DER or r and s side by side (as PKCS #11 gives it)."""
+        hashes them itself): RSA PKCS #1 v1.5 for an RSA certificate, or with
+        ``pss`` RSA-PSS with MGF1 of the same digest and a salt as long as the
+        digest; for an EC certificate ECDSA, either DER or r and s side by side (as PKCS #11 gives it)."""
         signer = cls.__new__(cls)
-        signer._setup(certificates, digest)
+        signer._setup(certificates, digest, pss)
         ec = signer.certificate._ec
         signer._sign = sign if ec is None else (lambda data: _ec.normalize_signature(ec[0], sign(data)))
         return signer
 
-    def _setup(self, certificates: bytes | str | Sequence[bytes], digest: str) -> None:
+    def _setup(self, certificates: bytes | str | Sequence[bytes], digest: str, pss: bool) -> None:
         self.certificates = tuple(_certificates(certificates))
         self.certificate = self.certificates[0]
         self.digest = _digest_name(digest)
@@ -398,6 +516,16 @@ class Signer:
             self._size = _ec.max_signature_size(self.certificate._ec[0])  # DER: the longest it can be
         else:
             raise ValueError("the certificate's key is neither RSA nor EC on P-256, P-384 or P-521")
+        if pss and self.certificate._rsa is None:
+            raise ValueError("RSA-PSS needs an RSA key")
+        #: Whether signatures are RSA-PSS.
+        self.pss = pss or self.certificate._pss_only
+        if self.pss:
+            length = len(_hash(self.digest, b""))
+            if not self.certificate._allows_pss((self.digest, self.digest, length)):
+                raise ValueError(f"the certificate does not let its key sign with {self.digest}")
+            if (self.certificate._rsa[0].bit_length() + 6) // 8 < 2 * length + 2:
+                raise ValueError("the RSA key is too short for this digest")
 
     def _attributes(self, digest_value: bytes) -> bytes:
         """The signed attributes, as the SET that is signed (RFC 5652, 5.4)."""
@@ -425,7 +553,9 @@ class Signer:
                 raise ValueError(f"the signature is {len(signature)} bytes, not the {self._size} of the key")
             if len(signature) > self._size:
                 raise ValueError(f"the signature is {len(signature)} bytes, more than the {self._size} allowed")
-        if cert._rsa is not None:
+        if self.pss:
+            signature_algorithm = _pss_algorithm(self.digest)
+        elif cert._rsa is not None:
             signature_algorithm = asn1.sequence(asn1.oid(_RSA), asn1.null())
         else:
             signature_algorithm = asn1.sequence(asn1.oid(_ec.ECDSA_WITH[self.digest]))
@@ -787,6 +917,8 @@ class _SignedData:
             self.attributes = fields[i]
             i += 1
         self.algorithm = fields[i].child(0, asn1.OID).to_oid()
+        given = fields[i].children()
+        self.pss = _pss_parameters(given[1]) if self.algorithm == _RSASSA_PSS and len(given) > 1 else None
         self.signature = fields[i + 1].to_octets()
         self.timestamp_token: bytes | None = None
         for extra in fields[i + 2:]:
@@ -804,7 +936,10 @@ class _SignedData:
         ecdsa_digest = next((name for name, oid in _ec.ECDSA_WITH.items() if oid == algorithm), None)
         if algorithm == _ec.EC_PUBLIC_KEY:
             ecdsa_digest = digest
-        if algorithm != _RSA and algorithm != _DIGESTS[digest][2] and ecdsa_digest is None:
+        if algorithm == _RSASSA_PSS:
+            if self.pss is None or self.pss[0] != digest:  # the same digest (RFC 4056, 3)
+                return False, False, "the RSA-PSS parameters are not supported"
+        elif algorithm != _RSA and algorithm != _DIGESTS[digest][2] and ecdsa_digest is None:
             return False, False, f"the signature algorithm {algorithm} is not supported"
         actual = _hash(digest, content)
         intact: bool | None
@@ -830,6 +965,10 @@ class _SignedData:
             verified = _ec.verify(curve, (x, y), ecdsa_digest, message, self.signature)
         elif cert._rsa is None:
             return bool(intact), False, "the signer's key is not an RSA key"
+        elif self.pss is not None:
+            verified = cert._allows_pss(self.pss) and _pss_verify(cert._rsa, self.pss, message, self.signature)
+        elif cert._pss_only:
+            verified = False
         else:
             verified = _rsa_verify(cert._rsa, digest, message, self.signature)
         if intact is None:

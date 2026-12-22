@@ -20,7 +20,9 @@ import java.util.function.Function;
  * either the private key of the signer's certificate or a function that signs with it. The key is
  * RSA, or EC on P-256, P-384 or P-521; the digest is SHA-256, SHA-384 or SHA-512. ECDSA signatures
  * made from a key given here use the deterministic nonces of RFC 6979, so signing the same bytes
- * twice gives the same file.
+ * twice gives the same file. An RSA key signs with PKCS #1 v1.5, or with RSA-PSS (RFC 8017, 8.1)
+ * after {@link #withPss} or if the certificate says its key is for that only; RSA-PSS takes a
+ * random salt, so each signature is different.
  */
 public final class Signer {
 
@@ -39,9 +41,16 @@ public final class Signer {
     private final List<CertificateInfo> certificates;
     private final String digest;
     private final Function<byte[], byte[]> sign;
+    private final Function<byte[], byte[]> signPss; // the same, for RSA-PSS
+    private final boolean pss;
     private final int size;
 
     private Signer(List<CertificateInfo> certificates, String digest, Function<byte[], byte[]> sign) {
+        this(certificates, digest, sign, sign, false);
+    }
+
+    private Signer(List<CertificateInfo> certificates, String digest, Function<byte[], byte[]> sign,
+            Function<byte[], byte[]> signPss, boolean pss) {
         if (certificates.isEmpty()) {
             throw new IllegalArgumentException("no certificate given");
         }
@@ -59,6 +68,19 @@ public final class Signer {
             };
         } else {
             throw new IllegalArgumentException("the certificate's key is neither RSA nor EC on P-256, P-384 or P-521");
+        }
+        if (pss && cert.rsaModulus == null) {
+            throw new IllegalArgumentException("RSA-PSS needs an RSA key");
+        }
+        this.signPss = signPss;
+        this.pss = pss || cert.pssOnly;
+        if (this.pss) {
+            if (!Pss.allowed(cert, Pss.of(this.digest))) {
+                throw new IllegalArgumentException("the certificate does not let its key sign with " + this.digest);
+            }
+            if ((cert.rsaModulus.bitLength() + 6) / 8 < 2 * Pss.of(this.digest).salt() + 2) {
+                throw new IllegalArgumentException("the RSA key is too short for this digest");
+            }
         }
     }
 
@@ -147,11 +169,24 @@ public final class Signer {
             if (!key.getAlgorithm().equals("EC")) {
                 throw new IllegalArgumentException("the private key does not belong to the first certificate");
             }
-        } else if (!key.getAlgorithm().equals("RSA") && !(key instanceof RSAKey)) {
+        } else if (!key.getAlgorithm().equals("RSA") && !key.getAlgorithm().equals("RSASSA-PSS") && !(key instanceof RSAKey)) {
             throw new IllegalArgumentException("the private key does not belong to the first certificate");
         }
         // A key that cannot be read (in a token, say) signs through its provider.
         String algorithm = name.replace("-", "") + (key.getAlgorithm().equals("EC") ? "withECDSA" : "withRSA");
+        Function<byte[], byte[]> signPss = data -> {
+            try {
+                Pss.Parameters p = Pss.of(name);
+                java.security.Signature s = java.security.Signature.getInstance("RSASSA-PSS");
+                s.setParameter(new java.security.spec.PSSParameterSpec(name, "MGF1",
+                        new java.security.spec.MGF1ParameterSpec(name), p.salt(), 1));
+                s.initSign(key);
+                s.update(data);
+                return s.sign();
+            } catch (GeneralSecurityException e) {
+                throw new IllegalStateException("signing failed: " + e.getMessage(), e);
+            }
+        };
         Signer signer = new Signer(certificates, digest, data -> {
             try {
                 java.security.Signature s = java.security.Signature.getInstance(algorithm);
@@ -161,7 +196,7 @@ public final class Signer {
             } catch (GeneralSecurityException e) {
                 throw new IllegalStateException("signing failed: " + e.getMessage(), e);
             }
-        });
+        }, signPss, false);
         if (key instanceof RSAKey rsa && !rsa.getModulus().equals(signer.certificate().rsaModulus)) {
             throw new IllegalArgumentException("the private key does not belong to the first certificate");
         }
@@ -178,6 +213,21 @@ public final class Signer {
         return new Signer(parse(certificates), digest, sign);
     }
 
+    /**
+     * This signer, making RSA-PSS signatures (RFC 8017, 8.1): MGF1 of the same digest, and a salt as
+     * long as the digest. The function of an {@link #external} signer must then sign that way.
+     *
+     * @throws IllegalArgumentException if the key is not an RSA key, or too short for the digest
+     */
+    public Signer withPss() {
+        return new Signer(certificates, digest, sign, signPss, true);
+    }
+
+    /** Whether signatures are RSA-PSS. */
+    public boolean pss() {
+        return pss;
+    }
+
     private static List<CertificateInfo> parse(List<byte[]> certificates) {
         List<CertificateInfo> out = new ArrayList<>();
         for (byte[] der : certificates) {
@@ -191,10 +241,16 @@ public final class Signer {
         try {
             Asn1.Node node = Asn1.parse(der);
             if (node.child(1).tag == Asn1.SEQUENCE) { // PKCS #8 PrivateKeyInfo (RFC 5208)
-                if (!node.child(1).child(0, Asn1.OID).toOid().equals(CertificateInfo.RSA)) {
+                String kind = node.child(1).child(0, Asn1.OID).toOid();
+                if (!kind.equals(CertificateInfo.RSA) && !kind.equals(CertificateInfo.RSASSA_PSS)) {
                     throw new IllegalArgumentException(
                             "the private key does not belong to the first certificate (not an RSA key)");
                 }
+                if (kind.equals(CertificateInfo.RSASSA_PSS)) { // the same key: read it as any other
+                    node = Asn1.parse(node.child(2).toOctets());
+                }
+            }
+            if (node.child(1).tag == Asn1.SEQUENCE) {
                 pkcs8 = node.raw;
             } else { // PKCS #1 RSAPrivateKey: wrapped as PKCS #8
                 node.child(8, Asn1.INTEGER);
@@ -273,7 +329,7 @@ public final class Signer {
         byte[] attributes = attributes(digestValue);
         CertificateInfo cert = certificate();
         if (signature == null) {
-            signature = sign.apply(attributes);
+            signature = (pss ? signPss : sign).apply(attributes);
             int length = signature == null ? 0 : signature.length;
             if (cert.rsaModulus != null && length != size) {
                 throw new IllegalArgumentException("the signature is " + length + " bytes, not the " + size
@@ -284,7 +340,7 @@ public final class Signer {
                         + " allowed");
             }
         }
-        byte[] signatureAlgorithm = cert.rsaModulus != null
+        byte[] signatureAlgorithm = pss ? Pss.algorithm(digest) : cert.rsaModulus != null
                 ? Asn1.sequence(Asn1.oid(CertificateInfo.RSA), Asn1.nul())
                 : Asn1.sequence(Asn1.oid(Ec.ECDSA_WITH.get(digest)));
         byte[] unsigned = new byte[0];

@@ -29,7 +29,7 @@ same calls produce byte-identical files in every language.
 | Editing: stamps, watermarks, rotation, links, info; incremental update | ✅ | ✅ | ✅ |
 | Editing encrypted files (same passwords, permissions enforced) | ✅ | ✅ | ✅ |
 | Redaction: text, images, paths, forms and annotations removed from areas of a page | ✅ | ✅ | ✅ |
-| Digital signatures: sign (PAdES B-B, RSA or ECDSA on P-256/P-384/P-521) and verify; RFC 3161 time stamps on signatures (B-T) and documents; validation data in a DSS (B-LT, B-LTA) | ✅ | ✅ | ✅ |
+| Digital signatures: sign (PAdES B-B; RSA PKCS #1 v1.5, RSA-PSS, or ECDSA on P-256/P-384/P-521) and verify; RFC 3161 time stamps on signatures (B-T) and documents; validation data in a DSS (B-LT, B-LTA) | ✅ | ✅ | ✅ |
 | Tables: wrapped cells, column spans, repeated headers, page breaks, rows split across pages | ✅ | ✅ | ✅ |
 | Barcodes: Code 128, QR Code | ✅ | ✅ | ✅ |
 | Text extraction from predefined CJK CMaps (Shift-JIS, EUC, GBK, GB 18030, Big5, UHC, UTF-8/16/32) | ✅ | ✅ | ✅ |
@@ -1180,16 +1180,23 @@ A signature covers the whole file except its own value, so it is the last change
 makes a new field (invisible, or visible with a rectangle showing who signed and when) or
 signs an empty signature field the document already has. The signature is
 `ETSI.CAdES.detached`, PAdES baseline B-B (ETSI EN 319 142-1): a CMS SignedData message
-(RFC 5652), signed over SHA-256, SHA-384 or SHA-512 with RSA PKCS #1 v1.5 or with ECDSA on
+(RFC 5652), signed over SHA-256, SHA-384 or SHA-512 with RSA PKCS #1 v1.5, RSA-PSS or ECDSA on
 P-256, P-384 or P-521 (FIPS 186-4). Its signed
 attributes are the content type, the message digest and the signing certificate (RFC 5035).
 The signing time goes in the signature dictionary. Signatures in encrypted files work too:
-their value stays unencrypted, as readers expect. Signing is deterministic, so all three
+their value stays unencrypted, as readers expect. Except with RSA-PSS, signing is deterministic, so all three
 languages write the same bytes: ECDSA takes its nonces from the key and the message
 (RFC 6979), not from a random source. An ECDSA signature is a few bytes shorter than the
 room kept for it at times, and the rest of `Contents` is zeros. OpenSSL verifies the
 signatures in the tests; the tests also check the RFC 6979 test vector, Java's and .NET's own
 ECDSA, and (in Python) pyca/cryptography's deterministic ECDSA.
+
+For RSA-PSS (RFC 8017, 8.1) write `Signer(key, certificates, pss=True)`; Java:
+`signer.withPss()`; .NET: `signer.WithPss()`. It uses MGF1 with the same digest and a random salt
+as long as the digest, so each signature is different. A certificate whose key is for RSA-PSS
+only (RFC 4055) gets it without asking, and the digest it names is kept to. A function given to
+`Signer.external` must then sign that way itself. When checking signatures, any salt length and
+any of the supported digests for MGF1 will do. Older PDF readers may not know RSA-PSS.
 
 EC keys are read in SEC 1 (`EC PRIVATE KEY`) or PKCS #8 form, on named curves only. A function
 given to `Signer.external` for an EC certificate may return DER or r and s side by side, as
@@ -1208,7 +1215,7 @@ or a key service and use `Signer.external`.
 - `covers_document` is false if anything was appended after signing.
 
 It does not decide whether to trust the certificate: chains and revocation are the
-application's business. Not yet: RSA-PSS keys,
+application's business. Not yet:
 certification signatures (DocMDP), encrypted private keys, and reading what changed after
 a signature.
 

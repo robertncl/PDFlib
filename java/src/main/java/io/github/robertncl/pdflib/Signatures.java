@@ -156,7 +156,7 @@ final class Signatures {
         return reader.resolve(d.get(key)) instanceof PdfString s ? s.toText() : null;
     }
 
-    private static String digestByOid(String oid) {
+    static String digestByOid(String oid) {
         for (Map.Entry<String, String[]> entry : Signer.DIGESTS.entrySet()) {
             if (entry.getValue()[0].equals(oid)) {
                 return entry.getKey();
@@ -295,6 +295,7 @@ final class Signatures {
         final String digest;
         final Asn1.Node attributes;
         final String algorithm;
+        private final Pss.Parameters pss; // null if the algorithm is another, or these are not supported
         final byte[] signature;
         final byte[] timestampToken;
 
@@ -356,6 +357,8 @@ final class Signatures {
             }
             attributes = signed;
             algorithm = fields.get(i).child(0, Asn1.OID).toOid();
+            List<Asn1.Node> given = fields.get(i).children();
+            pss = algorithm.equals(CertificateInfo.RSASSA_PSS) && given.size() > 1 ? Pss.parameters(given.get(1)) : null;
             signature = fields.get(i + 1).toOctets();
             byte[] token = null;
             for (Asn1.Node extra : fields.subList(i + 2, fields.size())) {
@@ -383,7 +386,11 @@ final class Signatures {
             if (algorithm.equals(Ec.EC_PUBLIC_KEY)) {
                 ecdsaDigest = digest;
             }
-            if (!algorithm.equals(CertificateInfo.RSA) && !algorithm.equals(Signer.DIGESTS.get(digest)[1])
+            if (algorithm.equals(CertificateInfo.RSASSA_PSS)) {
+                if (pss == null || !pss.digest().equals(digest)) { // the same digest (RFC 4056, 3)
+                    return new Verdict(false, false, "the RSA-PSS parameters are not supported");
+                }
+            } else if (!algorithm.equals(CertificateInfo.RSA) && !algorithm.equals(Signer.DIGESTS.get(digest)[1])
                     && ecdsaDigest == null) {
                 return new Verdict(false, false, "the signature algorithm " + algorithm + " is not supported");
             }
@@ -420,6 +427,11 @@ final class Signatures {
                 verified = Ec.verify(cert.ecCurve, cert.ecPoint, ecdsaDigest, message, signature);
             } else if (cert.rsaModulus == null) {
                 return new Verdict(Boolean.TRUE.equals(intact), false, "the signer's key is not an RSA key");
+            } else if (pss != null) {
+                verified = Pss.allowed(cert, pss)
+                        && Pss.verify(cert.rsaModulus, cert.rsaExponent, pss, message, signature);
+            } else if (cert.pssOnly) {
+                verified = false;
             } else {
                 verified = rsaVerify(cert.rsaModulus, cert.rsaExponent, digest, message, signature);
             }
