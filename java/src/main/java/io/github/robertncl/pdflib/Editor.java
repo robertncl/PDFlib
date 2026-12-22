@@ -510,13 +510,13 @@ public final class Editor implements PageOwner {
 
     /**
      * Rewrites a page's content without what lies in its redaction areas, into {@code d}; returns
-     * the page's annotations without those in the areas.
+     * the page's annotations without those in the areas. Notes the page in {@code redactors} and the
+     * annotations taken out in {@code removed}.
      */
     private List<PdfObject> redact(EditPage page, PdfDictionary d, List<PdfObject> annots, Changes c,
-            Function<PdfObject, PdfObject> current) {
+            Function<PdfObject, PdfObject> current, Map<Integer, Redactor> redactors, Set<Integer> removed) {
         List<double[]> areas = page.redactions;
         List<PdfObject> kept = new ArrayList<>();
-        java.util.Set<Integer> removed = new java.util.HashSet<>();
         for (PdfObject entry : annots) {
             if (!(current.apply(entry) instanceof PdfDictionary annot)
                     || !(reader.resolve(annot.get("Rect")) instanceof PdfArray rect) || rect.size() != 4) {
@@ -552,6 +552,9 @@ public final class Editor implements PageOwner {
         for (PdfObject entry : kept) {
             if (current.apply(entry) instanceof PdfDictionary annot && annot.get("Parent") instanceof PdfReference parent
                     && removed.contains(parent.getNumber())) {
+                if (entry instanceof PdfReference ref) {
+                    removed.add(ref.getNumber());
+                }
                 continue;
             }
             out.add(entry);
@@ -575,8 +578,9 @@ public final class Editor implements PageOwner {
                 first = false;
             }
         }
-        Redactor.Result result = new Redactor(reader, areas, c::add).run(data.toByteArray(), resources,
-                TextExtractor.IDENTITY);
+        Redactor redactor = new Redactor(reader, areas, c::add);
+        redactors.put(page.ref().getNumber(), redactor);
+        Redactor.Result result = redactor.run(data.toByteArray(), resources, TextExtractor.IDENTITY);
         d.put("Contents", c.add(new PdfStream(Filters.flateEncode(result.content()),
                 new PdfDictionary().put("Filter", new PdfName("FlateDecode")))));
         if (result.resources() != null) {
@@ -585,6 +589,7 @@ public final class Editor implements PageOwner {
             d.put("Resources", resources);
         }
         d.remove("Thumb");
+        d.remove("PieceInfo"); // an application's own data, often the page as it was
         return out;
     }
 
@@ -726,6 +731,8 @@ public final class Editor implements PageOwner {
             return (PdfDictionary) entry.obj();
         }, fieldFonts);
         List<PdfReference> formFields = new ArrayList<>();
+        Map<Integer, Redactor> redactors = new LinkedHashMap<>(); // of the redacted pages, by object number
+        Set<Integer> removed = new HashSet<>(); // the annotations removed from them
         for (EditPage page : changed) {
             PdfDictionary d = new PdfDictionary(page.dictionary().entries());
             List<PdfObject> annots = new ArrayList<>();
@@ -737,7 +744,7 @@ public final class Editor implements PageOwner {
                 annots = Forms.flattenPage(current, annots, c::add, draws);
             }
             if (!page.redactions.isEmpty()) {
-                annots = redact(page, d, annots, c, current);
+                annots = redact(page, d, annots, c, current, redactors, removed);
             }
             List<Page> layers = new ArrayList<>();
             List<String> prefixes = new ArrayList<>();
@@ -873,6 +880,19 @@ public final class Editor implements PageOwner {
                 }
             }
             c.replaced.put(page.ref().getNumber(), new Replaced(page.ref(), d));
+        }
+
+        if (!redactors.isEmpty()) {
+            PdfDictionary treeRoot = StructureRedactor.redact(reader, redactors, removed,
+                    (ref, obj) -> c.replaced.put(ref.getNumber(), new Replaced(ref, obj)));
+            if (treeRoot != null) {
+                PdfDictionary root = new PdfDictionary(((PdfDictionary) current.apply(catalogRef)).entries());
+                root.put("StructTreeRoot", treeRoot);
+                c.replaced.put(((PdfReference) catalogRef).getNumber(), new Replaced((PdfReference) catalogRef, root));
+            }
+            for (int number : removed) { // whatever else refers to them, such as replies
+                c.replaced.put(number, new Replaced(new PdfReference(number, 0), PdfNull.INSTANCE));
+            }
         }
 
         // The form: gone when flattened, or with the new fields added.

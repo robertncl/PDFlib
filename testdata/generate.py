@@ -442,6 +442,61 @@ def structure_pdf():
     return b.out
 
 
+def tagged_redaction_pdf():
+    """For redaction: a page whose secrets lie in 0 500 612 800 and are said again
+    in every place that can repeat page content. Each says SECRET; the rest says KEEP."""
+    b = Builder(b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n")
+    font = b"/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >>"
+
+    def stream(number, entries, data):
+        b.obj(number, b"<< %s /Length %d >>\nstream\n" % (entries, len(data)) + data + b"\nendstream")
+
+    def text(y, string):
+        return b"BT /F1 12 Tf 72 %d Td (%s) Tj ET\n" % (y, string)
+
+    image = b"/Type /XObject /Subtype /Image /Width 8 /Height 4 /ColorSpace /DeviceGray /BitsPerComponent 8"
+    b.obj(1, b"<< /Type /Catalog /Pages 2 0 R /StructTreeRoot 20 0 R /MarkInfo << /Marked true >> >>")
+    b.obj(2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 612 792] >>")
+    b.obj(3, b"<< /Type /Page /Parent 2 0 R /Contents 4 0 R /StructParents 0 /Annots [10 0 R 11 0 R 12 0 R]"
+             b" /PieceInfo << /App << /LastModified (D:2026) /Private (SECRET piece) >> >> /Resources << " + font
+          + b" /XObject << /Fm1 5 0 R /Im1 6 0 R >> /Properties << /MC0 9 0 R /MC1 << /MCID 3 /ActualText (KEEP list) >>"
+            b" >> >> >>")
+    stream(4, b"", b"/P << /MCID 0 >> BDC\n" + text(700, b"SECRET text") + b"EMC\n"
+           + b"/Span << /MCID 1 /ActualText (SECRET actual) /Lang (en) >> BDC\n" + text(680, b"SECRET")
+           + b"/Inner << /E (KEEP inner) >> BDC EMC EMC\n"
+           + b"/Span /MC0 BDC\n" + text(660, b"SECRET") + b"EMC\n"
+           + b"/Span /MC1 BDC\n" + text(400, b"KEEP this") + b"EMC\n"
+           + b"/Fig << /Alt (SECRET outside a form) >> BDC /Fm1 Do EMC\n"
+           + b"/Figure << /MCID 4 /Alt (SECRET figure) >> BDC q 80 0 0 200 72 400 cm /Im1 Do Q EMC\n"
+           + b"/P << /MCID 5 /Alt (KEEP last) >> BDC\n" + text(380, b"KEEP last") + b"EMC\n")
+    stream(5, b"/Type /XObject /Subtype /Form /BBox [0 0 612 792] /PieceInfo << /App (SECRET form) >> /Resources << "
+           + font + b" >>", b"/P << /MCID 0 >> BDC\n" + text(600, b"SECRET in a form") + b"EMC\n"
+           + b"/P << /MCID 1 >> BDC\n" + text(360, b"KEEP in a form") + b"EMC\n")
+    stream(6, image + b" /Mask 7 0 R /Alternates [<< /Image 8 0 R >>]", b"SECRETS!" * 2 + b"KEEP....KEEP....")
+    stream(7, b"/Type /XObject /Subtype /Image /ImageMask true /Width 64 /Height 2 /BitsPerComponent 1",
+           b"SECRETS!" + b"KEEP....")
+    stream(8, image, b"SECRETS!" * 4)
+    b.obj(9, b"<< /MCID 2 /E (SECRET expansion) >>")
+    b.obj(10, b"<< /Type /Annot /Subtype /Text /Rect [300 700 320 720] /Contents (SECRET note) /StructParent 1 >>")
+    b.obj(11, b"<< /Type /Annot /Subtype /Text /Rect [300 300 320 320] /Contents (KEEP reply) /IRT 10 0 R >>")
+    b.obj(12, b"<< /Type /Annot /Subtype /Popup /Rect [400 300 500 400] /Parent 10 0 R /Contents (SECRET pop-up) >>")
+    b.obj(20, b"<< /Type /StructTreeRoot /K [21 0 R] /ParentTree 30 0 R >>")
+    b.obj(21, b"<< /S /Sect /P 20 0 R /T (SECRET section) /Lang (en) /K [22 0 R 23 0 R 26 0 R 27 0 R] >>")
+    b.obj(22, b"<< /S /P /P 21 0 R /Pg 3 0 R /ActualText (SECRET words) /K [0 << /S /Span /E (SECRET direct) /K 1 >>"
+              b" << /S /Span /Alt (SECRET list) /K 2 >> << /S /Span /ActualText (KEEP span) /K 3 >>] >>")
+    b.obj(23, b"<< /S /Table /P 21 0 R /A [<< /O /Table /Summary (SECRET summary) /ColSpan 1 >> << /O /UserProperties"
+              b" /P [<< /N (Pay) /V (SECRET property) >>] >>] /K [24 0 R 25 0 R] >>")
+    b.obj(24, b"<< /S /P /P 23 0 R /Pg 3 0 R /Alt (SECRET form words) /K << /Type /MCR /Stm 5 0 R /MCID 0 >> >>")
+    b.obj(25, b"<< /S /P /P 23 0 R /Pg 3 0 R /Alt (KEEP form words) /K << /Type /MCR /Stm 5 0 R /MCID 1 >> >>")
+    b.obj(26, b"<< /S /Annot /P 21 0 R /Alt (SECRET annotation) /K [<< /Type /OBJR /Pg 3 0 R /Obj 10 0 R >>] >>")
+    b.obj(27, b"<< /S /P /P 21 0 R /Pg 3 0 R /Alt (KEEP paragraph) /K [5] >>")
+    b.obj(28, b"<< /S /Figure /P 21 0 R /Pg 3 0 R /Alt (SECRET and lost) /K [4] >>")
+    b.obj(30, b"<< /Nums [0 [22 0 R 22 0 R 22 0 R 22 0 R 28 0 R 27 0 R] 1 26 0 R] >>")
+    b.xref_table([(0, ["f"]), (1, list(range(1, 13)) + ["f"] * 7 + list(range(20, 29)) + ["f", 30])],
+                 b"<< /Size 31 /Root 1 0 R >>")
+    return b.out
+
+
 def lzw_encode(data, early_change=1):
     """LZW (ISO 32000-1 7.4.4.2), for test files: a clear code first, codes
     growing from 9 to 12 bits, a clear code whenever the table fills, and the
@@ -1312,6 +1367,7 @@ def main():
         "object-stream-cache.pdf": object_stream_cache(),
         "text.pdf": text_pdf(),
         "structure.pdf": structure_pdf(),
+        "redaction/tagged.pdf": tagged_redaction_pdf(),
         "lzw.pdf": lzw_pdf(),
         "font.ttf": ttf_font(),
         "font-bmp.ttf": ttf_font(with_format_12=False),

@@ -18,6 +18,10 @@ For each page with areas to redact, the page's content is rewritten:
 Then the areas are painted over (black by default). The editor removes the
 annotations under the areas and the page's thumbnail, and refuses form fields
 under them and incremental saves, which would keep the old content in the file.
+
+What says in words what was removed goes too: the alternate and actual text,
+expansions and titles of the marked content something was removed from, and of
+its structure elements and those around them (:func:`redact_structure`).
 """
 
 from __future__ import annotations
@@ -113,6 +117,29 @@ def _hex(data: bytes) -> bytes:
     return b"<" + data.hex().upper().encode() + b">"
 
 
+#: Entries of property lists (14.6) and structure elements (14.7.2) that can repeat their content.
+_WORDS = ("Alt", "ActualText", "E", "T", "Contents", "Phoneme", "AF")
+_MAX_NODES = 1_000_000
+_STALE = ("Filter", "DecodeParms", "Length", "PieceInfo", "Metadata")  # not for a copy with other data
+
+
+class _Mark:
+    """Marked content open while the content is rewritten: the form it is in and
+    its MCID, where its BDC operation is in the output, and its property list."""
+
+    __slots__ = ("key", "start", "end", "tag", "properties", "name", "hit")
+
+    def __init__(self, key: tuple[int, int] | None, start: int, end: int, tag: PdfObject,
+                 properties: PdfDictionary | None, name: str | None) -> None:
+        self.key = key
+        self.start = start
+        self.end = end
+        self.tag = tag
+        self.properties = properties
+        self.name = name
+        self.hit = False  # whether something in it was removed
+
+
 class _Subpath:
     __slots__ = ("raw", "points", "rect", "ctm")
 
@@ -135,10 +162,41 @@ class Redactor:
         # Copies made, by stream and matrix: an image or form drawn again the same way is copied
         # once (None: drawn no more).
         self._copies: dict[tuple[int, tuple[float, ...]], PdfReference | None] = {}
+        self._marks: list[_Mark] = []  # the marked content open now, through the forms being rewritten
+        self._removals = 0  # how often something was removed
+        self._emptied: set[tuple[int, tuple[float, ...]]] = set()  # the copies that something was removed from
+        #: The marked content something was removed from: the form's object number (0 for the page) and MCID.
+        self.hit_marks: set[tuple[int, int]] = set()
+        #: What images and forms the page drew are now, by object number: a copy, or None for no more.
+        self.replaced: dict[int, PdfReference | None] = {}
         self.removed_glyphs = 0
         self.removed_images = 0
         self.changed_images = 0
         self.removed_paths = 0
+
+    def _removed(self) -> None:
+        """Notes that something was removed from the marked content open now."""
+        self._removals += 1
+        for mark in reversed(self._marks):
+            if mark.hit:
+                break  # and so are those around it
+            mark.hit = True
+            if mark.key is not None:
+                self.hit_marks.add(mark.key)
+
+    def _mark(self, op: str, args: list[PdfObject], resources: PdfDictionary | None, start: int, end: int) -> _Mark:
+        r = self.reader.resolve
+        properties: PdfObject | None = args[-1] if op == "BDC" and args else None
+        name = None
+        if isinstance(properties, PdfName):
+            name = properties.value
+            lists = r(resources.get("Properties")) if resources is not None else None
+            properties = r(lists.get(name)) if isinstance(lists, PdfDictionary) else None
+        if not isinstance(properties, PdfDictionary):
+            return _Mark(None, start, end, args[0] if args else PdfName("Span"), None, None)
+        mcid = r(properties.get("MCID"))
+        key = (self._forms[-1] if self._forms else 0, mcid.value) if isinstance(mcid, PdfInteger) else None
+        return _Mark(key, start, end, args[0], properties, name)
 
     # -- content -------------------------------------------------------------------
 
@@ -156,6 +214,9 @@ class Redactor:
         line_width = 1.0
         path: list[_Subpath] = []
         clip = b""
+        base = len(self._marks)
+        marks: list[_Mark] = []  # with property lists, in this content
+        kept_lists: set[str] = set()  # property lists still used as they are
         self.extractor.count_bytes(len(data))
         for op, args, start, end in content_operations(data):
             self.extractor.operations += 1
@@ -270,22 +331,71 @@ class Redactor:
                 image_box = _box(ctm, 0, 0, 1, 1)
                 if _hits(image_box, self.areas):
                     self.removed_images += 1
+                    self._removed()
                     continue
+            elif op in ("BMC", "BDC"):
+                self._marks.append(self._mark(op, args, resources, len(out), len(out) + len(raw)))
+                if self._marks[-1].properties is not None:
+                    marks.append(self._marks[-1])
+            elif op == "EMC":
+                if len(self._marks) > base:
+                    self._marks.pop()
+            elif op == "DP":
+                if args and isinstance(args[-1], PdfName):
+                    kept_lists.add(args[-1].value)
             out += raw + b"\n"
+        del self._marks[base:]
+        content, new_lists = self._strip_marks(out, marks, kept_lists, resources)
         dropped_names -= kept_names
-        if not new_xobjects and not dropped_names:
-            return bytes(out), None
+        if not new_xobjects and not dropped_names and not new_lists:
+            return content, None
         # What is drawn no more leaves the resources, so that it leaves the file too
         # (unless something else still uses it).
         changed = PdfDictionary(resources) if resources is not None else PdfDictionary()
-        xobjects = r(changed.get("XObject"))
-        xobjects = PdfDictionary(xobjects) if isinstance(xobjects, PdfDictionary) else PdfDictionary()
-        for name in dropped_names:
-            xobjects.pop(name, None)
-        for name, obj in new_xobjects.items():
-            xobjects[name] = obj
-        changed["XObject"] = xobjects
-        return bytes(out), changed
+        if new_xobjects or dropped_names:
+            xobjects = r(changed.get("XObject"))
+            xobjects = PdfDictionary(xobjects) if isinstance(xobjects, PdfDictionary) else PdfDictionary()
+            for name in dropped_names:
+                xobjects.pop(name, None)
+            for name, obj in new_xobjects.items():
+                xobjects[name] = obj
+            changed["XObject"] = xobjects
+        if new_lists:
+            lists = PdfDictionary(r(changed["Properties"]))  # type: ignore[arg-type]
+            for name, (new_name, properties) in new_lists.items():
+                if name not in kept_lists:
+                    lists.pop(name, None)
+                lists[new_name] = properties
+            changed["Properties"] = lists
+        return content, changed
+
+    def _strip_marks(self, out: bytearray, marks: list[_Mark], kept: set[str], resources: PdfDictionary | None
+                     ) -> tuple[bytes, dict[str, tuple[str, PdfDictionary]]]:
+        """The content with the words taken out of the property lists of marked content that something
+        was removed from. Lists named in the resources get stripped copies: by name, the copy and its name."""
+        copies: dict[str, tuple[str, PdfDictionary]] = {}
+        stripped = bytearray()
+        at = 0
+        for mark in marks:
+            assert mark.properties is not None
+            if not mark.hit or not any(key in mark.properties for key in _WORDS):
+                if mark.name is not None:
+                    kept.add(mark.name)
+                continue
+            stripped += out[at:mark.start] + mark.tag.to_bytes() + b" "
+            at = mark.end
+            if mark.name is None:
+                stripped += _without_words(mark.properties).to_bytes() + b" BDC"
+                continue
+            if mark.name not in copies:
+                assert resources is not None
+                taken = self.reader.resolve(resources.get("Properties"))
+                number = 1
+                while f"{mark.name}R{number}" in taken:  # type: ignore[operator]
+                    number += 1
+                copies[mark.name] = (f"{mark.name}R{number}", _without_words(mark.properties))
+            stripped += PdfName(copies[mark.name][0]).to_bytes() + b" BDC"
+        return bytes(stripped + out[at:]), copies
 
     # -- paths ---------------------------------------------------------------------
 
@@ -314,6 +424,7 @@ class Redactor:
                 continue
             changed = True
             self.removed_paths += 1
+            self._removed()
             a, b, c, d, e, f = sub.ctm
             if fill_only and sub.rect is not None and abs(b) < 1e-9 and abs(c) < 1e-9 and a and d:
                 pieces = _subtract((min(xs), min(ys), max(xs), max(ys)), self.areas)
@@ -354,6 +465,7 @@ class Redactor:
                 if _hits(box, self.areas):
                     changed = True
                     self.removed_glyphs += len(data)
+                    self._removed()
                     continue
                 parts.append(data)
                 continue
@@ -366,6 +478,7 @@ class Redactor:
                 if _hits(box, self.areas):
                     changed = True
                     self.removed_glyphs += 1
+                    self._removed()
                     if run:
                         parts.append(bytes(run))
                         run = bytearray()
@@ -416,6 +529,9 @@ class Redactor:
                     self._copies[key] = copy
             else:
                 copy = self._copies[key]
+            self._removed()
+            if isinstance(ref, PdfReference):
+                self.replaced.setdefault(ref.number, copy)
             return self._new_name(xobjects, name, new, copy) if copy is not None else None
         if subtype != PdfName("Form"):
             return name
@@ -431,15 +547,25 @@ class Redactor:
         key = ref.number if isinstance(ref, PdfReference) else -1
         if key in self._forms or len(self._forms) >= _MAX_FORM_DEPTH:
             self.removed_images += 1
+            self._removed()
             return None  # a form that draws itself, or nested too deep: drawn no more
         own = r(stream.dictionary.get("Resources"))
         copy_key = self._copy_key(stream, form_ctm) if isinstance(own, PdfDictionary) else None
         if copy_key is not None and copy_key in self._copies:
             copy = self._copies[copy_key]
+            if copy_key in self._emptied:
+                self._removed()
             return self._new_name(xobjects, name, new, copy) if copy is not None else None
+        before = self._removals
         drawn = self._form(stream, key, own, resources, form_ctm)
+        if self._removals > before:
+            self._removed()
+            if copy_key is not None:
+                self._emptied.add(copy_key)
         if copy_key is not None:
             self._copies[copy_key] = drawn
+        if isinstance(ref, PdfReference):
+            self.replaced.setdefault(ref.number, drawn)
         return self._new_name(xobjects, name, new, drawn) if drawn is not None else None
 
     def _form(self, stream: PdfStream, key: int, own: PdfObject, resources: PdfDictionary | None,
@@ -448,6 +574,7 @@ class Redactor:
         data = self.extractor.decoded(stream)
         if data is None:
             self.removed_images += 1
+            self._removed()
             return None
         self._forms.append(key)
         try:
@@ -455,7 +582,7 @@ class Redactor:
         finally:
             self._forms.pop()
         d = PdfDictionary(stream.dictionary)
-        for entry in ("Filter", "DecodeParms", "Length"):
+        for entry in _STALE:
             d.pop(entry, None)
         if changed is not None:
             d["Resources"] = changed
@@ -510,6 +637,16 @@ class Redactor:
                     and mbits.value == 8 and mask_data is not None and len(mask_data) >= mw.value * mh.value
                     and mw.value > 0 and mh.value > 0):
                 mask_pixels = (bytearray(mask_data[: mw.value * mh.value]), mw.value, mh.value)
+        # An explicit mask (8.9.6.3) can hold the shapes of what the image shows, such as scanned text.
+        stencil = r(d.get("Mask"))
+        stencil_bits = None
+        if isinstance(stencil, PdfStream):
+            sw, sh = r(stencil.dictionary.get("Width")), r(stencil.dictionary.get("Height"))
+            stencil_data = self.extractor.decoded(stencil)
+            if not (isinstance(sw, PdfInteger) and isinstance(sh, PdfInteger) and stencil_data is not None
+                    and sw.value > 0 and sh.value > 0 and len(stencil_data) >= (sw.value + 7) // 8 * sh.value):
+                return None
+            stencil_bits = (bytearray(stencil_data[: (sw.value + 7) // 8 * sh.value]), sw.value, sh.value)
         for area in self.areas:
             u0, v0, u1, v1 = _box(inverse, *area)  # the area in the image's unit square
             for buffer, bw, bh, step in ([(pixels, w, h, n)] +
@@ -524,17 +661,33 @@ class Redactor:
                 for row in range(r0, r1):
                     at = (row * bw + c0) * step
                     buffer[at:at + len(blank)] = blank
+            if stencil_bits is not None:
+                bits_of, bw, bh = stencil_bits
+                # whole bytes: what else the image shows in them is lost, not what was to be removed kept
+                c0 = max(0, math.floor(u0 * bw)) // 8
+                c1 = (min(bw, math.ceil(u1 * bw)) + 7) // 8
+                for row in range(max(0, math.floor((1 - v1) * bh)), min(bh, math.ceil((1 - v0) * bh))):
+                    if c0 < c1:
+                        at = row * ((bw + 7) // 8)
+                        bits_of[at + c0:at + c1] = bytes(c1 - c0)
         copy = PdfDictionary(d)
-        for entry in ("Filter", "DecodeParms", "Length", "SMask"):
+        for entry in (*_STALE, "SMask", "Alternates", "OPI"):
             copy.pop(entry, None)
         copy["Filter"] = PdfName("FlateDecode")
         if mask_pixels is not None:
             assert isinstance(smask, PdfStream)
             mask_dict = PdfDictionary(smask.dictionary)
-            for entry in ("Filter", "DecodeParms", "Length"):
+            for entry in _STALE:
                 mask_dict.pop(entry, None)
             mask_dict["Filter"] = PdfName("FlateDecode")
             copy["SMask"] = self.add(PdfStream(flate_encode(bytes(mask_pixels[0])), mask_dict))
+        if stencil_bits is not None:
+            assert isinstance(stencil, PdfStream)
+            stencil_dict = PdfDictionary(stencil.dictionary)
+            for entry in _STALE:
+                stencil_dict.pop(entry, None)
+            stencil_dict["Filter"] = PdfName("FlateDecode")
+            copy["Mask"] = self.add(PdfStream(flate_encode(bytes(stencil_bits[0])), stencil_dict))
         return PdfStream(flate_encode(bytes(pixels)), copy)
 
 
@@ -561,6 +714,185 @@ def _components(reader: "PdfReader", value: PdfObject | None) -> int | None:
 
 
 def redact_page(reader: "PdfReader", data: bytes, resources: PdfDictionary | None, areas: list[Area],
-                add: Callable[[PdfObject], PdfReference]) -> tuple[bytes, PdfDictionary | None]:
+                add: Callable[[PdfObject], PdfReference]) -> tuple[bytes, PdfDictionary | None, Redactor]:
     """A page's content without what lies in ``areas``; see :class:`Redactor`."""
-    return Redactor(reader, areas, add).run(data, resources, _IDENTITY)
+    redactor = Redactor(reader, areas, add)
+    return *redactor.run(data, resources, _IDENTITY), redactor
+
+
+class _Element:
+    """A structure element being looked at: its dictionary, and its kids as they will be."""
+
+    __slots__ = ("dictionary", "ref", "parent", "page", "kids", "touched", "changed")
+
+    def __init__(self, dictionary: PdfDictionary, ref: PdfReference | None, parent: "_Element | None",
+                 page: int | None) -> None:
+        self.dictionary = dictionary
+        self.ref = ref
+        self.parent = parent
+        self.page = page  # the object number of the page its content is on
+        self.kids: list[PdfObject | _Element] = []
+        self.touched = False  # whether something in it was removed
+        self.changed = False  # whether its kids changed
+
+
+def redact_structure(reader: "PdfReader", pages: dict[int, Redactor], removed: set[int],
+                     replaced: dict[int, tuple[PdfReference, PdfObject]]) -> None:
+    """Takes out of the structure tree what repeats the content that was removed:
+    the words (:data:`_WORDS`) of the elements it was in, and of those around
+    them; the removed annotations; and the originals of redacted forms.
+    ``pages`` are the redacted pages, by object number, and ``removed`` the
+    object numbers of the annotations taken off them."""
+    r = reader.resolve
+    root_ref = reader.catalog.get("StructTreeRoot")
+    root = r(root_ref)
+    if not isinstance(root, PdfDictionary):
+        return
+    seen: set[int] = set()
+    nodes = 0
+
+    def count() -> None:
+        nonlocal nodes
+        nodes += 1
+        if nodes > _MAX_NODES:
+            raise PdfSyntaxError(f"the structure tree has more than {_MAX_NODES} nodes: too many to redact")
+
+    def number(obj: PdfObject | None, default: int | None) -> int | None:
+        return obj.number if isinstance(obj, PdfReference) else default
+
+    def on(page: int | None) -> list[Redactor]:
+        # content that does not say what page it is on may be on any
+        return list(pages.values()) if page is None else [pages[page]] if page in pages else []
+
+    def visit(top: _Element) -> list[_Element]:
+        found = [top]
+        stack = [top]
+        while stack:
+            element = stack.pop()
+            element.page = number(element.dictionary.get("Pg"), element.page)
+            k = element.dictionary.get("K")
+            value = r(k)
+            for item in value if isinstance(value, PdfArray) else [k] if k is not None else []:
+                count()
+                obj = r(item)
+                hit = False
+                if isinstance(obj, PdfInteger):
+                    hit = any((0, obj.value) in p.hit_marks for p in on(element.page))
+                elif isinstance(obj, PdfDictionary) and r(obj.get("Type")) in (PdfName("MCR"), PdfName("OBJR")):
+                    marked = r(obj.get("Type")) == PdfName("MCR")
+                    entry = "Stm" if marked else "Obj"
+                    target = number(obj.get(entry), 0)
+                    redactors = on(number(obj.get("Pg"), element.page))
+                    mcid = r(obj.get("MCID"))
+                    if marked and isinstance(mcid, PdfInteger):
+                        hit = any((target, mcid.value) in p.hit_marks for p in redactors)
+                    copies = next((p.replaced for p in redactors if target in p.replaced), None)
+                    if not marked and (target in removed or copies is not None):
+                        hit = True
+                    if copies is not None or (not marked and target in removed):
+                        element.changed = True
+                        copy = copies[target] if copies is not None else None  # type: ignore[index]
+                        item = PdfDictionary(obj) if copy is not None else None
+                        if copy is not None:
+                            item[entry] = copy  # type: ignore[index]
+                elif isinstance(obj, PdfDictionary):
+                    ref = item if isinstance(item, PdfReference) else None
+                    if ref is None or ref.number not in seen:
+                        if ref is not None:
+                            seen.add(ref.number)
+                        child = _Element(obj, ref, element, element.page)
+                        found.append(child)
+                        stack.append(child)
+                        if ref is None:
+                            item = child
+                if item is not None:
+                    element.kids.append(item)
+                up: _Element | None = element if hit else None
+                while up is not None and not up.touched:
+                    up.touched = True
+                    up = up.parent
+        return found
+
+    if isinstance(root_ref, PdfReference):
+        seen.add(root_ref.number)
+    top = _Element(root, root_ref if isinstance(root_ref, PdfReference) else None, None, None)
+    elements = visit(top)
+    # Elements the tree has lost, that the parent tree still leads to.
+    trees = [root.get("ParentTree")]
+    lost: list[PdfReference] = []
+    while trees:
+        entry = trees.pop()
+        count()
+        if isinstance(entry, PdfReference):
+            if entry.number in seen:
+                continue
+            seen.add(entry.number)
+        node = r(entry)
+        if not isinstance(node, PdfDictionary):
+            continue
+        for key, into in (("Kids", trees), ("Nums", lost)):
+            items = r(node.get(key))
+            for item in items if isinstance(items, PdfArray) else ():
+                count()
+                if key == "Nums" and isinstance(item, PdfReference) and isinstance(r(item), PdfArray):
+                    item = r(item)
+                for inner in item if key == "Nums" and isinstance(item, PdfArray) else [item]:
+                    if isinstance(inner, PdfReference) or key == "Kids":
+                        into.append(inner)
+    for ref in lost:
+        count()
+        obj = r(ref)
+        if ref.number not in seen and isinstance(obj, PdfDictionary):
+            seen.add(ref.number)
+            elements += visit(_Element(obj, ref, None, None))
+
+    for element in reversed(elements):  # kids before the elements they are in
+        if not element.touched and not element.changed:
+            continue
+        d = _without_words(element.dictionary) if element.touched else PdfDictionary(element.dictionary)
+        if element.touched and "A" in d:
+            attributes = _without_described(reader, d["A"])
+            if attributes is None:
+                del d["A"]
+            else:
+                d["A"] = attributes
+        kids = [kid.dictionary if isinstance(kid, _Element) else kid for kid in element.kids]
+        if kids:
+            d["K"] = kids[0] if len(kids) == 1 else PdfArray(kids)
+        else:
+            d.pop("K", None)
+        element.dictionary = d
+        if element.ref is not None:
+            replaced[element.ref.number] = (element.ref, d)
+        elif element.parent is not None:
+            element.parent.changed = True
+        else:  # a root that is no object of its own
+            catalog_ref = reader.trailer["Root"]
+            catalog = PdfDictionary(replaced[catalog_ref.number][1] if catalog_ref.number in replaced  # type: ignore
+                                    else reader.catalog)
+            catalog["StructTreeRoot"] = d
+            replaced[catalog_ref.number] = (catalog_ref, catalog)  # type: ignore[union-attr, assignment]
+
+
+def _without_words(d: PdfDictionary) -> PdfDictionary:
+    return PdfDictionary({key: value for key, value in d.items() if key not in _WORDS})
+
+
+def _without_described(reader: "PdfReader", a: PdfObject) -> PdfObject | None:
+    """An element's attributes (14.7.5) without a table's summary, a field's
+    description and user properties, which can repeat its content."""
+    value = reader.resolve(a)
+    kept: list[PdfObject] = []
+    for item in value if isinstance(value, PdfArray) else [a]:
+        d = reader.resolve(item)
+        if isinstance(d, PdfStream):
+            d = d.dictionary
+        if isinstance(d, PdfDictionary):
+            if reader.resolve(d.get("O")) == PdfName("UserProperties"):
+                continue
+            if "Summary" in d or "Desc" in d:
+                item = PdfDictionary({k: v for k, v in d.items() if k not in ("Summary", "Desc")})
+        kept.append(item)
+    if not isinstance(value, PdfArray):
+        return kept[0] if kept else None
+    return PdfArray(kept)

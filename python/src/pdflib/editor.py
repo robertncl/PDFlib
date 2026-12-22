@@ -39,6 +39,7 @@ import os
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from typing import TYPE_CHECKING
 
 from .annotations import _box, write_annotations
 from .forms import (
@@ -65,6 +66,9 @@ from .signatures import (
     CertificateInfo, Signer, TimestampAuthority, appearance, appearance_lines, finish, finish_timestamp,
     signature_dictionary, timestamp_dictionary,
 )
+
+if TYPE_CHECKING:
+    from .redaction import Redactor
 
 __all__ = ["Editor", "EditPage"]
 
@@ -503,6 +507,8 @@ class Editor:
         field_fonts = _FieldFonts(add, font_refs, dict(taken) if isinstance(taken, PdfDictionary) else None)
         apply_fills(reader, list(self._fills.values()), add, replaced, field_fonts)
         form_fields: list[PdfReference] = []
+        redactors: dict[int, Redactor] = {}  # of the redacted pages, by object number
+        removed: set[int] = set()  # the annotations removed from them
         for page in pages:
             d = PdfDictionary(page._dictionary)
             existing = reader.resolve(d.get("Annots"))
@@ -511,7 +517,7 @@ class Editor:
             if page._flatten:
                 annots, draws = flatten_page(current, annots, add)
             if page._redactions:
-                annots = self._redact(page, d, annots, add, current)
+                annots = self._redact(page, d, annots, add, current, redactors, removed)
             layers = [(layer, prefix) for layer, prefix in ((page.under, "Under"), (page, "Over"))
                       if layer.content.data]
             if layers or draws:
@@ -593,6 +599,13 @@ class Editor:
                 elif "Annots" in d:
                     del d["Annots"]
             replaced[page._ref.number] = (page._ref, d)
+
+        if redactors:
+            from .redaction import redact_structure
+
+            redact_structure(reader, redactors, removed, replaced)
+            for number in removed:  # whatever else refers to them, such as replies
+                replaced[number] = (PdfReference(number), NULL)
 
         # The form: gone when flattened, or with the new fields added.
         if self._flatten and acro_entry is not None:
@@ -703,16 +716,16 @@ class Editor:
             replaced[catalog_ref.number] = (catalog_ref, catalog)
 
     def _redact(self, page: EditPage, d: PdfDictionary, annots: list[PdfObject],
-                add: Callable[[object], PdfReference], current: Callable[[PdfObject | None], PdfObject]
-                ) -> list[PdfObject]:
+                add: Callable[[object], PdfReference], current: Callable[[PdfObject | None], PdfObject],
+                redactors: "dict[int, Redactor]", removed: set[int]) -> list[PdfObject]:
         """Rewrite a page's content without what lies in its redaction areas, into ``d``;
-        the page's annotations without those in the areas."""
+        the page's annotations without those in the areas. Notes the page in ``redactors``
+        and the annotations taken out in ``removed``."""
         from .redaction import _hits, redact_page
 
         reader = self.reader
         areas = page._redactions
         kept: list[PdfObject] = []
-        removed: set[int] = set()
         for entry in annots:
             annot = current(entry)
             if not isinstance(annot, PdfDictionary):
@@ -738,6 +751,8 @@ class Editor:
             annot = current(entry)
             parent = annot.get("Parent") if isinstance(annot, PdfDictionary) else None
             if isinstance(parent, PdfReference) and parent.number in removed:
+                if isinstance(entry, PdfReference):
+                    removed.add(entry.number)
                 continue
             annots.append(entry)
         resources = _inherited(reader, d, "Resources")
@@ -745,13 +760,14 @@ class Editor:
         contents = reader.resolve(d.get("Contents"))
         streams = [reader.resolve(c) for c in contents] if isinstance(contents, PdfArray) else [contents]
         data = b"\n".join(reader.decode_stream(s) for s in streams if isinstance(s, PdfStream))
-        content, changed = redact_page(reader, data, resources, areas, add)
+        content, changed, redactors[page._ref.number] = redact_page(reader, data, resources, areas, add)
         d["Contents"] = add(PdfStream(flate_encode(content), PdfDictionary({"Filter": PdfName("FlateDecode")})))
         if changed is not None:
             d["Resources"] = changed
         elif resources is not None:
             d["Resources"] = resources
         d.pop("Thumb", None)
+        d.pop("PieceInfo", None)  # an application's own data, often the page as it was
         return annots
 
     def _check_permissions(self) -> None:

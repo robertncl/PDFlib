@@ -635,11 +635,10 @@ public sealed class Editor : IPageOwner
     /// returns the page's annotations without those in the areas.
     /// </summary>
     private List<PdfObject> Redact(EditPage page, PdfDictionary d, List<PdfObject> annots, Changes c,
-        Func<PdfObject?, PdfObject> current)
+        Func<PdfObject?, PdfObject> current, Dictionary<int, Redactor> redactors, HashSet<int> removed)
     {
         List<double[]> areas = page.Redactions;
         var kept = new List<PdfObject>();
-        var removed = new HashSet<int>();
         foreach (PdfObject entry in annots)
         {
             if (current(entry) is not PdfDictionary annot || Reader.Resolve(annot.Get("Rect")) is not PdfArray rect
@@ -675,8 +674,19 @@ public sealed class Editor : IPageOwner
             kept.Add(entry);
         }
         // Pop-ups go with the annotations they belong to.
-        var output = kept.Where(entry => !(current(entry) is PdfDictionary annot && annot.Get("Parent") is PdfReference parent
-            && removed.Contains(parent.Number))).ToList();
+        var output = new List<PdfObject>();
+        foreach (PdfObject entry in kept)
+        {
+            if (current(entry) is PdfDictionary annot && annot.Get("Parent") is PdfReference parent && removed.Contains(parent.Number))
+            {
+                if (entry is PdfReference popup)
+                {
+                    removed.Add(popup.Number);
+                }
+                continue;
+            }
+            output.Add(entry);
+        }
         PdfDictionary? resources = Inherited(Reader, d, "Resources") as PdfDictionary;
         PdfObject contents = Reader.Resolve(d.Get("Contents"));
         IEnumerable<PdfObject> streams = contents is PdfArray array ? array.Select(item => Reader.Resolve(item))
@@ -695,8 +705,9 @@ public sealed class Editor : IPageOwner
                 first = false;
             }
         }
-        Redactor.Result result = new Redactor(Reader, areas, obj => c.Add(obj)).Run(data.ToArray(), resources,
-            TextExtractor.Identity);
+        var redactor = new Redactor(Reader, areas, obj => c.Add(obj));
+        redactors[page.Reference.Number] = redactor;
+        Redactor.Result result = redactor.Run(data.ToArray(), resources, TextExtractor.Identity);
         d.Set("Contents", c.Add(new PdfStream(Filters.FlateEncode(result.Content),
             new PdfDictionary().Set("Filter", new PdfName("FlateDecode")))));
         if (result.Resources is not null)
@@ -708,6 +719,7 @@ public sealed class Editor : IPageOwner
             d.Set("Resources", resources);
         }
         d.Remove("Thumb");
+        d.Remove("PieceInfo"); // an application's own data, often the page as it was
         return output;
     }
 
@@ -839,6 +851,8 @@ public sealed class Editor : IPageOwner
             return (PdfDictionary)entry.Object;
         }, fieldFonts);
         var formFields = new List<PdfReference>();
+        var redactors = new Dictionary<int, Redactor>(); // of the redacted pages, by object number
+        var removed = new HashSet<int>(); // the annotations removed from them
         foreach (EditPage page in changed)
         {
             PdfDictionary d = Copy(page.Dictionary);
@@ -854,7 +868,7 @@ public sealed class Editor : IPageOwner
             }
             if (page.Redactions.Count > 0)
             {
-                annots = Redact(page, d, annots, c, Current);
+                annots = Redact(page, d, annots, c, Current, redactors, removed);
             }
             var layers = new List<(Page Layer, string Prefix)>();
             if (page.Under.Content.Data.Length > 0)
@@ -1021,8 +1035,24 @@ public sealed class Editor : IPageOwner
             c.Replaced[page.Reference.Number] = (page.Reference, d);
         }
 
-        // The form: gone when flattened, or with the new fields added.
         var rootRef = (PdfReference)catalogRef;
+        if (redactors.Count > 0)
+        {
+            PdfDictionary? treeRoot = StructureRedactor.Redact(Reader, redactors, removed,
+                (reference, obj) => c.Replaced[reference.Number] = (reference, obj));
+            if (treeRoot is not null)
+            {
+                PdfDictionary root = Copy((PdfDictionary)Current(rootRef));
+                root.Set("StructTreeRoot", treeRoot);
+                c.Replaced[rootRef.Number] = (rootRef, root);
+            }
+            foreach (int number in removed) // whatever else refers to them, such as replies
+            {
+                c.Replaced[number] = (new PdfReference(number), PdfNull.Instance);
+            }
+        }
+
+        // The form: gone when flattened, or with the new fields added.
         if (_flatten && acroEntry is not null)
         {
             PdfDictionary root = Copy((PdfDictionary)Current(rootRef));

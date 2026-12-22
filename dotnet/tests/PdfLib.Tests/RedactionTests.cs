@@ -34,6 +34,18 @@ public class RedactionTests
         Assert.Equal(RedactedSha256, Convert.ToHexString(SHA256.HashData(Redacted())).ToLowerInvariant());
     }
 
+    /// <summary>A tagged page whose secrets are said again elsewhere: the same bytes in the Python and Java suites.</summary>
+    [Fact]
+    public void WhatRepeatsTheContentGoesToo()
+    {
+        var editor = new Editor(new PdfReader(File.ReadAllBytes(TestUtil.TestData("redaction/tagged.pdf"))));
+        editor.Page(0).Redact(0, 500, 612, 300);
+        byte[] data = editor.ToBytes();
+        Assert.Equal("d352fcf4d7c42deebc3b20a2f15359f916db64760cb02af0da0baec71c061971", Convert.ToHexString(SHA256.HashData(data)).ToLowerInvariant());
+        var reader = new PdfReader(data);
+        Assert.Equal("KEEP span\nKEEP in a form\nKEEP last", reader.StructureText(reader.GetStructure()[0]));
+    }
+
     [Fact]
     public void TextIsRemovedAndTheRestKeepsItsPlace()
     {

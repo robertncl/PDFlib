@@ -41,6 +41,17 @@ class RedactionTest {
         assertEquals(REDACTED_SHA256, sha256(redacted()));
     }
 
+    /** A tagged page whose secrets are said again elsewhere: the same bytes in the Python and .NET suites. */
+    @Test
+    void whatRepeatsTheContentGoesToo() throws Exception {
+        Editor editor = new Editor(new PdfReader(Files.readAllBytes(SAMPLE.resolveSibling("tagged.pdf"))));
+        editor.page(0).redact(0, 500, 612, 300);
+        byte[] data = editor.toBytes();
+        assertEquals("d352fcf4d7c42deebc3b20a2f15359f916db64760cb02af0da0baec71c061971", sha256(data));
+        PdfReader reader = new PdfReader(data);
+        assertEquals("KEEP span\nKEEP in a form\nKEEP last", reader.structureText(reader.getStructure().get(0)));
+    }
+
     @Test
     void textIsRemovedAndTheRestKeepsItsPlace() throws Exception {
         PdfReader original = new PdfReader(Files.readAllBytes(SAMPLE));

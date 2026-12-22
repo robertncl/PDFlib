@@ -1097,7 +1097,7 @@ The page's content is rewritten when the document is saved:
   text after it stays where it was.
 - **Images.** An 8-bit image in gray, RGB or CMYK (also ICC-based, indexed,
   separation, calibrated or Lab) gets a copy with the pixels under the area set
-  to zero, its soft mask too. Other images under an area are removed whole:
+  to zero, its soft mask or stencil mask too; its alternates are dropped. Other images under an area are removed whole:
   JPEG and JPEG 2000 images, 1-bit images and masks. So are inline images.
 - **Paths.** Subpaths whose bounds (with half the line width for strokes)
   touch an area are removed. A filled rectangle that is not rotated or skewed
@@ -1109,7 +1109,13 @@ The page's content is rewritten when the document is saved:
   copied once.
 - **Annotations** that touch an area are removed, with their pop-ups. A form
   field under an area is an error: flatten the form (`flatten_fields`), save,
-  then redact. The page's thumbnail is removed.
+  then redact. The page's thumbnail and private application data (`PieceInfo`)
+  are removed.
+- **What says the same in words.** Where something was removed from marked
+  content, that content, its structure elements and those around them lose their
+  alternate and actual text, expansions and titles, table summaries and user
+  properties. The structure tree also lets go of removed annotations and of the
+  originals of redacted forms. Other elements keep theirs.
 
 Images and forms that the page draws no more leave its resources, and a whole
 save writes only the objects the document still uses, so what was removed
@@ -1122,7 +1128,7 @@ password needs the *modify* permission.
 Content is read with the same limits as text extraction, and the image copies
 count against them, so hostile content cannot make the work or the output run
 away. Not changed: text in other places that says the same thing, such as
-`ActualText`, bookmarks, metadata and the document information, or form field
+bookmarks, attached files, metadata and the document information, or form field
 values elsewhere. Check those yourself. All three languages write the same
 bytes for the same redaction.
 
