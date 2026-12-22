@@ -201,10 +201,45 @@ final class Signatures {
             this.signingTime = signingTime;
         }
 
+        Certification certification;
+
         SignatureInfo done(String problem, boolean intact, boolean valid) {
             return new SignatureInfo(name, signer, time != null ? time : signingTime, reason, location, contactInfo,
-                    subFilter, byteRange, signedLength, covers, intact, valid, problem, certificates, cert, timestamp);
+                    subFilter, byteRange, signedLength, covers, intact, valid, problem, certificates, cert, timestamp,
+                    certification);
         }
+    }
+
+    /** The document's certification signature, and what it lets others change. */
+    record Certified(Certification allowed, PdfDictionary signature) {
+    }
+
+    /**
+     * The certification signature the catalog's Perms name (12.8.4), or null. A value that means
+     * nothing is taken as the strictest.
+     */
+    static Certified certification(PdfReader reader) {
+        if (!(reader.resolve(reader.getCatalog().get("Perms")) instanceof PdfDictionary perms)
+                || !(reader.resolve(perms.get("DocMDP")) instanceof PdfDictionary signature)
+                || !(reader.resolve(signature.get("Reference")) instanceof PdfArray references)) {
+            return null;
+        }
+        for (PdfObject item : references) {
+            if (!(reader.resolve(item) instanceof PdfDictionary reference)
+                    || !new PdfName("DocMDP").equals(reader.resolve(reference.get("TransformMethod")))) {
+                continue;
+            }
+            PdfObject p = reader.resolve(reference.get("TransformParams")) instanceof PdfDictionary parameters
+                    ? reader.resolve(parameters.get("P")) : PdfNull.INSTANCE;
+            Certification allowed = Certification.NO_CHANGES;
+            if (p == PdfNull.INSTANCE || p instanceof PdfInteger two && two.getValue() == 2) {
+                allowed = Certification.FORM_FILLING; // the default
+            } else if (p instanceof PdfInteger three && three.getValue() == 3) {
+                allowed = Certification.ANNOTATIONS;
+            }
+            return new Certified(allowed, signature);
+        }
+        return null;
     }
 
     private static SignatureInfo check(PdfReader reader, String name, PdfDictionary d) {
@@ -224,6 +259,12 @@ final class Signatures {
         Result r = new Result(name, optionalText(reader, d, "Reason"), optionalText(reader, d, "Location"),
                 optionalText(reader, d, "ContactInfo"), sub, List.copyOf(ranges),
                 timeText != null && !timeText.isEmpty() ? parsePdfDate(timeText) : null);
+        Certified certified = certification(reader);
+        if (certified != null && reader.resolve(d.get("Contents")) instanceof PdfString own
+                && reader.resolve(certified.signature().get("Contents")) instanceof PdfString named
+                && Arrays.equals(own.getValue(), named.getValue())) {
+            r.certification = certified.allowed();
+        }
         if (ranges.size() != 4 || count != 4 || ranges.get(0) != 0 || ranges.stream().anyMatch(v -> v < 0)) {
             return r.done("the byte range is not two parts that start at the beginning of the file", false, false);
         }
@@ -373,6 +414,35 @@ final class Signatures {
             timestampToken = token;
         }
 
+        /**
+         * False if the signed attributes name another signing certificate than {@code cert} (RFC
+         * 5035, 5.4). They are signed, and the certificates are not.
+         */
+        private boolean namesCertificate() {
+            try {
+                for (Asn1.Node attribute : attributes != null ? attributes.children() : List.<Asn1.Node>of()) {
+                    String kind = attribute.child(0, Asn1.OID).toOid();
+                    boolean first = kind.equals("1.2.840.113549.1.9.16.2.12"); // of RFC 2634, always SHA-1
+                    if (!first && !kind.equals(Signer.SIGNING_CERTIFICATE_V2)) {
+                        continue;
+                    }
+                    Asn1.Node id = attribute.child(1, Asn1.SET).child(0).child(0).child(0); // the first ESSCertID
+                    String named = first ? "SHA-1" : "SHA-256";
+                    int at = 0;
+                    if (id.child(0).tag == Asn1.SEQUENCE) {
+                        named = digestByOid(id.child(0).child(0, Asn1.OID).toOid());
+                        at = 1;
+                    }
+                    if (named != null && !Arrays.equals(id.child(at).toOctets(), Signer.hash(named, cert.der()))) {
+                        return false;
+                    }
+                }
+            } catch (Asn1.Asn1Exception | IndexOutOfBoundsException e) {
+                // not readable: it names none
+            }
+            return true;
+        }
+
         Verdict verify(byte[] signed) {
             if (digest == null) {
                 return new Verdict(false, false, "the digest algorithm is not supported");
@@ -417,6 +487,10 @@ final class Signatures {
             }
             if (cert == null) {
                 return new Verdict(Boolean.TRUE.equals(intact), false, "the signer's certificate is not in the signature");
+            }
+            if (!namesCertificate()) {
+                return new Verdict(Boolean.TRUE.equals(intact), false,
+                        "the signature names another certificate as its signer's");
             }
             boolean verified;
             if (ecdsaDigest != null) {
@@ -521,7 +595,7 @@ final class Signatures {
      * signature, which are filled in when the file is written.
      */
     static PdfDictionary signatureDictionary(Signer signer, OffsetDateTime time, String reason, String location,
-            String contactInfo, TimestampAuthority timestamp) {
+            String contactInfo, TimestampAuthority timestamp, Certification certify) {
         PdfDictionary d = new PdfDictionary()
                 .put("Type", new PdfName("Sig"))
                 .put("Filter", new PdfName("Adobe.PPKLite"))
@@ -541,6 +615,14 @@ final class Signatures {
         }
         if (contactInfo != null) {
             d.put("ContactInfo", PdfString.text(contactInfo));
+        }
+        if (certify != null) { // the DocMDP transform (12.8.2.2)
+            PdfArray references = new PdfArray();
+            references.add(new PdfDictionary().put("Type", new PdfName("SigRef"))
+                    .put("TransformMethod", new PdfName("DocMDP"))
+                    .put("TransformParams", new PdfDictionary().put("Type", new PdfName("TransformParams"))
+                            .put("P", certify.ordinal() + 1).put("V", new PdfName("1.2"))));
+            d.put("Reference", references);
         }
         return d;
     }

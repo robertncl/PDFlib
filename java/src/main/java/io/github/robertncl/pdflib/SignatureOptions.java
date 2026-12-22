@@ -16,6 +16,7 @@ public final class SignatureOptions {
     String contactInfo;
     OffsetDateTime time;
     TimestampAuthority timestamp;
+    Certification certify;
 
     /**
      * An empty signature field of the document to sign, or the new field to make; by default a new
@@ -65,6 +66,15 @@ public final class SignatureOptions {
      */
     public SignatureOptions timestamp(TimestampAuthority authority) {
         this.timestamp = authority;
+        return this;
+    }
+
+    /**
+     * Makes it a certification signature (12.8.2.2), which says what others may change afterwards:
+     * the author's, and so the document's first signature.
+     */
+    public SignatureOptions certify(Certification changes) {
+        this.certify = changes;
         return this;
     }
 }

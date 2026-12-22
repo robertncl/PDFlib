@@ -172,6 +172,38 @@ internal static class Signatures
 
     private static bool Blank(byte b) => b is (byte)'\r' or (byte)'\n' or (byte)'\t' or (byte)' ' or 0 or 0x0C;
 
+    /// <summary>
+    /// The certification signature the catalog's Perms name (12.8.4), and what it lets others change;
+    /// null if there is none. A value that means nothing is taken as the strictest.
+    /// </summary>
+    internal static (Certification Allowed, PdfDictionary Signature)? ReadCertification(PdfReader reader)
+    {
+        if (reader.Resolve(reader.Catalog.Get("Perms")) is not PdfDictionary perms
+            || reader.Resolve(perms.Get("DocMDP")) is not PdfDictionary signature
+            || reader.Resolve(signature.Get("Reference")) is not PdfArray references)
+        {
+            return null;
+        }
+        foreach (PdfObject item in references)
+        {
+            if (reader.Resolve(item) is not PdfDictionary reference
+                || reader.Resolve(reference.Get("TransformMethod")) is not PdfName { Value: "DocMDP" })
+            {
+                continue;
+            }
+            PdfObject? p = reader.Resolve(reference.Get("TransformParams")) is PdfDictionary parameters
+                ? reader.Resolve(parameters.Get("P")) : null;
+            return (p switch
+            {
+                null or PdfNull => Certification.FormFilling, // the default
+                PdfInteger { Value: 2 } => Certification.FormFilling,
+                PdfInteger { Value: 3 } => Certification.Annotations,
+                _ => Certification.NoChanges,
+            }, signature);
+        }
+        return null;
+    }
+
     private static SignatureInfo Check(PdfReader reader, string name, PdfDictionary d)
     {
         byte[] data = reader.RawData;
@@ -197,9 +229,16 @@ internal static class Signatures
         bool covers = false;
         TimestampInfo? timestamp = null;
         DateTimeOffset? signingTime = string.IsNullOrEmpty(timeText) ? null : ParsePdfDate(timeText);
+        Certification? certification = null;
+        if (ReadCertification(reader) is var (allowed, certifying) && reader.Resolve(d.Get("Contents")) is PdfString own
+            && reader.Resolve(certifying.Get("Contents")) is PdfString named && own.Value.Span.SequenceEqual(named.Value.Span))
+        {
+            certification = allowed;
+        }
         SignatureInfo Done(string? problem, bool intact, bool valid) => new(name, signer, signingTime,
             OptionalText(reader, d, "Reason"), OptionalText(reader, d, "Location"), OptionalText(reader, d, "ContactInfo"),
-            sub, ranges.ToArray(), signedLength, covers, intact, valid, problem, certificates, cert, timestamp);
+            sub, ranges.ToArray(), signedLength, covers, intact, valid, problem, certificates, cert, timestamp,
+            certification);
 
         if (ranges.Count != 4 || count != 4 || ranges[0] != 0 || ranges.Any(v => v < 0))
         {
@@ -368,6 +407,43 @@ internal static class Signatures
 
         internal byte[]? TimestampToken { get; }
 
+        /// <summary>
+        /// False if the signed attributes name another signing certificate than <paramref name="cert"/>
+        /// (RFC 5035, 5.4). They are signed, and the certificates are not.
+        /// </summary>
+        private bool NamesCertificate(CertificateInfo cert)
+        {
+            try
+            {
+                foreach (Asn1.Node attribute in Attributes?.Children() ?? new List<Asn1.Node>())
+                {
+                    string kind = attribute.Child(0, Asn1.Oid).ToOid();
+                    bool first = kind == "1.2.840.113549.1.9.16.2.12"; // of RFC 2634, always SHA-1
+                    if (!first && kind != PdfLib.Signer.SigningCertificateV2)
+                    {
+                        continue;
+                    }
+                    Asn1.Node id = attribute.Child(1, Asn1.Set).Child(0).Child(0).Child(0); // the first ESSCertID
+                    string? named = first ? "SHA-1" : "SHA-256";
+                    int at = 0;
+                    if (id.Child(0).Tag == Asn1.Sequence)
+                    {
+                        named = DigestByOid(id.Child(0).Child(0, Asn1.Oid).ToOid());
+                        at = 1;
+                    }
+                    if (named is not null && !id.Child(at).ToOctets().AsSpan().SequenceEqual(PdfLib.Signer.Hash(named, cert.Der)))
+                    {
+                        return false;
+                    }
+                }
+            }
+            catch (Exception e) when (e is Asn1.Asn1Exception or ArgumentOutOfRangeException or IndexOutOfRangeException)
+            {
+                // not readable: it names none
+            }
+            return true;
+        }
+
         /// <summary>Whether the content is what was signed, whether the signature matches, and why not.</summary>
         internal (bool Intact, bool Valid, string? Problem) Verify(byte[] signed)
         {
@@ -423,6 +499,10 @@ internal static class Signatures
             if (Cert is not CertificateInfo cert)
             {
                 return (intact == true, false, "the signer's certificate is not in the signature");
+            }
+            if (!NamesCertificate(cert))
+            {
+                return (intact == true, false, "the signature names another certificate as its signer's");
             }
             bool verified;
             if (ecdsaDigest is not null)
@@ -548,7 +628,7 @@ internal static class Signatures
     /// signature, which are filled in when the file is written.
     /// </summary>
     internal static PdfDictionary SignatureDictionary(Signer signer, DateTimeOffset time, string? reason,
-        string? location, string? contactInfo, TimestampAuthority? timestamp = null)
+        string? location, string? contactInfo, TimestampAuthority? timestamp = null, Certification? certify = null)
     {
         PdfDictionary d = new PdfDictionary()
             .Set("Type", new PdfName("Sig"))
@@ -572,6 +652,15 @@ internal static class Signatures
         if (contactInfo is not null)
         {
             d.Set("ContactInfo", PdfString.Text(contactInfo));
+        }
+        if (certify is Certification changes) // the DocMDP transform (12.8.2.2)
+        {
+            d.Set("Reference", new PdfArray(new object[]
+            {
+                new PdfDictionary().Set("Type", new PdfName("SigRef")).Set("TransformMethod", new PdfName("DocMDP"))
+                    .Set("TransformParams", new PdfDictionary().Set("Type", new PdfName("TransformParams"))
+                        .Set("P", (int)changes).Set("V", new PdfName("1.2"))),
+            }));
         }
         return d;
     }

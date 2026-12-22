@@ -334,6 +334,22 @@ public sealed class CertificateInfo : IEquatable<CertificateInfo>
 }
 
 /// <summary>
+/// What a certification signature lets others change in the document (the DocMDP transform, ISO
+/// 32000-1, 12.8.2.2, Table 254).
+/// </summary>
+public enum Certification
+{
+    /// <summary>Nothing; validation data and document time stamps can still be added.</summary>
+    NoChanges = 1,
+
+    /// <summary>Forms can be filled in, and the document signed.</summary>
+    FormFilling = 2,
+
+    /// <summary>That, and annotations added, changed and deleted.</summary>
+    Annotations = 3,
+}
+
+/// <summary>
 /// A signature of a document, and what checking it found. <see cref="Valid"/> means the signed
 /// bytes are unchanged (<see cref="Intact"/>) and the signature was made with the key of
 /// <see cref="SignerCertificate"/>; it says nothing about whether that certificate deserves trust.
@@ -359,10 +375,14 @@ public sealed class CertificateInfo : IEquatable<CertificateInfo>
 /// The time stamp of the signature (PAdES B-T), or, for a document time stamp (SubFilter
 /// ETSI.RFC3161), the time stamp itself; null if there is none.
 /// </param>
+/// <param name="Certification">
+/// What the signature lets others change, if it is the document's certification signature; or null.
+/// </param>
 public sealed record SignatureInfo(string Name, string Signer, DateTimeOffset? SigningTime, string? Reason,
     string? Location, string? ContactInfo, string SubFilter, IReadOnlyList<long> ByteRange, long SignedLength,
     bool CoversDocument, bool Intact, bool Valid, string? Problem, IReadOnlyList<CertificateInfo> Certificates,
-    CertificateInfo? SignerCertificate, TimestampInfo? Timestamp = null);
+    CertificateInfo? SignerCertificate, TimestampInfo? Timestamp = null,
+    Certification? Certification = null);
 
 /// <summary>
 /// An RFC 3161 time stamp token, and what checking it found. <see cref="Intact"/> means the token
@@ -432,4 +452,10 @@ public sealed class SignatureOptions
     /// signature existed at that time.
     /// </summary>
     public TimestampAuthority? Timestamp { get; init; }
+
+    /// <summary>
+    /// Makes it a certification signature (12.8.2.2), which says what others may change afterwards:
+    /// the author's, and so the document's first signature.
+    /// </summary>
+    public Certification? Certify { get; init; }
 }
