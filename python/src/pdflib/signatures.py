@@ -476,7 +476,7 @@ def parse_pdf_date(text: str) -> datetime | None:
         text = text[2:]
     digits = ""
     for c in text:
-        if not c.isdigit() or len(digits) == 14:
+        if not "0" <= c <= "9" or len(digits) == 14:
             break
         digits += c
     if len(digits) < 4 or len(digits) % 2:
@@ -486,13 +486,14 @@ def parse_pdf_date(text: str) -> datetime | None:
     rest = text[len(digits):]
     zone = timezone.utc
     if rest[:1] in ("+", "-"):
-        numbers = [c for c in rest[1:] if c.isdigit()]
+        numbers = [c for c in rest[1:] if "0" <= c <= "9"]
         if len(numbers) >= 2:
             zone_hours = int("".join(numbers[0:2]))
             zone_minutes = int("".join(numbers[2:4])) if len(numbers) >= 4 else 0
-            if zone_hours < 24 and zone_minutes < 60:
-                delta = timedelta(hours=zone_hours, minutes=zone_minutes)
-                zone = timezone(-delta if rest[0] == "-" else delta)
+            if zone_minutes > 59 or zone_hours * 60 + zone_minutes > 14 * 60:
+                return None  # no time zone is further from UTC than 14 hours
+            delta = timedelta(hours=zone_hours, minutes=zone_minutes)
+            zone = timezone(-delta if rest[0] == "-" else delta)
     try:
         return datetime(year, month, day, hour, minute, second, tzinfo=zone)
     except ValueError:

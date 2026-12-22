@@ -863,18 +863,14 @@ public class Page
             throw new ArgumentException("a soft mask's gradient is gray: 0 hides, 1 shows", nameof(gradient));
         }
         double[] bbox = AreaIn(Matrix(), Area());
-        string? resource = null;
-        foreach (var (name, mask) in _softMasks)
+        if (!_maskNames.TryGetValue(gradient, out Dictionary<string, string>? names))
         {
-            if (ReferenceEquals(mask.Gradient, gradient) && SameValues(mask.BBox, bbox))
-            {
-                resource = name;
-                break;
-            }
+            _maskNames[gradient] = names = new Dictionary<string, string>(StringComparer.Ordinal);
         }
-        if (resource is null)
+        string key = ValuesKey(bbox);
+        if (!names.TryGetValue(key, out string? resource))
         {
-            resource = "SM" + (_softMasks.Count + 1);
+            names[key] = resource = "SM" + (_softMasks.Count + 1);
             _softMasks.Add(new(resource, new MaskEntry(gradient, bbox)));
         }
         Content.SaveState().SetGraphicsState(resource);
@@ -992,6 +988,10 @@ public class Page
 
     private readonly List<KeyValuePair<string, Gradient>> _shadings = new(); // Shading resources, in order of first use
 
+    // The resource of each gradient, and of each soft mask with its box, to find it again at once.
+    private readonly Dictionary<Gradient, string> _shadingNames = new(ReferenceEqualityComparer.Instance);
+    private readonly Dictionary<Gradient, Dictionary<string, string>> _maskNames = new(ReferenceEqualityComparer.Instance);
+
     /// <summary>
     /// Fills <paramref name="shape"/> with <paramref name="gradient"/> (a <see cref="LinearGradient"/>
     /// or <see cref="RadialGradient"/>), whose coordinates are on the page, like the shape's. With
@@ -1004,10 +1004,9 @@ public class Page
             throw new ArgumentException("FillGradient needs a Shape with at least one subpath", nameof(shape));
         }
         ArgumentNullException.ThrowIfNull(gradient);
-        string? resource = _shadings.FirstOrDefault(e => ReferenceEquals(e.Value, gradient)).Key;
-        if (resource is null)
+        if (!_shadingNames.TryGetValue(gradient, out string? resource))
         {
-            resource = $"Sh{_shadings.Count + 1}";
+            _shadingNames[gradient] = resource = $"Sh{_shadings.Count + 1}";
             _shadings.Add(new(resource, gradient));
         }
         if (gradient.IsCmyk)
@@ -1125,14 +1124,17 @@ public class Page
     // The resource of each pattern drawn with each matrix (empty for none), to find it again at once.
     private readonly Dictionary<Pattern, Dictionary<string, string>> _patternNames = new(ReferenceEqualityComparer.Instance);
 
+    /// <summary>The exact values (-0.0 as 0.0, as == has it), as the bits of each: equal when they are.</summary>
+    private static string ValuesKey(double[] values) =>
+        string.Join(",", values.Select(v => BitConverter.DoubleToInt64Bits(v + 0.0)));
+
     private void SetPaint(object value, bool stroke)
     {
         if (value is Pattern pattern)
         {
             double[] m = Matrix();
             double[]? matrix = SameValues(m, new double[] { 1, 0, 0, 1, 0, 0 }) ? null : m;
-            // The exact values (-0.0 as 0.0, as == has it), as the bits of each.
-            string key = matrix is null ? "" : string.Join(",", matrix.Select(v => BitConverter.DoubleToInt64Bits(v + 0.0)));
+            string key = matrix is null ? "" : ValuesKey(matrix);
             if (!_patternNames.TryGetValue(pattern, out Dictionary<string, string>? names))
             {
                 _patternNames[pattern] = names = new Dictionary<string, string>(StringComparer.Ordinal);

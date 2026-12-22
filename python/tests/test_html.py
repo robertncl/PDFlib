@@ -240,5 +240,14 @@ def test_hostile_input_is_bounded():
     assert text(render("<b>" * 3000 + "bold")) == ["bold"]
     # an unfinished tag at the end is dropped, as browsers do
     assert [t.replace("\n", "") for t in text(render("<p>&#99999999999;<" + "<" * 100 + "a"))] == ["?" + "<" * 100]
+    # thousands of rules and elements: each element is tried only against the rules that may apply to it
+    sheet = "".join(f".c{i}, #i{i} {{ font-weight: bold }}" for i in range(20000))
+    page = "<style>" + "@x;" * 300000 + sheet + "</style>" + "".join(f"<p class=c{i}>x" for i in range(2000))
+    assert text(render(page))[0].startswith("x\nx\n")
+    # rules that all apply to every element are refused before anything is drawn
+    document = Document()
+    with pytest.raises(ValueError, match="steps to apply"):
+        document.add_html("<style>" + "p{color:red}" * 10000 + "</style>" + "<p>x" * 5000)
+    assert not document.pages
     # a weight with more digits than Python's int() takes
     assert text(render('<p style="font-weight: ' + "0" * 5000 + '700">heavy</p>')) == ["heavy"]

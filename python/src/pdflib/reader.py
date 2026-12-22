@@ -334,7 +334,7 @@ class PdfReader:
     def _find_pages(self) -> list[tuple[PdfReference | None, PdfDictionary]]:
         pages: list[tuple[PdfReference | None, PdfDictionary]] = []
         visited: set[int] = set()
-        stack: list[PdfObject] = [self.catalog.get("Pages") or NULL]
+        stack: list[PdfObject] = [self.catalog.get("Pages", NULL)]
         while stack:
             item = stack.pop()
             if isinstance(item, PdfReference):

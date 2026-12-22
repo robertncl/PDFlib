@@ -201,5 +201,20 @@ class HtmlTest {
         assertEquals(List.of("bold"), text(render("<b>".repeat(3000) + "bold", null)));
         assertEquals("?" + "<".repeat(100),
                 text(render("<p>&#99999999999;<" + "<".repeat(100) + "a", null)).get(0).replace("\n", ""));
+        // thousands of rules and elements: each element is tried only against the rules that may apply to it
+        StringBuilder page = new StringBuilder("<style>").append("@x;".repeat(300000));
+        for (int i = 0; i < 20000; i++) {
+            page.append(".c").append(i).append(", #i").append(i).append(" { font-weight: bold }");
+        }
+        page.append("</style>");
+        for (int i = 0; i < 2000; i++) {
+            page.append("<p class=c").append(i).append(">x");
+        }
+        assertTrue(text(render(page.toString(), null)).get(0).startsWith("x\nx\n"));
+        // rules that all apply to every element are refused before anything is drawn
+        Document document = new Document();
+        assertThrows(IllegalArgumentException.class, () -> document.addHtml(
+                "<style>" + "p{color:red}".repeat(10000) + "</style>" + "<p>x".repeat(5000)));
+        assertEquals(0, document.getPages().size());
     }
 }

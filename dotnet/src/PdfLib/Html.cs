@@ -509,6 +509,9 @@ internal static class Html
 
     // -- CSS
 
+    /// <summary>The most work the style sheets may take: for each element, the rules that may apply to it and their declarations.</summary>
+    internal const long MaxStyleWork = 50_000_000;
+
     private static readonly Regex Selector =
         new(@"^(\*|[a-zA-Z][a-zA-Z0-9-]*)?((?:[.#][a-zA-Z0-9_-]+)*)\z", RegexOptions.CultureInvariant);
     private static readonly Regex PartPattern = new(@"[.#][a-zA-Z0-9_-]+", RegexOptions.CultureInvariant);
@@ -544,7 +547,11 @@ internal static class Html
 
         internal List<Declaration> Declarations { get; }
 
-        internal bool Matches(Node node)
+        /// <summary>The key the rule is found by: every element it matches has this key among its own.</summary>
+        internal string Bucket => Ids.Count > 0 ? "#" + Ids[0] : Classes.Count > 0 ? "." + Classes[0] : Tag ?? "*";
+
+        /// <summary>Whether the rule applies to <paramref name="node"/>, whose class names are <paramref name="classes"/>.</summary>
+        internal bool Matches(Node node, HashSet<string> classes)
         {
             if (Tag is not null && Tag != node.Tag)
             {
@@ -557,12 +564,78 @@ internal static class Html
                     return false;
                 }
             }
-            if (Classes.Count > 0)
+            return Classes.All(classes.Contains);
+        }
+    }
+
+    /// <summary>
+    /// The rules of a document's style sheets, by what they select, so that each element is tried
+    /// only against those that may apply to it.
+    /// </summary>
+    internal sealed class RuleIndex
+    {
+        private readonly Dictionary<string, List<Rule>> _buckets;
+
+        internal RuleIndex(IEnumerable<Rule> rules) =>
+            _buckets = rules.GroupBy(r => r.Bucket).ToDictionary(g => g.Key, g => g.ToList(), StringComparer.Ordinal);
+
+        private static HashSet<string> ClassesOf(Node node) =>
+            new(Split(node.Attrs.GetValueOrDefault("class", "")), StringComparer.Ordinal);
+
+        private static List<string> Keys(Node node, HashSet<string> classes)
+        {
+            var keys = new List<string> { "*", node.Tag };
+            if (node.Attrs.TryGetValue("id", out string? id))
             {
-                var have = Split(node.Attrs.GetValueOrDefault("class", ""));
-                return Classes.All(have.Contains);
+                keys.Add("#" + id);
             }
-            return true;
+            keys.AddRange(classes.Select(name => "." + name));
+            return keys;
+        }
+
+        /// <summary>The rules that apply to <paramref name="node"/>, in the order they apply.</summary>
+        internal IEnumerable<Rule> Matching(Node node)
+        {
+            if (_buckets.Count == 0)
+            {
+                return Array.Empty<Rule>();
+            }
+            var classes = ClassesOf(node);
+            return Keys(node, classes)
+                .SelectMany(key => _buckets.TryGetValue(key, out var rules) ? rules : Enumerable.Empty<Rule>())
+                .Where(r => r.Matches(node, classes)).OrderBy(r => r.Specificity).ThenBy(r => r.Order);
+        }
+
+        /// <summary>
+        /// Refuses style sheets that would take more than <see cref="MaxStyleWork"/> to apply to
+        /// <paramref name="root"/> and what is in it.
+        /// </summary>
+        internal void CheckWork(Node root)
+        {
+            if (_buckets.Count == 0)
+            {
+                return;
+            }
+            var work = _buckets.ToDictionary(b => b.Key, b => b.Value.Sum(r => r.Declarations.Count + 1L), StringComparer.Ordinal);
+            long total = 0;
+            var stack = new Stack<Node>();
+            stack.Push(root);
+            while (stack.Count > 0)
+            {
+                Node node = stack.Pop();
+                foreach (string key in Keys(node, ClassesOf(node)))
+                {
+                    total += work.GetValueOrDefault(key);
+                }
+                if (total > MaxStyleWork)
+                {
+                    throw new ArgumentException($"the HTML's style sheets would take more than {MaxStyleWork} steps to apply");
+                }
+                foreach (Node kid in node.Kids.OfType<Node>())
+                {
+                    stack.Push(kid);
+                }
+            }
         }
     }
 
@@ -619,6 +692,8 @@ internal static class Html
         text = uncommented.ToString();
         int n = text.Length;
         int i = 0;
+        int semicolon = -1; // the next of each, n for none: found once, not again for every at-rule
+        int open = -1;
         while (i < n)
         {
             while (i < n && Ws(text[i]))
@@ -631,11 +706,19 @@ internal static class Html
             }
             if (text[i] == '@') // @media, @page, @import ...: skipped, with their blocks
             {
-                int semicolon = text.IndexOf(';', i);
-                int open = text.IndexOf('{', i);
-                if (open < 0 || (semicolon >= 0 && semicolon < open))
+                if (semicolon < i)
                 {
-                    i = semicolon < 0 ? n : semicolon + 1;
+                    semicolon = text.IndexOf(';', i);
+                    semicolon = semicolon < 0 ? n : semicolon;
+                }
+                if (open < i)
+                {
+                    open = text.IndexOf('{', i);
+                    open = open < 0 ? n : open;
+                }
+                if (open == n || semicolon < open)
+                {
+                    i = semicolon + 1;
                     continue;
                 }
                 int depth = 0;
@@ -1299,8 +1382,9 @@ internal static class Html
         private readonly List<ListState> _lists = new();
         private Structure.Element? _element; // the structure element of the paragraph being drawn
 
-        internal Layout(Document doc, HtmlOptions o)
+        internal Layout(Document doc, HtmlOptions o, RuleIndex rules)
         {
+            _rules = rules;
             _doc = doc;
             _pageWidth = o.PageSize.Width;
             _pageHeight = o.PageSize.Height;
@@ -1320,7 +1404,7 @@ internal static class Html
             _y = _top;
         }
 
-        internal List<Rule> Rules { get; } = new();
+        private readonly RuleIndex _rules;
 
         internal Page Page { get; private set; }
 
@@ -1389,7 +1473,7 @@ internal static class Html
             {
                 declarations.Add(new("list-style-type", type));
             }
-            foreach (Rule rule in Rules.Where(r => r.Matches(node)).OrderBy(r => r.Specificity).ThenBy(r => r.Order))
+            foreach (Rule rule in _rules.Matching(node))
             {
                 declarations.AddRange(rule.Declarations);
             }
@@ -2758,11 +2842,14 @@ internal static class Html
             throw new ArgumentException("size must be a positive number of points, up to 1000");
         }
         Parser parsed = Parse(html);
-        var layout = new Layout(document, o);
+        var sheets = new List<Rule>();
         foreach (string sheet in parsed.Styles)
         {
-            Stylesheet(sheet, layout.Rules);
+            Stylesheet(sheet, sheets);
         }
+        var rules = new RuleIndex(sheets);
+        rules.CheckWork(parsed.Root); // before anything is drawn
+        var layout = new Layout(document, o, rules);
         var root = new Style { Size = o.Size, Family = new List<string> { Lower(o.Font) }, Display = "block" };
         layout.Flow(parsed.Root, root, "P");
         layout.Finish();

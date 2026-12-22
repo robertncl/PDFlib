@@ -33,6 +33,9 @@ public class Page {
     private final Map<String, BlendMode> blendModes = new LinkedHashMap<>(); // ExtGState BM, in order of first use
     private final Map<String, SoftMask> softMasks = new LinkedHashMap<>(); // ExtGState SMask, in order of first use
     private final Map<String, Gradient> shadings = new LinkedHashMap<>(); // Shading resources, in order of first use
+    // The resource of each gradient, and of each soft mask with its box, to find it again at once.
+    private final Map<Gradient, String> shadingNames = new java.util.IdentityHashMap<>();
+    private final Map<Gradient, Map<java.util.List<Double>, String>> maskNames = new java.util.IdentityHashMap<>();
     final List<GraphicsScope> scopes = new java.util.ArrayList<>(); // opacity, transformation, clipping, layers
     private final Map<String, Layer> properties = new LinkedHashMap<>(); // layers drawn in, in order of first use
     boolean cmyk; // whether a CMYK color was used, which PDF/A with an sRGB intent forbids
@@ -927,16 +930,13 @@ public class Page {
             throw new IllegalArgumentException("a soft mask's gradient is gray: 0 hides, 1 shows");
         }
         double[] bbox = areaIn(matrix(), area());
-        String resource = null;
-        for (Map.Entry<String, SoftMask> e : softMasks.entrySet()) {
-            if (e.getValue().gradient() == gradient && sameValues(e.getValue().bbox(), bbox)) {
-                resource = e.getKey();
-                break;
-            }
-        }
+        Map<java.util.List<Double>, String> names = maskNames.computeIfAbsent(gradient, g -> new java.util.HashMap<>());
+        java.util.List<Double> key = valuesKey(bbox);
+        String resource = names.get(key);
         if (resource == null) {
             resource = "SM" + (softMasks.size() + 1);
             softMasks.put(resource, new SoftMask(gradient, bbox));
+            names.put(key, resource);
         }
         content.saveState().setGraphicsState(resource);
         return new GraphicsScope(this);
@@ -1060,15 +1060,11 @@ public class Page {
         if (gradient == null) {
             throw new IllegalArgumentException("gradient must be a LinearGradient or a RadialGradient");
         }
-        String resource = null;
-        for (Map.Entry<String, Gradient> entry : shadings.entrySet()) {
-            if (entry.getValue() == gradient) {
-                resource = entry.getKey();
-            }
-        }
+        String resource = shadingNames.get(gradient);
         if (resource == null) {
             resource = "Sh" + (shadings.size() + 1);
             shadings.put(resource, gradient);
+            shadingNames.put(gradient, resource);
         }
         if (gradient.isCmyk()) {
             cmyk = true;
@@ -1183,16 +1179,22 @@ public class Page {
     // The resource of each pattern drawn with each matrix (null for none), to find it again at once.
     private final Map<Pattern, Map<java.util.List<Double>, String>> patternNames = new java.util.IdentityHashMap<>();
 
+    /** Numbers (null for none) as a key that is equal when they are. */
+    private static java.util.List<Double> valuesKey(double[] values) {
+        java.util.List<Double> key = new java.util.ArrayList<>();
+        if (values != null) {
+            for (double v : values) {
+                key.add(v + 0.0); // -0.0 is 0.0, as == has it
+            }
+        }
+        return key;
+    }
+
     private void paint(Object color, boolean stroke) {
         if (color instanceof Pattern pattern) {
             double[] m = matrix();
             double[] matrix = sameValues(m, new double[] {1, 0, 0, 1, 0, 0}) ? null : m;
-            java.util.List<Double> key = new java.util.ArrayList<>();
-            if (matrix != null) {
-                for (double v : matrix) {
-                    key.add(v + 0.0); // -0.0 is 0.0, as == has it
-                }
-            }
+            java.util.List<Double> key = valuesKey(matrix);
             Map<java.util.List<Double>, String> names = patternNames.computeIfAbsent(pattern, p -> new java.util.HashMap<>());
             String resource = names.get(key);
             if (resource == null) {

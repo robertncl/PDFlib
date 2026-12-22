@@ -62,6 +62,9 @@ final class Signatures {
         }
         int[] parts = {0, 1, 1, 0, 0, 0};
         parts[0] = Integer.parseInt(digits.substring(0, 4));
+        if (parts[0] == 0) {
+            return null; // there is no year 0
+        }
         for (int i = 4, p = 1; i < digits.length(); i += 2, p++) {
             parts[p] = Integer.parseInt(digits.substring(i, i + 2));
         }
@@ -77,10 +80,11 @@ final class Signatures {
             if (numbers.length() >= 2) {
                 int hours = Integer.parseInt(numbers.substring(0, 2));
                 int mins = numbers.length() >= 4 ? Integer.parseInt(numbers.substring(2, 4)) : 0;
-                if (hours < 24 && mins < 60) {
-                    int seconds = (hours * 60 + mins) * 60;
-                    zone = ZoneOffset.ofTotalSeconds(rest.charAt(0) == '-' ? -seconds : seconds);
+                if (mins > 59 || hours * 60 + mins > 14 * 60) {
+                    return null; // no time zone is further from UTC than 14 hours
                 }
+                int seconds = (hours * 60 + mins) * 60;
+                zone = ZoneOffset.ofTotalSeconds(rest.charAt(0) == '-' ? -seconds : seconds);
             }
         }
         try {
