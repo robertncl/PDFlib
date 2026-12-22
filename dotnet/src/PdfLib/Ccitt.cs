@@ -246,7 +246,7 @@ internal static class Ccitt
     /// <summary>The row's pixels, one bit each, padded to a byte.</summary>
     private static byte[] Row(List<int> changes, int columns, bool blackIs1)
     {
-        var output = new byte[(columns + 7) / 8];
+        var output = new byte[(int)((columns + 7L) / 8)];
         int color = 0;
         int start = 0;
         for (int k = 0; k <= changes.Count; k++)
@@ -272,7 +272,7 @@ internal static class Ccitt
         {
             throw new PdfSyntaxException("CCITTFaxDecode needs positive Columns and Rows of at least 0");
         }
-        int rowSize = (columns + 7) / 8;
+        int rowSize = (int)((columns + 7L) / 8);
         if ((long)rows * rowSize > maxSize)
         {
             throw new PdfSyntaxException($"decoded stream data exceeds {maxSize} bytes");
