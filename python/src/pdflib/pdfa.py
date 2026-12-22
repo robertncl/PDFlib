@@ -176,6 +176,7 @@ def profile_stream() -> PdfStream:
 def check(doc: "Document") -> None:
     """Raise ValueError if the document holds what this library cannot write as PDF/A."""
     from .annotations import _Text
+    from .fonts import StandardFont
     from .writer import _version
 
     level = doc.pdfa
@@ -191,10 +192,10 @@ def check(doc: "Document") -> None:
     for page in doc.pages:
         if not (3 <= page.width <= 14400 and 3 <= page.height <= 14400):
             raise ValueError("PDF/A pages are from 3 to 14400 points wide and high")
-        if any(isinstance(a, _Text) for a in page.annotations):
-            raise ValueError("free text and stamp annotations use a standard font, which PDF/A does not allow")
-        if page.fields:
-            raise ValueError("form fields use standard fonts, which PDF/A does not allow")
+        if any(isinstance(a, _Text) and isinstance(a.font, StandardFont) for a in page.annotations):
+            raise ValueError("free text and stamp annotations need an embedded font for PDF/A: a TrueTypeFont")
+        if any(isinstance(f.font, StandardFont) for f in page.fields):
+            raise ValueError("form fields need an embedded font for PDF/A: a TrueTypeFont")
         if page._cmyk:
             raise ValueError("PDF/A with an sRGB output intent cannot use CMYK colors")
     if doc._files and level.startswith("2"):

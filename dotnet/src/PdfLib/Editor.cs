@@ -303,16 +303,24 @@ public sealed class Editor : IPageOwner
     /// <exception cref="ArgumentException">There is no such field, or it cannot take the value.</exception>
     public void SetField(string name, string value) => SetFieldValue(name, value ?? throw new ArgumentNullException(nameof(value)));
 
+    /// <summary>
+    /// As <see cref="SetField(string, string)"/>, with the text drawn in <paramref name="font"/>, which
+    /// is embedded and becomes the field's font.
+    /// </summary>
+    public void SetField(string name, string value, TrueTypeFont font) => SetFieldValue(name,
+        value ?? throw new ArgumentNullException(nameof(value)), font ?? throw new ArgumentNullException(nameof(font)));
+
     /// <summary>Checks or unchecks a check box, by its full name.</summary>
     public void SetField(string name, bool isChecked) => SetFieldValue(name, isChecked);
 
-    private void SetFieldValue(string name, object value)
+    private void SetFieldValue(string name, object value, TrueTypeFont? font = null)
     {
         if (!FieldNodes().TryGetValue(name, out Forms.Node? node))
         {
             throw new ArgumentException($"the document has no field named '{name}'");
         }
-        Forms.Fill fill = Forms.PlanFill(Reader, node, value);
+        Forms.Fill fill = Forms.PlanFill(Reader, node, value, font);
+        Forms.RecordText(this, fill.Font, fill.Texts, fill.Typed);
         int index = _fills.FindIndex(f => f.Name == name);
         if (index >= 0)
         {
@@ -787,12 +795,15 @@ public sealed class Editor : IPageOwner
         List<EditPage> changed = _pages.Values.Where(p => p.Changed).ToList();
         var fontRefs = new Dictionary<Font, PdfReference>(ReferenceEqualityComparer.Instance);
         var imageRefs = new Dictionary<Image, PdfReference>(ReferenceEqualityComparer.Instance);
-        if (changed.Count > 0)
+        foreach (Font font in _fonts)
         {
-            foreach (Font font in _fonts)
+            if (changed.Count > 0 || _fills.Exists(f => ReferenceEquals(f.Fill.Font, font)))
             {
                 fontRefs[font] = Font.Write(c.Add, font, _glyphs);
             }
+        }
+        if (changed.Count > 0)
+        {
             foreach (Image image in _images)
             {
                 PdfStream xobject = image.XObject;
@@ -806,16 +817,6 @@ public sealed class Editor : IPageOwner
             }
         }
         var layerRefs = OptionalContent.WriteGroups(c.Add, _layers);
-        Forms.ApplyFills(_fills.Select(f => f.Fill), c.Add, (reference, original) =>
-        {
-            if (!c.Replaced.TryGetValue(reference.Number, out var entry))
-            {
-                entry = (reference, Copy(original));
-                c.Replaced[reference.Number] = entry;
-            }
-            return (PdfDictionary)entry.Object;
-        });
-
         var objects = new Forms.Objects(c.Add, c.Reserve, c.Set);
         PdfObject catalogRef = Reader.Trailer.Get("Root")!;
         PdfDictionary catalog = Reader.Resolve(catalogRef) as PdfDictionary ?? new PdfDictionary();
@@ -827,7 +828,16 @@ public sealed class Editor : IPageOwner
         {
             taken.AddRange(drFonts.Keys);
         }
-        var fieldFonts = new Forms.FieldFonts(c.Add, taken);
+        var fieldFonts = new Forms.FieldFonts(c.Add, fontRefs, taken);
+        Forms.ApplyFills(_fills.Select(f => f.Fill), c.Add, (reference, original) =>
+        {
+            if (!c.Replaced.TryGetValue(reference.Number, out var entry))
+            {
+                entry = (reference, Copy(original));
+                c.Replaced[reference.Number] = entry;
+            }
+            return (PdfDictionary)entry.Object;
+        }, fieldFonts);
         var formFields = new List<PdfReference>();
         foreach (EditPage page in changed)
         {
@@ -986,7 +996,7 @@ public sealed class Editor : IPageOwner
                     }
                     annots.Add(c.Add(annot));
                 }
-                annots.AddRange(Annotation.Write(c.Add, page.Annotations, layerRefs));
+                annots.AddRange(Annotation.Write(c.Add, page.Annotations, layerRefs, fontRefs));
                 if (page.Fields.Count > 0)
                 {
                     var widgets = new List<PdfReference>();
@@ -1019,7 +1029,7 @@ public sealed class Editor : IPageOwner
             root.Remove("AcroForm");
             c.Replaced[rootRef.Number] = (rootRef, root);
         }
-        else if (formFields.Count > 0 || _signing is not null)
+        else if (formFields.Count > 0 || fieldFonts.Used.Count > 0 || _signing is not null)
         {
             PdfDictionary form = Forms.FormDictionary(formFields, fieldFonts, acro, Current);
             if (_signing is not null)

@@ -557,7 +557,7 @@ public final class Document implements PageOwner {
                 writer.set(ref, obj);
             }
         };
-        Forms.FieldFonts fieldFonts = new Forms.FieldFonts(writer::add, java.util.Set.of());
+        Forms.FieldFonts fieldFonts = new Forms.FieldFonts(writer::add, fontRefs, java.util.Set.of());
         List<PdfReference> formFields = new ArrayList<>();
         // In a tagged document, each page with marked content has a key in the parent tree (14.7.4.4).
         Map<Page, Integer> parentKeys = new java.util.IdentityHashMap<>();
@@ -598,7 +598,7 @@ public final class Document implements PageOwner {
                 }
                 annots.add(annotationKeys.write(link.place(), annot, writer::add));
             }
-            for (PdfReference ref : Annotation.write(writer::add, page.getAnnotations(), layerRefs, annotationKeys)) {
+            for (PdfReference ref : Annotation.write(writer::add, page.getAnnotations(), layerRefs, fontRefs, annotationKeys)) {
                 annots.add(ref);
             }
             if (!page.getFields().isEmpty()) {

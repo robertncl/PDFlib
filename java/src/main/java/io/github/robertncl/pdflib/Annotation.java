@@ -150,15 +150,18 @@ public record Annotation(String subtype, double[] rect, String contents, String 
      * {@code layers} are the groups' references, for the OC entries.
      */
     static List<PdfReference> write(Function<PdfObject, PdfReference> add, List<New> annotations,
-            Map<Layer, PdfReference> layers) {
-        return write(add, annotations, layers, new Structure.AnnotationKeys(0));
+            Map<Layer, PdfReference> layers, Map<Font, PdfReference> fonts) {
+        return write(add, annotations, layers, fonts, new Structure.AnnotationKeys(0));
     }
 
-    /** As {@link #write(Function, List, Map)}; {@code keys} notes those in the structure tree. */
+    /** As {@link #write(Function, List, Map, Map)}; {@code keys} notes those in the structure tree. */
     static List<PdfReference> write(Function<PdfObject, PdfReference> add, List<New> annotations,
-            Map<Layer, PdfReference> layers, Structure.AnnotationKeys keys) {
+            Map<Layer, PdfReference> layers, Map<Font, PdfReference> fonts, Structure.AnnotationKeys keys) {
         List<PdfReference> refs = new ArrayList<>();
         for (New annotation : annotations) {
+            if (annotation instanceof Text text) {
+                text.fontRef = fonts.get(text.font);
+            }
             PdfDictionary d = annotation.toDictionary(add);
             if (annotation.layer != null) {
                 d.put("OC", layers.get(annotation.layer));
@@ -481,21 +484,22 @@ public record Annotation(String subtype, double[] rect, String contents, String 
 
     /** FreeText (12.5.6.6) and Stamp (12.5.6.12): text shown on the page. */
     static final class Text extends New {
-        private final StandardFont font;
-        private final String text;
+        final Font font;
+        PdfReference fontRef; // the embedded font, while the annotation is written
+        final String text;
         private final double size;
         private final Color border;
         private final Page.Align align;
 
-        Text(String subtype, double[] rect, String text, String font, double size, Color color, Color border,
+        Text(String subtype, double[] rect, String text, Font font, double size, Color color, Color border,
                 Page.Align align, String author, Double opacity) {
             super(subtype, rect, text, author, java.util.Objects.requireNonNull(color, "color"), opacity);
             finite(size);
             if (!(size > 0)) {
                 throw new IllegalArgumentException("font size must be positive");
             }
-            this.font = StandardFont.of(font);
-            this.font.encode(text.replace("\n", "")); // fails now for characters the font cannot show
+            this.font = java.util.Objects.requireNonNull(font, "font");
+            this.font.encode(text.replace("\n", " ")); // fails now for characters the font cannot show
             this.text = text;
             this.size = size;
             this.border = border;
@@ -526,7 +530,8 @@ public record Annotation(String subtype, double[] rect, String contents, String 
             double y1 = rect[1];
             double x2 = rect[2];
             double y2 = rect[3];
-            resources.put("Font", new PdfDictionary().put("F1", font.toDictionary()));
+            resources.put("Font", new PdfDictionary().put("F1",
+                    font instanceof StandardFont standard ? standard.toDictionary() : fontRef));
             boolean stamp = subtype.equals("Stamp");
             Color frame = stamp ? color : border;
             if (frame != null) {
@@ -559,7 +564,7 @@ public record Annotation(String subtype, double[] rect, String contents, String 
                 };
                 c.setTextMatrix(1, 0, 0, 1, x1 + pad + offset, baseline);
                 if (codes.length > 0) {
-                    c.showText(codes);
+                    c.showKerned(font.kerned(codes));
                 }
                 baseline -= leading;
             }

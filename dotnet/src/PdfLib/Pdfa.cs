@@ -277,14 +277,14 @@ internal static class Pdfa
             {
                 throw new InvalidOperationException("PDF/A pages are from 3 to 14400 points wide and high");
             }
-            if (page.Annotations.Any(a => a is Annotation.TextBox))
+            if (page.Annotations.Any(a => a is Annotation.TextBox { Font: StandardFont }))
             {
                 throw new InvalidOperationException(
-                    "free text and stamp annotations use a standard font, which PDF/A does not allow");
+                    "free text and stamp annotations need an embedded font for PDF/A: a TrueTypeFont");
             }
-            if (page.Fields.Count > 0)
+            if (page.Fields.Any(f => f.Font is StandardFont))
             {
-                throw new InvalidOperationException("form fields use standard fonts, which PDF/A does not allow");
+                throw new InvalidOperationException("form fields need an embedded font for PDF/A: a TrueTypeFont");
             }
             if (page.UsesCmyk)
             {

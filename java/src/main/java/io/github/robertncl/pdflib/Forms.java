@@ -327,7 +327,7 @@ final class Forms {
     static final class Look {
         final double width;
         final double height;
-        final StandardFont font;
+        final Font font;
         final String fontName;
         final double size; // 0 means: fit the field
         final double[] color;
@@ -336,7 +336,7 @@ final class Forms {
         final double borderWidth;
         final double[] background;
 
-        Look(double width, double height, StandardFont font, String fontName, double size, double[] color, int align,
+        Look(double width, double height, Font font, String fontName, double size, double[] color, int align,
                 double[] border, double borderWidth, double[] background) {
             this.width = width;
             this.height = height;
@@ -395,7 +395,7 @@ final class Forms {
      * most 12 points, and narrow enough for the text.
      */
     private static double autoSize(Look look, byte[] codes) {
-        StandardFont font = look.font;
+        Font font = look.font;
         double pad = look.inset() + 2;
         double size = (look.height - 2 * pad) * 1000 / (font.getAscent() - font.getDescent());
         size = Math.min(size, 12.0);
@@ -420,7 +420,7 @@ final class Forms {
         c.raw(TX);
         double inset = look.inset();
         double pad = inset + 2;
-        StandardFont font = look.font;
+        Font font = look.font;
         c.saveState().rectangle(inset, inset, look.width - 2 * inset, look.height - 2 * inset).raw(CLIP);
         if (!text.isEmpty()) {
             double size;
@@ -442,7 +442,7 @@ final class Forms {
                 double x = aligned(look, codes, size);
                 c.setTextMatrix(1, 0, 0, 1, x, baseline);
                 if (codes.length > 0) {
-                    c.showText(codes);
+                    c.showKerned(font.kerned(codes));
                 }
                 baseline -= size * 1.2;
             }
@@ -467,7 +467,7 @@ final class Forms {
         look.frame(c, false);
         c.raw(TX);
         double inset = look.inset();
-        StandardFont font = look.font;
+        Font font = look.font;
         double size = look.size != 0 ? look.size : 12.0;
         double leading = size * 1.2;
         c.saveState().rectangle(inset, inset, look.width - 2 * inset, look.height - 2 * inset).raw(CLIP);
@@ -484,7 +484,7 @@ final class Forms {
                         - font.getAscent() * size / 1000;
                 c.setTextMatrix(1, 0, 0, 1, aligned(look, codes, size), baseline);
                 if (codes.length > 0) {
-                    c.showText(codes);
+                    c.showKerned(font.kerned(codes));
                 }
             }
             c.endText();
@@ -544,25 +544,32 @@ final class Forms {
     static final class FieldFonts {
         private final Function<PdfObject, PdfReference> add;
         private final Set<String> taken;
-        final Map<String, Object[]> used = new LinkedHashMap<>(); // font name -> {resource name, reference}
+        private final Map<Font, PdfReference> embedded; // the embedded fonts' references
+        final Map<Font, Object[]> used = new LinkedHashMap<>(); // font -> {resource name, reference}
 
-        FieldFonts(Function<PdfObject, PdfReference> add, Set<String> taken) {
+        FieldFonts(Function<PdfObject, PdfReference> add, Map<Font, PdfReference> embedded, Set<String> taken) {
             this.add = add;
-            this.taken = taken;
+            this.embedded = embedded;
+            this.taken = new HashSet<>(taken);
         }
 
-        Object[] use(StandardFont font) {
-            Object[] entry = used.get(font.getName());
+        Object[] use(Font font) {
+            Object[] entry = used.get(font);
             if (entry == null) {
-                String base = FONT_NAMES.get(font.getName());
+                String base = font instanceof TrueTypeFont ? "Emb" : FONT_NAMES.get(font.getName());
                 String name = base;
                 int number = 1;
                 while (taken.contains(name)) {
                     number++;
                     name = base + number;
                 }
-                entry = new Object[] {name, add.apply(font.toDictionary())};
-                used.put(font.getName(), entry);
+                if (font instanceof StandardFont standard) {
+                    entry = new Object[] {name, add.apply(standard.toDictionary())};
+                } else {
+                    taken.add(name);
+                    entry = new Object[] {name, embedded.get(font)};
+                }
+                used.put(font, entry);
             }
             return entry;
         }
@@ -578,10 +585,30 @@ final class Forms {
         }
     }
 
+    /**
+     * Notes in {@code owner} what an embedded font draws in a field: {@code texts}, and if a person
+     * may type in it ({@code typed}) the characters of Basic Latin and Latin-1 the font has.
+     */
+    static void recordText(PageOwner owner, Font font, List<String> texts, boolean typed) {
+        if (!(font instanceof TrueTypeFont)) {
+            return;
+        }
+        for (String text : texts) {
+            owner.fontResource(font, text);
+        }
+        for (int c = 0x20; typed && c < 0x100; c++) {
+            String text = String.valueOf((char) c);
+            if ((c < 0x7F || c >= 0xA0) && font.canEncode(text)) {
+                owner.fontResource(font, text);
+            }
+        }
+    }
+
     /** A field made on a page. Subclasses write its widget dictionaries and appearances. */
     abstract static class NewField {
         final String name;
-        final StandardFont font;
+        final Font font;
+        final String tooltip;
         final double size;
         final double[] color;
         final double[] border;
@@ -592,10 +619,11 @@ final class Forms {
         final List<Structure.Place> places = new ArrayList<>(); // its widgets' in the structure tree, if tagged
         int nextKey = -1; // the parent tree key of the widget written next, while the field is; -1 for none
 
-        NewField(String name, String font, double size, FieldOptions o) {
+        NewField(String name, Font font, double size, FieldOptions o) {
             checkName(name);
             this.name = name;
-            this.font = font != null ? StandardFont.of(font) : null;
+            this.font = font;
+            this.tooltip = o.tooltip;
             Annotation.finite(size);
             if (size < 0) {
                 throw new IllegalArgumentException("font size cannot be negative (0 fits the text to the field)");
@@ -642,6 +670,25 @@ final class Forms {
             return 1;
         }
 
+        /** What the field shows in its font. */
+        List<String> texts() {
+            return List.of();
+        }
+
+        /** Whether a person may type in the field. */
+        boolean typed() {
+            return false;
+        }
+
+        /** {@code d} with the field's name and its description (TU). */
+        PdfDictionary named(PdfDictionary d) {
+            d.put("T", PdfString.text(name));
+            if (tooltip != null) {
+                d.put("TU", PdfString.text(tooltip));
+            }
+            return d;
+        }
+
         PdfString da(String fontName) {
             String da = "/" + fontName + " " + PdfReal.format(size) + " Tf " + PdfReal.format(color[0]) + " "
                     + PdfReal.format(color[1]) + " " + PdfReal.format(color[2]) + " rg";
@@ -649,8 +696,8 @@ final class Forms {
         }
 
         PdfDictionary widget(String ft) {
-            PdfDictionary d = new PdfDictionary().put("Type", new PdfName("Annot")).put("Subtype", new PdfName("Widget"))
-                    .put("FT", new PdfName(ft)).put("T", PdfString.text(name));
+            PdfDictionary d = named(new PdfDictionary().put("Type", new PdfName("Annot"))
+                    .put("Subtype", new PdfName("Widget")).put("FT", new PdfName(ft)));
             if (flags != 0) {
                 d.put("Ff", flags);
             }
@@ -683,6 +730,16 @@ final class Forms {
             this.align = java.util.Objects.requireNonNull(o.align, "align").ordinal();
             this.maxLength = o.maxLength;
             this.flags |= (o.multiline ? MULTILINE : 0) | (o.password ? PASSWORD : 0);
+        }
+
+        @Override
+        List<String> texts() {
+            return List.of((flags & PASSWORD) != 0 ? "*" : value, " ");
+        }
+
+        @Override
+        boolean typed() {
+            return (flags & READ_ONLY) == 0;
         }
 
         @Override
@@ -792,7 +849,7 @@ final class Forms {
                 kids.add(kid);
                 out.add(kid);
             }
-            objects.set(parent, new PdfDictionary().put("FT", new PdfName("Btn")).put("T", PdfString.text(name))
+            objects.set(parent, named(new PdfDictionary().put("FT", new PdfName("Btn")))
                     .put("Ff", flags).put("V", new PdfName(selected != null ? selected : "Off")).put("Kids", kids));
             return out;
         }
@@ -826,6 +883,18 @@ final class Forms {
             this.value = value;
             this.combo = combo;
             this.flags |= (combo ? COMBO : 0) | (combo && o.editable ? EDIT : 0);
+        }
+
+        @Override
+        List<String> texts() {
+            List<String> texts = new ArrayList<>(options);
+            texts.add(value == null ? "" : value);
+            return texts;
+        }
+
+        @Override
+        boolean typed() {
+            return (flags & EDIT) != 0 && (flags & READ_ONLY) == 0;
         }
 
         @Override
@@ -987,7 +1056,7 @@ final class Forms {
     }
 
     /** The look of an existing widget, and the appearance's Matrix for a rotated one (or null). */
-    private static Object[] widgetLook(PdfReader reader, PdfDictionary widget, StandardFont font, String fontName,
+    private static Object[] widgetLook(PdfReader reader, PdfDictionary widget, Font font, String fontName,
             double size, double[] color, int align) {
         double[] rect = rectOf(reader, widget);
         if (rect == null) {
@@ -1032,15 +1101,17 @@ final class Forms {
 
     /** A value set on an existing field, worked out when it is set. */
     static final class Fill {
+        List<String> texts = List.of(); // what it shows
+        boolean typed; // whether a person may type in the field
         final Node node;
         final PdfObject value;
         final List<PdfName> widgetStates; // for buttons: each widget's new AS
         final List<Object[]> appearances; // for text and choices: each widget's {data, look, matrix}
-        final StandardFont font;
+        final Font font;
         final String fontName;
         final int index; // a list box's chosen option, or -1
 
-        Fill(Node node, PdfObject value, List<PdfName> widgetStates, List<Object[]> appearances, StandardFont font,
+        Fill(Node node, PdfObject value, List<PdfName> widgetStates, List<Object[]> appearances, Font font,
                 String fontName, int index) {
             this.node = node;
             this.value = value;
@@ -1053,8 +1124,11 @@ final class Forms {
     }
 
     /** Checks a value (a String or a Boolean) for a field and works out what changes. */
-    static Fill planFill(PdfReader reader, Node node, Object value) {
+    static Fill planFill(PdfReader reader, Node node, Object value, TrueTypeFont embedded) {
         String kind = node.kind();
+        if (embedded != null && (kind.equals("checkbox") || kind.equals("radio"))) {
+            throw new IllegalArgumentException("field '" + node.name + "' shows no text, so it takes no font");
+        }
         if (node.ref == null) {
             throw new IllegalArgumentException(
                     "field '" + node.name + "' is not an indirect object, so it cannot be changed");
@@ -1103,7 +1177,7 @@ final class Forms {
         PdfObject daObject = node.inherited.containsKey("DA") ? node.inherited.get("DA") : reader.resolve(acro.get("DA"));
         Da da = parseDa(daObject);
         String fontName = da.fontName() != null ? da.fontName() : "Helv";
-        StandardFont font = standardFor(reader, acro, fontName);
+        Font font = embedded != null ? embedded : standardFor(reader, acro, fontName);
         PdfObject q = node.inherited.containsKey("Q") ? node.inherited.get("Q") : reader.resolve(acro.get("Q"));
         int align = q instanceof PdfInteger i && i.getValue() >= 0 && i.getValue() <= 2 ? (int) i.getValue() : 0;
         int index = -1;
@@ -1133,6 +1207,9 @@ final class Forms {
         }
         boolean multiline = kind.equals("text") && (flags & MULTILINE) != 0;
         font.encode(multiline ? shown.replace("\n", "") : shown); // throws for characters it cannot show
+        if (embedded != null && multiline) {
+            font.encode(" "); // to wrap lines with
+        }
         List<String> shownOptions = new ArrayList<>();
         for (String[] option : options) {
             shownOptions.add(option[1]);
@@ -1145,12 +1222,15 @@ final class Forms {
                     : textAppearance(look, shown, multiline);
             appearances.add(new Object[] {data, look, lm[1]});
         }
-        return new Fill(node, PdfString.text(text), List.of(), appearances, font, fontName, index);
+        Fill fill = new Fill(node, PdfString.text(text), List.of(), appearances, font, fontName, index);
+        fill.texts = kind.equals("list") ? shownOptions : multiline ? List.of(shown, " ") : List.of(shown);
+        fill.typed = (flags & READ_ONLY) == 0 && (kind.equals("text") || kind.equals("combo") && (flags & EDIT) != 0);
+        return fill;
     }
 
     /** Writes the new field and widget dictionaries (and appearances); {@code changed} gives each object's new copy. */
     static void applyFills(List<Fill> fills, Function<PdfObject, PdfReference> add,
-            BiFunction<PdfReference, PdfDictionary, PdfDictionary> changed) {
+            BiFunction<PdfReference, PdfDictionary, PdfDictionary> changed, FieldFonts fieldFonts) {
         Map<String, PdfReference> fonts = new HashMap<>();
         for (Fill fill : fills) {
             Node node = fill.node;
@@ -1161,6 +1241,19 @@ final class Forms {
             } else {
                 field.remove("I");
             }
+            PdfString da = null; // names the embedded font, if the field is filled with one
+            PdfReference embeddedRef = null;
+            if (fill.font instanceof TrueTypeFont) {
+                Object[] entry = fieldFonts.use(fill.font);
+                embeddedRef = (PdfReference) entry[1];
+                if (!fill.appearances.isEmpty()) {
+                    Look look = (Look) fill.appearances.get(0)[1];
+                    da = new PdfString(("/" + entry[0] + " " + PdfReal.format(look.size) + " Tf "
+                            + new String(colorOp(look.color, false), StandardCharsets.ISO_8859_1))
+                            .getBytes(StandardCharsets.ISO_8859_1));
+                    field.put("DA", da);
+                }
+            }
             for (int i = 0; i < node.widgets.size(); i++) {
                 Widget widget = node.widgets.get(i);
                 PdfDictionary w = changed.apply(widget.ref(), widget.dictionary());
@@ -1170,9 +1263,12 @@ final class Forms {
                 }
                 Object[] appearance = fill.appearances.get(i);
                 Look look = (Look) appearance[1];
-                PdfReference fontRef = fonts.get(fill.font.getName());
+                PdfReference fontRef = embeddedRef != null ? embeddedRef : fonts.get(fill.font.getName());
+                if (embeddedRef != null && w.containsKey("DA")) {
+                    w.put("DA", da);
+                }
                 if (fontRef == null) {
-                    fontRef = add.apply(fill.font.toDictionary());
+                    fontRef = add.apply(((StandardFont) fill.font).toDictionary());
                     fonts.put(fill.font.getName(), fontRef);
                 }
                 w.put("AP", new PdfDictionary().put("N", add.apply(form((byte[]) appearance[0], look.width, look.height,

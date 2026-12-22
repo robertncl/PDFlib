@@ -36,7 +36,10 @@ public sealed record FieldWidget(int? Page, double[]? Rect);
 public sealed class FieldOptions
 {
     /// <summary>One of the standard 14 fonts, for the text of a text field or a choice; Helvetica by default.</summary>
-    public string Font { get; init; } = "Helvetica";
+    public Font Font { get; init; } = StandardFont.Of("Helvetica");
+
+    /// <summary>Describes the field to people, also those who cannot see it (TU); null for none.</summary>
+    public string? Tooltip { get; init; }
 
     /// <summary>The font size; 0 fits single-line text to the field. 12 by default.</summary>
     public double Size { get; init; } = 12;

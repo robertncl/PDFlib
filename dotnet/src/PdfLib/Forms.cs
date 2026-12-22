@@ -333,7 +333,7 @@ internal static class Forms
     private static double[]? Rgb(Color? color) => color is Color c ? new[] { c.Red, c.Green, c.Blue } : null;
 
     /// <summary>How a field is drawn: its widget's size, border and background, and the text style.</summary>
-    internal sealed record Look(double Width, double Height, StandardFont Font, string FontName, double Size,
+    internal sealed record Look(double Width, double Height, Font Font, string FontName, double Size,
         double[] Color, int Align, double[]? Border, double BorderWidth, double[]? Background)
     {
         internal double Inset => Border is not null ? BorderWidth : 0.0;
@@ -388,7 +388,7 @@ internal static class Forms
     /// </summary>
     private static double AutoSize(Look look, byte[] codes)
     {
-        StandardFont font = look.Font;
+        Font font = look.Font;
         double pad = look.Inset + 2;
         double size = (look.Height - 2 * pad) * 1000 / (font.Ascent - font.Descent);
         size = Math.Min(size, 12.0);
@@ -415,7 +415,7 @@ internal static class Forms
         c.Raw(Tx);
         double inset = look.Inset;
         double pad = inset + 2;
-        StandardFont font = look.Font;
+        Font font = look.Font;
         c.SaveState().Rectangle(inset, inset, look.Width - 2 * inset, look.Height - 2 * inset).Raw(Clip);
         if (text.Length > 0)
         {
@@ -442,7 +442,7 @@ internal static class Forms
                 c.SetTextMatrix(1, 0, 0, 1, x, baseline);
                 if (codes.Length > 0)
                 {
-                    c.ShowText(codes);
+                    c.ShowKerned(font.Kerned(codes));
                 }
                 baseline -= size * 1.2;
             }
@@ -470,7 +470,7 @@ internal static class Forms
         look.Frame(c, false);
         c.Raw(Tx);
         double inset = look.Inset;
-        StandardFont font = look.Font;
+        Font font = look.Font;
         double size = look.Size != 0 ? look.Size : 12.0;
         double leading = size * 1.2;
         c.SaveState().Rectangle(inset, inset, look.Width - 2 * inset, look.Height - 2 * inset).Raw(Clip);
@@ -491,7 +491,7 @@ internal static class Forms
                 c.SetTextMatrix(1, 0, 0, 1, Aligned(look, codes, size), baseline);
                 if (codes.Length > 0)
                 {
-                    c.ShowText(codes);
+                    c.ShowKerned(font.Kerned(codes));
                 }
             }
             c.EndText();
@@ -553,26 +553,29 @@ internal static class Forms
     {
         private readonly Func<PdfObject, PdfReference> _add;
         private readonly HashSet<string> _taken;
+        private readonly Dictionary<Font, PdfReference> _embedded; // the embedded fonts' references
 
-        internal FieldFonts(Func<PdfObject, PdfReference> add, IEnumerable<string>? taken = null)
+        internal FieldFonts(Func<PdfObject, PdfReference> add, Dictionary<Font, PdfReference> embedded,
+            IEnumerable<string>? taken = null)
         {
             _add = add;
+            _embedded = embedded;
             _taken = new HashSet<string>(taken ?? Array.Empty<string>());
         }
 
-        // Font name -> (resource name, reference), in order of first use.
-        internal List<(string Font, string Name, PdfReference Reference)> Used { get; } = new();
+        // Font -> (resource name, reference), in order of first use.
+        internal List<(Font Font, string Name, PdfReference Reference)> Used { get; } = new();
 
-        internal (string Name, PdfReference Reference) Use(StandardFont font)
+        internal (string Name, PdfReference Reference) Use(Font font)
         {
             foreach (var entry in Used)
             {
-                if (entry.Font == font.Name)
+                if (ReferenceEquals(entry.Font, font))
                 {
                     return (entry.Name, entry.Reference);
                 }
             }
-            string baseName = FontNames[font.Name];
+            string baseName = font is TrueTypeFont ? "Emb" : FontNames[font.Name];
             string name = baseName;
             int number = 1;
             while (_taken.Contains(name))
@@ -580,8 +583,17 @@ internal static class Forms
                 number++;
                 name = baseName + number;
             }
-            PdfReference reference = _add(font.ToDictionary());
-            Used.Add((font.Name, name, reference));
+            PdfReference reference;
+            if (font is StandardFont standard)
+            {
+                reference = _add(standard.ToDictionary());
+            }
+            else
+            {
+                _taken.Add(name);
+                reference = _embedded[font];
+            }
+            Used.Add((font, name, reference));
             return (name, reference);
         }
     }
@@ -598,14 +610,40 @@ internal static class Forms
         }
     }
 
+    /// <summary>
+    /// Notes in <paramref name="owner"/> what an embedded font draws in a field:
+    /// <paramref name="texts"/>, and if a person may type in it (<paramref name="typed"/>) the
+    /// characters of Basic Latin and Latin-1 the font has.
+    /// </summary>
+    internal static void RecordText(IPageOwner owner, Font? font, IEnumerable<string> texts, bool typed)
+    {
+        if (font is not TrueTypeFont)
+        {
+            return;
+        }
+        foreach (string text in texts)
+        {
+            owner.FontResource(font, text);
+        }
+        for (int c = 0x20; typed && c < 0x100; c++)
+        {
+            string text = ((char)c).ToString();
+            if (c is < 0x7F or >= 0xA0 && font.CanEncode(text))
+            {
+                owner.FontResource(font, text);
+            }
+        }
+    }
+
     /// <summary>A field made on a page. Subclasses write its widget dictionaries and appearances.</summary>
     internal abstract class NewField
     {
-        protected NewField(string name, string? font, double size, FieldOptions o)
+        protected NewField(string name, Font? font, double size, FieldOptions o)
         {
             CheckName(name);
             Name = name;
-            Font = font is not null ? StandardFont.Of(font) : null;
+            Font = font;
+            Tooltip = o.Tooltip;
             Annotation.Finite(size);
             if (size < 0)
             {
@@ -619,7 +657,8 @@ internal static class Forms
         }
 
         internal string Name { get; }
-        protected StandardFont? Font { get; }
+        internal string? Tooltip { get; }
+        internal Font? Font { get; }
         protected double Size { get; }
         protected double[] Color { get; }
         protected double[]? Border { get; }
@@ -639,6 +678,23 @@ internal static class Forms
         internal int NextKey { get; set; } = -1;
 
         internal virtual int WidgetCount => 1;
+
+        /// <summary>What the field shows in its font.</summary>
+        internal virtual IEnumerable<string> Texts => Array.Empty<string>();
+
+        /// <summary>Whether a person may type in the field.</summary>
+        internal virtual bool Typed => false;
+
+        /// <summary><paramref name="d"/> with the field's name and its description (TU).</summary>
+        protected PdfDictionary Named(PdfDictionary d)
+        {
+            d.Set("T", PdfString.Text(Name));
+            if (Tooltip is not null)
+            {
+                d.Set("TU", PdfString.Text(Tooltip));
+            }
+            return d;
+        }
 
         protected Look MakeLook(double width, double height, string fontName, int align) =>
             new(width, height, Font ?? StandardFont.Of("Helvetica"), fontName, Size, Color, align, Border, 1.0,
@@ -679,8 +735,8 @@ internal static class Forms
 
         protected PdfDictionary NewWidget(string ft)
         {
-            var d = new PdfDictionary().Set("Type", new PdfName("Annot")).Set("Subtype", new PdfName("Widget"))
-                .Set("FT", new PdfName(ft)).Set("T", PdfString.Text(Name));
+            PdfDictionary d = Named(new PdfDictionary().Set("Type", new PdfName("Annot"))
+                .Set("Subtype", new PdfName("Widget")).Set("FT", new PdfName(ft)));
             if (FieldFlags != 0)
             {
                 d.Set("Ff", FieldFlags);
@@ -719,6 +775,10 @@ internal static class Forms
             _maxLength = o.MaxLength;
             FieldFlags |= (o.Multiline ? Multiline : 0) | (o.Password ? Password : 0);
         }
+
+        internal override IEnumerable<string> Texts => new[] { (FieldFlags & Password) != 0 ? "*" : _value, " " };
+
+        internal override bool Typed => (FieldFlags & ReadOnly) == 0;
 
         internal override (PdfReference, List<PdfReference>) Write(Objects objects, PdfReference page, FieldFonts fonts)
         {
@@ -827,7 +887,7 @@ internal static class Forms
                 d.Set("AP", new PdfDictionary().Set("N", new PdfDictionary().Set(value, on).Set("Off", off)));
                 kids.Add(objects.Add(d));
             }
-            objects.Set(parent, new PdfDictionary().Set("FT", new PdfName("Btn")).Set("T", PdfString.Text(Name))
+            objects.Set(parent, Named(new PdfDictionary().Set("FT", new PdfName("Btn")))
                 .Set("Ff", FieldFlags).Set("V", new PdfName(_selected ?? "Off")).Set("Kids", new PdfArray(kids)));
             return (parent, kids);
         }
@@ -869,6 +929,10 @@ internal static class Forms
             _combo = combo;
             FieldFlags |= (combo ? Combo : 0) | (combo && o.Editable ? Edit : 0);
         }
+
+        internal override IEnumerable<string> Texts => _options.Append(_value ?? "");
+
+        internal override bool Typed => (FieldFlags & Edit) != 0 && (FieldFlags & ReadOnly) == 0;
 
         internal override (PdfReference, List<PdfReference>) Write(Objects objects, PdfReference page, FieldFonts fonts)
         {
@@ -1021,7 +1085,7 @@ internal static class Forms
         values is { Length: 1 or 3 or 4 } ? values.Select(v => Math.Min(1.0, Math.Max(0.0, v))).ToArray() : null;
 
     /// <summary>The look of an existing widget, and the appearance's Matrix for a rotated one (or null).</summary>
-    private static (Look Look, double[]? Matrix) WidgetLook(PdfReader reader, PdfDictionary widget, StandardFont font,
+    private static (Look Look, double[]? Matrix) WidgetLook(PdfReader reader, PdfDictionary widget, Font font,
         string fontName, double size, double[] color, int align)
     {
         double[] rect = RectOf(reader, widget) ?? new double[4];
@@ -1069,12 +1133,23 @@ internal static class Forms
 
     /// <summary>A value set on an existing field, worked out when it is set.</summary>
     internal sealed record Fill(Node Node, PdfObject Value, List<PdfName> WidgetStates,
-        List<(byte[] Data, Look Look, double[]? Matrix)>? Appearances, StandardFont? Font, string? FontName, int Index);
+        List<(byte[] Data, Look Look, double[]? Matrix)>? Appearances, Font? Font, string? FontName, int Index)
+    {
+        /// <summary>What it shows.</summary>
+        internal IReadOnlyList<string> Texts { get; init; } = Array.Empty<string>();
+
+        /// <summary>Whether a person may type in the field.</summary>
+        internal bool Typed { get; init; }
+    }
 
     /// <summary>Checks a value (a string or a bool) for a field and works out what changes.</summary>
-    internal static Fill PlanFill(PdfReader reader, Node node, object value)
+    internal static Fill PlanFill(PdfReader reader, Node node, object value, TrueTypeFont? embedded = null)
     {
         string kind = node.Kind();
+        if (embedded is not null && kind is ("checkbox" or "radio"))
+        {
+            throw new ArgumentException($"field '{node.Name}' shows no text, so it takes no font");
+        }
         if (node.Reference is null)
         {
             throw new ArgumentException($"field '{node.Name}' is not an indirect object, so it cannot be changed");
@@ -1121,7 +1196,7 @@ internal static class Forms
         PdfDictionary acro = reader.Resolve(reader.Catalog.Get("AcroForm")) as PdfDictionary ?? new PdfDictionary();
         var (daFont, daSize, daColor) = ParseDa(node.Inherited.ContainsKey("DA") ? node.Get("DA") : reader.Resolve(acro.Get("DA")));
         string fontName = daFont ?? "Helv";
-        StandardFont font = StandardFor(reader, acro, fontName);
+        Font font = embedded is not null ? embedded : StandardFor(reader, acro, fontName);
         PdfObject? q = node.Inherited.ContainsKey("Q") ? node.Get("Q") : reader.Resolve(acro.Get("Q"));
         int align = q is PdfInteger qi && qi.Value is >= 0 and <= 2 ? (int)qi.Value : 0;
         int index = -1;
@@ -1152,6 +1227,10 @@ internal static class Forms
         }
         bool multiline = kind == "text" && (flags & Multiline) != 0;
         font.Encode(multiline ? shown.Replace("\n", "") : shown); // throws for characters it cannot show
+        if (embedded is not null && multiline)
+        {
+            font.Encode(" "); // to wrap lines with
+        }
         var shownOptions = options.Select(o => o.Shown).ToList();
         var appearances = new List<(byte[], Look, double[]?)>();
         foreach (Widget w in node.Widgets)
@@ -1160,12 +1239,16 @@ internal static class Forms
             byte[] data = kind == "list" ? ListAppearance(look, shownOptions, index) : TextAppearance(look, shown, multiline);
             appearances.Add((data, look, matrix));
         }
-        return new Fill(node, PdfString.Text(text), new List<PdfName>(), appearances, font, fontName, index);
+        return new Fill(node, PdfString.Text(text), new List<PdfName>(), appearances, font, fontName, index)
+        {
+            Texts = kind == "list" ? shownOptions : multiline ? new List<string> { shown, " " } : new List<string> { shown },
+            Typed = (flags & ReadOnly) == 0 && (kind == "text" || (kind == "combo" && (flags & Edit) != 0)),
+        };
     }
 
     /// <summary>Writes the new field and widget dictionaries (and appearances); <paramref name="changed"/> gives each object's new copy.</summary>
     internal static void ApplyFills(IEnumerable<Fill> fills, Func<PdfObject, PdfReference> add,
-        Func<PdfReference, PdfDictionary, PdfDictionary> changed)
+        Func<PdfReference, PdfDictionary, PdfDictionary> changed, FieldFonts fieldFonts)
     {
         var fonts = new Dictionary<string, PdfReference>();
         foreach (Fill fill in fills)
@@ -1181,6 +1264,19 @@ internal static class Forms
             {
                 field.Remove("I");
             }
+            PdfString? da = null; // names the embedded font, if the field is filled with one
+            PdfReference? embeddedRef = null;
+            if (fill.Font is TrueTypeFont)
+            {
+                (string name, embeddedRef) = fieldFonts.Use(fill.Font);
+                if (fill.Appearances!.Count > 0)
+                {
+                    Look look = fill.Appearances[0].Look;
+                    da = new PdfString(Encoding.Latin1.GetBytes(
+                        $"/{name} {PdfReal.Format(look.Size)} Tf {Encoding.Latin1.GetString(ColorOp(look.Color, false))}"));
+                    field.Set("DA", da);
+                }
+            }
             for (int i = 0; i < node.Widgets.Count; i++)
             {
                 Widget widget = node.Widgets[i];
@@ -1191,9 +1287,14 @@ internal static class Forms
                     continue;
                 }
                 var (data, look, matrix) = fill.Appearances[i];
-                if (!fonts.TryGetValue(fill.Font!.Name, out PdfReference? fontRef))
+                PdfReference? fontRef = embeddedRef;
+                if (embeddedRef is not null && w.ContainsKey("DA"))
                 {
-                    fontRef = fonts[fill.Font.Name] = add(fill.Font.ToDictionary());
+                    w.Set("DA", da!);
+                }
+                if (fontRef is null && !fonts.TryGetValue(fill.Font!.Name, out fontRef))
+                {
+                    fontRef = fonts[fill.Font.Name] = add(((StandardFont)fill.Font).ToDictionary());
                 }
                 w.Set("AP", new PdfDictionary().Set("N", add(Form(data, look.Width, look.Height,
                     new PdfDictionary().Set("Font", new PdfDictionary().Set(fill.FontName!, fontRef)), matrix))));

@@ -21,7 +21,7 @@ from .barcodes import Barcode
 from .annotations import _Ink, _Line, _Markup, _New, _Note, _Shape, _Text, _box, _color, write_annotations
 from .content import ContentBuilder
 from .forms import (
-    _Checkbox, _Choice, _FieldFonts, _NewField, _Objects, _RadioGroup, _TextField, form_dictionary, write_fields,
+    _Checkbox, _Choice, _FieldFonts, _NewField, _Objects, _RadioGroup, _TextField, form_dictionary, record_text, write_fields,
 )
 from .fonts import StandardFont, standard_font
 from .graphics import (
@@ -262,6 +262,8 @@ class Page:
     # -- annotations (12.5): see the annotations module ---------------------
 
     def _annotate(self, annotation: _New) -> None:
+        if isinstance(annotation, _Text) and isinstance(annotation.font, TrueTypeFont):
+            self.document._use_font(annotation.font, annotation.text + " ")
         annotation.layer = _layers.current(self)
         annotation.place = place(self, "Annot")
         self.annotations.append(annotation)
@@ -326,20 +328,20 @@ class Page:
         list of (x, y) points joined by straight lines."""
         self._annotate(_Ink(strokes, _color(color), line_width, contents, author, opacity))  # type: ignore[arg-type]
 
-    def add_free_text(self, x: float, y: float, width: float, height: float, text: str, font: str = "Helvetica",
+    def add_free_text(self, x: float, y: float, width: float, height: float, text: str, font: str | StandardFont | TrueTypeFont = "Helvetica",
                       size: float = 12, color: Color = (0, 0, 0), border: Color | None = None,
                       align: str = "left", author: str | None = None, opacity: float | None = None) -> None:
         """Text shown in a box on the page (FreeText, 12.5.6.6), wrapped to its
-        width, in one of the standard fonts. ``border`` is the box's outline color."""
+        width. An embedded font is written with the characters used. ``border`` is the box's outline color."""
         self._annotate(_Text("FreeText", _box(x, y, width, height), text, font, size, _color(color),  # type: ignore[arg-type]
                              _color(border, "border"), align, author, opacity))
 
     def add_stamp(self, x: float, y: float, width: float, height: float, text: str, color: Color = (0.8, 0, 0),
-                  font: str = "Helvetica-Bold", author: str | None = None, opacity: float | None = None) -> None:
+                  font: str | StandardFont | TrueTypeFont = "Helvetica-Bold", author: str | None = None, opacity: float | None = None) -> None:
         """A rubber stamp (12.5.6.12): ``text`` in a frame, centered, as large
         as fits on one line."""
         x1, y1, x2, y2 = _box(x, y, width, height)
-        f = standard_font(font)
+        f = _font(font)
         text_width = f.code_width(f.encode(text))
         size = min(height * 0.6, (width - 8) * 1000 / max(1, text_width))
         if size <= 0:
@@ -351,54 +353,64 @@ class Page:
 
     def _add_field(self, field: _NewField) -> None:
         self.document._claim_field_name(field.name)
+        record_text(self.document._use_font, field.font, field.texts(), field.typed())
         field.layer = _layers.current(self)
         if getattr(self.document, "_tagged", False):
             field.places = [place(self, "Form") for _ in range(field.widget_count())]
         self.fields.append(field)
 
     def add_text_field(self, name: str, x: float, y: float, width: float, height: float, value: str = "", *,
-                       font: str = "Helvetica", size: float = 12, color: Color = (0, 0, 0), align: str = "left",
+                       font: str | StandardFont | TrueTypeFont = "Helvetica", size: float = 12, color: Color = (0, 0, 0), align: str = "left",
                        multiline: bool = False, password: bool = False, max_length: int | None = None,
                        border: Color | None = (0, 0, 0), background: Color | None = None,
-                       read_only: bool = False, required: bool = False) -> None:
+                       read_only: bool = False, required: bool = False,
+                       tooltip: str | None = None) -> None:
         """A text field (12.7.4.3) named ``name``, unique in the document and
         without periods. ``size`` 0 fits the text to the field. ``border`` and
         ``background`` color the box (None for none); ``max_length`` limits the
-        number of characters."""
+        number of characters. ``tooltip`` describes the field to people, also those
+        who cannot see it (TU), as for every kind of field.
+
+        ``font`` is a standard font's name or a TrueTypeFont, which is embedded with
+        the characters of the value and, for people to type, those of Latin-1."""
         self._add_field(_TextField(name, _box(x, y, width, height), value, font, size, color, align, multiline,
-                                   password, max_length, border, background, read_only, required))
+                                   password, max_length, border, background, read_only, required, tooltip))
 
     def add_checkbox(self, name: str, x: float, y: float, size: float = 12, checked: bool = False, *,
                      color: Color = (0, 0, 0), border: Color | None = (0, 0, 0), background: Color | None = None,
-                     read_only: bool = False, required: bool = False) -> None:
+                     read_only: bool = False, required: bool = False,
+                       tooltip: str | None = None) -> None:
         """A check box (12.7.4.2.3), ``size`` points square. Its states are
         ``Yes`` and ``Off``; ``color`` is the check mark's."""
-        self._add_field(_Checkbox(name, x, y, size, checked, color, border, background, read_only, required))
+        self._add_field(_Checkbox(name, x, y, size, checked, color, border, background, read_only, required, tooltip))
 
     def add_radio_group(self, name: str, buttons: Sequence[tuple[str, float, float]], selected: str | None = None,
                         size: float = 12, *, color: Color = (0, 0, 0), border: Color | None = (0, 0, 0),
-                        background: Color | None = None, read_only: bool = False, required: bool = False) -> None:
+                        background: Color | None = None, read_only: bool = False, required: bool = False,
+                       tooltip: str | None = None) -> None:
         """Radio buttons (12.7.4.2.4), of which one at most is on: each button is
         ``(value, x, y)``, ``size`` points square; ``selected`` is the value of
         the one that is on at first."""
-        self._add_field(_RadioGroup(name, buttons, selected, size, color, border, background, read_only, required))
+        self._add_field(_RadioGroup(name, buttons, selected, size, color, border, background, read_only, required, tooltip))
 
     def add_combo_box(self, name: str, x: float, y: float, width: float, height: float, options: Sequence[str],
-                      value: str | None = None, *, editable: bool = False, font: str = "Helvetica",
+                      value: str | None = None, *, editable: bool = False, font: str | StandardFont | TrueTypeFont = "Helvetica",
                       size: float = 12, color: Color = (0, 0, 0), border: Color | None = (0, 0, 0),
-                      background: Color | None = None, read_only: bool = False, required: bool = False) -> None:
+                      background: Color | None = None, read_only: bool = False, required: bool = False,
+                       tooltip: str | None = None) -> None:
         """A drop-down list (a combo box, 12.7.4.4). With ``editable`` the user
         may also type a value that is not an option."""
         self._add_field(_Choice(name, _box(x, y, width, height), options, value, True, editable, font, size, color,
-                                border, background, read_only, required))
+                                border, background, read_only, required, tooltip))
 
     def add_list_box(self, name: str, x: float, y: float, width: float, height: float, options: Sequence[str],
-                     value: str | None = None, *, font: str = "Helvetica", size: float = 12,
+                     value: str | None = None, *, font: str | StandardFont | TrueTypeFont = "Helvetica", size: float = 12,
                      color: Color = (0, 0, 0), border: Color | None = (0, 0, 0), background: Color | None = None,
-                     read_only: bool = False, required: bool = False) -> None:
+                     read_only: bool = False, required: bool = False,
+                       tooltip: str | None = None) -> None:
         """A list of options to choose one from (a list box, 12.7.4.4)."""
         self._add_field(_Choice(name, _box(x, y, width, height), options, value, False, False, font, size, color,
-                                border, background, read_only, required))
+                                border, background, read_only, required, tooltip))
 
     def draw_text(self, text: str, x: float, y: float, font: str | TrueTypeFont = "Helvetica", size: float = 12,
                   color: Paint | None = None) -> float:
@@ -1254,7 +1266,7 @@ class Document:
                     parent_keys[id(page)] = len(parent_keys)
         annotation_keys = AnnotationKeys(len(parent_keys))
         objects = _Objects(writer.add, writer.reserve, writer.set)
-        field_fonts = _FieldFonts(writer.add)
+        field_fonts = _FieldFonts(writer.add, font_refs)
         form_fields: list[PdfReference] = []
         for page in self.pages:
             content = writer.add(PdfStream(page.content.data))
@@ -1274,7 +1286,7 @@ class Document:
                 if layer is not None:
                     annot["OC"] = layer_refs[id(layer)]
                 annots.append(annotation_keys.write(position, annot, writer.add))
-            annots.extend(write_annotations(writer.add, page.annotations, layer_refs, annotation_keys))
+            annots.extend(write_annotations(writer.add, page.annotations, layer_refs, font_refs, annotation_keys))
             if page.fields:
                 refs, widgets = write_fields(objects, page.fields, page_refs[id(page)], field_fonts, layer_refs,
                                              annotation_keys)

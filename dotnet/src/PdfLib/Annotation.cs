@@ -143,12 +143,16 @@ public sealed record Annotation(string Subtype, double[]? Rect, string? Contents
     /// <paramref name="layers"/> are the groups' references, for the OC entries.
     /// </summary>
     internal static List<PdfReference> Write(Func<PdfObject, PdfReference> add, IEnumerable<New> annotations,
-        Dictionary<Layer, PdfReference> layers, Structure.AnnotationKeys? keys = null)
+        Dictionary<Layer, PdfReference> layers, Dictionary<Font, PdfReference> fonts, Structure.AnnotationKeys? keys = null)
     {
         keys ??= new Structure.AnnotationKeys(0); // it notes those in the structure tree
         var refs = new List<PdfReference>();
         foreach (New annotation in annotations)
         {
+            if (annotation is TextBox { Font: TrueTypeFont font } box)
+            {
+                box.FontReference = fonts[font];
+            }
             PdfDictionary d = annotation.ToDictionary(add);
             if (annotation.Layer is not null)
             {
@@ -507,13 +511,13 @@ public sealed record Annotation(string Subtype, double[]? Rect, string? Contents
     /// <summary>FreeText (12.5.6.6) and Stamp (12.5.6.12): text shown on the page.</summary>
     internal sealed class TextBox : New
     {
-        private readonly StandardFont _font;
+        private readonly Font _font;
         private readonly string _text;
         private readonly double _size;
         private readonly Color? _border;
         private readonly Align _align;
 
-        public TextBox(string subtype, double[] rect, string text, string font, double size, Color color, Color? border,
+        public TextBox(string subtype, double[] rect, string text, Font font, double size, Color color, Color? border,
             Align align, string? author, double? opacity) : base(subtype, rect, text, author, color, opacity)
         {
             Finite(size);
@@ -521,13 +525,20 @@ public sealed record Annotation(string Subtype, double[]? Rect, string? Contents
             {
                 throw new ArgumentException("font size must be positive");
             }
-            _font = StandardFont.Of(font);
-            _font.Encode(text.Replace("\n", "")); // fails now for characters the font cannot show
+            _font = font;
+            _font.Encode(text.Replace("\n", " ")); // fails now for characters the font cannot show
             _text = text;
             _size = size;
             _border = border;
             _align = align;
         }
+
+        internal Font Font => _font;
+
+        internal string Text => _text;
+
+        /// <summary>The embedded font, while the annotation is written.</summary>
+        internal PdfReference? FontReference { get; set; }
 
         // For FreeText, C would be the background (12.5.6.6).
         protected override bool WritesColor => Subtype == "Stamp";
@@ -552,7 +563,8 @@ public sealed record Annotation(string Subtype, double[]? Rect, string? Contents
         {
             double x1 = Rect[0], y1 = Rect[1], x2 = Rect[2], y2 = Rect[3];
             Color color = Color!.Value;
-            resources.Set("Font", new PdfDictionary().Set("F1", _font.ToDictionary()));
+            resources.Set("Font", new PdfDictionary().Set("F1",
+                _font is StandardFont standard ? standard.ToDictionary() : FontReference));
             bool stamp = Subtype == "Stamp";
             Color? frame = stamp ? color : _border;
             if (frame is Color f)
@@ -593,7 +605,7 @@ public sealed record Annotation(string Subtype, double[]? Rect, string? Contents
                 c.SetTextMatrix(1, 0, 0, 1, x1 + pad + offset, baseline);
                 if (codes.Length > 0)
                 {
-                    c.ShowText(codes);
+                    c.ShowKerned(_font.Kerned(codes));
                 }
                 baseline -= leading;
             }
