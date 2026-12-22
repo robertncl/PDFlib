@@ -15,7 +15,8 @@ import java.util.zip.Deflater;
  *
  * <ul>
  *   <li>DCTDecode images are the JPEG data they hold ({@code jpg}), and JPXDecode images JPEG 2000
- *       ({@code jp2}), unchanged.
+ *       ({@code jp2}), unchanged; {@link PdfReader#getImages(int, boolean)} can decode JPEG images,
+ *       which come back as PNG like the others if their size and components are those the PDF gives.
  *   <li>Other images are decoded (CCITT fax included) and written as PNG ({@code png}): gray, RGB,
  *       indexed and CMYK (converted to RGB) color spaces, 1 to 16 bits a component, with their
  *       Decode arrays applied (an image whose Decode array does more than invert is written with
@@ -42,15 +43,15 @@ public record PageImage(String name, int width, int height, int bitsPerComponent
             "JBIG2Decode", "raw");
     private static final int MAX_DEPTH = 16;
 
-    static List<PageImage> read(PdfReader reader, PdfObject resources) {
+    static List<PageImage> read(PdfReader reader, PdfObject resources, boolean decode) {
         List<PageImage> out = new ArrayList<>();
-        walk(reader, resources, "", new HashSet<>(), 0, out, new IdentityHashMap<>());
+        walk(reader, resources, "", new HashSet<>(), 0, out, new IdentityHashMap<>(), decode);
         return out;
     }
 
     // lookups: decoded color tables, by their stream, since many images can share one.
     private static void walk(PdfReader reader, PdfObject resources, String prefix, Set<Integer> seen, int depth,
-            List<PageImage> out, Map<PdfStream, byte[]> lookups) {
+            List<PageImage> out, Map<PdfStream, byte[]> lookups, boolean decode) {
         if (!(reader.resolve(resources) instanceof PdfDictionary dict) || depth > MAX_DEPTH) {
             return;
         }
@@ -67,10 +68,10 @@ public record PageImage(String name, int width, int height, int bitsPerComponent
             }
             PdfObject subtype = stream.getDictionary().get("Subtype");
             if (new PdfName("Image").equals(subtype)) {
-                out.add(image(reader, prefix + name, stream, lookups));
+                out.add(image(reader, prefix + name, stream, lookups, decode));
             } else if (new PdfName("Form").equals(subtype)) {
                 walk(reader, stream.getDictionary().get("Resources"), prefix + name + "/", seen, depth + 1, out,
-                        lookups);
+                        lookups, decode);
             }
         }
     }
@@ -83,13 +84,8 @@ public record PageImage(String name, int width, int height, int bitsPerComponent
         return defaultValue;
     }
 
-    private static PageImage image(PdfReader reader, String name, PdfStream stream,
-            Map<PdfStream, byte[]> lookups) {
-        PdfDictionary d = stream.getDictionary();
-        int width = intOf(reader, d, "Width", 0);
-        int height = intOf(reader, d, "Height", 0);
-        boolean mask = reader.resolve(d.get("ImageMask")) instanceof PdfBoolean b && b.getValue();
-        int bits = mask ? 1 : intOf(reader, d, "BitsPerComponent", 8);
+    /** The full names of the filters. */
+    private static List<String> names(PdfReader reader, PdfDictionary d) {
         PdfObject filterEntry = reader.resolve(d.get("Filter"));
         List<String> names = new ArrayList<>();
         for (PdfObject f : filterEntry instanceof PdfArray a ? a.items() : java.util.Collections.singletonList(filterEntry)) {
@@ -97,20 +93,58 @@ public record PageImage(String name, int width, int height, int bitsPerComponent
                 names.add(Filters.canonicalName(n.getValue()));
             }
         }
+        return names;
+    }
+
+    /** The data with all filters but the last undone. */
+    private static byte[] beforeCodec(PdfReader reader, PdfStream stream, List<String> names) {
+        PdfArray before = new PdfArray();
+        for (String n : names.subList(0, names.size() - 1)) {
+            before.add(new PdfName(n));
+        }
+        PdfArray beforeParms = null;
+        if (reader.resolve(stream.getDictionary().get("DecodeParms")) instanceof PdfArray p) {
+            beforeParms = new PdfArray(p.items().subList(0, Math.min(p.size(), names.size() - 1)));
+        }
+        return Filters.decode(stream.getData(), before, beforeParms);
+    }
+
+    /**
+     * Whether an image's samples, decoded, are so many: false for a JPEG image that is of another size or
+     * number of components than the PDF says.
+     */
+    static boolean sized(PdfReader reader, PdfStream stream, long width, long height, int components) {
+        List<String> names = names(reader, stream.getDictionary());
+        if (names.isEmpty() || !names.get(names.size() - 1).equals("DCTDecode")) {
+            return true;
+        }
+        try {
+            int[] size = Jpeg.size(beforeCodec(reader, stream, names));
+            return size[0] == width && size[1] == height && size[2] == components;
+        } catch (PdfException e) {
+            return false;
+        }
+    }
+
+    private static PageImage image(PdfReader reader, String name, PdfStream stream,
+            Map<PdfStream, byte[]> lookups, boolean decode) {
+        PdfDictionary d = stream.getDictionary();
+        int width = intOf(reader, d, "Width", 0);
+        int height = intOf(reader, d, "Height", 0);
+        boolean mask = reader.resolve(d.get("ImageMask")) instanceof PdfBoolean b && b.getValue();
+        int bits = mask ? 1 : intOf(reader, d, "BitsPerComponent", 8);
+        List<String> names = names(reader, d);
         String last = names.isEmpty() ? null : names.get(names.size() - 1);
         String space = mask ? "ImageMask" : family(reader, d.get("ColorSpace"));
         try {
             if (last != null && CODECS.containsKey(last)) {
-                PdfArray before = new PdfArray();
-                for (String n : names.subList(0, names.size() - 1)) {
-                    before.add(new PdfName(n));
+                if (decode && last.equals("DCTDecode") && !mask) {
+                    byte[] png = decoded(reader, d, stream, width, height, lookups);
+                    if (png != null) {
+                        return new PageImage(name, width, height, bits, space, last, "png", png);
+                    }
                 }
-                PdfObject parms = reader.resolve(d.get("DecodeParms"));
-                PdfArray beforeParms = null;
-                if (parms instanceof PdfArray p) {
-                    beforeParms = new PdfArray(p.items().subList(0, Math.min(p.size(), names.size() - 1)));
-                }
-                byte[] data = Filters.decode(stream.getData(), before, beforeParms);
+                byte[] data = beforeCodec(reader, stream, names);
                 return new PageImage(name, width, height, bits, space, last, CODECS.get(last), data);
             }
             byte[] samples = reader.decodeStream(stream);
@@ -119,6 +153,18 @@ public record PageImage(String name, int width, int height, int bitsPerComponent
                     : new PageImage(name, width, height, bits, space, last, "raw", samples);
         } catch (PdfException e) {
             return new PageImage(name, width, height, bits, space, last, "raw", stream.getData());
+        }
+    }
+
+    /** A JPEG image as PNG, or null to leave it as it is. */
+    private static byte[] decoded(PdfReader reader, PdfDictionary d, PdfStream stream, int width, int height,
+            Map<PdfStream, byte[]> lookups) {
+        try {
+            int[] found = components(reader, d.get("ColorSpace"));
+            return sized(reader, stream, width, height, found != null ? found[1] : 1)
+                    ? png(reader, d, width, height, 8, false, reader.decodeStream(stream), lookups) : null;
+        } catch (PdfException e) {
+            return null;
         }
     }
 

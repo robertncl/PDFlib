@@ -91,7 +91,6 @@ public class FiltersTests
     }
 
     [Theory]
-    [InlineData("DCTDecode")]
     [InlineData("JPXDecode")]
     [InlineData("JBIG2Decode")]
     public void UnsupportedFilters(string name)

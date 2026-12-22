@@ -335,7 +335,12 @@ public final class PdfReader {
      * uses: see {@link PageImage}.
      */
     public List<PageImage> getImages(int page) {
-        return PageImage.read(this, TextExtractor.inherited(this, pageList().get(page), "Resources"));
+        return getImages(page, false);
+    }
+
+    /** The same; if {@code decode}, JPEG images are decoded and come back as PNG. */
+    public List<PageImage> getImages(int page, boolean decode) {
+        return PageImage.read(this, TextExtractor.inherited(this, pageList().get(page), "Resources"), decode);
     }
 
     /**

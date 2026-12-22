@@ -331,10 +331,10 @@ public sealed class PdfReader
 
     /// <summary>
     /// The images of a page (zero-based index), from its resources and those of the forms it uses:
-    /// see <see cref="PageImage"/>.
+    /// see <see cref="PageImage"/>. With <paramref name="decode"/>, JPEG images are decoded and come back as PNG.
     /// </summary>
-    public IReadOnlyList<PageImage> GetImages(int page) =>
-        PageImage.Read(this, TextExtractor.Inherited(this, PageAt(page), "Resources"));
+    public IReadOnlyList<PageImage> GetImages(int page, bool decode = false) =>
+        PageImage.Read(this, TextExtractor.Inherited(this, PageAt(page), "Resources"), decode);
 
     /// <summary>
     /// The fields of the document's interactive form, in the order of its field tree; empty if it

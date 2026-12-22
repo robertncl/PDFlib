@@ -7,8 +7,8 @@ For each page with areas to redact, the page's content is rewritten:
   A glyph's box runs from 0.2 em below its baseline to 0.8 em above it, across
   its advance width.
 * Images under an area have the pixels under it set to zero when they can be
-  decoded (8-bit gray, RGB or CMYK, by any filter pdflib decodes); others,
-  such as JPEG images, are removed whole. Inline images under an area are
+  decoded (8-bit gray, RGB or CMYK, by any filter pdflib decodes, JPEG
+  included); others are removed whole. Inline images under an area are
   removed whole.
 * Subpaths under an area are removed, except that filled rectangles of a page
   that is not rotated or skewed keep the parts outside the areas.
@@ -43,6 +43,7 @@ from .objects import (
     PdfStream,
     PdfString,
 )
+from .page_images import sized
 from .text import (
     MAX_OPERATIONS,
     Matrix,
@@ -623,6 +624,9 @@ class Redactor:
         w, h = width.value, height.value
         if n is None or inverse is None or w <= 0 or h <= 0:
             return None
+        # Samples of another size than the PDF says would be blanked in the wrong places.
+        if not sized(self.reader, stream, w, h, n):
+            return None
         samples = self.extractor.decoded(stream)
         if samples is None or len(samples) < w * h * n:
             return None
@@ -636,7 +640,7 @@ class Redactor:
             mask_data = self.extractor.decoded(smask)
             if (isinstance(mw, PdfInteger) and isinstance(mh, PdfInteger) and isinstance(mbits, PdfInteger)
                     and mbits.value == 8 and mask_data is not None and len(mask_data) >= mw.value * mh.value
-                    and mw.value > 0 and mh.value > 0):
+                    and mw.value > 0 and mh.value > 0 and sized(self.reader, smask, mw.value, mh.value, 1)):
                 mask_pixels = (bytearray(mask_data[: mw.value * mh.value]), mw.value, mh.value)
         # An explicit mask (8.9.6.3) can hold the shapes of what the image shows, such as scanned text.
         stencil = r(d.get("Mask"))
@@ -645,7 +649,8 @@ class Redactor:
             sw, sh = r(stencil.dictionary.get("Width")), r(stencil.dictionary.get("Height"))
             stencil_data = self.extractor.decoded(stencil)
             if not (isinstance(sw, PdfInteger) and isinstance(sh, PdfInteger) and stencil_data is not None
-                    and sw.value > 0 and sh.value > 0 and len(stencil_data) >= (sw.value + 7) // 8 * sh.value):
+                    and sw.value > 0 and sh.value > 0 and len(stencil_data) >= (sw.value + 7) // 8 * sh.value
+                    and sized(self.reader, stencil, -1, -1, 1)):  # a JPEG image is no stencil
                 return None
             stencil_bits = (bytearray(stencil_data[: (sw.value + 7) // 8 * sh.value]), sw.value, sh.value)
         for area in self.areas:

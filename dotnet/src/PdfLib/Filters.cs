@@ -5,8 +5,8 @@ namespace PdfLib;
 /// <summary>
 /// Stream filters (decoding), from ISO 32000-1:2008 section 7.4.
 /// Supported: FlateDecode and LZWDecode (both with PNG and TIFF predictors), ASCIIHexDecode,
-/// ASCII85Decode, RunLengthDecode and CCITTFaxDecode; Crypt passes data through, because the
-/// reader decrypts streams before decoding them. The other image codecs (DCTDecode, JPXDecode,
+/// ASCII85Decode, RunLengthDecode, CCITTFaxDecode and DCTDecode; Crypt passes data through, because
+/// the reader decrypts streams before decoding them. The other image codecs (JPXDecode,
 /// JBIG2Decode) throw <see cref="PdfUnsupportedException"/>: see <see cref="PageImage"/> for
 /// getting those images out as they are. <see cref="FlateEncode"/>
 /// compresses data for writing.
@@ -15,7 +15,8 @@ public static class Filters
 {
     /// <summary>The filters this version can decode.</summary>
     public static readonly IReadOnlyList<string> SupportedFilters =
-        new[] { "FlateDecode", "LZWDecode", "ASCIIHexDecode", "ASCII85Decode", "RunLengthDecode", "CCITTFaxDecode" };
+        new[] { "FlateDecode", "LZWDecode", "ASCIIHexDecode", "ASCII85Decode", "RunLengthDecode", "CCITTFaxDecode",
+            "DCTDecode" };
 
     /// <summary>
     /// The most bytes one filter may produce (256 MiB). A few kilobytes of Flate data can expand
@@ -81,6 +82,8 @@ public static class Filters
             "CCITTFaxDecode" => Ccitt.Decode(data, IntParm(parms, "K", 0), BoolParm(parms, "EndOfLine", false),
                 BoolParm(parms, "EncodedByteAlign", false), IntParm(parms, "Columns", 1728), IntParm(parms, "Rows", 0),
                 BoolParm(parms, "EndOfBlock", true), BoolParm(parms, "BlackIs1", false), maxSize), // 7.4.6, Table 11
+            "DCTDecode" => Jpeg.Decode(data, parms?.Get("ColorTransform") is PdfInteger t
+                ? t.Value == 0 ? 0 : t.Value == 1 ? 1 : 2 : null, maxSize), // 7.4.8, Table 13
             _ => throw new PdfUnsupportedException($"the {name} filter is not supported yet"),
         };
     }

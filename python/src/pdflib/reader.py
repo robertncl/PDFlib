@@ -252,12 +252,13 @@ class PdfReader:
         """The document's bookmarks (12.3.3), top-level items first, each with its children."""
         return read_outline(self)
 
-    def images(self, page: int) -> list["PageImage"]:
+    def images(self, page: int, decode: bool = False) -> list["PageImage"]:
         """The images of a page (index from 0), from its resources and those of
-        the forms it uses: see :class:`~pdflib.page_images.PageImage`."""
+        the forms it uses: see :class:`~pdflib.page_images.PageImage`. With ``decode``,
+        JPEG images are decoded and come back as PNG."""
         from .page_images import page_images
         from .text import _inherited
-        return page_images(self, _inherited(self, self._page_dicts()[page], "Resources"))
+        return page_images(self, _inherited(self, self._page_dicts()[page], "Resources"), decode)
 
     def page_labels(self) -> list[str]:
         """Each page's label (12.4.2), as a viewer shows it: ``"iv"``, ``"A-3"``...

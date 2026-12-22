@@ -963,6 +963,11 @@ internal sealed class Redactor
         {
             return null;
         }
+        // Samples of another size than the PDF says would be blanked in the wrong places.
+        if (!PageImage.Sized(_reader, stream, w, h, n.Value))
+        {
+            return null;
+        }
         byte[]? samples = _extractor.Decoded(stream);
         if (samples is null || samples.Length < w * h * n.Value)
         {
@@ -977,7 +982,8 @@ internal sealed class Redactor
             && _reader.Resolve(smask.Dictionary.Get("Width")) is PdfInteger maskWidth
             && _reader.Resolve(smask.Dictionary.Get("Height")) is PdfInteger maskHeight
             && _reader.Resolve(smask.Dictionary.Get("BitsPerComponent")) is PdfInteger { Value: 8 }
-            && maskWidth.Value > 0 && maskHeight.Value > 0 && maskWidth.Value * maskHeight.Value <= int.MaxValue)
+            && maskWidth.Value > 0 && maskHeight.Value > 0 && maskWidth.Value * maskHeight.Value <= int.MaxValue
+            && PageImage.Sized(_reader, smask, maskWidth.Value, maskHeight.Value, 1))
         {
             byte[]? maskData = _extractor.Decoded(smask);
             if (maskData is not null && maskData.Length >= maskWidth.Value * maskHeight.Value)
@@ -998,7 +1004,8 @@ internal sealed class Redactor
                 || _reader.Resolve(stencil.Dictionary.Get("Height")) is not PdfInteger stencilHeight
                 || stencilData is null || stencilWidth.Value <= 0 || stencilHeight.Value <= 0
                 || stencilWidth.Value > int.MaxValue - 7 || stencilHeight.Value > int.MaxValue
-                || stencilData.Length < (stencilWidth.Value + 7) / 8 * stencilHeight.Value)
+                || stencilData.Length < (stencilWidth.Value + 7) / 8 * stencilHeight.Value
+                || !PageImage.Sized(_reader, stencil, -1, -1, 1)) // a JPEG image is no stencil
             {
                 return null;
             }
