@@ -134,8 +134,8 @@ def test_redaction_blanks_pixels():
     out = redacted(page("ycc-420-progressive"))
     assert b"\xff\xd8\xff" not in out  # the JPEG image has left the file
     images = pypdf.PdfReader(io.BytesIO(out)).pages[0]["/Resources"]["/XObject"]
-    assert len({images.raw_get(name).idnum for name in images}) == 1  # the old name stands for the copy too
-    image = next(iter(images.values())).get_object()
+    assert set(images) == {"/Im1R1", "/Over1"}  # the copy, and what covers the area
+    image = images["/Im1R1"]
     assert image["/Filter"] == "/FlateDecode" and (image["/Width"], image["/Height"]) == (45, 35)
     expected = bytearray(samples("ycc-420-progressive"))
     for y in range(20, 25):
