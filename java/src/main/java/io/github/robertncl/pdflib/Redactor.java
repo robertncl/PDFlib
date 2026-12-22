@@ -45,7 +45,8 @@ final class Redactor {
     /** Entries of property lists (14.6) and structure elements (14.7.2) that can repeat their content. */
     static final Set<String> WORDS = Set.of("Alt", "ActualText", "E", "T", "Contents", "Phoneme", "AF");
     /** Entries of a stream that are not for a copy with other data. */
-    private static final List<String> STALE = List.of("Filter", "DecodeParms", "Length", "PieceInfo", "Metadata");
+    private static final List<String> STALE =
+            List.of("Filter", "DecodeParms", "Length", "PieceInfo", "Metadata", "AF", "Ref");
 
     /** Marked content open while the content is rewritten. */
     private static final class Mark {

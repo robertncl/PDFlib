@@ -33,7 +33,7 @@ internal sealed class Redactor
     internal static readonly string[] Words = { "Alt", "ActualText", "E", "T", "Contents", "Phoneme", "AF" };
 
     /// <summary>Entries of a stream that are not for a copy with other data.</summary>
-    private static readonly string[] Stale = { "Filter", "DecodeParms", "Length", "PieceInfo", "Metadata" };
+    private static readonly string[] Stale = { "Filter", "DecodeParms", "Length", "PieceInfo", "Metadata", "AF", "Ref" };
 
     /// <summary>
     /// Marked content open while the content is rewritten: the form it is in and its MCID, where its

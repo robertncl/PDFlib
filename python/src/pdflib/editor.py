@@ -834,6 +834,8 @@ class Editor(Tagging):
             d["Resources"] = resources
         d.pop("Thumb", None)
         d.pop("PieceInfo", None)  # an application's own data, often the page as it was
+        d.pop("Metadata", None)  # these describe the page as it was, or hold what it was made from
+        d.pop("AF", None)
         return annots
 
     def _check_permissions(self) -> None:

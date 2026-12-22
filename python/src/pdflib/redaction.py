@@ -120,7 +120,8 @@ def _hex(data: bytes) -> bytes:
 #: Entries of property lists (14.6) and structure elements (14.7.2) that can repeat their content.
 _WORDS = ("Alt", "ActualText", "E", "T", "Contents", "Phoneme", "AF")
 _MAX_NODES = 1_000_000
-_STALE = ("Filter", "DecodeParms", "Length", "PieceInfo", "Metadata")  # not for a copy with other data
+#: Not for a copy with other data: how the old data was stored, and what describes, holds or replaces the original.
+_STALE = ("Filter", "DecodeParms", "Length", "PieceInfo", "Metadata", "AF", "Ref")
 
 
 class _Mark:
