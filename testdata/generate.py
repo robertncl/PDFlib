@@ -799,7 +799,53 @@ def cff_table(widths):
             + charstrings_index + charset + private)
 
 
-def cff_font():
+def cid_cff_table(widths):
+    """A CID-keyed CFF font of the same boxes, drawn by subroutines. The CID of glyph g is 2 g + 10.
+    Glyphs with an even number use Font DICT 0, whose local subroutine 0 draws a box 1400 high. The
+    others use Font DICT 1: hints, a mask, and global subroutine 1, which calls local subroutine 1.
+    Subroutine 0 of the global ones and of Font DICT 1 is never called."""
+    n = cff_number
+    call, call_global, ret = n(-107) + b"\x0a", n(1 - 107) + b"\x1d", b"\x0b"
+    nominal = 600
+    charstrings = []
+    for g, w in enumerate(widths):
+        cs = n(w - nominal)
+        if w == 569:
+            pass
+        elif g % 2 == 0:
+            cs += n(50) + n(0) + b"\x15" + n(w - 100) + call  # rmoveto, then the subroutine
+        else:
+            cs += n(0) + n(20) + b"\x12" + n(50) + n(20) + b"\x13\xc0"  # hstemhm, (vstem) hintmask
+            cs += n(50) + n(0) + b"\x15" + n(w - 100) + call_global
+        charstrings.append(cs + b"\x0e")
+    box = n(1400) + b"\x06"  # hlineto: across, up; closing the path draws the third side
+    unused = n(1) + n(2) + b"\x05" + ret
+    global_subrs = cff_index([unused, n(1 - 107) + b"\x0a" + ret])
+    locals_of = [cff_index([box + ret]), cff_index([unused, box + ret])]
+    private = n(0) + b"\x14" + n(nominal) + b"\x15"  # defaultWidthX, nominalWidthX
+
+    number = lambda v: b"\x1d" + struct.pack(">i", v)  # noqa: E731 - a fixed-size number
+    count = len(widths)
+    charset = b"\0" + b"".join(struct.pack(">H", 2 * g + 10) for g in range(1, count))
+    select = b"\0" + bytes(g % 2 for g in range(count))
+    charstrings = cff_index(charstrings)
+    privates = [private + number(len(private) + 6) + b"\x13" + subrs for subrs in locals_of]
+
+    def parts(charset_at, select_at, charstrings_at, fonts_at, privates_at):
+        top = (number(391) + number(392) + number(0) + b"\x0c\x1e" + number(2 * count + 10) + b"\x0c\x22"
+               + number(charset_at) + b"\x0f" + number(select_at) + b"\x0c\x25"
+               + number(charstrings_at) + b"\x11" + number(fonts_at) + b"\x0c\x24")
+        front = (bytes([1, 0, 4, 4]) + cff_index([b"PdfLibTestCID-Regular"]) + cff_index([top])
+                 + cff_index([b"Adobe", b"Identity"]) + global_subrs)
+        fonts = cff_index([number(len(private) + 6) + number(at) + b"\x12"
+                           for at in (privates_at, privates_at + len(privates[0]))])
+        return [front, charset, select, charstrings, fonts, *privates]
+
+    sizes = [len(part) for part in parts(0, 0, 0, 0, 0)]
+    return b"".join(parts(*(sum(sizes[:i]) for i in range(1, 6))))
+
+
+def cff_font(cid_keyed=False, fs_type=0):
     """An OpenType font with CFF outlines: a box glyph for each character of FONT_TEXT."""
     units = 1000
     chars = sorted(set(FONT_TEXT))
@@ -815,15 +861,15 @@ def cff_font():
         b"hhea": struct.pack(">IhhhHhhhhhhhhhhhH", 0x00010000, 800, -200, 0, max(widths), 0, -200, 1500,
                              1400, 1, 0, 0, 0, 0, 0, 0, count),
         b"maxp": struct.pack(">IH", 0x00005000, count),
-        b"OS/2": struct.pack(">HhHHH", 4, 600, 400, 5, 0) + bytes(58)
+        b"OS/2": struct.pack(">HhHHH", 4, 600, 400, 5, fs_type) + bytes(58)
                  + struct.pack(">hhhHH", 800, -200, 0, 1400, 200) + bytes(8)
                  + struct.pack(">hhHHH", 500, 700, 0, 32, 0),
         b"hmtx": b"".join(struct.pack(">Hh", w, 50) for w in widths),
         b"cmap": ttf_cmap(mapping),
         b"post": struct.pack(">IihhIIIII", 0x00030000, 0, -100, 50, 0, 0, 0, 0, 0),
-        b"CFF ": cff_table(widths),
+        b"CFF ": cid_cff_table(widths) if cid_keyed else cff_table(widths),
     }
-    ps_name = "PdfLibTestCFF-Regular".encode("utf-16-be")
+    ps_name = f"PdfLibTest{'CID' if cid_keyed else 'CFF'}-Regular".encode("utf-16-be")
     tables[b"name"] = struct.pack(">HHH", 0, 1, 18) + struct.pack(">HHHHHH", 3, 1, 0x409, 6, len(ps_name), 0) + ps_name
     return sfnt(tables, 0x4F54544F)
 
@@ -1379,6 +1425,8 @@ def main():
         "font-no-subset.ttf": ttf_font(fs_type=0x0100),
         "font-cyclic.ttf": ttf_font(cyclic=True),
         "font.otf": cff_font(),
+        "font-cid.otf": cff_font(cid_keyed=True),
+        "font-cid-no-subset.otf": cff_font(cid_keyed=True, fs_type=0x0100),
         "fonts.ttc": collection([ttf_font(), cff_font()]),
         "font-shaping.ttf": shaping_font(layout=True),
         "font-kern.ttf": shaping_font(layout=False),

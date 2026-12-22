@@ -12,9 +12,10 @@ parts of composite glyphs, become empty, so the subset is a valid font with
 the same numbering. Fonts whose OS/2 table forbids embedding are refused;
 fonts that forbid subsetting are embedded whole.
 
-OpenType fonts with CFF outlines are embedded whole, as an OpenType font
-program (FontFile3, Subtype OpenType) under a CIDFontType0 font whose CIDs are
-the CFF's glyph numbers. A font of a collection (.ttc, .otc) is chosen by
+Fonts with CFF outlines are embedded as a CID-keyed CFF program of the glyphs
+used (FontFile3, Subtype CIDFontType0C) under a CIDFontType0 font whose CIDs are
+the original glyph numbers; or whole, as an OpenType font program, if the font
+forbids subsetting or cannot be subset. A font of a collection (.ttc, .otc) is chosen by
 index and written out as a font file of its own.
 
 Not done: shaping (ligatures, kerning, complex scripts, right to left text),
@@ -32,7 +33,7 @@ import os
 import struct
 from typing import Callable
 
-from . import _layout
+from . import _cff, _layout
 from .objects import (PdfArray, PdfDictionary, PdfInteger, PdfName, PdfObject, PdfReal, PdfReference, PdfStream,
                       PdfString, to_pdf)
 
@@ -204,8 +205,15 @@ class TrueTypeFont:
             raise FontFormatError("the font's license does not allow embedding it (OS/2 fsType)")
         if fs_type & _BITMAP_ONLY:
             raise FontFormatError("the font's license allows embedding only its bitmaps (OS/2 fsType)")
-        # CFF outlines are embedded whole: subsetting them is not written yet.
-        self._subset = not fs_type & _NO_SUBSETTING and not self.cff
+        self._subset = not fs_type & _NO_SUBSETTING
+        self._outlines: _cff.Cff | None = None
+        if self.cff:
+            offset, length = self._tables[b"CFF "]
+            try:
+                self._outlines = _cff.Cff(data[offset:offset + length], self.num_glyphs)
+                self._identity = self._outlines.identity()
+            except _cff.CffError as e:
+                raise FontFormatError(str(e)) from None
 
         italic_angle = 0
         fixed_pitch = False
@@ -455,6 +463,8 @@ class TrueTypeFont:
         """Glyph 0, the glyphs drawn, and every glyph they are built from, sorted."""
         if not self._subset:
             return list(range(self.num_glyphs))
+        if self._outlines is not None:
+            return sorted({0, *used})
         kept: set[int] = set()
         work = [0, *used]
         glyf = self._table(b"glyf")
@@ -484,15 +494,23 @@ class TrueTypeFont:
 
     def subset(self, text: str) -> bytes:
         """The font program to embed for ``text``: the same font, with the same
-        glyph numbers, keeping only the outlines that ``text`` needs."""
+        glyph numbers, keeping only the outlines that ``text`` needs. For a font
+        with CFF outlines, a CFF font whose CIDs are the glyph numbers."""
         used: dict[int, str] = {}
         self._record(used, text)
-        return self._program(set(self._kept_glyphs(used)))
+        kept = self._kept_glyphs(used)
+        return self._cff_subset(kept) or self._program(set(kept))
+
+    def _cff_subset(self, kept: list[int]) -> bytes | None:
+        """The CFF font of the glyphs ``kept``; None if the font is not CFF or must be embedded whole."""
+        return self._outlines.subset(kept) if self._outlines is not None and self._subset else None
 
     def _program(self, kept: set[int]) -> bytes:
-        if self.cff:  # the whole font, as a font file of its own (it may come from a collection)
+        if self._outlines is not None:  # the whole font, as a font file of its own (it may come from a collection)
             tables = {tag: self._data[offset:offset + length]
                       for tag, (offset, length) in self._tables.items() if tag != b"DSIG"}
+            if not self._identity:  # a PDF names the glyphs of a CID-keyed font by CID
+                tables[b"CFF "] = self._outlines.whole()
             return _assemble(tables, 0x4F54544F)
         glyf = bytearray()
         loca = []
@@ -558,10 +576,14 @@ class TrueTypeFont:
         language writes the same bytes: font program, descriptor, CIDFont,
         ToUnicode CMap, Type 0 font."""
         kept = self._kept_glyphs(used)
-        name = PdfName(f"{self._tag(kept)}+{self.name}" if self._subset else self.name)
-        program = self._program(set(kept))
-        if self.cff:  # an OpenType font program (9.9, Table 126)
-            font_file = add(PdfStream(program, PdfDictionary({"Subtype": PdfName("OpenType")})))
+        program = self._cff_subset(kept)
+        subset = program is not None or self._subset and not self.cff
+        name = PdfName(f"{self._tag(kept)}+{self.name}" if subset else self.name)
+        if program is None:
+            program = self._program(set(kept))
+        if self.cff:  # a bare CFF font, or a whole OpenType font (9.9, Table 126)
+            kind = PdfName("CIDFontType0C" if subset else "OpenType")
+            font_file = add(PdfStream(program, PdfDictionary({"Subtype": kind})))
         else:
             font_file = add(PdfStream(program, PdfDictionary({"Length1": len(program)})))
         flags = 4 | (1 if self._fixed_pitch else 0) | (64 if self._italic_angle else 0)  # symbolic (9.8.2)

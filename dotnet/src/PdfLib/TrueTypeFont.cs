@@ -31,7 +31,7 @@ public class FontFormatException : ArgumentException
 /// </para>
 /// <para>
 /// Not done: shaping (ligatures, kerning, complex scripts, right to left text), vertical
-/// writing, subsetting CFF outlines (OpenType .otf fonts are embedded whole).
+/// writing.
 /// </para>
 /// <para>
 /// Every read is checked against the table it reads from, and composite glyphs are followed once
@@ -58,7 +58,8 @@ public sealed class TrueTypeFont : Font
     private readonly int[] _advances;
     private readonly long[] _loca;
     private readonly bool _subset;
-    private readonly bool _cff;
+    private readonly Cff? _cff; // null for TrueType outlines
+    private readonly bool _identity; // whether CFF outlines are named by glyph number in a PDF
     private readonly int _italicAngle; // 16.16 fixed point
     private readonly bool _fixedPitch;
     private readonly int _cmapFormat;
@@ -174,7 +175,7 @@ public sealed class TrueTypeFont : Font
         {
             throw new FontFormatException("not a TrueType or OpenType font");
         }
-        _cff = version == "OTTO";
+        bool otto = version == "OTTO";
         int count = _data[start + 4] << 8 | _data[start + 5];
         if (start + 12 + 16L * count > _data.Length)
         {
@@ -192,7 +193,7 @@ public sealed class TrueTypeFont : Font
             }
             _tables.TryAdd(tag, (offset, length));
         }
-        string[] required = _cff ? new[] { "head", "hhea", "maxp", "hmtx", "CFF ", "cmap" }
+        string[] required = otto ? new[] { "head", "hhea", "maxp", "hmtx", "CFF ", "cmap" }
             : new[] { "head", "hhea", "maxp", "hmtx", "loca", "glyf", "cmap" };
         foreach (string tag in required)
         {
@@ -232,7 +233,7 @@ public sealed class TrueTypeFont : Font
         }
 
         _loca = Array.Empty<long>();
-        if (!_cff)
+        if (!otto)
         {
             var loca = new Table(this, "loca");
             long glyfLength = _tables["glyf"].Length;
@@ -269,8 +270,13 @@ public sealed class TrueTypeFont : Font
         {
             throw new FontFormatException("the font's license allows embedding only its bitmaps (OS/2 fsType)");
         }
-        // CFF outlines are embedded whole: subsetting them is not written yet.
-        _subset = (fsType & NoSubsetting) == 0 && !_cff;
+        _subset = (fsType & NoSubsetting) == 0;
+        if (otto)
+        {
+            var (offset, length) = _tables["CFF "];
+            _cff = new Cff(_data[(int)offset..(int)(offset + length)], NumGlyphs);
+        }
+        _identity = _cff is null || _cff.Identity();
 
         if (_tables.ContainsKey("post"))
         {
@@ -290,7 +296,7 @@ public sealed class TrueTypeFont : Font
     public static TrueTypeFont Open(string path, int index = 0) => new(File.ReadAllBytes(path), index);
 
     /// <summary>Whether the outlines are CFF (an OpenType .otf font), not TrueType.</summary>
-    public bool IsCff => _cff;
+    public bool IsCff => _cff is not null;
 
     private long ReadU32(int p) => (long)_data[p] << 24 | (long)_data[p + 1] << 16 | (long)_data[p + 2] << 8 | _data[p + 3];
 
@@ -664,6 +670,12 @@ public sealed class TrueTypeFont : Font
             return Enumerable.Range(0, NumGlyphs).ToList();
         }
         var kept = new SortedSet<int>();
+        if (_cff is not null)
+        {
+            kept.Add(0);
+            kept.UnionWith(used.Keys);
+            return kept.ToList();
+        }
         var work = new Stack<int>();
         work.Push(0);
         foreach (int glyph in used.Keys)
@@ -718,17 +730,22 @@ public sealed class TrueTypeFont : Font
     /// <summary>
     /// The font program to embed for <paramref name="text"/>: the same font, with the same glyph
     /// numbers, keeping only the outlines that <paramref name="text"/> needs.
+    /// For a font with CFF outlines, a CFF font whose CIDs are the glyph numbers.
     /// </summary>
     public byte[] Subset(string text)
     {
         var used = new Dictionary<int, string>();
         Record(used, text);
-        return Program(new HashSet<int>(KeptGlyphs(used)));
+        List<int> kept = KeptGlyphs(used);
+        return CffSubset(kept) ?? Program(new HashSet<int>(kept));
     }
+
+    /// <summary>The CFF font of the glyphs <paramref name="kept"/>; null if the font is not CFF or must be embedded whole.</summary>
+    private byte[]? CffSubset(List<int> kept) => _subset ? _cff?.Subset(kept) : null;
 
     internal byte[] Program(ISet<int> kept)
     {
-        if (_cff) // the whole font, as a font file of its own (it may come from a collection)
+        if (_cff is not null) // the whole font, as a font file of its own (it may come from a collection)
         {
             var whole = new SortedDictionary<string, byte[]>(StringComparer.Ordinal);
             foreach (var (tag, entry) in _tables)
@@ -737,6 +754,10 @@ public sealed class TrueTypeFont : Font
                 {
                     whole[tag] = _data[(int)entry.Offset..(int)(entry.Offset + entry.Length)];
                 }
+            }
+            if (!_identity) // a PDF names the glyphs of a CID-keyed font by CID
+            {
+                whole["CFF "] = _cff.Whole();
             }
             return Assemble(whole, 0x4F54544F);
         }
@@ -934,10 +955,12 @@ public sealed class TrueTypeFont : Font
     internal PdfReference Write(Func<PdfObject, PdfReference> add, Dictionary<int, string> used)
     {
         List<int> kept = KeptGlyphs(used);
-        var baseFont = new PdfName(_subset ? Tag(kept) + "+" + Name : Name);
-        byte[] program = Program(new HashSet<int>(kept));
-        PdfReference fontFile = add(_cff // an OpenType font program (9.9, Table 126)
-            ? new PdfStream(program, new PdfDictionary().Set("Subtype", new PdfName("OpenType")))
+        byte[]? subset = CffSubset(kept);
+        bool partial = subset is not null || _subset && _cff is null;
+        var baseFont = new PdfName(partial ? Tag(kept) + "+" + Name : Name);
+        byte[] program = subset ?? Program(new HashSet<int>(kept));
+        PdfReference fontFile = add(_cff is not null // a bare CFF font, or a whole OpenType font (9.9, Table 126)
+            ? new PdfStream(program, new PdfDictionary().Set("Subtype", new PdfName(partial ? "CIDFontType0C" : "OpenType")))
             : new PdfStream(program, new PdfDictionary().Set("Length1", program.Length)));
         int flags = 4 | (_fixedPitch ? 1 : 0) | (_italicAngle != 0 ? 64 : 0); // symbolic (9.8.2)
         var box = new PdfArray();
@@ -957,11 +980,11 @@ public sealed class TrueTypeFont : Font
             .Set("Descent", Descent)
             .Set("CapHeight", CapHeight)
             .Set("StemV", 80)
-            .Set(_cff ? "FontFile3" : "FontFile2", fontFile));
+            .Set(_cff is not null ? "FontFile3" : "FontFile2", fontFile));
         // CFF outlines make a CIDFontType0, whose CIDs are the glyph numbers of the font's CFF.
         var cidDictionary = new PdfDictionary()
             .Set("Type", new PdfName("Font"))
-            .Set("Subtype", new PdfName(_cff ? "CIDFontType0" : "CIDFontType2"))
+            .Set("Subtype", new PdfName(_cff is not null ? "CIDFontType0" : "CIDFontType2"))
             .Set("BaseFont", baseFont)
             .Set("CIDSystemInfo", new PdfDictionary()
                 .Set("Registry", new PdfString(Encoding.ASCII.GetBytes("Adobe")))
@@ -969,7 +992,7 @@ public sealed class TrueTypeFont : Font
                 .Set("Supplement", 0))
             .Set("FontDescriptor", descriptor)
             .Set("W", Widths(used));
-        if (!_cff)
+        if (_cff is null)
         {
             cidDictionary.Set("CIDToGIDMap", new PdfName("Identity"));
         }

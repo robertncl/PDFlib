@@ -37,7 +37,7 @@ import java.util.function.Function;
  * subsetting are embedded whole.
  *
  * <p>Not done: shaping (ligatures, kerning, complex scripts, right to left text), vertical
- * writing, subsetting CFF outlines (OpenType .otf fonts are embedded whole).
+ * writing.
  *
  * <p>Every read is checked against the table it reads from, and composite glyphs are followed
  * once each, so a damaged or hostile font throws {@link FontFormatException} instead of reading
@@ -61,7 +61,8 @@ public final class TrueTypeFont extends Font {
     private final int[] advances;
     private final long[] loca;
     private final boolean subset;
-    private final boolean cff;
+    private final Cff cff; // null for TrueType outlines
+    private final boolean identity; // whether CFF outlines are named by glyph number in a PDF
     private final int italicAngle; // 16.16 fixed point
     private final boolean fixedPitch;
     private final String name;
@@ -170,7 +171,7 @@ public final class TrueTypeFont extends Font {
         if (!version.equals("\0\1\0\0") && !version.equals("true") && !version.equals("OTTO")) {
             throw new FontFormatException("not a TrueType or OpenType font");
         }
-        cff = version.equals("OTTO");
+        boolean otto = version.equals("OTTO");
         int count = u16(data, start + 4);
         if (start + 12 + 16L * count > data.length) {
             throw new FontFormatException("the font's table directory is cut off");
@@ -185,7 +186,7 @@ public final class TrueTypeFont extends Font {
             }
             tables.putIfAbsent(tag, new long[] {offset, length});
         }
-        String[] required = cff ? new String[] {"head", "hhea", "maxp", "hmtx", "CFF ", "cmap"}
+        String[] required = otto ? new String[] {"head", "hhea", "maxp", "hmtx", "CFF ", "cmap"}
                 : new String[] {"head", "hhea", "maxp", "hmtx", "loca", "glyf", "cmap"};
         for (String tag : required) {
             if (!tables.containsKey(tag)) {
@@ -218,7 +219,7 @@ public final class TrueTypeFont extends Font {
             advances[g] = hmtx.u16(4L * Math.min(g, metrics - 1));
         }
 
-        if (cff) {
+        if (otto) {
             loca = new long[0];
         } else {
             Table locaTable = new Table("loca");
@@ -249,8 +250,11 @@ public final class TrueTypeFont extends Font {
         if ((fsType & BITMAP_ONLY) != 0) {
             throw new FontFormatException("the font's license allows embedding only its bitmaps (OS/2 fsType)");
         }
-        // CFF outlines are embedded whole: subsetting them is not written yet.
-        subset = (fsType & NO_SUBSETTING) == 0 && !cff;
+        subset = (fsType & NO_SUBSETTING) == 0;
+        long[] outlines = tables.get("CFF ");
+        cff = otto ? new Cff(java.util.Arrays.copyOfRange(data, (int) outlines[0], (int) (outlines[0] + outlines[1])),
+                numGlyphs) : null;
+        identity = cff == null || cff.identity();
 
         int angle = 0;
         boolean fixed = false;
@@ -283,7 +287,7 @@ public final class TrueTypeFont extends Font {
 
     /** Whether the outlines are CFF (an OpenType .otf font), not TrueType. */
     public boolean isCff() {
-        return cff;
+        return cff != null;
     }
 
     private static int u16(byte[] b, int p) {
@@ -652,6 +656,11 @@ public final class TrueTypeFont extends Font {
             return all;
         }
         Set<Integer> kept = new TreeSet<>();
+        if (cff != null) {
+            kept.add(0);
+            kept.addAll(used.keySet());
+            return new ArrayList<>(kept);
+        }
         Deque<Integer> work = new ArrayDeque<>();
         work.push(0);
         used.keySet().forEach(work::push);
@@ -691,16 +700,24 @@ public final class TrueTypeFont extends Font {
 
     /**
      * The font program to embed for {@code text}: the same font, with the same glyph numbers,
-     * keeping only the outlines that {@code text} needs.
+     * keeping only the outlines that {@code text} needs. For a font with CFF outlines, a CFF font
+     * whose CIDs are the glyph numbers.
      */
     public byte[] subset(String text) {
         Map<Integer, String> used = new HashMap<>();
         record(used, text);
-        return program(new HashSet<>(keptGlyphs(used)));
+        List<Integer> kept = keptGlyphs(used);
+        byte[] outlines = cffSubset(kept);
+        return outlines != null ? outlines : program(new HashSet<>(kept));
+    }
+
+    /** The CFF font of the glyphs {@code kept}; null if the font is not CFF or must be embedded whole. */
+    private byte[] cffSubset(List<Integer> kept) {
+        return cff != null && subset ? cff.subset(kept) : null;
     }
 
     byte[] program(Set<Integer> kept) {
-        if (cff) { // the whole font, as a font file of its own (it may come from a collection)
+        if (cff != null) { // the whole font, as a font file of its own (it may come from a collection)
             Map<String, byte[]> whole = new TreeMap<>();
             for (Map.Entry<String, long[]> table : tables.entrySet()) {
                 if (!table.getKey().equals("DSIG")) {
@@ -708,6 +725,9 @@ public final class TrueTypeFont extends Font {
                     whole.put(table.getKey(),
                             java.util.Arrays.copyOfRange(data, (int) entry[0], (int) (entry[0] + entry[1])));
                 }
+            }
+            if (!identity) { // a PDF names the glyphs of a CID-keyed font by CID
+                whole.put("CFF ", cff.whole());
             }
             return assemble(whole, 0x4F54544F);
         }
@@ -884,10 +904,15 @@ public final class TrueTypeFont extends Font {
      */
     PdfReference write(Function<PdfObject, PdfReference> add, Map<Integer, String> used) {
         List<Integer> kept = keptGlyphs(used);
-        PdfName baseFont = new PdfName(subset ? tag(kept) + "+" + name : name);
-        byte[] program = program(new HashSet<>(kept));
-        PdfReference fontFile = add.apply(cff // an OpenType font program (9.9, Table 126)
-                ? new PdfStream(program, new PdfDictionary().put("Subtype", new PdfName("OpenType")))
+        byte[] program = cffSubset(kept);
+        boolean partial = program != null || subset && cff == null;
+        PdfName baseFont = new PdfName(partial ? tag(kept) + "+" + name : name);
+        if (program == null) {
+            program = program(new HashSet<>(kept));
+        }
+        PdfReference fontFile = add.apply(cff != null // a bare CFF font, or a whole OpenType font (9.9, Table 126)
+                ? new PdfStream(program,
+                        new PdfDictionary().put("Subtype", new PdfName(partial ? "CIDFontType0C" : "OpenType")))
                 : new PdfStream(program, new PdfDictionary().put("Length1", program.length)));
         int flags = 4 | (fixedPitch ? 1 : 0) | (italicAngle != 0 ? 64 : 0); // symbolic (9.8.2)
         PdfArray box = new PdfArray();
@@ -906,11 +931,11 @@ public final class TrueTypeFont extends Font {
                 .put("Descent", descent)
                 .put("CapHeight", capHeight)
                 .put("StemV", 80)
-                .put(cff ? "FontFile3" : "FontFile2", fontFile));
+                .put(cff != null ? "FontFile3" : "FontFile2", fontFile));
         // CFF outlines make a CIDFontType0, whose CIDs are the glyph numbers of the font's CFF.
         PdfDictionary cidDictionary = new PdfDictionary()
                 .put("Type", new PdfName("Font"))
-                .put("Subtype", new PdfName(cff ? "CIDFontType0" : "CIDFontType2"))
+                .put("Subtype", new PdfName(cff != null ? "CIDFontType0" : "CIDFontType2"))
                 .put("BaseFont", baseFont)
                 .put("CIDSystemInfo", new PdfDictionary()
                         .put("Registry", new PdfString("Adobe".getBytes(StandardCharsets.US_ASCII)))
@@ -918,7 +943,7 @@ public final class TrueTypeFont extends Font {
                         .put("Supplement", 0))
                 .put("FontDescriptor", descriptor)
                 .put("W", widths(used));
-        if (!cff) {
+        if (cff == null) {
             cidDictionary.put("CIDToGIDMap", new PdfName("Identity"));
         }
         PdfReference cidFont = add.apply(cidDictionary);
