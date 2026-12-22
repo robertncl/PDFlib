@@ -10,6 +10,11 @@ table borders and the header rows repeated on later pages.
 :meth:`Page.mark` gives what it encloses another role (a heading, a figure
 with alternate text); :meth:`Document.group` makes elements that hold
 others (a list, a section).
+
+Links, other annotations and form fields are in the tree too: each is held by
+a ``Link``, ``Annot`` or ``Form`` element (14.7.4.3), made where the annotation
+is added. A link added while a ``Link`` is open (by either method) goes in it,
+together with its text.
 """
 
 from __future__ import annotations
@@ -37,8 +42,8 @@ def check_tag(tag: str, artifact: bool = True) -> None:
 
 
 class _Element:
-    """A structure element: its type, parent, and kids, which are elements or
-    marked content: (page, MCID)."""
+    """A structure element: its type, parent, and kids, which are elements,
+    marked content: (page, MCID), or the places of annotations."""
 
     __slots__ = ("tag", "parent", "kids", "alt", "attributes")
 
@@ -48,11 +53,61 @@ class _Element:
             raise TypeError("alternate text is a string")
         self.tag = tag
         self.parent = parent
-        self.kids: list[_Element | tuple[Page, int]] = []
+        self.kids: list[_Element | _Place | tuple[Page, int]] = []
         self.alt = alt
         self.attributes = attributes
         if parent is not None:
             parent.kids.append(self)
+
+
+class _Place:
+    """An annotation's place in the structure tree: a kid of an element that
+    refers to the annotation (an object reference, 14.7.4.3)."""
+
+    __slots__ = ("page",)
+
+    def __init__(self, page: "Page") -> None:
+        self.page = page
+
+
+def place(page: Any, tag: str, element: _Element | None = None) -> _Place | None:
+    """The place in the structure tree of an annotation being added to
+    ``page``, if its document is tagged: in ``element``, or in the ``tag``
+    element open now, or in a new one. A ``Form`` or ``Annot`` holds one
+    annotation; a ``Link`` may hold several, for text on several lines."""
+    from .document import Page
+
+    if not isinstance(page, Page) or not getattr(page.document, "_tagged", False):
+        return None
+    if element is None:
+        element = page._marked or page.document._current_group()
+        if element.tag != tag or (tag != "Link" and any(isinstance(kid, _Place) for kid in element.kids)):
+            element = _Element(tag, element)
+    made = _Place(page)
+    element.kids.append(made)
+    return made
+
+
+class AnnotationKeys:
+    """The annotations in the structure tree as they are written: their keys in
+    the parent tree (StructParent), after those of the pages, and references."""
+
+    def __init__(self, first: int) -> None:
+        self.next = first
+        self.written: dict[int, tuple[int, PdfReference]] = {}  # id of the place -> key, annotation
+
+    def write(self, place: _Place | None, annotation: Any, add: Callable[[Any], PdfReference]) -> PdfReference:
+        """Add ``annotation``, a dictionary, with its key if it has a place."""
+        if place is None:
+            return add(annotation)
+        annotation["StructParent"] = key = self.take()
+        ref = add(annotation)
+        self.written[id(place)] = (key, ref)
+        return ref
+
+    def take(self) -> int:
+        self.next += 1
+        return self.next - 1
 
 
 class StructureGroup:
@@ -93,8 +148,7 @@ class MarkedContent:
     def close(self) -> None:
         if self._open:
             self._open = False
-            self._page._marking = False
-            self._page.content.end_marked_content()
+            end(self._page, True)
 
     def __enter__(self) -> "MarkedContent":
         return self
@@ -121,6 +175,7 @@ def begin(page: Any, tag: str, alt: str | None = None, attributes: dict[str, Any
     mcid = page._next_mcid
     page._next_mcid += 1
     element.kids.append((page, mcid))
+    page._marked = element
     page.content.begin_marked_content(tag, mcid)
     return element
 
@@ -135,6 +190,7 @@ def begin_part(page: Any, element: _Element) -> bool:
     mcid = page._next_mcid
     page._next_mcid += 1
     element.kids.append((page, mcid))
+    page._marked = element
     page.content.begin_marked_content(element.tag, mcid)
     return True
 
@@ -142,6 +198,7 @@ def begin_part(page: Any, element: _Element) -> bool:
 def end(page: Any, opened: _Element | None | bool) -> None:
     if opened is not False:
         page._marking = False
+        page._marked = None
         page.content.end_marked_content()
 
 
@@ -171,32 +228,40 @@ def tagging(page: Any) -> bool:
     return isinstance(page, Page) and getattr(page.document, "_tagged", False) and not page._marking
 
 
-def _preorder(element: _Element) -> Iterator[_Element]:
-    yield element
-    for kid in element.kids:
-        if isinstance(kid, _Element):
-            yield from _preorder(kid)
+def preorder(element: _Element) -> Iterator[_Element]:
+    """``element`` and all in it, each before its kids; without recursion, as groups may nest deeply."""
+    stack = [element]
+    while stack:
+        element = stack.pop()
+        yield element
+        stack.extend(kid for kid in reversed(element.kids) if isinstance(kid, _Element))
 
 
 def write_structure(root: _Element, reserve: Callable[[], PdfReference], set_: Callable[[PdfReference, PdfObject], None],
                     add: Callable[[PdfObject], PdfReference], page_refs: dict[int, PdfReference],
-                    parent_keys: dict[int, int]) -> PdfReference:
+                    parent_keys: dict[int, int], annotations: AnnotationKeys) -> PdfReference:
     """Write the structure tree root, the elements (in pre-order) and the
     parent tree; return the root's reference."""
     tree_ref = reserve()
-    elements = list(_preorder(root))
+    elements = list(preorder(root))
     refs = {id(e): reserve() for e in elements}
     by_mcid: dict[int, dict[int, PdfReference]] = {}  # parent tree key -> MCID -> element
+    by_key: dict[int, PdfReference] = {}  # an annotation's parent tree key -> element
     for element in elements:
         d = PdfDictionary({"Type": PdfName("StructElem"), "S": PdfName(element.tag),
                            "P": refs[id(element.parent)] if element.parent is not None else tree_ref})
-        pg = next((kid[0] for kid in element.kids if not isinstance(kid, _Element)), None)
+        pg = next((kid[0] for kid in element.kids if isinstance(kid, tuple)), None)
         if pg is not None:
             d["Pg"] = page_refs[id(pg)]
         kids: list[Any] = []
         for kid in element.kids:
             if isinstance(kid, _Element):
                 kids.append(refs[id(kid)])
+                continue
+            if isinstance(kid, _Place):
+                key, annotation = annotations.written[id(kid)]
+                by_key[key] = refs[id(element)]
+                kids.append({"Type": PdfName("OBJR"), "Pg": page_refs[id(kid.page)], "Obj": annotation})
                 continue
             page, mcid = kid
             by_mcid.setdefault(parent_keys[id(page)], {})[mcid] = refs[id(element)]
@@ -216,7 +281,9 @@ def write_structure(root: _Element, reserve: Callable[[], PdfReference], set_: C
     for key in sorted(by_mcid):
         mcids = by_mcid[key]
         nums += [key, [mcids[m] for m in range(len(mcids))]]
+    for key in sorted(by_key):  # after the pages' keys
+        nums += [key, by_key[key]]
     parent_tree = add({"Nums": nums})
     set_(tree_ref, {"Type": PdfName("StructTreeRoot"), "K": refs[id(root)], "ParentTree": parent_tree,
-                    "ParentTreeNextKey": len(parent_keys)})
+                    "ParentTreeNextKey": annotations.next})
     return tree_ref

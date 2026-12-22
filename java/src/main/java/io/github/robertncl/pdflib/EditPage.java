@@ -24,8 +24,9 @@ public final class EditPage extends Page {
         // Links, annotations and fields go on the page, in the layer open here.
 
         @Override
-        void link(double[] rect, String uri, Page target, Double top) {
-            page.getLinks().add(new Link(rect, uri, target, top, currentLayer()));
+        void link(double[] rect, String uri, Page target, Double top, String contents, Structure.Element element) {
+            page.getLinks().add(new Link(rect, uri, target, top, contents == null || contents.isEmpty() ? null : contents,
+                    currentLayer(), null));
         }
 
         @Override

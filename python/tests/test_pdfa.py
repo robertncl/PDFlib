@@ -13,7 +13,7 @@ from pdflib.pdfa import srgb_profile
 DATA = Path(__file__).resolve().parents[2] / "testdata"
 
 # Built the same way in the Java and .NET suites.
-PDFA_SHA256 = "0cad52373dc5d66f36decc91b98402bbdbed2be7af4cdbeab75eb5ec3777923d"
+PDFA_SHA256 = "13e17fc26127cac785408d923ecb7b73bfad6a556b7cb1582d83082e0b64ea01"
 ICC_SHA256 = "bed0acb8cd91666ba651e6a0b1e3f5c8c5e85d4c06d74d65628effbfe57a57eb"
 
 RDF = "{http://www.w3.org/1999/02/22-rdf-syntax-ns#}"

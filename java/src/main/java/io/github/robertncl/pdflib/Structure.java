@@ -13,7 +13,8 @@ import java.util.TreeMap;
  * reading order and its roles. In a tagged {@link Document}, each drawing call becomes one structure
  * element, in the order of the calls: text a paragraph ({@code P}), an image a {@code Figure}, a
  * table a {@code Table} of {@code TR} rows of {@code TH} and {@code TD} cells. Lines and rectangles
- * are artifacts, and so are table borders and the header rows repeated on later pages.
+ * are artifacts, and so are table borders and the header rows repeated on later pages. Links, other
+ * annotations and form fields are each held by a {@code Link}, {@code Annot} or {@code Form} element.
  */
 final class Structure {
 
@@ -38,7 +39,70 @@ final class Structure {
     record Content(Page page, int mcid) {
     }
 
-    /** A structure element: its type, parent, and kids, which are elements or marked content. */
+    /**
+     * An annotation's place in the structure tree: a kid of an element that refers to the annotation
+     * (an object reference, 14.7.4.3).
+     */
+    static final class Place {
+        final Page page;
+
+        Place(Page page) {
+            this.page = page;
+        }
+    }
+
+    /**
+     * The place in the structure tree of an annotation being added to {@code page}, or null if its
+     * document is not tagged: in {@code element}, or if that is null in the {@code tag} element open
+     * now, or in a new one. A {@code Form} or {@code Annot} holds one annotation; a {@code Link} may
+     * hold several, for text on several lines.
+     */
+    static Place place(Page page, String tag, Element element) {
+        Document doc = page.getDocument();
+        if (doc == null || !doc.isTagged()) {
+            return null;
+        }
+        if (element == null) {
+            element = page.marked != null ? page.marked : doc.currentGroup();
+            if (!element.tag.equals(tag)
+                    || (!tag.equals("Link") && element.kids.stream().anyMatch(kid -> kid instanceof Place))) {
+                element = new Element(tag, element, null, null);
+            }
+        }
+        Place made = new Place(page);
+        element.kids.add(made);
+        return made;
+    }
+
+    /**
+     * The annotations in the structure tree as they are written: their keys in the parent tree
+     * (StructParent), after those of the pages, and references.
+     */
+    static final class AnnotationKeys {
+        record Written(int key, PdfReference ref) {
+        }
+
+        int next;
+        final Map<Place, Written> written = new IdentityHashMap<>();
+
+        AnnotationKeys(int first) {
+            next = first;
+        }
+
+        /** Adds {@code annotation}, with its key if it has a place. */
+        PdfReference write(Place place, PdfDictionary annotation, java.util.function.Function<PdfObject, PdfReference> add) {
+            if (place == null) {
+                return add.apply(annotation);
+            }
+            int key = next++;
+            annotation.put("StructParent", key);
+            PdfReference ref = add.apply(annotation);
+            written.put(place, new Written(key, ref));
+            return ref;
+        }
+    }
+
+    /** A structure element: its type, parent, and kids, which are elements, marked content or annotations' places. */
     static final class Element {
         final String tag;
         final Element parent;
@@ -85,6 +149,7 @@ final class Structure {
                 attributes);
         int mcid = page.nextMcid++;
         element.kids.add(new Content(page, mcid));
+        page.marked = element;
         page.getContent().beginMarkedContent(tag, mcid);
         return true;
     }
@@ -100,6 +165,7 @@ final class Structure {
         page.marking = true;
         int mcid = page.nextMcid++;
         element.kids.add(new Content(page, mcid));
+        page.marked = element;
         page.getContent().beginMarkedContent(element.tag, mcid);
         return true;
     }
@@ -107,30 +173,38 @@ final class Structure {
     static void end(Page page, boolean opened) {
         if (opened) {
             page.marking = false;
+            page.marked = null;
             page.getContent().endMarkedContent();
         }
     }
 
-    private static void preorder(Element element, List<Element> out) {
-        out.add(element);
-        for (Object kid : element.kids) {
-            if (kid instanceof Element e) {
-                preorder(e, out);
+    /** {@code root} and all in it, each before its kids; without recursion, as groups may nest deeply. */
+    static List<Element> preorder(Element root) {
+        List<Element> out = new ArrayList<>();
+        java.util.ArrayDeque<Element> stack = new java.util.ArrayDeque<>(List.of(root));
+        while (!stack.isEmpty()) {
+            Element element = stack.pop();
+            out.add(element);
+            for (int i = element.kids.size() - 1; i >= 0; i--) {
+                if (element.kids.get(i) instanceof Element e) {
+                    stack.push(e);
+                }
             }
         }
+        return out;
     }
 
     /** Writes the structure tree root, the elements (in pre-order) and the parent tree. */
     static PdfReference write(Element root, PdfWriter writer, Map<Page, PdfReference> pageRefs,
-            Map<Page, Integer> parentKeys) {
+            Map<Page, Integer> parentKeys, AnnotationKeys annotations) {
         PdfReference treeRef = writer.reserve();
-        List<Element> elements = new ArrayList<>();
-        preorder(root, elements);
+        List<Element> elements = preorder(root);
         Map<Element, PdfReference> refs = new IdentityHashMap<>();
         for (Element e : elements) {
             refs.put(e, writer.reserve());
         }
         Map<Integer, Map<Integer, PdfReference>> byMcid = new TreeMap<>(); // parent tree key -> MCID -> element
+        Map<Integer, PdfReference> byKey = new TreeMap<>(); // an annotation's parent tree key -> element
         for (Element element : elements) {
             PdfDictionary d = new PdfDictionary()
                     .put("Type", new PdfName("StructElem"))
@@ -150,6 +224,13 @@ final class Structure {
             for (Object kid : element.kids) {
                 if (kid instanceof Element e) {
                     kids.add(refs.get(e));
+                    continue;
+                }
+                if (kid instanceof Place p) {
+                    AnnotationKeys.Written annotation = annotations.written.get(p);
+                    byKey.put(annotation.key(), refs.get(element));
+                    kids.add(new PdfDictionary().put("Type", new PdfName("OBJR")).put("Pg", pageRefs.get(p.page))
+                            .put("Obj", annotation.ref()));
                     continue;
                 }
                 Content c = (Content) kid;
@@ -189,12 +270,16 @@ final class Structure {
             mcids.values().forEach(owners::add);
             nums.add(owners);
         });
+        byKey.forEach((key, owner) -> { // after the pages' keys
+            nums.add(new PdfInteger(key));
+            nums.add(owner);
+        });
         PdfReference parentTree = writer.add(new PdfDictionary().put("Nums", nums));
         writer.set(treeRef, new PdfDictionary()
                 .put("Type", new PdfName("StructTreeRoot"))
                 .put("K", refs.get(root))
                 .put("ParentTree", parentTree)
-                .put("ParentTreeNextKey", parentKeys.size()));
+                .put("ParentTreeNextKey", annotations.next));
         return treeRef;
     }
 

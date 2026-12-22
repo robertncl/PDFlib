@@ -1145,7 +1145,9 @@ final class Html {
     record Anchor(Page page, double top) {
     }
 
-    record PendingLink(Page page, double x, double y, double width, double height, String href) {
+    /** A link drawn: its page, rectangle and address, and in a tagged document its element and text. */
+    record PendingLink(Page page, double x, double y, double width, double height, String href,
+            Structure.Element element, String text) {
     }
 
     record Marker(String text, Style style, double right) {
@@ -1187,6 +1189,8 @@ final class Html {
         final List<Outline> outline = new ArrayList<>();
         final List<ListState> lists = new ArrayList<>();
         Structure.Element element; // the structure element of the paragraph being drawn
+        String linkHref; // the address and element of the link text drawn last, or null
+        Structure.Element linkElement;
 
         Layout(Document doc, HtmlOptions o, Rules rules) {
             this.rules = rules;
@@ -1781,10 +1785,12 @@ final class Html {
             List<Object> atoms = atoms(items, leftover);
             List<Line> lines = lines(atoms, right - left);
             element = null;
+            linkElement = null;
             for (Line line : lines) {
                 place(line, s, tag);
             }
             element = null;
+            linkElement = null;
             pendingAnchors.addAll(leftover);
         }
 
@@ -2084,27 +2090,36 @@ final class Html {
                 Structure.end(pg, opened);
             }
 
-            boolean anyText = false;
-            for (Part run : runs) {
-                anyText |= run.image == null;
+            Structure.Element[] elements = new Structure.Element[runs.size()]; // each link's, in a tagged document
+            // The text is drawn together, but in a tagged document each link's is a part of its own.
+            List<List<Integer>> parts = new ArrayList<>();
+            for (int i = 0; i < runs.size(); i++) {
+                if (runs.get(i).image == null) {
+                    if (parts.isEmpty() || (Structure.tagging(pg) && !java.util.Objects.equals(
+                            runs.get(parts.get(parts.size() - 1).get(0)).link, runs.get(i).link))) {
+                        parts.add(new ArrayList<>());
+                    }
+                    parts.get(parts.size() - 1).add(i);
+                }
             }
-            if (anyText) {
+            for (List<Integer> part : parts) {
                 boolean opened = false;
                 if (Structure.tagging(pg)) {
                     if (element == null) {
                         element = new Structure.Element(tag, doc.currentGroup(), null, null);
                     }
-                    opened = Structure.beginPart(pg, element);
+                    Structure.Element link = linkElement(runs.get(part.get(0)).link);
+                    for (int i : part) {
+                        elements[i] = link;
+                    }
+                    opened = Structure.beginPart(pg, link != null ? link : element);
                 }
                 c.saveState().beginText();
                 String currentResource = null;
                 double currentSize = 0;
                 Color color = BLACK;
-                for (int i = 0; i < runs.size(); i++) {
+                for (int i : part) {
                     Part run = runs.get(i);
-                    if (run.image != null) {
-                        continue;
-                    }
                     Font font = font(run.style);
                     String resource = pg.fontResource(font, run.text);
                     if (!resource.equals(currentResource) || currentSize != run.style.size) {
@@ -2127,8 +2142,11 @@ final class Html {
             for (int i = 0; i < runs.size(); i++) {
                 Part run = runs.get(i);
                 if (run.image != null) {
+                    if (Structure.tagging(pg) && run.link != null) {
+                        elements[i] = linkElement(run.link);
+                    }
                     String resource = pg.useImage(run.image);
-                    boolean opened = Structure.begin(pg, "Figure", run.alt.isEmpty() ? null : run.alt, null, null);
+                    boolean opened = Structure.begin(pg, "Figure", run.alt.isEmpty() ? null : run.alt, null, elements[i]);
                     c.saveState().transform(run.width, 0, 0, run.height, xs[i], baseline + run.style.rise);
                     c.drawXObject(resource).restoreState();
                     Structure.end(pg, opened);
@@ -2166,31 +2184,47 @@ final class Html {
                     y0 = baseline + run.style.rise;
                     h = run.height;
                 }
+                String text = run.image == null ? run.text : run.alt;
                 if (!links.isEmpty()) {
                     PendingLink last = links.get(links.size() - 1);
-                    if (last.page() == pg && last.href().equals(run.link) && last.y() == y0 && last.height() == h
+                    if (last.page() == pg && last.href().equals(run.link) && last.element() == elements[i] && last.y() == y0 && last.height() == h
                             && Math.abs(last.x() + last.width() - xs[i]) < 1e-6) {
                         links.set(links.size() - 1, new PendingLink(pg, last.x(), last.y(),
-                                last.width() + run.width, last.height(), last.href()));
+                                last.width() + run.width, last.height(), last.href(), last.element(), last.text() + text));
                         continue;
                     }
                 }
-                links.add(new PendingLink(pg, xs[i], y0, run.width, h, run.link));
+                links.add(new PendingLink(pg, xs[i], y0, run.width, h, run.link, elements[i], text));
             }
+        }
+
+        /**
+         * The structure element of the link to {@code href} in the paragraph being drawn: the last
+         * one, if it goes on, or a new one. Null if not in a link.
+         */
+        private Structure.Element linkElement(String href) {
+            if (href == null) {
+                linkElement = null;
+            } else if (linkElement == null || !href.equals(linkHref)) {
+                linkElement = new Structure.Element("Link", element != null ? element : doc.currentGroup(), null, null);
+            }
+            linkHref = href;
+            return linkElement;
         }
 
         void finish() {
             for (PendingLink link : links) {
+                double[] rect = Page.linkRect(link.x(), link.y(), link.width(), link.height());
+                String contents = link.element() != null ? strip(link.text()) : null;
                 if (link.href().startsWith("#")) {
                     Anchor target = anchors.get(link.href().substring(1));
                     if (target != null) {
-                        link.page().addPageLink(link.x(), link.y(), link.width(), link.height(), target.page(),
-                                target.top());
+                        link.page().link(rect, null, target.page(), target.top(), contents, link.element());
                     }
                 } else {
                     String uri = uri(link.href());
                     if (uri != null) {
-                        link.page().addLink(link.x(), link.y(), link.width(), link.height(), uri);
+                        link.page().link(rect, uri, null, null, contents, link.element());
                     }
                 }
             }

@@ -897,7 +897,9 @@ class _Layout:
         self.pending_headings: list[tuple[int, str]] = []
         self.marker: tuple[str, _Style, float] | None = None
         self.anchors: dict[str, tuple[Page, float]] = {}
-        self.links: list[tuple[Page, float, float, float, float, str]] = []
+        # The links drawn: their page, rectangle, address, and in a tagged document their element and text.
+        self.links: list[tuple[Page, float, float, float, float, str, _Element | None, str]] = []
+        self.link: tuple[str, _Element] | None = None  # the address and element of the link text drawn last
         self.outline: list[tuple[int, Bookmark]] = []
         self.lists: list[list[Any]] = []  # [ordered, type, counter]
         self.element: _Element | None = None  # the structure element of the paragraph being drawn
@@ -1298,10 +1300,10 @@ class _Layout:
             return
         atoms, anchors = self.atoms(items)
         lines = self.lines(atoms, self.right - self.left)
-        self.element = None
+        self.element = self.link = None
         for line in lines:
             self.place(line, s, tag)
-        self.element = None
+        self.element = self.link = None
         self.pending_anchors += anchors
 
     def atoms(self, items: list[tuple[Any, ...]]) -> tuple[list[_Atom | _Style], list[str]]:
@@ -1516,18 +1518,29 @@ class _Layout:
             c.show_kerned(font.kerned(encoded)).end_text().restore_state()
             end(page, opened)
 
-        if any(r.image is None for r in runs):
+        elements: list[_Element | None] = [None] * len(runs)  # each link's, in a tagged document
+        # The text is drawn together, but in a tagged document each link's is a part of its own.
+        parts: list[list[int]] = []
+        for i, run in enumerate(runs):
+            if run.image is None:
+                if parts and (not tagging(page) or runs[parts[-1][0]].link == run.link):
+                    parts[-1].append(i)
+                else:
+                    parts.append([i])
+        for part in parts:
             opened = False
             if tagging(page):
                 if self.element is None:
                     self.element = _Element(tag, self.doc._current_group())
-                opened = begin_part(page, self.element)
+                link = self.link_element(runs[part[0]].link)
+                for i in part:
+                    elements[i] = link
+                opened = begin_part(page, link or self.element)
             c.save_state().begin_text()
             current_font: tuple[str, float] | None = None
             color = (0.0, 0.0, 0.0)
-            for run, rx, encoded in zip(runs, xs, codes):
-                if run.image is not None:
-                    continue
+            for i in part:
+                run, rx, encoded = runs[i], xs[i], codes[i]
                 font = self.font(run.style)
                 resource = page._use_font(font, run.text)
                 if current_font != (resource, run.style.size):
@@ -1542,11 +1555,13 @@ class _Layout:
             c.end_text().restore_state()
             end(page, opened)
 
-        for run, rx in zip(runs, xs):
+        for i, (run, rx) in enumerate(zip(runs, xs)):
             if run.image is not None:
+                if tagging(page) and run.link is not None:
+                    elements[i] = self.link_element(run.link)
                 resource = self.doc._image_resource(run.image)
                 page.images[resource] = run.image
-                opened = begin(page, "Figure", run.alt or None)
+                opened = begin(page, "Figure", run.alt or None, parent=elements[i])
                 c.save_state().transform(run.width, 0, 0, run.height, rx, baseline + run.style.rise)
                 c.draw_xobject(resource).restore_state()
                 end(page, opened)
@@ -1562,31 +1577,47 @@ class _Layout:
                     y = baseline + st.rise + st.size * 3 / 10
                     page.draw_line(rx, y, rx + run.width, y, width=st.size / 20, color=color)
 
-        for run, rx in zip(runs, xs):
+        for i, (run, rx) in enumerate(zip(runs, xs)):
             if run.link is None or run.width <= 0:
                 continue
+            element = elements[i]
+            text = run.text if run.image is None else run.alt
             if run.image is None:
                 a, b = self.metrics(run.style)
                 y0, h = baseline - b, a + b
             else:
                 y0, h = baseline + run.style.rise, run.height
             if self.links:
-                lp, lx, ly, lw, lh, href = self.links[-1]
-                if lp is page and href == run.link and ly == y0 and lh == h and abs(lx + lw - rx) < 1e-6:
-                    self.links[-1] = (lp, lx, ly, lw + run.width, lh, href)
+                lp, lx, ly, lw, lh, href, held, before = self.links[-1]
+                if lp is page and href == run.link and held is element and ly == y0 and lh == h and abs(lx + lw - rx) < 1e-6:
+                    self.links[-1] = (lp, lx, ly, lw + run.width, lh, href, held, before + text)
                     continue
-            self.links.append((page, rx, y0, run.width, h, run.link))
+            self.links.append((page, rx, y0, run.width, h, run.link, element, text))
+
+    def link_element(self, href: str | None) -> _Element | None:
+        """The structure element of the link to ``href`` in the paragraph being
+        drawn: the last one, if it goes on, or a new one. None if not in a link."""
+        if href is None:
+            self.link = None
+            return None
+        if self.link is None or self.link[0] != href:
+            self.link = (href, _Element("Link", self.element or self.doc._current_group()))
+        return self.link[1]
 
     def finish(self) -> None:
-        for page, x, y, w, h, href in self.links:
+        from .document import _link_rect
+
+        for page, x, y, w, h, href, element, text in self.links:
+            rect = _link_rect(x, y, w, h)
+            contents = text.strip(_WS) or None if element is not None else None
             if href.startswith("#"):
                 target = self.anchors.get(href[1:])
                 if target is not None:
-                    page.add_page_link(x, y, w, h, target[0], target[1])
+                    page._link((rect, None, target[0], target[1], contents), element)
             else:
                 uri = _uri(href)
                 if uri is not None:
-                    page.add_link(x, y, w, h, uri)
+                    page._link((rect, uri, None, None, contents), element)
 
 
 def _int(text: str, default: int) -> int:

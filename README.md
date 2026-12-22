@@ -33,7 +33,7 @@ same calls produce byte-identical files in every language.
 | Tables: wrapped cells, column spans, repeated headers, page breaks, rows split across pages | ✅ | ✅ | ✅ |
 | Barcodes: Code 128, QR Code | ✅ | ✅ | ✅ |
 | Text extraction from predefined CJK CMaps (Shift-JIS, EUC, GBK, GB 18030, Big5, UHC, UTF-8/16/32) | ✅ | ✅ | ✅ |
-| Tagged PDF: structure tree, reading order, alternate text, artifacts, language | ✅ | ✅ | ✅ |
+| Tagged PDF: structure tree, reading order, alternate text, artifacts, language; links, annotations and form fields | ✅ | ✅ | ✅ |
 | PDF/A-2 and PDF/A-3, levels B and U | ✅ | ✅ | ✅ |
 | TrueType fonts: embedding with subsetting, any Unicode text | ✅ | ✅ | ✅ |
 | OpenType CFF fonts (`.otf`, embedded whole) and font collections (`.ttc`, `.otc`) | ✅ | ✅ | ✅ |
@@ -695,8 +695,23 @@ The writer:
 - sets the tab order to structure order on pages with annotations;
 - writes `Lang` whenever `language` is set, tagged or not.
 
-Tags must be standard structure types; there is no role map yet. Not yet: annotations, links and
-form fields in the structure tree, and reading the structure tree back.
+Links, annotations and form fields are in the tree too, where they are added: a link in a `Link`
+element, a field's widget in a `Form`, and any other annotation in an `Annot`. Open a `Link` around
+the text and its link, so that they are read together; `contents` describes a link for people who
+cannot see it:
+
+```python
+with page.mark("Link"):
+    page.draw_text("our site", 72, 700)
+    page.add_link(72, 697, 44, 14, "https://example.com", "Our web site")
+```
+
+A link over several lines is one `doc.group("Link")` with a drawing call and a link for each line.
+In HTML, each `<a href>` becomes a `Link` that holds its text, on all its lines, and describes its
+annotations by it.
+
+Tags must be standard structure types; there is no role map yet. Not yet: reading the structure tree
+back, and tagging what an `Editor` adds to an existing file.
 
 ## PDF/A
 

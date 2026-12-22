@@ -14,7 +14,7 @@ DATA = Path(__file__).resolve().parents[2] / "testdata"
 
 # testdata/sample.html laid out the same way in the Java and .NET suites.
 HTML_SHA256 = "eac13f20b0f3de3d68906e83c3e22c90a9bcb7388d0c817649bd56143070eb55"
-HTML_TAGGED_SHA256 = "31609e2f6fbde1bf934c148c510c39f969c99243d422c9107dd5218827d448e9"
+HTML_TAGGED_SHA256 = "c4d27e1ca7f5393c284f50655e20b88ed781a34c74d1b7c7a1413d9073246f61"
 
 
 def sample(tagged: bool = False) -> bytes:

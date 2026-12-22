@@ -632,6 +632,14 @@ internal static class Forms
         /// <summary>The layer's group, while the field is written.</summary>
         internal PdfReference? Oc { get; set; }
 
+        /// <summary>Its widgets' places in the structure tree, in a tagged document.</summary>
+        internal List<Structure.Place> Places { get; } = new();
+
+        /// <summary>The parent tree key of the widget written next, while the field is; -1 for none.</summary>
+        internal int NextKey { get; set; } = -1;
+
+        internal virtual int WidgetCount => 1;
+
         protected Look MakeLook(double width, double height, string fontName, int align) =>
             new(width, height, Font ?? StandardFont.Of("Helvetica"), fontName, Size, Color, align, Border, 1.0,
                 Background);
@@ -659,6 +667,10 @@ internal static class Forms
             if (Oc is not null)
             {
                 d.Set("OC", Oc);
+            }
+            if (NextKey >= 0)
+            {
+                d.Set("StructParent", NextKey++);
             }
         }
 
@@ -769,6 +781,8 @@ internal static class Forms
     {
         private readonly List<(string Value, double[] Rect)> _buttons = new();
         private readonly string? _selected;
+
+        internal override int WidgetCount => _buttons.Count;
 
         internal RadioGroup(string name, IReadOnlyList<(string Value, double X, double Y)> buttons, string? selected,
             double size, FieldOptions o) : base(name, null, 0, o)
@@ -888,14 +902,22 @@ internal static class Forms
     /// </summary>
     internal static void WriteFields(Objects objects, IEnumerable<NewField> fields, PdfReference page,
         FieldFonts fonts, Dictionary<Layer, PdfReference> layers, List<PdfReference> fieldRefs,
-        List<PdfReference> widgetRefs)
+        List<PdfReference> widgetRefs, Structure.AnnotationKeys? keys = null)
     {
+        keys ??= new Structure.AnnotationKeys(0); // it notes the widgets in the structure tree
         foreach (NewField field in fields)
         {
+            int first = keys.Next;
+            field.NextKey = field.Places.Count == 0 ? -1 : first;
+            keys.Next += field.Places.Count;
             field.Oc = field.Layer is null ? null : layers[field.Layer];
             var (reference, widgets) = field.Write(objects, page, fonts);
             fieldRefs.Add(reference);
             widgetRefs.AddRange(widgets);
+            for (int i = 0; i < field.Places.Count; i++)
+            {
+                keys.Written[field.Places[i]] = (first + i, widgets[i]);
+            }
         }
     }
 

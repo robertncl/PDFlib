@@ -143,8 +143,9 @@ public sealed record Annotation(string Subtype, double[]? Rect, string? Contents
     /// <paramref name="layers"/> are the groups' references, for the OC entries.
     /// </summary>
     internal static List<PdfReference> Write(Func<PdfObject, PdfReference> add, IEnumerable<New> annotations,
-        Dictionary<Layer, PdfReference> layers)
+        Dictionary<Layer, PdfReference> layers, Structure.AnnotationKeys? keys = null)
     {
+        keys ??= new Structure.AnnotationKeys(0); // it notes those in the structure tree
         var refs = new List<PdfReference>();
         foreach (New annotation in annotations)
         {
@@ -153,7 +154,7 @@ public sealed record Annotation(string Subtype, double[]? Rect, string? Contents
             {
                 d.Set("OC", layers[annotation.Layer]);
             }
-            refs.Add(add(d));
+            refs.Add(keys.Write(annotation.Place, d, add));
         }
         return refs;
     }
@@ -184,6 +185,9 @@ public sealed record Annotation(string Subtype, double[]? Rect, string? Contents
 
         /// <summary>The layer open when the annotation was added, or null.</summary>
         internal Layer? Layer { get; set; }
+
+        /// <summary>Its place in the structure tree, in a tagged document.</summary>
+        internal Structure.Place? Place { get; set; }
 
         protected virtual void Entries(PdfDictionary d)
         {

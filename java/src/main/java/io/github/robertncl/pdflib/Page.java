@@ -28,6 +28,7 @@ public class Page {
     private final List<Forms.NewField> fields = new java.util.ArrayList<>(); // form fields made here, in order
     int nextMcid; // the next marked-content identifier, in a tagged document (14.7.4.4)
     boolean marking; // whether marked content is open
+    Structure.Element marked; // its structure element; null also in an artifact
     // Graphics state parameter dictionaries (8.4.5) this page uses: resource name -> opacity.
     private final Map<String, Double> extGStates = new LinkedHashMap<>();
     private final Map<String, BlendMode> blendModes = new LinkedHashMap<>(); // ExtGState BM, in order of first use
@@ -46,7 +47,7 @@ public class Page {
      * A link annotation (12.5.6.5): a URI, or a page of the document and the top of the view; and
      * the layer open when it was added, or null.
      */
-    record Link(double[] rect, String uri, Page target, Double top, Layer layer) {
+    record Link(double[] rect, String uri, Page target, Double top, String contents, Layer layer, Structure.Place place) {
     }
 
     Page(PageOwner document, double width, double height) {
@@ -193,6 +194,12 @@ public class Page {
     void addField(Forms.NewField field) {
         owner().claimFieldName(field.name);
         field.layer = currentLayer();
+        for (int i = 0; i < field.widgetCount(); i++) {
+            Structure.Place place = Structure.place(this, "Form", null);
+            if (place != null) {
+                field.places.add(place);
+            }
+        }
         fields.add(field);
     }
 
@@ -270,6 +277,7 @@ public class Page {
 
     void annotate(Annotation.New annotation) {
         annotation.layer = currentLayer();
+        annotation.place = Structure.place(this, "Annot", null);
         annotations.add(annotation);
     }
 
@@ -443,10 +451,26 @@ public class Page {
      * there to show it.
      */
     public void addLink(double x, double y, double width, double height, String uri) {
+        addLink(x, y, width, height, uri, null);
+    }
+
+    /**
+     * As {@link #addLink(double, double, double, double, String)}; {@code contents} describes the
+     * link for people who cannot see it (Contents). In a tagged document, open a {@code Link} around
+     * the text and the link, so that they are read together:
+     *
+     * <pre>{@code
+     * try (var link = page.mark("Link")) {
+     *     page.drawText("our site", 72, 700, "Helvetica", 12);
+     *     page.addLink(72, 697, 44, 14, "https://example.com", "Our web site");
+     * }
+     * }</pre>
+     */
+    public void addLink(double x, double y, double width, double height, String uri, String contents) {
         if (uri == null || uri.isEmpty() || !uri.chars().allMatch(c -> c >= 0x20 && c <= 0x7E)) {
             throw new IllegalArgumentException("a link's URI is printable ASCII; percent-encode other characters");
         }
-        link(linkRect(x, y, width, height), uri, null, null);
+        link(linkRect(x, y, width, height), uri, null, null, contents, null);
     }
 
     public void addPageLink(double x, double y, double width, double height, Page target) {
@@ -459,16 +483,23 @@ public class Page {
      * the whole page shows.
      */
     public void addPageLink(double x, double y, double width, double height, Page target, Double top) {
+        addPageLink(x, y, width, height, target, top, null);
+    }
+
+    /** As above; {@code contents} describes the link, as in {@link #addLink(double, double, double, double, String, String)}. */
+    public void addPageLink(double x, double y, double width, double height, Page target, Double top, String contents) {
         document.checkPage(target);
         double[] rect = linkRect(x, y, width, height);
-        link(rect, null, target, Document.checkTop(top));
+        link(rect, null, target, Document.checkTop(top), contents, null);
     }
 
-    void link(double[] rect, String uri, Page target, Double top) {
-        links.add(new Link(rect, uri, target, top, currentLayer()));
+    /** Adds a link, in {@code element} of the structure tree, or if that is null where {@link Structure#place} finds. */
+    void link(double[] rect, String uri, Page target, Double top, String contents, Structure.Element element) {
+        links.add(new Link(rect, uri, target, top, contents == null || contents.isEmpty() ? null : contents,
+                currentLayer(), Structure.place(this, "Link", element)));
     }
 
-    private static double[] linkRect(double x, double y, double width, double height) {
+    static double[] linkRect(double x, double y, double width, double height) {
         if (!(Double.isFinite(x) && Double.isFinite(y) && Double.isFinite(width) && Double.isFinite(height)
                 && width > 0 && height > 0)) {
             throw new IllegalArgumentException("a link needs a finite position and a positive width and height");

@@ -531,6 +531,7 @@ public final class Document implements PageOwner {
                 }
             }
         }
+        Structure.AnnotationKeys annotationKeys = new Structure.AnnotationKeys(parentKeys.size());
         for (Page page : pages) {
             PdfReference content = writer.add(new PdfStream(page.getContent().getData()));
             PdfArray annots = new PdfArray();
@@ -550,18 +551,21 @@ public final class Document implements PageOwner {
                 } else {
                     annot.put("Dest", destination(pageRefs.get(link.target()), link.top()));
                 }
+                if (link.contents() != null) {
+                    annot.put("Contents", PdfString.text(link.contents()));
+                }
                 if (link.layer() != null) {
                     annot.put("OC", layerRefs.get(link.layer()));
                 }
-                annots.add(writer.add(annot));
+                annots.add(annotationKeys.write(link.place(), annot, writer::add));
             }
-            for (PdfReference ref : Annotation.write(writer::add, page.getAnnotations(), layerRefs)) {
+            for (PdfReference ref : Annotation.write(writer::add, page.getAnnotations(), layerRefs, annotationKeys)) {
                 annots.add(ref);
             }
             if (!page.getFields().isEmpty()) {
                 List<PdfReference> widgets = new ArrayList<>();
                 Forms.writeFields(objects, page.getFields(), pageRefs.get(page), fieldFonts, layerRefs, formFields,
-                        widgets);
+                        widgets, annotationKeys);
                 widgets.forEach(annots::add);
             }
             PdfDictionary resources = new PdfDictionary();
@@ -611,7 +615,7 @@ public final class Document implements PageOwner {
         }
         writer.set(pagesRef, new PdfDictionary()
                 .put("Type", new PdfName("Pages")).put("Kids", kids).put("Count", kids.size()));
-        PdfReference tree = tagged ? Structure.write(structure, writer, pageRefs, parentKeys) : null;
+        PdfReference tree = tagged ? Structure.write(structure, writer, pageRefs, parentKeys, annotationKeys) : null;
         PdfReference metadata = null;
         PdfReference profile = null;
         if (pdfa != null) {

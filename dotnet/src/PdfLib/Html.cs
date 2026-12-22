@@ -1344,7 +1344,9 @@ internal static class Html
 
     private sealed record Anchor(Page Page, double Top);
 
-    private sealed record PendingLink(Page Page, double X, double Y, double Width, double Height, string Href);
+    /// <summary>A link drawn: its page, rectangle and address, and in a tagged document its element and text.</summary>
+    private sealed record PendingLink(Page Page, double X, double Y, double Width, double Height, string Href,
+        Structure.Element? Element, string Text);
 
     private sealed record Marker(string Text, Style Style, double Right);
 
@@ -1381,6 +1383,7 @@ internal static class Html
         private readonly List<(int Level, Bookmark Bookmark)> _outline = new();
         private readonly List<ListState> _lists = new();
         private Structure.Element? _element; // the structure element of the paragraph being drawn
+        private (string Href, Structure.Element Element)? _link; // the link text drawn last
 
         internal Layout(Document doc, HtmlOptions o, RuleIndex rules)
         {
@@ -2138,11 +2141,13 @@ internal static class Html
             List<object> atoms = Atoms(items, leftover);
             List<Line> lines = Lines(atoms, _right - _left);
             _element = null;
+            _link = null;
             foreach (Line line in lines)
             {
                 Place(line, s, tag);
             }
             _element = null;
+            _link = null;
             _pendingAnchors.AddRange(leftover);
         }
 
@@ -2492,25 +2497,40 @@ internal static class Html
                 Structure.End(pg, opened);
             }
 
-            if (runs.Any(r => r.Image is null))
+            var elements = new Structure.Element?[runs.Count]; // each link's, in a tagged document
+            // The text is drawn together, but in a tagged document each link's is a part of its own.
+            var parts = new List<List<int>>();
+            for (int i = 0; i < runs.Count; i++)
+            {
+                if (runs[i].Image is null)
+                {
+                    if (parts.Count == 0 || (Structure.Tagging(pg) && runs[parts[^1][0]].Link != runs[i].Link))
+                    {
+                        parts.Add(new List<int>());
+                    }
+                    parts[^1].Add(i);
+                }
+            }
+            foreach (List<int> part in parts)
             {
                 bool opened = false;
                 if (Structure.Tagging(pg))
                 {
                     _element ??= new Structure.Element(tag, _doc.CurrentGroup);
-                    opened = Structure.BeginPart(pg, _element);
+                    Structure.Element? link = LinkElement(runs[part[0]].Link);
+                    foreach (int i in part)
+                    {
+                        elements[i] = link;
+                    }
+                    opened = Structure.BeginPart(pg, link ?? _element);
                 }
                 c.SaveState().BeginText();
                 string? currentResource = null;
                 double currentSize = 0;
                 Color color = Color.Black;
-                for (int i = 0; i < runs.Count; i++)
+                foreach (int i in part)
                 {
                     Part run = runs[i];
-                    if (run.Image is not null)
-                    {
-                        continue;
-                    }
                     Font font = FontOf(run.Style);
                     string resource = pg.FontResource(font, run.Text);
                     if (resource != currentResource || currentSize != run.Style.Size)
@@ -2537,8 +2557,12 @@ internal static class Html
                 Part run = runs[i];
                 if (run.Image is not null)
                 {
+                    if (Structure.Tagging(pg) && run.Link is not null)
+                    {
+                        elements[i] = LinkElement(run.Link);
+                    }
                     string resource = pg.UseImage(run.Image);
-                    bool opened = Structure.Begin(pg, "Figure", run.Alt.Length == 0 ? null : run.Alt);
+                    bool opened = Structure.Begin(pg, "Figure", run.Alt.Length == 0 ? null : run.Alt, null, elements[i]);
                     c.SaveState().Transform(run.Width, 0, 0, run.Height, xs[i], baseline + run.Style.Rise);
                     c.DrawXObject(resource).RestoreState();
                     Structure.End(pg, opened);
@@ -2585,34 +2609,55 @@ internal static class Html
                     y0 = baseline + run.Style.Rise;
                     h = run.Height;
                 }
+                string text = run.Image is null ? run.Text : run.Alt;
                 if (_links.Count > 0)
                 {
                     PendingLink last = _links[^1];
-                    if (ReferenceEquals(last.Page, pg) && last.Href == run.Link && last.Y == y0 && last.Height == h
+                    if (ReferenceEquals(last.Page, pg) && last.Href == run.Link
+                        && ReferenceEquals(last.Element, elements[i]) && last.Y == y0 && last.Height == h
                         && Math.Abs(last.X + last.Width - xs[i]) < 1e-6)
                     {
-                        _links[^1] = last with { Width = last.Width + run.Width };
+                        _links[^1] = last with { Width = last.Width + run.Width, Text = last.Text + text };
                         continue;
                     }
                 }
-                _links.Add(new PendingLink(pg, xs[i], y0, run.Width, h, run.Link));
+                _links.Add(new PendingLink(pg, xs[i], y0, run.Width, h, run.Link, elements[i], text));
             }
+        }
+
+        /// <summary>
+        /// The structure element of the link to <paramref name="href"/> in the paragraph being drawn:
+        /// the last one, if it goes on, or a new one. Null if not in a link.
+        /// </summary>
+        private Structure.Element? LinkElement(string? href)
+        {
+            if (href is null)
+            {
+                _link = null;
+            }
+            else if (_link?.Href != href)
+            {
+                _link = (href, new Structure.Element("Link", _element ?? _doc.CurrentGroup));
+            }
+            return _link?.Element;
         }
 
         internal void Finish()
         {
             foreach (PendingLink link in _links)
             {
+                double[] rect = Page.LinkRect(link.X, link.Y, link.Width, link.Height);
+                string? contents = link.Element is null ? null : Strip(link.Text);
                 if (link.Href.StartsWith('#'))
                 {
                     if (_anchors.TryGetValue(link.Href[1..], out Anchor? target))
                     {
-                        link.Page.AddPageLink(link.X, link.Y, link.Width, link.Height, target.Page, target.Top);
+                        link.Page.AddLink(new Page.Link(rect, null, target.Page, target.Top, contents), link.Element);
                     }
                 }
                 else if (Uri(link.Href) is { } uri)
                 {
-                    link.Page.AddLink(link.X, link.Y, link.Width, link.Height, uri);
+                    link.Page.AddLink(new Page.Link(rect, uri, null, null, contents), link.Element);
                 }
             }
         }

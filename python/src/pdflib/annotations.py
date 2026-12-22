@@ -23,6 +23,7 @@ from .objects import (PdfArray, PdfDictionary, PdfInteger, PdfName, PdfObject, P
 
 if TYPE_CHECKING:
     from .reader import PdfReader
+    from .structure import AnnotationKeys, _Place
 
 __all__ = ["Annotation", "NOTE_ICONS"]
 
@@ -106,6 +107,7 @@ class _New:
         self.color = color
         self.opacity = _opacity(opacity)
         self.layer: object = None  # the Layer open when the annotation was added
+        self.place: "_Place | None" = None  # its place in the structure tree, in a tagged document
 
     def entries(self, d: dict) -> None:
         """Entries particular to the subtype."""
@@ -381,15 +383,17 @@ class _Text(_New):
         c.end_text().restore_state()
 
 
-def write_annotations(add: Add, annotations: Sequence[_New], layers: dict[int, PdfReference]) -> list[PdfReference]:
+def write_annotations(add: Add, annotations: Sequence[_New], layers: dict[int, PdfReference],
+                      keys: "AnnotationKeys | None" = None) -> list[PdfReference]:
     """Write each annotation's appearance stream, then the annotation; return their references.
-    ``layers`` are the groups' references, by id of their Layer, for the OC entries."""
+    ``layers`` are the groups' references, by id of their Layer, for the OC entries;
+    ``keys`` notes those in the structure tree."""
     refs = []
     for annotation in annotations:
         d = annotation.to_dictionary(add)
         if annotation.layer is not None:
             d["OC"] = layers[id(annotation.layer)]
-        refs.append(add(d))
+        refs.append(add(d) if keys is None else keys.write(annotation.place, d, add))
     return refs
 
 
