@@ -35,6 +35,7 @@ same calls produce byte-identical files in every language.
 | Text extraction from predefined CJK CMaps (Shift-JIS, EUC, GBK, GB 18030, Big5, UHC, UTF-8/16/32) | ✅ | ✅ | ✅ |
 | Tagged PDF: structure tree, reading order, alternate text, artifacts, language; links, annotations and form fields | ✅ | ✅ | ✅ |
 | Reading the structure tree and the text of its elements; role maps | ✅ | ✅ | ✅ |
+| Tagging what is added to an existing tagged file | ✅ | ✅ | ✅ |
 | PDF/A-2 and PDF/A-3, levels A, B and U | ✅ | ✅ | ✅ |
 | PDF/UA-1 (accessible PDF) | ✅ | ✅ | ✅ |
 | TrueType fonts: embedding with subsetting, any Unicode text | ✅ | ✅ | ✅ |
@@ -742,7 +743,26 @@ An element has its `type`, the standard type that stands for (`role`), `title`, 
 - **Java:** `doc.addRole("Chapter", "Sect")`, `reader.getStructure()`, `reader.structureText(element)`.
 - **.NET:** `doc.AddRole("Chapter", "Sect")`, `reader.GetStructure()`, `reader.StructureText(element)`.
 
-Not yet: tagging what an `Editor` adds to an existing file.
+### Adding to a tagged file
+
+What an `Editor` adds to a tagged file is left out of the structure tree unless you set `tagged`
+first. Then drawing calls make elements, and `mark`, `group` and `add_role` work as in a `Document`:
+
+```python
+editor = Editor(PdfReader.open("report.pdf"))
+editor.tagged = True
+page = editor.page(0)
+with page.mark("Note"):
+    page.draw_text("Approved", 72, 60)
+with page.under.mark("Artifact"):
+    page.under.draw_text("DRAFT", 200, 400, size=60)
+editor.save("report-approved.pdf", incremental=True)
+```
+
+New elements go in the file's `Document` element (or at the top of the tree, if it is made another
+way), after the last element there that begins on their page or before it. Links, annotations, form
+fields and a visible signature get their places too. The file must have a structure tree already.
+Java: `editor.setTagged(true)`; .NET: `editor.Tagged = true`.
 
 ## PDF/A
 

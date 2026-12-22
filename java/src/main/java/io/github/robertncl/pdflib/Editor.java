@@ -76,6 +76,8 @@ public final class Editor implements PageOwner {
     // Certificates, OCSP responses and CRLs to add to the DSS.
     private final List<List<byte[]>> validation = List.of(new ArrayList<>(), new ArrayList<>(), new ArrayList<>());
     private int highestReference = -1; // found when first needed
+    private final Structure.Tags tags = new Structure.Tags(); // what is added; its root is not written itself
+    private Map<String, String> fileRoles = Map.of(); // structure types the document has already
 
     /** A signature to make: see {@link #sign(Signer, SignatureOptions)}. */
     private record Signing(Signer signer, String name, Forms.Node node, int page, double[] rect, String reason,
@@ -99,6 +101,56 @@ public final class Editor implements PageOwner {
 
     public int getPageCount() {
         return refs.size();
+    }
+
+    /** Whether what is added goes in the document's structure tree; see {@link #setTagged}. */
+    public boolean isTagged() {
+        return tags.on;
+    }
+
+    /**
+     * Makes what is added go in the document's structure tree, as in a tagged {@link Document}:
+     * drawing calls make elements, and {@link Page#mark} and {@link #group} name them. Off by default.
+     * The document must be tagged itself; call this before changing pages. New elements go after what
+     * the tree has of their page.
+     *
+     * @throws IllegalStateException if the document is not tagged, or pages were changed already
+     */
+    public void setTagged(boolean tagged) {
+        if (tagged && !(reader.resolve(reader.getCatalog().get("StructTreeRoot")) instanceof PdfDictionary)) {
+            throw new IllegalStateException("the document is not tagged: it has no structure tree to add to");
+        }
+        if (pages.values().stream().anyMatch(EditPage::changed)) {
+            throw new IllegalStateException("set tagged before changing pages");
+        }
+        if (tagged && !tags.on) {
+            fileRoles = StructureEdit.fileRoles(reader);
+            Map<String, String> own = new LinkedHashMap<>(tags.roles);
+            tags.roles.clear();
+            tags.roles.putAll(fileRoles);
+            tags.roles.putAll(own);
+        }
+        tags.on = tagged;
+    }
+
+    /** Lets {@link Page#mark} and {@link #group} take a structure type of your own; see {@link Document#addRole}. */
+    public void addRole(String name, String role) {
+        tags.addRole(name, role);
+    }
+
+    /** As {@link #group(String, String)}, with no alternate text. */
+    public StructureGroup group(String tag) {
+        return group(tag, null);
+    }
+
+    /** Opens a structure element that holds the elements made until it is closed; see {@link Document#group}. */
+    public StructureGroup group(String tag, String alt) {
+        return tags.group(tag, alt);
+    }
+
+    @Override
+    public Structure.Tags tags() {
+        return tags;
     }
 
     /** A page attribute, from the page or the nearest page tree node that has it (7.7.3.4). */
@@ -401,7 +453,11 @@ public final class Editor implements PageOwner {
             Forms.checkName(field);
             claimFieldName(field);
         }
-        page(options.page).signature = true;
+        EditPage target = page(options.page);
+        if (options.rect != null && target.signaturePlace == null) {
+            target.signaturePlace = Structure.place(target, "Form", null);
+        }
+        target.signature = true;
         signing = new Signing(signer, field, null, options.page, options.rect != null ? options.rect : new double[4],
                 options.reason, options.location, options.contactInfo, time, options.timestamp);
     }
@@ -600,6 +656,7 @@ public final class Editor implements PageOwner {
         PdfObject info;
         PdfReference signature; // the signature dictionary, whose value is filled in last
         PdfReference signatureWidget;
+        Integer signatureKey; // the widget's in the parent tree
 
         Changes(int start) {
             this.start = start;
@@ -731,6 +788,17 @@ public final class Editor implements PageOwner {
             return (PdfDictionary) entry.obj();
         }, fieldFonts);
         List<PdfReference> formFields = new ArrayList<>();
+        StructureEdit structure = tags.on ? new StructureEdit(reader, tags, fileRoles) : null;
+        if (structure != null) {
+            for (EditPage page : changed) {
+                for (Page layer : List.of(page.getUnder(), page)) {
+                    if (layer.nextMcid > 0) {
+                        structure.takeKey(layer);
+                    }
+                }
+            }
+        }
+        Structure.AnnotationKeys keys = structure != null ? structure.keys : new Structure.AnnotationKeys(0);
         Map<Integer, Redactor> redactors = new LinkedHashMap<>(); // of the redacted pages, by object number
         Set<Integer> removed = new HashSet<>(); // the annotations removed from them
         for (EditPage page : changed) {
@@ -788,9 +856,16 @@ public final class Editor implements PageOwner {
                         own.put("Properties", Layers.propertiesResources(layer.getLayers(), layerRefs));
                     }
                     double[] box = page.getBox();
-                    PdfReference form = c.add(new PdfStream(layer.getContent().getData(), new PdfDictionary()
+                    PdfDictionary formDict = new PdfDictionary()
                             .put("Type", new PdfName("XObject")).put("Subtype", new PdfName("Form"))
-                            .put("BBox", PdfArray.of(box[0], box[1], box[2], box[3])).put("Resources", own)));
+                            .put("BBox", PdfArray.of(box[0], box[1], box[2], box[3])).put("Resources", own);
+                    if (structure != null && structure.parentKeys.containsKey(layer)) {
+                        formDict.put("StructParents", structure.parentKeys.get(layer));
+                    }
+                    PdfReference form = c.add(new PdfStream(layer.getContent().getData(), formDict));
+                    if (structure != null) {
+                        structure.streams.put(layer, form);
+                    }
                     String prefix = prefixes.get(i);
                     int n = 1;
                     while (xobjects.containsKey(prefix + n)) {
@@ -859,22 +934,30 @@ public final class Editor implements PageOwner {
                     if (link.layer() != null) {
                         annot.put("OC", layerRefs.get(link.layer()));
                     }
-                    annots.add(c.add(annot));
+                    annots.add(keys.write(link.place(), annot, c::add));
                 }
-                annots.addAll(Annotation.write(c::add, page.getAnnotations(), layerRefs, fontRefs));
+                annots.addAll(Annotation.write(c::add, page.getAnnotations(), layerRefs, fontRefs, keys));
                 if (!page.getFields().isEmpty()) {
                     List<PdfReference> widgets = new ArrayList<>();
                     Forms.writeFields(objects, page.getFields(), page.ref(), fieldFonts, layerRefs, formFields,
-                            widgets);
+                            widgets, keys);
                     annots.addAll(widgets);
                 }
                 if (page.signature) {
                     c.signatureWidget = c.reserve(); // written last, once the signature dictionary is
+                    if (structure != null && page.signaturePlace != null) {
+                        c.signatureKey = keys.next++;
+                        keys.written.put(page.signaturePlace,
+                                new Structure.AnnotationKeys.Written(c.signatureKey, c.signatureWidget));
+                    }
                     formFields.add(c.signatureWidget);
                     annots.add(c.signatureWidget);
                 }
                 if (!annots.isEmpty()) {
                     d.put("Annots", new PdfArray(annots));
+                    if (structure != null && !d.containsKey("Tabs")) {
+                        d.put("Tabs", new PdfName("S"));
+                    }
                 } else {
                     d.remove("Annots");
                 }
@@ -916,6 +999,49 @@ public final class Editor implements PageOwner {
             }
         }
 
+        if (structure != null) {
+            Map<Page, PdfReference> pageRefs = new IdentityHashMap<>();
+            Map<Page, Integer> indexes = new IdentityHashMap<>();
+            for (EditPage page : pages.values()) {
+                for (Page layer : List.of(page.getUnder(), page)) {
+                    pageRefs.put(layer, page.ref());
+                    indexes.put(layer, page.getIndex());
+                }
+            }
+            Map<Integer, Integer> numbers = new HashMap<>();
+            for (int i = 0; i < refs.size(); i++) {
+                if (refs.get(i) != null) {
+                    numbers.putIfAbsent(refs.get(i).getNumber(), i);
+                }
+            }
+            structure.write(new StructureEdit.Output() {
+                @Override
+                public PdfReference add(PdfObject obj) {
+                    return c.add(obj);
+                }
+
+                @Override
+                public PdfReference reserve() {
+                    return c.reserve();
+                }
+
+                @Override
+                public void set(PdfReference ref, PdfObject obj) {
+                    c.set(ref, obj);
+                }
+
+                @Override
+                public void replace(PdfReference ref, PdfObject obj) {
+                    c.replaced.put(ref.getNumber(), new Replaced(ref, obj));
+                }
+
+                @Override
+                public PdfObject current(PdfObject obj) {
+                    return current.apply(obj);
+                }
+            }, pageRefs, indexes, numbers);
+        }
+
         if (!layers.isEmpty() || !layerChanges.isEmpty()) {
             writeLayers(c, layerRefs, (PdfReference) catalogRef, current);
         }
@@ -946,7 +1072,7 @@ public final class Editor implements PageOwner {
             }
             if (signing.node() == null) {
                 double[] r = signing.rect();
-                c.set(c.signatureWidget, new PdfDictionary()
+                PdfDictionary widget = new PdfDictionary()
                         .put("Type", new PdfName("Annot"))
                         .put("Subtype", new PdfName("Widget"))
                         .put("FT", new PdfName("Sig"))
@@ -955,7 +1081,11 @@ public final class Editor implements PageOwner {
                         .put("F", 132)
                         .put("Rect", PdfArray.of(r[0], r[1], r[2], r[3]))
                         .put("P", pages.get(signing.page()).ref())
-                        .put("AP", new PdfDictionary().put("N", signatureLook(c, lines, r[2] - r[0], r[3] - r[1]))));
+                        .put("AP", new PdfDictionary().put("N", signatureLook(c, lines, r[2] - r[0], r[3] - r[1])));
+                if (c.signatureKey != null) {
+                    widget.put("StructParent", c.signatureKey);
+                }
+                c.set(c.signatureWidget, widget);
             } else {
                 Forms.Node node = signing.node();
                 PdfDictionary field = new PdfDictionary(((PdfDictionary) current.apply(node.ref)).entries());
@@ -1061,6 +1191,8 @@ public final class Editor implements PageOwner {
                         "a scope (opacity, transform, clip or layer) is still open on a page; close it first");
             }
         }
+        tags.checkOpen(pages.values());
+        tags.checkOpen(pages.values().stream().map(EditPage::getUnder).toList());
         long start = firstNewNumber(incremental);
         Changes c = changes((int) Math.min(start, Integer.MAX_VALUE));
         // With room for an update's cross-reference stream.

@@ -36,10 +36,10 @@ public final class Table {
     private Page.Align align = Page.Align.LEFT;
     private Page.VAlign valign = Page.VAlign.TOP;
     private final List<Row> rows = new ArrayList<>();
-    private Document elementDocument; // with element: the Table element, when drawn in a tagged document
+    private PageOwner elementDocument; // with element: the Table element, when drawn in a tagged document
     private Structure.Element element;
     // A row split between pages, when tagged: its document, body row index, TR element and cells.
-    private Document splitDocument;
+    private PageOwner splitDocument;
     private int splitRow;
     private Structure.Element splitTr;
     private List<Structure.Element> splitCells;
@@ -386,13 +386,13 @@ public final class Table {
         Structure.Element tableElement = null;
         boolean headersContent = true;
         if (Structure.tagging(page)) {
-            if ((start > 0 || done != null) && element != null && elementDocument == page.getDocument()) {
+            if ((start > 0 || done != null) && element != null && elementDocument == page.owner()) {
                 tableElement = element;
                 headersContent = false;
             } else {
-                tableElement = new Structure.Element("Table", page.getDocument().currentGroup(), null, null);
+                tableElement = new Structure.Element("Table", page.owner().tags().current(), null, null);
                 element = tableElement;
-                elementDocument = page.getDocument();
+                elementDocument = page.owner();
             }
         }
         ContentBuilder c = page.getContent();
@@ -401,11 +401,11 @@ public final class Table {
         for (Laid laid : all) {
             // A row split between pages is one TR element, its cells one element each.
             boolean goOn = tableElement != null && laid.before() != null && splitTr != null
-                    && splitDocument == page.getDocument() && splitRow == laid.number();
+                    && splitDocument == page.owner() && splitRow == laid.number();
             Tagged tagged = drawRow(page, laid, y, resources, tableElement,
                     !laid.row().header() || headersContent, goOn ? splitTr : null, goOn ? splitCells : null);
             if (tableElement != null && stopped != null && laid.number() == index) {
-                splitDocument = page.getDocument();
+                splitDocument = page.owner();
                 splitRow = index;
                 splitTr = tagged.tr();
                 splitCells = tagged.cells();

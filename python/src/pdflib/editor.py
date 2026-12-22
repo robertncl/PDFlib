@@ -60,6 +60,7 @@ from .objects import (
     NULL, PdfArray, PdfDictionary, PdfInteger, PdfName, PdfObject, PdfReal, PdfReference, PdfStream, PdfString, to_pdf,
 )
 from .content import _num
+from .structure import StructureEdit, Tagging, _Element, _Place, check_open, file_roles, place
 from .reader import _MAX_OBJECT_NUMBER, PdfReader
 from .security import Permission
 from .signatures import (
@@ -107,19 +108,8 @@ class _Under(Page):
     def _area(self) -> tuple[float, float, float, float]:
         return self._page.box
 
-    # Links, annotations and fields go on the page, in the layer open here.
-
-    def _link(self, link: tuple, element: object = None) -> None:
-        self._page.links.append((*link, _layers.current(self), None))
-
-    def _annotate(self, annotation) -> None:
-        annotation.layer = _layers.current(self)
-        self._page.annotations.append(annotation)
-
-    def _add_field(self, field) -> None:
-        self.document._claim_field_name(field.name)
-        field.layer = _layers.current(self)
-        self._page.fields.append(field)
+    def _target(self) -> Page:
+        return self._page  # links, annotations and fields go on the page, in the layer open here
 
 
 class EditPage(Page):
@@ -139,6 +129,7 @@ class EditPage(Page):
         self._rotated = False
         self._flatten = False  # set by the editor when the page's fields are flattened
         self._signature = False  # set by the editor when a new signature field goes on the page
+        self._signature_place: _Place | None = None  # its place in the structure tree
         self._redactions: list[tuple[float, float, float, float]] = []
         #: Draws under the page's content.
         self.under = _Under(self)
@@ -201,7 +192,7 @@ class _Signing:
     timestamp: TimestampAuthority | None = None
 
 
-class Editor:
+class Editor(Tagging):
     """Edits an existing document: see the module documentation."""
 
     def __init__(self, reader: PdfReader) -> None:
@@ -222,6 +213,11 @@ class Editor:
         self._layers: list[Layer] = []
         self._radio_groups: list[list[Layer]] = []
         self._layer_changes: list[tuple[PdfReference, str, bool]] = []  # existing layers' new states, in order
+        self._tagged = False
+        self._structure = _Element("Document", None)  # holds what is added; not written itself
+        self._groups: list[_Element] = []
+        self._roles: dict[str, str] = {}
+        self._file_roles: dict[str, str] = {}  # those the document has already
         self._validation: list[list[bytes]] = [[], [], []]  # certificates, OCSP responses, CRLs to add to the DSS
 
     @classmethod
@@ -255,6 +251,26 @@ class Editor:
             rotation = rotate.value % 360 // 90 * 90 if isinstance(rotate, PdfInteger) else 0
             page = self._pages[index] = EditPage(self, index, ref, dictionary, corners, rotation)
         return page
+
+    @property
+    def tagged(self) -> bool:
+        """Whether what is added goes in the document's structure tree, as in a
+        tagged :class:`~pdflib.Document`: drawing calls make elements, and
+        :meth:`Page.mark` and :meth:`group` name them. Off by default. The
+        document must be tagged itself; set this before changing pages. New
+        elements go after what the tree has of their page."""
+        return self._tagged
+
+    @tagged.setter
+    def tagged(self, value: bool) -> None:
+        if value and not isinstance(self.reader.resolve(self.reader.catalog.get("StructTreeRoot")), PdfDictionary):
+            raise ValueError("the document is not tagged: it has no structure tree to add to")
+        if any(page._changed() for page in self._pages.values()):
+            raise ValueError("set tagged before changing pages")
+        if value and not self._tagged:
+            self._file_roles = file_roles(self.reader)
+            self._roles = {**self._file_roles, **self._roles}
+        self._tagged = bool(value)
 
     # Used by the drawing methods of Page.
     def _use_font(self, font: StandardFont | TrueTypeFont, text: str) -> str:
@@ -417,7 +433,10 @@ class Editor:
             _check_name(field)
             self._claim_field_name(field)
         box = _box(*rect) if rect is not None else (0.0, 0.0, 0.0, 0.0)
-        self.page(page)._signature = True
+        target = self.page(page)
+        if rect is not None and target._signature_place is None:
+            target._signature_place = place(target, "Form")
+        target._signature = True
         self._signing = _Signing(signer, field, None, page, box, reason, location, contact_info, time, timestamp)
 
     def _claim_field_name(self, name: str) -> None:
@@ -473,6 +492,7 @@ class Editor:
         if self._flatten and signing is not None:
             raise ValueError("a document cannot be flattened and signed in one edit: flatten, save, then sign")
         signature_widget: PdfReference | None = None
+        signature_key: int | None = None  # in the parent tree
         if self._flatten:
             if any(p.fields for p in self._pages.values()):
                 raise ValueError("fields added in this edit cannot be flattened in it: save, then flatten")
@@ -506,6 +526,13 @@ class Editor:
         taken = reader.resolve(dr.get("Font")) if isinstance(dr, PdfDictionary) else None
         field_fonts = _FieldFonts(add, font_refs, dict(taken) if isinstance(taken, PdfDictionary) else None)
         apply_fills(reader, list(self._fills.values()), add, replaced, field_fonts)
+        structure = StructureEdit(reader, self, self._file_roles) if self._tagged else None
+        if structure is not None:
+            for page in pages:
+                for layer in (page.under, page):
+                    if layer._next_mcid:
+                        structure.key(layer)
+        keys = structure.keys if structure is not None else None
         form_fields: list[PdfReference] = []
         redactors: dict[int, Redactor] = {}  # of the redacted pages, by object number
         removed: set[int] = set()  # the annotations removed from them
@@ -540,9 +567,14 @@ class Editor:
                         own["Pattern"] = patterns(layer.patterns, add)
                     if layer.properties:
                         own["Properties"] = _layers.properties_resources(layer.properties, layer_refs)
-                    form = add(PdfStream(layer.content.data, PdfDictionary({
+                    form_dict = PdfDictionary({
                         "Type": PdfName("XObject"), "Subtype": PdfName("Form"),
-                        "BBox": list(page.box), "Resources": own})))
+                        "BBox": list(page.box), "Resources": own})
+                    if structure is not None and id(layer) in structure.parent_keys:
+                        form_dict["StructParents"] = structure.parent_keys[id(layer)]
+                    form = add(PdfStream(layer.content.data, form_dict))
+                    if structure is not None:
+                        structure.streams[id(layer)] = form
                     number = 1
                     while f"{prefix}{number}" in xobjects:
                         number += 1
@@ -573,7 +605,7 @@ class Editor:
                 d["Rotate"] = page.rotation
             page._put_boxes(d)
             if page.links or page.annotations or page.fields or page._flatten or page._signature or page._redactions:
-                for rect, uri, target, top, contents, layer, _ in page.links:
+                for rect, uri, target, top, contents, layer, position in page.links:
                     annot: dict = {"Type": PdfName("Annot"), "Subtype": PdfName("Link"), "Rect": list(rect),
                                    "Border": [0, 0, 0]}
                     if uri is not None:
@@ -584,18 +616,23 @@ class Editor:
                         annot["Contents"] = PdfString.text(contents)
                     if layer is not None:
                         annot["OC"] = layer_refs[id(layer)]
-                    annots.append(add(annot))
-                annots.extend(write_annotations(add, page.annotations, layer_refs, font_refs))
+                    annots.append(keys.write(position, annot, add) if keys is not None else add(annot))
+                annots.extend(write_annotations(add, page.annotations, layer_refs, font_refs, keys))
                 if page.fields:
-                    refs, widgets = write_fields(objects, page.fields, page._ref, field_fonts, layer_refs)
+                    refs, widgets = write_fields(objects, page.fields, page._ref, field_fonts, layer_refs, keys)
                     form_fields.extend(refs)
                     annots.extend(widgets)
                 if page._signature:
                     signature_widget = reserve()  # written last, once the signature dictionary is
+                    if keys is not None and page._signature_place is not None:
+                        signature_key = keys.take()
+                        keys.written[id(page._signature_place)] = (signature_key, signature_widget)
                     form_fields.append(signature_widget)
                     annots.append(signature_widget)
                 if annots:
                     d["Annots"] = annots
+                    if structure is not None and "Tabs" not in d:
+                        d["Tabs"] = PdfName("S")
                 elif "Annots" in d:
                     del d["Annots"]
             replaced[page._ref.number] = (page._ref, d)
@@ -624,6 +661,14 @@ class Editor:
                 changed = PdfDictionary(current(catalog_ref))  # type: ignore[arg-type]
                 changed["AcroForm"] = form
                 replaced[catalog_ref.number] = (catalog_ref, changed)
+
+        if structure is not None:
+            both = [(layer, page) for page in self._pages.values() for layer in (page.under, page)]
+            structure.write(reserve, set_new, add, current,
+                            lambda ref, obj: replaced.__setitem__(ref.number, (ref, obj)),
+                            {id(layer): page._ref for layer, page in both},
+                            {id(layer): page.index for layer, page in both},
+                            {ref.number: i for i, ref in reversed(list(enumerate(self._refs))) if ref is not None})
 
         if self._layers or self._layer_changes:
             self._write_layers(layer_refs, catalog_ref, current, replaced)
@@ -663,10 +708,13 @@ class Editor:
             if signing.node is None:
                 assert signature_widget is not None
                 x1, y1, x2, y2 = signing.rect
-                set_new(signature_widget, {
+                widget_dict: dict[str, object] = {
                     "Type": PdfName("Annot"), "Subtype": PdfName("Widget"), "FT": PdfName("Sig"),
                     "T": PdfString.text(signing.name), "V": signature, "F": 132, "Rect": list(signing.rect),
-                    "P": self._pages[signing.page]._ref, "AP": {"N": look(x2 - x1, y2 - y1)}})
+                    "P": self._pages[signing.page]._ref, "AP": {"N": look(x2 - x1, y2 - y1)}}
+                if signature_key is not None:
+                    widget_dict["StructParent"] = signature_key
+                set_new(signature_widget, widget_dict)
             else:
                 node = signing.node
                 assert node.ref is not None
@@ -840,6 +888,7 @@ class Editor:
         for page in self._pages.values():
             if page._scopes or page.under._scopes:
                 raise ValueError("a scope (opacity, transform, clip or layer) is still open on a page; close it first")
+        check_open(self, [layer for page in self._pages.values() for layer in (page.under, page)])
         start = self._first_new_number(incremental)
         replaced, new, info, signature = self._changes(start)
         if start + len(new) >= _MAX_OBJECT_NUMBER:  # with room for an update's cross-reference stream

@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, Union
 
 from .errors import PdfSyntaxError
 from .objects import PdfArray, PdfDictionary, PdfInteger, PdfName, PdfObject, PdfReference, PdfStream, PdfString
-from .structure import STANDARD_TYPES
+from .structure import resolve_role
 
 if TYPE_CHECKING:
     from .reader import PdfReader
@@ -110,15 +110,7 @@ class _TreeReader:
         """The standard type ``name`` stands for (14.7.3), or the last name its chain leads to."""
         found = self.roles.get(name)
         if found is None:
-            found = name
-            for _ in range(32):
-                if found in STANDARD_TYPES:
-                    break
-                mapped = self.reader.resolve(self.role_map.get(found))
-                if not isinstance(mapped, PdfName):
-                    break
-                found = mapped.value
-            self.roles[name] = found
+            found = self.roles[name] = resolve_role(self.reader, self.role_map, name)
         return found
 
     def page(self, obj: PdfObject | None, default: int | None) -> int | None:

@@ -80,11 +80,11 @@ public class Page {
      * @throws IllegalStateException if the document is not tagged, or marked content is already open
      */
     public MarkedContent mark(String tag, String alt) {
-        Document doc = getDocument();
-        if (doc == null || !doc.isTagged()) {
-            throw new IllegalStateException("the document is not tagged; call Document.setTagged first");
+        Structure.Tags tags = document.tags();
+        if (!tags.on) {
+            throw new IllegalStateException("the document is not tagged; call setTagged first");
         }
-        Structure.checkTag(tag, getDocument() != null ? getDocument().roles : java.util.Map.of(), true);
+        Structure.checkTag(tag, tags.roles, true);
         if (marking) {
             throw new IllegalStateException("marked content is already open on this page");
         }
@@ -201,7 +201,7 @@ public class Page {
                 field.places.add(place);
             }
         }
-        fields.add(field);
+        target().fields.add(field);
     }
 
     // -- form fields (12.7) -----------------------------------------------------------------------
@@ -282,7 +282,12 @@ public class Page {
         }
         annotation.layer = currentLayer();
         annotation.place = Structure.place(this, "Annot", null);
-        annotations.add(annotation);
+        target().annotations.add(annotation);
+    }
+
+    /** The page that links, annotations and fields added to this one go on. */
+    Page target() {
+        return this;
     }
 
     /** The innermost layer open on this page, which links, annotations and fields added now go in. */
@@ -510,7 +515,7 @@ public class Page {
 
     /** Adds a link, in {@code element} of the structure tree, or if that is null where {@link Structure#place} finds. */
     void link(double[] rect, String uri, Page target, Double top, String contents, Structure.Element element) {
-        links.add(new Link(rect, uri, target, top, contents == null || contents.isEmpty() ? null : contents,
+        target().links.add(new Link(rect, uri, target, top, contents == null || contents.isEmpty() ? null : contents,
                 currentLayer(), Structure.place(this, "Link", element)));
     }
 

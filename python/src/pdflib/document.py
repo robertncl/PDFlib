@@ -49,7 +49,7 @@ from .layers import Layer, LayerScope
 from .security import Permission
 from .objects import PdfDictionary, PdfName, PdfObject, PdfReference, PdfStream, PdfString
 from .structure import (
-    STANDARD_TYPES, AnnotationKeys, MarkedContent, StructureGroup, _Element, _Place, begin, check_tag, marked, place, write_structure,
+    AnnotationKeys, MarkedContent, Tagging, _Element, _Place, begin, check_open, check_tag, marked, place, write_structure,
 )
 from .navigation import (
     PAGE_LAYOUTS,
@@ -257,7 +257,11 @@ class Page:
 
     def _link(self, link: tuple, element: _Element | None = None) -> None:
         """Add a link, in ``element`` of the structure tree or the one :func:`~pdflib.structure.place` finds."""
-        self.links.append((*link, _layers.current(self), place(self, "Link", element)))
+        self._target().links.append((*link, _layers.current(self), place(self, "Link", element)))
+
+    def _target(self) -> "Page":
+        """The page that links, annotations and fields added to this one go on."""
+        return self
 
     # -- annotations (12.5): see the annotations module ---------------------
 
@@ -266,7 +270,7 @@ class Page:
             self.document._use_font(annotation.font, annotation.text + " ")
         annotation.layer = _layers.current(self)
         annotation.place = place(self, "Annot")
-        self.annotations.append(annotation)
+        self._target().annotations.append(annotation)
 
     def add_note(self, x: float, y: float, text: str, author: str | None = None,
                  color: Color | None = None, open: bool = False, icon: str = "Note",
@@ -357,7 +361,7 @@ class Page:
         field.layer = _layers.current(self)
         if getattr(self.document, "_tagged", False):
             field.places = [place(self, "Form") for _ in range(field.widget_count())]
-        self.fields.append(field)
+        self._target().fields.append(field)
 
     def add_text_field(self, name: str, x: float, y: float, width: float, height: float, value: str = "", *,
                        font: str | StandardFont | TrueTypeFont = "Helvetica", size: float = 12, color: Color = (0, 0, 0), align: str = "left",
@@ -999,7 +1003,7 @@ def _write_font(add: Callable[[PdfObject], PdfReference], key: str | TrueTypeFon
     return key._write(add, glyphs.get(key, {}))
 
 
-class Document:
+class Document(Tagging):
     """A new PDF document built from pages. ``save`` or ``to_bytes`` writes it."""
 
     def __init__(self, version: str = "1.7", compress: bool = False, object_streams: bool = False) -> None:
@@ -1083,40 +1087,6 @@ class Document:
                 raise ValueError("set pdfua before adding pages")
             self._tagged = True
         self._pdfua = bool(value)
-
-    def add_role(self, name: str, role: str) -> None:
-        """Lets :meth:`Page.mark` and :meth:`group` take ``name``, a structure type
-        of the document's own (such as ``"Chapter"``), which readers take as the
-        standard type ``role`` (such as ``"Sect"``): the role map (14.7.3)."""
-        if not isinstance(name, str) or not name or name in STANDARD_TYPES or name == "Artifact":
-            raise ValueError("a structure type of your own needs a name that is not a standard one")
-        if role not in STANDARD_TYPES:
-            raise ValueError(f"{role!r} is not a standard structure type (14.8.4)")
-        if self._roles.get(name, role) != role:
-            raise ValueError(f"{name!r} has the role {self._roles[name]!r} already")
-        self._roles[name] = role
-
-    def group(self, tag: str, alt: str | None = None) -> StructureGroup:
-        """In a tagged document, open a structure element of type ``tag`` (such
-        as ``"Sect"``, ``"L"`` or ``"LI"``) that holds the elements made until
-        the returned group is closed. Use it in a ``with`` statement::
-
-            with doc.group("L"):
-                with doc.group("LI"):
-                    with page.mark("Lbl"):
-                        page.draw_text("1.", 72, 700)
-                    with page.mark("LBody"):
-                        page.draw_text("First", 90, 700)
-        """
-        if not self._tagged:
-            raise ValueError("the document is not tagged; set Document.tagged first")
-        check_tag(tag, self._roles, artifact=False)
-        element = _Element(tag, self._current_group(), alt, role=self._roles.get(tag))
-        self._groups.append(element)
-        return StructureGroup(self, element)
-
-    def _current_group(self) -> _Element:
-        return self._groups[-1] if self._groups else self._structure
 
     def add_bookmark(self, title: str, page: Page, top: float | None = None, open: bool = True) -> Bookmark:
         """Add a top-level bookmark that opens ``page`` of this document (with
@@ -1416,10 +1386,7 @@ class Document:
     def to_bytes(self) -> bytes:
         if not self.pages:
             raise ValueError("a document needs at least one page")
-        if self._groups:
-            raise ValueError("a structure group is still open; close it first")
-        if any(page._marking for page in self.pages):
-            raise ValueError("marked content is still open on a page; close it first")
+        check_open(self, self.pages)
         if any(page._scopes for page in self.pages):
             raise ValueError("a scope (opacity, transform, clip or layer) is still open on a page; close it first")
         if self._pdfa:

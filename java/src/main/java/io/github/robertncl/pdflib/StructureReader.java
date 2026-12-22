@@ -67,16 +67,21 @@ final class StructureReader {
     private String role(String name) {
         String found = roles.get(name);
         if (found == null) {
-            found = name;
-            for (int i = 0; i < 32 && !Structure.STANDARD_TYPES.contains(found); i++) {
-                if (!(reader.resolve(roleMap.get(found)) instanceof PdfName mapped)) {
-                    break;
-                }
-                found = mapped.getValue();
-            }
+            found = resolveRole(reader, roleMap, name);
             roles.put(name, found);
         }
         return found;
+    }
+
+    /** The standard type {@code name} stands for (14.7.3), or the last name its chain leads to. */
+    static String resolveRole(PdfReader reader, PdfDictionary roleMap, String name) {
+        for (int i = 0; i < 32 && !Structure.STANDARD_TYPES.contains(name); i++) {
+            if (!(reader.resolve(roleMap.get(name)) instanceof PdfName mapped)) {
+                break;
+            }
+            name = mapped.getValue();
+        }
+        return name;
     }
 
     private Integer page(PdfObject obj, Integer otherwise) {

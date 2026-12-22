@@ -64,18 +64,23 @@ internal sealed class StructureReader
     {
         if (!_roles.TryGetValue(name, out string? found))
         {
-            found = name;
-            for (int i = 0; i < 32 && !Structure.StandardTypes.Contains(found); i++)
-            {
-                if (_reader.Resolve(_roleMap.Get(found)) is not PdfName mapped)
-                {
-                    break;
-                }
-                found = mapped.Value;
-            }
-            _roles[name] = found;
+            _roles[name] = found = ResolveRole(_reader, _roleMap, name);
         }
         return found;
+    }
+
+    /// <summary>The standard type <paramref name="name"/> stands for (14.7.3), or the last name its chain leads to.</summary>
+    internal static string ResolveRole(PdfReader reader, PdfDictionary roleMap, string name)
+    {
+        for (int i = 0; i < 32 && !Structure.StandardTypes.Contains(name); i++)
+        {
+            if (reader.Resolve(roleMap.Get(name)) is not PdfName mapped)
+            {
+                break;
+            }
+            name = mapped.Value;
+        }
+        return name;
     }
 
     private int? PageOf(PdfObject? obj, int? otherwise) =>

@@ -14,6 +14,9 @@ internal interface IPageOwner
 
     /// <summary>Throws ArgumentException if the owner already has a field called <paramref name="name"/>; else takes it.</summary>
     void ClaimFieldName(string name);
+
+    /// <summary>Whether it is tagged, and the structure elements made so far.</summary>
+    Structure.Tags Tags { get; }
 }
 
 /// <summary>
@@ -132,11 +135,11 @@ public class Page
     /// <exception cref="InvalidOperationException">The document is not tagged, or marked content is already open.</exception>
     public MarkedContent Mark(string tag, string? alt = null)
     {
-        if (Document is not { Tagged: true })
+        if (!_document.Tags.On)
         {
-            throw new InvalidOperationException("the document is not tagged; set Document.Tagged first");
+            throw new InvalidOperationException("the document is not tagged; set Tagged first");
         }
-        Structure.CheckTag(tag, Document?.Roles, true);
+        Structure.CheckTag(tag, _document.Tags.Roles, true);
         if (Marking)
         {
             throw new InvalidOperationException("marked content is already open on this page");
@@ -151,18 +154,19 @@ public class Page
 
     internal IReadOnlyList<Annotation.New> Annotations => _annotations;
 
-    internal virtual void Annotate(Annotation.New annotation) => Annotate(annotation, CurrentLayer());
+    /// <summary>The page that links, annotations and fields added to this one go on.</summary>
+    internal virtual Page AnnotationPage => this;
 
-    /// <summary>Adds <paramref name="annotation"/> to this page, in <paramref name="layer"/>.</summary>
-    internal void Annotate(Annotation.New annotation, Layer? layer)
+    /// <summary>Adds <paramref name="annotation"/>, in the layer open here.</summary>
+    internal void Annotate(Annotation.New annotation)
     {
         if (annotation is Annotation.TextBox { Font: TrueTypeFont font } box)
         {
             _document.FontResource(font, box.Text + " ");
         }
-        annotation.Layer = layer;
+        annotation.Layer = CurrentLayer();
         annotation.Place = Structure.PlaceOf(this, "Annot");
-        _annotations.Add(annotation);
+        AnnotationPage._annotations.Add(annotation);
     }
 
     /// <summary>The innermost layer open on this page, which links, annotations and fields added now go in.</summary>
@@ -182,14 +186,12 @@ public class Page
 
     internal IReadOnlyList<Forms.NewField> Fields => _fields;
 
-    internal virtual void AddField(Forms.NewField field) => AddField(field, CurrentLayer());
-
-    /// <summary>Adds <paramref name="field"/> to this page, its widgets in <paramref name="layer"/>.</summary>
-    internal void AddField(Forms.NewField field, Layer? layer)
+    /// <summary>Adds <paramref name="field"/>, its widgets in the layer open here.</summary>
+    internal void AddField(Forms.NewField field)
     {
         _document.ClaimFieldName(field.Name);
         Forms.RecordText(_document, field.Font, field.Texts, field.Typed);
-        field.Layer = layer;
+        field.Layer = CurrentLayer();
         for (int i = 0; i < field.WidgetCount; i++)
         {
             if (Structure.PlaceOf(this, "Form") is { } place)
@@ -197,7 +199,7 @@ public class Page
                 field.Places.Add(place);
             }
         }
-        _fields.Add(field);
+        AnnotationPage._fields.Add(field);
     }
 
     // -- form fields (12.7) ----------------------------------------------------------------------
@@ -374,12 +376,12 @@ public class Page
     /// Adds <paramref name="link"/>, in the layer open here and in <paramref name="element"/> of the
     /// structure tree, or if that is null where <see cref="Structure.PlaceOf"/> finds.
     /// </summary>
-    internal virtual void AddLink(Link link, Structure.Element? element = null) =>
-        KeepLink(link with { Layer = CurrentLayer(), Place = Structure.PlaceOf(this, "Link", element) });
-
-    /// <summary>Adds <paramref name="link"/> to this page as it is.</summary>
-    internal void KeepLink(Link link) =>
-        _links.Add(string.IsNullOrEmpty(link.Contents) ? link with { Contents = null } : link);
+    internal void AddLink(Link link, Structure.Element? element = null) => AnnotationPage._links.Add(link with
+    {
+        Layer = CurrentLayer(),
+        Place = Structure.PlaceOf(this, "Link", element),
+        Contents = string.IsNullOrEmpty(link.Contents) ? null : link.Contents,
+    });
 
     internal static double[] LinkRect(double x, double y, double width, double height)
     {
@@ -1261,12 +1263,9 @@ public sealed class Document : IPageOwner
     }
     private (string User, string? Owner, Permission Permissions)? _encryption;
     private readonly List<(List<CertificateInfo> Certificates, Permission Permissions)> _recipients = new();
-    private bool _tagged;
+    private readonly Structure.Tags _tags = new();
     private string? _pdfa;
     private bool _pdfua;
-    private readonly List<(string Name, string Role)> _roleOrder = new(); // structure types of its own -> standard types
-    private readonly Structure.Element _structure = new("Document", null);
-    private readonly Stack<Structure.Element> _groups = new();
 
     /// <summary>
     /// The PDF/A level the document is written to: "2B", "2U", "3B" or "3U" (ISO 19005-2 and -3),
@@ -1293,13 +1292,13 @@ public sealed class Document : IPageOwner
         get => _pdfua;
         set
         {
-            if (value && !_tagged)
+            if (value && !_tags.On)
             {
                 if (_pages.Count > 0)
                 {
                     throw new InvalidOperationException("set PdfUa before adding pages");
                 }
-                _tagged = true;
+                _tags.On = true;
             }
             _pdfua = value;
         }
@@ -1393,14 +1392,14 @@ public sealed class Document : IPageOwner
     /// <exception cref="InvalidOperationException">Set after pages were added.</exception>
     public bool Tagged
     {
-        get => _tagged;
+        get => _tags.On;
         set
         {
             if (_pages.Count > 0)
             {
                 throw new InvalidOperationException("set Tagged before adding pages");
             }
-            _tagged = value;
+            _tags.On = value;
         }
     }
 
@@ -1409,50 +1408,18 @@ public sealed class Document : IPageOwner
     /// "Sect", "L" or "LI") that holds the elements made until the returned group is disposed.
     /// </summary>
     /// <exception cref="InvalidOperationException">The document is not tagged.</exception>
-    public StructureGroup Group(string tag, string? alt = null)
-    {
-        if (!_tagged)
-        {
-            throw new InvalidOperationException("the document is not tagged; set Tagged first");
-        }
-        Structure.CheckTag(tag, Roles, false);
-        var element = new Structure.Element(tag, CurrentGroup, alt, role: RoleOf(tag));
-        _groups.Push(element);
-        return new StructureGroup(_groups, element);
-    }
-
-    internal Dictionary<string, string> Roles { get; } = new();
-
-    internal string RoleOf(string tag) => Roles.TryGetValue(tag, out string? role) ? role : tag;
+    public StructureGroup Group(string tag, string? alt = null) => _tags.Group(tag, alt);
 
     /// <summary>
     /// Lets <see cref="Page.Mark"/> and <see cref="Group"/> take <paramref name="name"/>, a structure
     /// type of the document's own (such as "Chapter"), which readers take as the standard type
     /// <paramref name="role"/> (such as "Sect"): the role map (14.7.3).
     /// </summary>
-    public void AddRole(string name, string role)
-    {
-        if (string.IsNullOrEmpty(name) || Structure.StandardTypes.Contains(name) || name == "Artifact")
-        {
-            throw new ArgumentException("a structure type of your own needs a name that is not a standard one");
-        }
-        if (role is null || !Structure.StandardTypes.Contains(role))
-        {
-            throw new ArgumentException($"'{role}' is not a standard structure type (14.8.4)");
-        }
-        if (Roles.TryGetValue(name, out string? had))
-        {
-            if (had != role)
-            {
-                throw new ArgumentException($"'{name}' has the role '{had}' already");
-            }
-            return;
-        }
-        Roles[name] = role;
-        _roleOrder.Add((name, role));
-    }
+    public void AddRole(string name, string role) => _tags.AddRole(name, role);
 
-    internal Structure.Element CurrentGroup => _groups.TryPeek(out var top) ? top : _structure;
+    internal Structure.Element CurrentGroup => _tags.Current;
+
+    Structure.Tags IPageOwner.Tags => _tags;
 
     /// <summary>Makes an empty document of the given PDF version.</summary>
     public Document(string version = "1.7")
@@ -1640,14 +1607,7 @@ public sealed class Document : IPageOwner
         {
             throw new InvalidOperationException("a document needs at least one page");
         }
-        if (_groups.Count > 0)
-        {
-            throw new InvalidOperationException("a structure group is still open; close it first");
-        }
-        if (_pages.Exists(p => p.Marking))
-        {
-            throw new InvalidOperationException("marked content is still open on a page; close it first");
-        }
+        _tags.CheckOpen(_pages);
         if (_pages.Exists(p => p.Scopes.Count > 0))
         {
             throw new InvalidOperationException(
@@ -1655,7 +1615,7 @@ public sealed class Document : IPageOwner
         }
         if (_pdfa is not null)
         {
-            if (_pdfa.EndsWith('A') && !(_tagged && !string.IsNullOrEmpty(Language)))
+            if (_pdfa.EndsWith('A') && !(_tags.On && !string.IsNullOrEmpty(Language)))
             {
                 throw new InvalidOperationException($"PDF/A-{_pdfa} needs a tagged document and its language");
             }
@@ -1678,7 +1638,7 @@ public sealed class Document : IPageOwner
             {
                 granted.Add(allowed);
             }
-            Pdfua.Check(this, _fonts, granted, _layers, _structure);
+            Pdfua.Check(this, _fonts, granted, _layers, _tags.Root);
         }
         var writer = new PdfWriter(Version, Compress, ObjectStreams);
         PdfReference pagesRef = writer.Reserve();
@@ -1724,7 +1684,7 @@ public sealed class Document : IPageOwner
         var formFields = new List<PdfReference>();
         // In a tagged document, each page with marked content has a key in the parent tree (14.7.4.4).
         var parentKeys = new Dictionary<Page, int>(ReferenceEqualityComparer.Instance);
-        if (_tagged)
+        if (_tags.On)
         {
             foreach (Page page in _pages)
             {
@@ -1839,7 +1799,7 @@ public sealed class Document : IPageOwner
             {
                 pageDict.Set("StructParents", key);
             }
-            if (_tagged && annots.Count > 0)
+            if (_tags.On && annots.Count > 0)
             {
                 pageDict.Set("Tabs", new PdfName("S")); // tab through the annotations in structure order
             }
@@ -1847,7 +1807,7 @@ public sealed class Document : IPageOwner
             writer.Set(pageRefs[page], pageDict);
         }
         writer.Set(pagesRef, new PdfDictionary().Set("Type", new PdfName("Pages")).Set("Kids", kids).Set("Count", kids.Count));
-        PdfReference? tree = _tagged ? Structure.Write(_structure, writer, pageRefs, parentKeys, annotationKeys, _pdfua, _roleOrder) : null;
+        PdfReference? tree = _tags.On ? Structure.Write(_tags.Root, writer, pageRefs, parentKeys, annotationKeys, _pdfua, _tags.RoleOrder) : null;
         PdfReference? metadata = null;
         PdfReference? profile = null;
         if (_pdfa is not null)
