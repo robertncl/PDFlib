@@ -149,4 +149,16 @@ class PdfaTest {
         plain.addPage().addLink(0, 0, 10, 10, "https://example.com");
         assertTrue(!new String(plain.toBytes(), StandardCharsets.ISO_8859_1).contains("/F 4"));
     }
+
+    @Test
+    void levelA() throws Exception {
+        Document doc = new Document();
+        doc.setPdfA("2a");
+        doc.setTagged(true);
+        doc.addPage().drawText("Hello", 72, 700, TrueTypeFont.open(DATA.resolve("font.ttf")), 12);
+        String said = assertThrows(IllegalStateException.class, doc::toBytes).getMessage();
+        assertTrue(said.contains("tagged document and its language"));
+        doc.setLanguage("en");
+        assertEquals("0dd6543b391cde6baf8a03b3ee4fb828e740e3f1318392ee6286b7a93355c348", sha256(doc.toBytes()));
+    }
 }

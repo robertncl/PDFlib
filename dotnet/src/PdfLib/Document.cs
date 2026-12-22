@@ -1264,7 +1264,7 @@ public sealed class Document : IPageOwner
 
     /// <summary>
     /// The PDF/A level the document is written to: "2B", "2U", "3B" or "3U" (ISO 19005-2 and -3),
-    /// or null for none. Writing then adds the XMP metadata, an sRGB output intent and a file
+    /// or for tagged documents with a language "2A" or "3A"; or null for none. Writing then adds the XMP metadata, an sRGB output intent and a file
     /// identifier, and throws InvalidOperationException for what PDF/A does not allow, such as
     /// standard (not embedded) fonts or encryption.
     /// </summary>
@@ -1618,6 +1618,10 @@ public sealed class Document : IPageOwner
         }
         if (_pdfa is not null)
         {
+            if (_pdfa.EndsWith('A') && !(_tagged && !string.IsNullOrEmpty(Language)))
+            {
+                throw new InvalidOperationException($"PDF/A-{_pdfa} needs a tagged document and its language");
+            }
             Pdfa.Check(_pdfa, Version, _encryption is not null || _recipients.Count > 0, _fonts, _pages, _images);
             if (_files.Count > 0 && _pdfa.StartsWith('2'))
             {

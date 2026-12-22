@@ -14,7 +14,7 @@ namespace PdfLib;
 internal static class Pdfa
 {
     /// <summary>The levels this library writes: part 2 or 3, level B or U.</summary>
-    internal static readonly string[] Levels = { "2B", "2U", "3B", "3U" };
+    internal static readonly string[] Levels = { "2A", "2B", "2U", "3A", "3B", "3U" };
 
     /// <summary>The output condition the profile describes, as the ICC registry names it.</summary>
     internal const string OutputCondition = "sRGB IEC61966-2.1";
@@ -24,7 +24,7 @@ internal static class Pdfa
         string normalized = level?.ToUpperInvariant() ?? "";
         if (Array.IndexOf(Levels, normalized) < 0)
         {
-            throw new ArgumentException($"PDF/A level must be one of 2B, 2U, 3B, 3U, got '{level}'");
+            throw new ArgumentException($"PDF/A level must be one of 2A, 2B, 2U, 3A, 3B, 3U, got '{level}'");
         }
         return normalized;
     }

@@ -20,7 +20,7 @@ import java.util.Map;
 final class Pdfa {
 
     /** The levels this library writes: part 2 or 3, level B or U. */
-    static final List<String> LEVELS = List.of("2B", "2U", "3B", "3U");
+    static final List<String> LEVELS = List.of("2A", "2B", "2U", "3A", "3B", "3U");
 
     /** The output condition the profile describes, as the ICC registry names it. */
     static final String OUTPUT_CONDITION = "sRGB IEC61966-2.1";
@@ -31,7 +31,7 @@ final class Pdfa {
     static String checkLevel(String level) {
         String normalized = level == null ? "" : level.toUpperCase(Locale.ROOT);
         if (!LEVELS.contains(normalized)) {
-            throw new IllegalArgumentException("PDF/A level must be one of 2B, 2U, 3B, 3U, got '" + level + "'");
+            throw new IllegalArgumentException("PDF/A level must be one of 2A, 2B, 2U, 3A, 3B, 3U, got '" + level + "'");
         }
         return normalized;
     }

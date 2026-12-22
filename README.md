@@ -34,7 +34,7 @@ same calls produce byte-identical files in every language.
 | Barcodes: Code 128, QR Code | ✅ | ✅ | ✅ |
 | Text extraction from predefined CJK CMaps (Shift-JIS, EUC, GBK, GB 18030, Big5, UHC, UTF-8/16/32) | ✅ | ✅ | ✅ |
 | Tagged PDF: structure tree, reading order, alternate text, artifacts, language; links, annotations and form fields | ✅ | ✅ | ✅ |
-| PDF/A-2 and PDF/A-3, levels B and U | ✅ | ✅ | ✅ |
+| PDF/A-2 and PDF/A-3, levels A, B and U | ✅ | ✅ | ✅ |
 | PDF/UA-1 (accessible PDF) | ✅ | ✅ | ✅ |
 | TrueType fonts: embedding with subsetting, any Unicode text | ✅ | ✅ | ✅ |
 | OpenType CFF fonts (`.otf`, embedded whole) and font collections (`.ttc`, `.otc`) | ✅ | ✅ | ✅ |
@@ -717,7 +717,7 @@ back, and tagging what an `Editor` adds to an existing file.
 ## PDF/A
 
 PDF/A (ISO 19005) is the format for documents made to be kept. Set the level before writing:
-`"2B"`, `"2U"`, `"3B"` or `"3U"`.
+`"2B"`, `"2U"`, `"3B"` or `"3U"`; or `"2A"` or `"3A"` for a tagged document with a language.
 
 ```python
 font = TrueTypeFont.open("NotoSans-Regular.ttf")   # PDF/A embeds every font
@@ -750,10 +750,10 @@ conformant:
 - pages larger than 14,400 points.
 
 Level U also needs every character to map to Unicode. Embedded TrueType fonts always carry a
-ToUnicode map, so here a document that meets level B also meets level U. Combine PDF/A with
-`tagged` for accessible archives.
+ToUnicode map, so here a document that meets level B also meets level U. Level A
+asks also that the tags fit the content, which only a person can check.
 
-Not yet: level A, attachments for PDF/A-3, and converting existing files to PDF/A. The output has
+Not yet: converting existing files to PDF/A. The output has
 not been checked with a PDF/A validator such as veraPDF.
 
 ## PDF/UA
