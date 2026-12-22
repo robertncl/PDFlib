@@ -34,6 +34,7 @@ same calls produce byte-identical files in every language.
 | Barcodes: Code 128, QR Code | ✅ | ✅ | ✅ |
 | Text extraction from predefined CJK CMaps (Shift-JIS, EUC, GBK, GB 18030, Big5, UHC, UTF-8/16/32) | ✅ | ✅ | ✅ |
 | Tagged PDF: structure tree, reading order, alternate text, artifacts, language; links, annotations and form fields | ✅ | ✅ | ✅ |
+| Reading the structure tree and the text of its elements; role maps | ✅ | ✅ | ✅ |
 | PDF/A-2 and PDF/A-3, levels A, B and U | ✅ | ✅ | ✅ |
 | PDF/UA-1 (accessible PDF) | ✅ | ✅ | ✅ |
 | TrueType fonts: embedding with subsetting, any Unicode text | ✅ | ✅ | ✅ |
@@ -711,8 +712,37 @@ A link over several lines is one `doc.group("Link")` with a drawing call and a l
 In HTML, each `<a href>` becomes a `Link` that holds its text, on all its lines, and describes its
 annotations by it.
 
-Tags must be standard structure types; there is no role map yet. Not yet: reading the structure tree
-back, and tagging what an `Editor` adds to an existing file.
+Tags are the standard structure types. To use a name of your own, give it a role first: readers
+then treat it as that standard type (the role map, 14.7.3).
+
+```python
+doc.add_role("Chapter", "Sect")
+with doc.group("Chapter"):
+    ...
+```
+
+### Reading the structure tree
+
+`structure()` gives the top elements of a tagged file, and `structure_text(element)` an element's
+text in the tree's reading order: one line for each paragraph, however many lines it takes on the
+page, and one for each table row, with tabs between its cells.
+
+```python
+reader = PdfReader.open("report.pdf")
+for top in reader.structure():
+    for element in top.children:
+        print(element.type, element.role, element.alt, reader.structure_text(element))
+```
+
+An element has its `type`, the standard type that stands for (`role`), `title`, `alt`,
+`actual_text`, `language`, `id`, `attributes`, and its `kids` in order: elements, marked content
+(page and MCID) and objects such as annotations. Actual text replaces the text it covers. At most
+1,000,000 nodes are read, 200 levels deep, and each element once.
+
+- **Java:** `doc.addRole("Chapter", "Sect")`, `reader.getStructure()`, `reader.structureText(element)`.
+- **.NET:** `doc.AddRole("Chapter", "Sect")`, `reader.GetStructure()`, `reader.StructureText(element)`.
+
+Not yet: tagging what an `Editor` adds to an existing file.
 
 ## PDF/A
 

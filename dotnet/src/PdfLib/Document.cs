@@ -136,7 +136,7 @@ public class Page
         {
             throw new InvalidOperationException("the document is not tagged; set Document.Tagged first");
         }
-        Structure.CheckTag(tag, true);
+        Structure.CheckTag(tag, Document?.Roles, true);
         if (Marking)
         {
             throw new InvalidOperationException("marked content is already open on this page");
@@ -1264,6 +1264,7 @@ public sealed class Document : IPageOwner
     private bool _tagged;
     private string? _pdfa;
     private bool _pdfua;
+    private readonly List<(string Name, string Role)> _roleOrder = new(); // structure types of its own -> standard types
     private readonly Structure.Element _structure = new("Document", null);
     private readonly Stack<Structure.Element> _groups = new();
 
@@ -1414,10 +1415,41 @@ public sealed class Document : IPageOwner
         {
             throw new InvalidOperationException("the document is not tagged; set Tagged first");
         }
-        Structure.CheckTag(tag, false);
-        var element = new Structure.Element(tag, CurrentGroup, alt);
+        Structure.CheckTag(tag, Roles, false);
+        var element = new Structure.Element(tag, CurrentGroup, alt, role: RoleOf(tag));
         _groups.Push(element);
         return new StructureGroup(_groups, element);
+    }
+
+    internal Dictionary<string, string> Roles { get; } = new();
+
+    internal string RoleOf(string tag) => Roles.TryGetValue(tag, out string? role) ? role : tag;
+
+    /// <summary>
+    /// Lets <see cref="Page.Mark"/> and <see cref="Group"/> take <paramref name="name"/>, a structure
+    /// type of the document's own (such as "Chapter"), which readers take as the standard type
+    /// <paramref name="role"/> (such as "Sect"): the role map (14.7.3).
+    /// </summary>
+    public void AddRole(string name, string role)
+    {
+        if (string.IsNullOrEmpty(name) || Structure.StandardTypes.Contains(name) || name == "Artifact")
+        {
+            throw new ArgumentException("a structure type of your own needs a name that is not a standard one");
+        }
+        if (role is null || !Structure.StandardTypes.Contains(role))
+        {
+            throw new ArgumentException($"'{role}' is not a standard structure type (14.8.4)");
+        }
+        if (Roles.TryGetValue(name, out string? had))
+        {
+            if (had != role)
+            {
+                throw new ArgumentException($"'{name}' has the role '{had}' already");
+            }
+            return;
+        }
+        Roles[name] = role;
+        _roleOrder.Add((name, role));
     }
 
     internal Structure.Element CurrentGroup => _groups.TryPeek(out var top) ? top : _structure;
@@ -1815,7 +1847,7 @@ public sealed class Document : IPageOwner
             writer.Set(pageRefs[page], pageDict);
         }
         writer.Set(pagesRef, new PdfDictionary().Set("Type", new PdfName("Pages")).Set("Kids", kids).Set("Count", kids.Count));
-        PdfReference? tree = _tagged ? Structure.Write(_structure, writer, pageRefs, parentKeys, annotationKeys, _pdfua) : null;
+        PdfReference? tree = _tagged ? Structure.Write(_structure, writer, pageRefs, parentKeys, annotationKeys, _pdfua, _roleOrder) : null;
         PdfReference? metadata = null;
         PdfReference? profile = null;
         if (_pdfa is not null)

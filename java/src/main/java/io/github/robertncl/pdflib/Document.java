@@ -41,6 +41,7 @@ public final class Document implements PageOwner {
     private boolean tagged;
     private String pdfa;
     private boolean pdfua;
+    final Map<String, String> roles = new java.util.LinkedHashMap<>(); // structure types of its own -> standard types
     private final Structure.Element structure = new Structure.Element("Document", null, null, null);
     private final java.util.ArrayDeque<Structure.Element> groups = new java.util.ArrayDeque<>();
     private final java.util.TreeMap<Integer, Navigation.Label> labels = new java.util.TreeMap<>(); // by first page
@@ -385,6 +386,28 @@ public final class Document implements PageOwner {
         this.pdfua = pdfua;
     }
 
+    String role(String tag) {
+        return roles.getOrDefault(tag, tag);
+    }
+
+    /**
+     * Lets {@link Page#mark} and {@link #group} take {@code name}, a structure type of the document's
+     * own (such as "Chapter"), which readers take as the standard type {@code role} (such as "Sect"):
+     * the role map (14.7.3).
+     */
+    public void addRole(String name, String role) {
+        if (name == null || name.isEmpty() || Structure.STANDARD_TYPES.contains(name) || name.equals("Artifact")) {
+            throw new IllegalArgumentException("a structure type of your own needs a name that is not a standard one");
+        }
+        if (role == null || !Structure.STANDARD_TYPES.contains(role)) {
+            throw new IllegalArgumentException("'" + role + "' is not a standard structure type (14.8.4)");
+        }
+        if (!roles.getOrDefault(name, role).equals(role)) {
+            throw new IllegalArgumentException("'" + name + "' has the role '" + roles.get(name) + "' already");
+        }
+        roles.put(name, role);
+    }
+
     /** As {@link #group(String, String)}, with no alternate text. */
     public StructureGroup group(String tag) {
         return group(tag, null);
@@ -407,8 +430,9 @@ public final class Document implements PageOwner {
         if (!tagged) {
             throw new IllegalStateException("the document is not tagged; call setTagged first");
         }
-        Structure.checkTag(tag, false);
+        Structure.checkTag(tag, roles, false);
         Structure.Element element = new Structure.Element(tag, currentGroup(), alt, null);
+        element.role = role(tag);
         groups.push(element);
         return new StructureGroup(groups, element);
     }
@@ -654,7 +678,7 @@ public final class Document implements PageOwner {
         }
         writer.set(pagesRef, new PdfDictionary()
                 .put("Type", new PdfName("Pages")).put("Kids", kids).put("Count", kids.size()));
-        PdfReference tree = tagged ? Structure.write(structure, writer, pageRefs, parentKeys, annotationKeys, pdfua) : null;
+        PdfReference tree = tagged ? Structure.write(structure, writer, pageRefs, parentKeys, annotationKeys, pdfua, roles) : null;
         PdfReference metadata = null;
         PdfReference profile = null;
         if (pdfa != null) {

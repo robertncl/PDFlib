@@ -723,9 +723,15 @@ public final class TextExtractor {
         }
     }
 
+    /** Marked content: the object number of the form it is in (0 for the page) and its MCID. */
+    record Mark(int form, long mcid) {
+    }
+
     static final class Extractor {
         final PdfReader reader;
         final List<TextChunk> chunks = new ArrayList<>();
+        final List<Mark> marks = new ArrayList<>(); // for each chunk, the marked content it is in, or null
+        private final List<Mark> open = new ArrayList<>(); // the marked content open now; null if it has no MCID
         long operations;
         final Map<PdfDictionary, FontInfo> fonts = new IdentityHashMap<>();
         final Set<PdfDictionary> badFonts = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
@@ -772,6 +778,7 @@ public final class TextExtractor {
             double[] tm = IDENTITY;
             double[] tlm = IDENTITY;
             countBytes(data.length);
+            int base = open.size();
             for (Operation operation : parseContent(data)) {
                 if (++operations > maxOperations) {
                     throw new PdfSyntaxException("page content runs more than " + maxOperations + " operators");
@@ -882,10 +889,34 @@ public final class TextExtractor {
                             form(resources, name.getValue(), ctm);
                         }
                     }
+                    case "BMC", "BDC" -> {
+                        Mark mark = op.equals("BDC") && !args.isEmpty() ? mark(resources, args.get(args.size() - 1)) : null;
+                        open.add(mark != null ? mark : innermost());
+                    }
+                    case "EMC" -> {
+                        if (open.size() > base) {
+                            open.remove(open.size() - 1);
+                        }
+                    }
                     default -> {
                     }
                 }
             }
+            open.subList(base, open.size()).clear();
+        }
+
+        private Mark innermost() {
+            return open.isEmpty() ? null : open.get(open.size() - 1);
+        }
+
+        /** The marked content a property list, or the name of one, identifies (14.7.4.2). */
+        private Mark mark(PdfDictionary resources, PdfObject properties) {
+            if (properties instanceof PdfName name) {
+                properties = resources != null && reader.resolve(resources.get("Properties")) instanceof PdfDictionary lists
+                        ? reader.resolve(lists.get(name.getValue())) : null;
+            }
+            return properties instanceof PdfDictionary d && reader.resolve(d.get("MCID")) instanceof PdfInteger mcid
+                    ? new Mark(formStack.isEmpty() ? 0 : formStack.peek(), mcid.getValue()) : null;
         }
 
         private double[] show(byte[] data, TextState ts, double[] tm, double[] ctm) {
@@ -920,6 +951,7 @@ public final class TextExtractor {
             }
             double spaceWidth = space * Math.hypot(start[0], start[1]);
             chunks.add(new TextChunk(parts.toString(), start[4], start[5], end[4], end[5], size, spaceWidth));
+            marks.add(innermost());
             return tm;
         }
 
@@ -1091,6 +1123,10 @@ public final class TextExtractor {
 
     /** The text on a page, as chunks in the order the content draws them. */
     public static List<TextChunk> extractChunks(PdfReader reader, PdfDictionary page) {
+        return extract(reader, page).chunks;
+    }
+
+    static Extractor extract(PdfReader reader, PdfDictionary page) {
         PdfObject resources = inherited(reader, page, "Resources");
         PdfObject contents = reader.resolve(page.get("Contents"));
         List<PdfObject> streams = new ArrayList<>();
@@ -1121,7 +1157,7 @@ public final class TextExtractor {
         }
         Extractor extractor = new Extractor(reader);
         extractor.run(data.toArray(), resources instanceof PdfDictionary dict ? dict : null, IDENTITY);
-        return extractor.chunks;
+        return extractor;
     }
 
     /** The text on a page, in reading order, one line per line of text. */

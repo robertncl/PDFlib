@@ -797,6 +797,9 @@ public static class TextExtractor
     {
         private readonly PdfReader _reader;
         internal readonly List<TextChunk> Chunks = new();
+        // For each chunk, the marked content it is in: the form's object number (0 for the page), and the MCID.
+        internal readonly List<(int Form, long Mcid)?> Marks = new();
+        private readonly List<(int, long)?> _open = new(); // of the marked content open now
         internal long Operations;
         private readonly Dictionary<PdfDictionary, FontInfo?> _fonts = new(ReferenceEqualityComparer.Instance);
         private readonly Stack<int> _formStack = new();
@@ -853,6 +856,7 @@ public static class TextExtractor
             double[] tm = Identity;
             double[] tlm = Identity;
             CountBytes(data.Length);
+            int start = _open.Count;
             foreach (ContentOperation operation in ParseContent(data))
             {
                 if (++Operations > OperationLimit)
@@ -972,8 +976,34 @@ public static class TextExtractor
                             DrawForm(resources, xobject.Value, ctm);
                         }
                         break;
+                    case "BMC":
+                    case "BDC":
+                        _open.Add((op == "BDC" && args.Count > 0 ? Mark(resources, args[^1]) : null) ?? Innermost);
+                        break;
+                    case "EMC":
+                        if (_open.Count > start)
+                        {
+                            _open.RemoveAt(_open.Count - 1);
+                        }
+                        break;
                 }
             }
+            _open.RemoveRange(start, _open.Count - start);
+        }
+
+        private (int, long)? Innermost => _open.Count > 0 ? _open[^1] : null;
+
+        /// <summary>The marked content a property list, or the name of one, identifies (14.7.4.2).</summary>
+        private (int, long)? Mark(PdfDictionary? resources, PdfObject properties)
+        {
+            PdfObject? list = properties;
+            if (properties is PdfName name)
+            {
+                list = resources is not null && _reader.Resolve(resources.Get("Properties")) is PdfDictionary lists
+                    ? _reader.Resolve(lists.Get(name.Value)) : null;
+            }
+            return list is PdfDictionary d && _reader.Resolve(d.Get("MCID")) is PdfInteger mcid
+                ? (_formStack.Count > 0 ? _formStack.Peek() : 0, mcid.Value) : null;
         }
 
         private double[] Show(byte[] data, TextState ts, double[] tm, double[] ctm)
@@ -1009,6 +1039,7 @@ public static class TextExtractor
             }
             double spaceWidth = space * double.Hypot(start[0], start[1]);
             Chunks.Add(new TextChunk(parts.ToString(), start[4], start[5], end[4], end[5], size, spaceWidth));
+            Marks.Add(Innermost);
             return tm;
         }
 
@@ -1196,7 +1227,9 @@ public static class TextExtractor
     }
 
     /// <summary>The text on a page, as chunks in the order the content draws them.</summary>
-    public static List<TextChunk> ExtractChunks(PdfReader reader, PdfDictionary page)
+    public static List<TextChunk> ExtractChunks(PdfReader reader, PdfDictionary page) => Extract(reader, page).Chunks;
+
+    internal static Extractor Extract(PdfReader reader, PdfDictionary page)
     {
         PdfObject? resources = Inherited(reader, page, "Resources");
         PdfObject contents = reader.Resolve(page.Get("Contents"));
@@ -1222,7 +1255,7 @@ public static class TextExtractor
         }
         var extractor = new Extractor(reader);
         extractor.Run(data.ToArray(), resources as PdfDictionary, Identity);
-        return extractor.Chunks;
+        return extractor;
     }
 
     /// <summary>The text on a page, in reading order, one line per line of text.</summary>

@@ -35,23 +35,24 @@ STANDARD_TYPES = frozenset((
 ))
 
 
-def check_tag(tag: str, artifact: bool = True) -> None:
-    if not isinstance(tag, str) or not (tag in STANDARD_TYPES or (artifact and tag == "Artifact")):
+def check_tag(tag: str, roles: dict[str, str], artifact: bool = True) -> None:
+    if not isinstance(tag, str) or not (tag in STANDARD_TYPES or tag in roles or (artifact and tag == "Artifact")):
         raise ValueError(f"{tag!r} is not a standard structure type (14.8.4)"
-                         + (" or Artifact" if artifact else ""))
+                         + (" or Artifact" if artifact else "") + "; give a type of your own a role with add_role")
 
 
 class _Element:
     """A structure element: its type, parent, and kids, which are elements,
     marked content: (page, MCID), or the places of annotations."""
 
-    __slots__ = ("tag", "parent", "kids", "alt", "attributes")
+    __slots__ = ("tag", "role", "parent", "kids", "alt", "attributes")
 
     def __init__(self, tag: str, parent: "_Element | None", alt: str | None = None,
-                 attributes: dict[str, Any] | None = None) -> None:
+                 attributes: dict[str, Any] | None = None, role: str | None = None) -> None:
         if alt is not None and not isinstance(alt, str):
             raise TypeError("alternate text is a string")
         self.tag = tag
+        self.role = role if role is not None else tag  # the standard type it stands for
         self.parent = parent
         self.kids: list[_Element | _Place | tuple[Page, int]] = []
         self.alt = alt
@@ -81,7 +82,7 @@ def place(page: Any, tag: str, element: _Element | None = None) -> _Place | None
         return None
     if element is None:
         element = page._marked or page.document._current_group()
-        if element.tag != tag or (tag != "Link" and any(isinstance(kid, _Place) for kid in element.kids)):
+        if element.role != tag or (tag != "Link" and any(isinstance(kid, _Place) for kid in element.kids)):
             element = _Element(tag, element)
     made = _Place(page)
     element.kids.append(made)
@@ -171,7 +172,8 @@ def begin(page: Any, tag: str, alt: str | None = None, attributes: dict[str, Any
     if tag == "Artifact":
         page.content.begin_marked_content("Artifact")
         return None
-    element = _Element(tag, parent if parent is not None else page.document._current_group(), alt, attributes)
+    element = _Element(tag, parent if parent is not None else page.document._current_group(), alt, attributes,
+                       page.document._roles.get(tag))
     mcid = page._next_mcid
     page._next_mcid += 1
     element.kids.append((page, mcid))
@@ -239,9 +241,11 @@ def preorder(element: _Element) -> Iterator[_Element]:
 
 def write_structure(root: _Element, reserve: Callable[[], PdfReference], set_: Callable[[PdfReference, PdfObject], None],
                     add: Callable[[PdfObject], PdfReference], page_refs: dict[int, PdfReference],
-                    parent_keys: dict[int, int], annotations: AnnotationKeys, note_ids: bool = False) -> PdfReference:
+                    parent_keys: dict[int, int], annotations: AnnotationKeys, note_ids: bool = False,
+                    roles: dict[str, str] | None = None) -> PdfReference:
     """Write the structure tree root, the elements (in pre-order) and the
-    parent tree; return the root's reference. ``note_ids`` gives each Note an ID, as PDF/UA asks."""
+    parent tree; return the root's reference. ``note_ids`` gives each Note an ID, as PDF/UA asks;
+    ``roles`` is the role map (14.7.3)."""
     tree_ref = reserve()
     elements = list(preorder(root))
     refs = {id(e): reserve() for e in elements}
@@ -252,7 +256,7 @@ def write_structure(root: _Element, reserve: Callable[[], PdfReference], set_: C
         d = PdfDictionary({"Type": PdfName("StructElem"), "S": PdfName(element.tag),
                            "P": refs[id(element.parent)] if element.parent is not None else tree_ref})
         pg = next((kid[0] for kid in element.kids if isinstance(kid, tuple)), None)
-        if note_ids and element.tag == "Note":
+        if note_ids and element.role == "Note":
             d["ID"] = PdfString(b"note-%08d" % (len(notes) // 2 + 1))  # in the order of the names, as the tree must be
             notes += [d["ID"], refs[id(element)]]
         if pg is not None:
@@ -292,5 +296,7 @@ def write_structure(root: _Element, reserve: Callable[[], PdfReference], set_: C
                             "ParentTreeNextKey": annotations.next}
     if notes:
         tree["IDTree"] = {"Names": notes}
+    if roles:
+        tree["RoleMap"] = {name: PdfName(role) for name, role in roles.items()}
     set_(tree_ref, tree)
     return tree_ref

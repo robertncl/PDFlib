@@ -307,6 +307,23 @@ public sealed class PdfReader
     public List<LayerInfo> GetLayers() => OptionalContent.Read(this);
 
     /// <summary>
+    /// The top elements of a tagged document's structure tree (14.7), each with its kids. Usually
+    /// one, a <c>Document</c>. Empty if the document is not tagged.
+    /// </summary>
+    public List<StructureElement> GetStructure() => StructureReader.Read(this);
+
+    /// <summary>
+    /// The text of an element of <see cref="GetStructure"/>, in the tree's reading order: a line for
+    /// each paragraph, heading or other block, however many lines it takes on the page, and one for
+    /// each table row, its cells separated by tabs. Actual text stands in for what it replaces;
+    /// alternate text (<see cref="StructureElement.Alt"/>) is left to the caller.
+    /// </summary>
+    public string StructureText(StructureElement element) =>
+        (_structureTexts ??= new StructureReader.PageTexts(this)).Text(element);
+
+    private StructureReader.PageTexts? _structureTexts;
+
+    /// <summary>
     /// The text on a page (zero-based index), in reading order, a line of text per line. See
     /// <see cref="TextExtractor"/> for how the text is found and ordered.
     /// </summary>
@@ -340,7 +357,7 @@ public sealed class PdfReader
     /// <summary>The text on a page as chunks with their positions, in the order the page draws them.</summary>
     public List<TextChunk> ExtractChunks(int page) => TextExtractor.ExtractChunks(this, PageAt(page));
 
-    private PdfDictionary PageAt(int index)
+    internal PdfDictionary PageAt(int index)
     {
         IReadOnlyList<PageEntry> pages = WalkPages();
         if (index < 0 || index >= pages.Count)

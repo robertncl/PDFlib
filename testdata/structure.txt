@@ -1,0 +1,40 @@
+Document|Document|-|-|-|en|-|0
+ Chapter|Sect|One|-|-|fr|c1|0
+  H1|H1|-|-|-|fr|-|0
+   #0 0 0
+  P|P|-|-|-|de|-|0
+   #0 0 1
+   #0 0 2
+   Fish|Span|-|-|fish|de|-|0
+    #0 0 3
+   #0 0 4
+   #1 0 0
+   #0 0 1
+   @0 Link
+  P|P|-|-|-|fr|-|0
+   #0 7 0
+  Figure|Figure|-|A square|-|fr|-|1
+   #0 0 5
+ Table|Table|-|-|-|en|-|0
+  TR|TR|-|-|-|en|-|0
+   TH|TH|-|-|-|en|-|1
+    #1 0 1
+   TH|TH|-|-|-|en|-|0
+    #1 0 2
+  TR|TR|-|-|-|en|-|0
+   TD|TD|-|-|-|en|-|0
+    #1 0 3
+   TD|TD|-|-|-|en|-|0
+    #1 0 4
+ Loop1|Loop1|-|-|-|en|-|0
+  Formula|Formula|-|-|E = mc²|en|-|0
+   #1 0 5
+  Unknown|Unknown|-|-|-|en|-|0
+   #- 0 99
+--
+Chapter one
+The first line and the second line of it, a fish and more that goes on overleaf.
+In a form
+Item	Price
+Fish	12
+E = mc²
