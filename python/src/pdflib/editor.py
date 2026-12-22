@@ -105,8 +105,8 @@ class _Under(Page):
 
     # Links, annotations and fields go on the page, in the layer open here.
 
-    def _link(self, link: tuple) -> None:
-        self._page.links.append((*link, _layers.current(self)))
+    def _link(self, link: tuple, element: object = None) -> None:
+        self._page.links.append((*link, _layers.current(self), None))
 
     def _annotate(self, annotation) -> None:
         annotation.layer = _layers.current(self)
@@ -563,13 +563,15 @@ class Editor:
                 d["Rotate"] = page.rotation
             page._put_boxes(d)
             if page.links or page.annotations or page.fields or page._flatten or page._signature or page._redactions:
-                for rect, uri, target, top, layer in page.links:
+                for rect, uri, target, top, contents, layer, _ in page.links:
                     annot: dict = {"Type": PdfName("Annot"), "Subtype": PdfName("Link"), "Rect": list(rect),
                                    "Border": [0, 0, 0]}
                     if uri is not None:
                         annot["A"] = {"S": PdfName("URI"), "URI": PdfString(uri.encode("ascii"))}
                     else:
                         annot["Dest"] = _destination(target._ref, top)
+                    if contents is not None:
+                        annot["Contents"] = PdfString.text(contents)
                     if layer is not None:
                         annot["OC"] = layer_refs[id(layer)]
                     annots.append(add(annot))

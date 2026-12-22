@@ -24,7 +24,8 @@ public sealed class EditPage : Page
 
         // Links, annotations and fields go on the page, in the layer open here.
 
-        internal override void AddLink(Link link) => _page.KeepLink(link with { Layer = CurrentLayer() });
+        internal override void AddLink(Link link, Structure.Element? element = null) =>
+            _page.KeepLink(link with { Layer = CurrentLayer() });
 
         internal override void Annotate(Annotation.New annotation) => _page.Annotate(annotation, CurrentLayer());
 
@@ -974,6 +975,10 @@ public sealed class Editor : IPageOwner
                     else
                     {
                         annot.Set("Dest", Document.Destination(((EditPage)link.Target!).Reference, link.Top));
+                    }
+                    if (link.Contents is not null)
+                    {
+                        annot.Set("Contents", PdfString.Text(link.Contents));
                     }
                     if (link.Layer is not null)
                     {

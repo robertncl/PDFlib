@@ -151,13 +151,19 @@ public record Annotation(String subtype, double[] rect, String contents, String 
      */
     static List<PdfReference> write(Function<PdfObject, PdfReference> add, List<New> annotations,
             Map<Layer, PdfReference> layers) {
+        return write(add, annotations, layers, new Structure.AnnotationKeys(0));
+    }
+
+    /** As {@link #write(Function, List, Map)}; {@code keys} notes those in the structure tree. */
+    static List<PdfReference> write(Function<PdfObject, PdfReference> add, List<New> annotations,
+            Map<Layer, PdfReference> layers, Structure.AnnotationKeys keys) {
         List<PdfReference> refs = new ArrayList<>();
         for (New annotation : annotations) {
             PdfDictionary d = annotation.toDictionary(add);
             if (annotation.layer != null) {
                 d.put("OC", layers.get(annotation.layer));
             }
-            refs.add(add.apply(d));
+            refs.add(keys.write(annotation.place, d, add));
         }
         return refs;
     }
@@ -171,6 +177,7 @@ public record Annotation(String subtype, double[] rect, String contents, String 
         final Color color;
         final Double opacity;
         Layer layer; // the layer open when the annotation was added
+        Structure.Place place; // its place in the structure tree, in a tagged document
 
         New(String subtype, double[] rect, String contents, String author, Color color, Double opacity) {
             this.subtype = subtype;

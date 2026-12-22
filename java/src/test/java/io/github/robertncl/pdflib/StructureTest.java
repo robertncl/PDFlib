@@ -26,7 +26,7 @@ import org.junit.jupiter.api.Test;
 
 class StructureTest {
 
-    static final String TAGGED_SHA256 = "aeb5af5f9fef65027b631e5946c75755ce9e2129670c06c6d9c101f29f2fd289";
+    static final String TAGGED_SHA256 = "57083965e6ec845c283f9b73cb7b13177d7b091950e98ccd4a572d5a5376a194";
 
     static byte[] sample() {
         Document doc = new Document();
@@ -122,7 +122,7 @@ class StructureTest {
             // Spaces are left out: PDFBox puts none at line breaks.
             assertTrue(joined.startsWith("<Document>|<H1>|Quarterlyreport|<P>|Salesgrewineveryregion.This"
                     + "paragraphwrapsontoasecondline.|<L>|<LI>|<Lbl>|1.|<LBody>|Firstpoint|<LI>|<Lbl>|2.|"
-                    + "<LBody>|Secondpoint|<Figure>||<Table>|<TR>|<TH>|Item|<TH>|Amount|<TR>|<TD>|Row1|<TD>|0|"),
+                    + "<LBody>|Secondpoint|<Figure>||<Link>|<Table>|<TR>|<TH>|Item|<TH>|Amount|<TR>|<TD>|Row1|<TD>|0|"),
                     joined.substring(0, 400));
             assertTrue(joined.endsWith("<TD>|Row40|<TD>|39|<TR>|<TD>|Total|<TD>|<TR>|<TD>|Spanningbothcolumns"),
                     joined.substring(joined.length() - 200));
@@ -176,5 +176,62 @@ class StructureTest {
         byte[] before = page.getContent().getData();
         assertThrows(IllegalArgumentException.class, () -> page.drawText("中文", 72, 700));
         assertArrayEquals(before, page.getContent().getData());
+    }
+
+    private static byte[] annotated() {
+        Document doc = new Document();
+        doc.setTagged(true);
+        Page page = doc.addPage();
+        Page last = doc.addPage();
+        try (var link = page.mark("Link")) {
+            page.drawText("our site", 72, 780, "Helvetica", 12);
+            page.addLink(72, 777, 44, 14, "https://example.com/a", "Our web site");
+        }
+        try (var link = doc.group("Link")) { // one link on two lines
+            page.drawText("a link on", 72, 760, "Helvetica", 12);
+            page.addPageLink(72, 757, 60, 14, last, 700.0, "The last page");
+            page.drawText("two lines", 72, 746, "Helvetica", 12);
+            page.addPageLink(72, 743, 60, 14, last, 700.0, "The last page");
+        }
+        try (var p = page.mark("P")) {
+            page.drawText("noted", 72, 720, "Helvetica", 12);
+            page.addNote(110, 716, "A note", "Me", null, false, "Note", null);
+        }
+        page.addHighlight(72, 717, 30, 12, new Color(1, 1, 0), "Look here", null, null);
+        try (var artifact = page.mark("Artifact")) {
+            page.drawText("Page 1", 290, 30, "Helvetica", 8);
+            page.addSquare(280, 25, 60, 16);
+        }
+        try (var form = doc.group("Form", "Your name")) {
+            page.addTextField("name", 72, 680, 200, 18, "Ann");
+        }
+        page.addCheckbox("agree", 72, 650, 12, true);
+        page.addRadioGroup("size", List.of(new RadioButton("S", 72, 630), new RadioButton("L", 100, 630)), "L", 12);
+        page.addComboBox("color", 72, 600, 100, 18, List.of("red", "blue"), "red");
+        last.addLink(10, 10, 20, 20, "https://example.com/b");
+        doc.addHtml("<h1 id=\"top\">Links</h1><p>Read <a href=\"https://example.com/r\">our <b>long report</b> about "
+                + "very ".repeat(30) + "many lines</a>, or <a href=\"#top\">go up</a><a href=\"#gone\">!</a>.</p>",
+                new HtmlOptions().pageSize(300, 400));
+        return doc.toBytes();
+    }
+
+    @Test
+    void annotationsAreInTheStructureTree() throws Exception {
+        assertEquals("17abffd50f01a79a7eb8b67346ec517a6f3075754becd564368fef9f46d54e05",
+                HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(annotated())));
+    }
+
+    @Test
+    void deepGroupsAreWrittenWithoutRecursion() {
+        Document doc = new Document();
+        doc.setTagged(true);
+        Page page = doc.addPage();
+        java.util.ArrayDeque<StructureGroup> groups = new java.util.ArrayDeque<>();
+        for (int i = 0; i < 20000; i++) {
+            groups.push(doc.group("Sect"));
+        }
+        page.drawText("deep", 72, 700, "Helvetica", 12);
+        groups.forEach(StructureGroup::close);
+        assertTrue(doc.toBytes().length > 0);
     }
 }

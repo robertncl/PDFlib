@@ -6,6 +6,7 @@ namespace PdfLib;
 /// structure element, in the order of the calls: text a paragraph (<c>P</c>), an image a
 /// <c>Figure</c>, a table a <c>Table</c> of <c>TR</c> rows of <c>TH</c> and <c>TD</c> cells. Lines
 /// and rectangles are artifacts, and so are table borders and the header rows repeated on later pages.
+/// Links, other annotations and form fields are each held by a <c>Link</c>, <c>Annot</c> or <c>Form</c> element.
 /// </summary>
 internal static class Structure
 {
@@ -29,7 +30,70 @@ internal static class Structure
     /// <summary>Marked content on a page: its MCID.</summary>
     internal sealed record Content(Page Page, int Mcid);
 
-    /// <summary>A structure element: its type, parent, and kids, which are elements or marked content.</summary>
+    /// <summary>
+    /// An annotation's place in the structure tree: a kid of an element that refers to the
+    /// annotation (an object reference, 14.7.4.3).
+    /// </summary>
+    internal sealed class Place
+    {
+        internal Place(Page page) => Page = page;
+
+        internal Page Page { get; }
+    }
+
+    /// <summary>
+    /// The place in the structure tree of an annotation being added to <paramref name="page"/>, or
+    /// null if its document is not tagged: in <paramref name="element"/>, or if that is null in the
+    /// <paramref name="tag"/> element open now, or in a new one. A <c>Form</c> or <c>Annot</c> holds
+    /// one annotation; a <c>Link</c> may hold several, for text on several lines.
+    /// </summary>
+    internal static Place? PlaceOf(Page page, string tag, Element? element = null)
+    {
+        if (page.Document is not { Tagged: true } document)
+        {
+            return null;
+        }
+        if (element is null)
+        {
+            element = page.Marked ?? document.CurrentGroup;
+            if (element.Tag != tag || (tag != "Link" && element.Kids.Exists(kid => kid is Place)))
+            {
+                element = new Element(tag, element);
+            }
+        }
+        var made = new Place(page);
+        element.Kids.Add(made);
+        return made;
+    }
+
+    /// <summary>
+    /// The annotations in the structure tree as they are written: their keys in the parent tree
+    /// (StructParent), after those of the pages, and references.
+    /// </summary>
+    internal sealed class AnnotationKeys
+    {
+        internal AnnotationKeys(int first) => Next = first;
+
+        internal int Next { get; set; }
+
+        internal Dictionary<Place, (int Key, PdfReference Reference)> Written { get; } = new(ReferenceEqualityComparer.Instance);
+
+        /// <summary>Adds <paramref name="annotation"/>, with its key if it has a place.</summary>
+        internal PdfReference Write(Place? place, PdfDictionary annotation, Func<PdfObject, PdfReference> add)
+        {
+            if (place is null)
+            {
+                return add(annotation);
+            }
+            int key = Next++;
+            annotation.Set("StructParent", key);
+            PdfReference reference = add(annotation);
+            Written[place] = (key, reference);
+            return reference;
+        }
+    }
+
+    /// <summary>A structure element: its type, parent, and kids, which are elements, marked content or annotations' places.</summary>
     internal sealed class Element
     {
         internal Element(string tag, Element? parent, string? alt = null, List<(string Key, object Value)>? attributes = null)
@@ -76,6 +140,7 @@ internal static class Structure
         var element = new Element(tag, parent ?? page.Document!.CurrentGroup, alt, attributes);
         int mcid = page.NextMcid++;
         element.Kids.Add(new Content(page, mcid));
+        page.Marked = element;
         page.Content.BeginMarkedContent(tag, mcid);
         return true;
     }
@@ -94,6 +159,7 @@ internal static class Structure
         page.Marking = true;
         int mcid = page.NextMcid++;
         element.Kids.Add(new Content(page, mcid));
+        page.Marked = element;
         page.Content.BeginMarkedContent(element.Tag, mcid);
         return true;
     }
@@ -103,20 +169,30 @@ internal static class Structure
         if (opened)
         {
             page.Marking = false;
+            page.Marked = null;
             page.Content.EndMarkedContent();
         }
     }
 
-    private static void Preorder(Element element, List<Element> output)
+    /// <summary><paramref name="root"/> and all in it, each before its kids; without recursion, as groups may nest deeply.</summary>
+    internal static List<Element> Preorder(Element root)
     {
-        output.Add(element);
-        foreach (object kid in element.Kids)
+        var output = new List<Element>();
+        var stack = new Stack<Element>();
+        stack.Push(root);
+        while (stack.Count > 0)
         {
-            if (kid is Element e)
+            Element element = stack.Pop();
+            output.Add(element);
+            for (int i = element.Kids.Count - 1; i >= 0; i--)
             {
-                Preorder(e, output);
+                if (element.Kids[i] is Element e)
+                {
+                    stack.Push(e);
+                }
             }
         }
+        return output;
     }
 
     /// <summary>Attributes of a table cell (14.8.5.7): the owner, the scope of a header, the columns spanned.</summary>
@@ -136,17 +212,17 @@ internal static class Structure
 
     /// <summary>Writes the structure tree root, the elements (in pre-order) and the parent tree.</summary>
     internal static PdfReference Write(Element root, PdfWriter writer, Dictionary<Page, PdfReference> pageRefs,
-        Dictionary<Page, int> parentKeys)
+        Dictionary<Page, int> parentKeys, AnnotationKeys annotations)
     {
         PdfReference treeRef = writer.Reserve();
-        var elements = new List<Element>();
-        Preorder(root, elements);
+        List<Element> elements = Preorder(root);
         var refs = new Dictionary<Element, PdfReference>(ReferenceEqualityComparer.Instance);
         foreach (Element e in elements)
         {
             refs[e] = writer.Reserve();
         }
         var byMcid = new SortedDictionary<int, SortedDictionary<int, PdfReference>>(); // parent tree key -> MCID -> element
+        var byKey = new SortedDictionary<int, PdfReference>(); // an annotation's parent tree key -> element
         foreach (Element element in elements)
         {
             var d = new PdfDictionary()
@@ -164,6 +240,14 @@ internal static class Structure
                 if (kid is Element e)
                 {
                     kids.Add(refs[e]);
+                    continue;
+                }
+                if (kid is Place place)
+                {
+                    var (annotationKey, annotation) = annotations.Written[place];
+                    byKey[annotationKey] = refs[element];
+                    kids.Add(new PdfDictionary().Set("Type", new PdfName("OBJR")).Set("Pg", pageRefs[place.Page])
+                        .Set("Obj", annotation));
                     continue;
                 }
                 var c = (Content)kid;
@@ -211,12 +295,17 @@ internal static class Structure
             nums.Add(new PdfInteger(key));
             nums.Add(new PdfArray(mcids.Values));
         }
+        foreach (var (key, owner) in byKey) // after the pages' keys
+        {
+            nums.Add(new PdfInteger(key));
+            nums.Add(owner);
+        }
         PdfReference parentTree = writer.Add(new PdfDictionary().Set("Nums", nums));
         writer.Set(treeRef, new PdfDictionary()
             .Set("Type", new PdfName("StructTreeRoot"))
             .Set("K", refs[root])
             .Set("ParentTree", parentTree)
-            .Set("ParentTreeNextKey", parentKeys.Count));
+            .Set("ParentTreeNextKey", annotations.Next));
         return treeRef;
     }
 }

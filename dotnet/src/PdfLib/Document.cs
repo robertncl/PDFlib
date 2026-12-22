@@ -34,6 +34,9 @@ public class Page
     /// <summary>Whether marked content is open.</summary>
     internal bool Marking { get; set; }
 
+    /// <summary>The structure element of the marked content open; null also in an artifact.</summary>
+    internal Structure.Element? Marked { get; set; }
+
     // Graphics state parameter dictionaries (8.4.5) this page uses: resource name -> opacity.
     private readonly List<KeyValuePair<string, double>> _opacities = new();
 
@@ -96,7 +99,8 @@ public class Page
     }
 
     /// <summary>A link annotation (12.5.6.5): a URI, or a page of the document and the top of the view.</summary>
-    internal sealed record Link(double[] Rect, string? Uri, Page? Target, double? Top, Layer? Layer);
+    internal sealed record Link(double[] Rect, string? Uri, Page? Target, double? Top, string? Contents,
+        Layer? Layer = null, Structure.Place? Place = null);
 
     internal Page(IPageOwner document, double width, double height)
     {
@@ -153,6 +157,7 @@ public class Page
     internal void Annotate(Annotation.New annotation, Layer? layer)
     {
         annotation.Layer = layer;
+        annotation.Place = Structure.PlaceOf(this, "Annot");
         _annotations.Add(annotation);
     }
 
@@ -180,6 +185,13 @@ public class Page
     {
         _document.ClaimFieldName(field.Name);
         field.Layer = layer;
+        for (int i = 0; i < field.WidgetCount; i++)
+        {
+            if (Structure.PlaceOf(this, "Form") is { } place)
+            {
+                field.Places.Add(place);
+            }
+        }
         _fields.Add(field);
     }
 
@@ -326,13 +338,18 @@ public class Page
     /// <paramref name="uri"/>, such as a web address (a URI action, 12.6.4.7). The rectangle is
     /// not drawn; draw text or a shape there to show it.
     /// </summary>
-    public void AddLink(double x, double y, double width, double height, string uri)
+    /// <remarks>
+    /// <paramref name="contents"/> describes the link for people who cannot see it (Contents). In a
+    /// tagged document, open a <c>Link</c> with <see cref="Mark"/> around the text and the link, so
+    /// that they are read together.
+    /// </remarks>
+    public void AddLink(double x, double y, double width, double height, string uri, string? contents = null)
     {
         if (string.IsNullOrEmpty(uri) || uri.Any(c => c < 0x20 || c > 0x7E))
         {
             throw new ArgumentException("a link's URI is printable ASCII; percent-encode other characters", nameof(uri));
         }
-        AddLink(new Link(LinkRect(x, y, width, height), uri, null, null, null));
+        AddLink(new Link(LinkRect(x, y, width, height), uri, null, null, contents));
     }
 
     /// <summary>
@@ -340,20 +357,26 @@ public class Page
     /// With <paramref name="top"/>, the view opens with that height of the page at its top edge;
     /// otherwise the whole page shows.
     /// </summary>
-    public void AddPageLink(double x, double y, double width, double height, Page target, double? top = null)
+    public void AddPageLink(double x, double y, double width, double height, Page target, double? top = null,
+        string? contents = null)
     {
         _document.CheckPage(target);
         double[] rect = LinkRect(x, y, width, height);
-        AddLink(new Link(rect, null, target, Document.CheckTop(top), null));
+        AddLink(new Link(rect, null, target, Document.CheckTop(top), contents));
     }
 
-    /// <summary>Adds <paramref name="link"/>, in the layer open here.</summary>
-    internal virtual void AddLink(Link link) => _links.Add(link with { Layer = CurrentLayer() });
+    /// <summary>
+    /// Adds <paramref name="link"/>, in the layer open here and in <paramref name="element"/> of the
+    /// structure tree, or if that is null where <see cref="Structure.PlaceOf"/> finds.
+    /// </summary>
+    internal virtual void AddLink(Link link, Structure.Element? element = null) =>
+        KeepLink(link with { Layer = CurrentLayer(), Place = Structure.PlaceOf(this, "Link", element) });
 
     /// <summary>Adds <paramref name="link"/> to this page as it is.</summary>
-    internal void KeepLink(Link link) => _links.Add(link);
+    internal void KeepLink(Link link) =>
+        _links.Add(string.IsNullOrEmpty(link.Contents) ? link with { Contents = null } : link);
 
-    private static double[] LinkRect(double x, double y, double width, double height)
+    internal static double[] LinkRect(double x, double y, double width, double height)
     {
         if (!(double.IsFinite(x) && double.IsFinite(y) && double.IsFinite(width) && double.IsFinite(height)
             && width > 0 && height > 0))
@@ -1635,6 +1658,7 @@ public sealed class Document : IPageOwner
                 }
             }
         }
+        var annotationKeys = new Structure.AnnotationKeys(parentKeys.Count);
         foreach (Page page in _pages)
         {
             PdfReference content = writer.Add(new PdfStream(page.Content.Data));
@@ -1660,20 +1684,25 @@ public sealed class Document : IPageOwner
                 {
                     annot.Set("Dest", Destination(pageRefs[link.Target!], link.Top));
                 }
+                if (link.Contents is not null)
+                {
+                    annot.Set("Contents", PdfString.Text(link.Contents));
+                }
                 if (link.Layer is not null)
                 {
                     annot.Set("OC", layerRefs[link.Layer]);
                 }
-                annots.Add(writer.Add(annot));
+                annots.Add(annotationKeys.Write(link.Place, annot, writer.Add));
             }
-            foreach (PdfReference reference in Annotation.Write(writer.Add, page.Annotations, layerRefs))
+            foreach (PdfReference reference in Annotation.Write(writer.Add, page.Annotations, layerRefs, annotationKeys))
             {
                 annots.Add(reference);
             }
             if (page.Fields.Count > 0)
             {
                 var widgets = new List<PdfReference>();
-                Forms.WriteFields(objects, page.Fields, pageRefs[page], fieldFonts, layerRefs, formFields, widgets);
+                Forms.WriteFields(objects, page.Fields, pageRefs[page], fieldFonts, layerRefs, formFields, widgets,
+                    annotationKeys);
                 foreach (PdfReference widget in widgets)
                 {
                     annots.Add(widget);
@@ -1741,7 +1770,7 @@ public sealed class Document : IPageOwner
             writer.Set(pageRefs[page], pageDict);
         }
         writer.Set(pagesRef, new PdfDictionary().Set("Type", new PdfName("Pages")).Set("Kids", kids).Set("Count", kids.Count));
-        PdfReference? tree = _tagged ? Structure.Write(_structure, writer, pageRefs, parentKeys) : null;
+        PdfReference? tree = _tagged ? Structure.Write(_structure, writer, pageRefs, parentKeys, annotationKeys) : null;
         PdfReference? metadata = null;
         PdfReference? profile = null;
         if (_pdfa is not null)

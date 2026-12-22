@@ -48,7 +48,9 @@ from . import layers as _layers
 from .layers import Layer, LayerScope
 from .security import Permission
 from .objects import PdfDictionary, PdfName, PdfObject, PdfReference, PdfStream, PdfString
-from .structure import MarkedContent, StructureGroup, _Element, begin, check_tag, marked, write_structure
+from .structure import (
+    AnnotationKeys, MarkedContent, StructureGroup, _Element, _Place, begin, check_tag, marked, place, write_structure,
+)
 from .navigation import (
     PAGE_LAYOUTS,
     PAGE_MODES,
@@ -128,16 +130,17 @@ class Page:
         # Resource name -> font (a standard font's name, or a TrueTypeFont), in order of first use.
         self.fonts: dict[str, str | TrueTypeFont] = {}
         self.images: dict[str, Image] = {}  # resource name -> image, in order of first use
-        # Link annotations (12.5.6.5): (rectangle, URI or None, target page or None, top or None).
-        # rectangle, URI or target page and top, and the layer open when it was added
+        # Link annotations (12.5.6.5): (rectangle, URI or None, target page or None, top or None, description
+        # or None), then the layer open when it was added and its place in the structure tree.
         self.links: list[tuple[tuple[float, float, float, float], str | None, Page | None, float | None,
-                               Layer | None]] = []
+                               str | None, Layer | None, _Place | None]] = []
         # Other annotations, in the order they were added (12.5).
         self.annotations: list[_New] = []
         # Form fields made on this page, in the order they were added (12.7).
         self.fields: list[_NewField] = []
         self._next_mcid = 0  # the next marked-content identifier, in a tagged document (14.7.4.4)
         self._marking = False  # whether marked content is open
+        self._marked: _Element | None = None  # its structure element; None also in an artifact
         #: Graphics state parameter dictionaries (8.4.5) this page uses: resource name -> opacity.
         self.ext_gstates: dict[str, float] = {}
         #: Blend modes this page uses (ExtGState BM): resource name -> PDF name, in order of first use.
@@ -225,29 +228,42 @@ class Page:
         self.fonts[resource] = font.name if isinstance(font, StandardFont) else font
         return resource
 
-    def add_link(self, x: float, y: float, width: float, height: float, uri: str) -> None:
+    def add_link(self, x: float, y: float, width: float, height: float, uri: str,
+                 contents: str | None = None) -> None:
         """Make the rectangle with its lower left corner at (x, y) a link that
         opens ``uri``, such as a web address (a URI action, 12.6.4.7). The
-        rectangle is not drawn; draw text or a shape there to show it."""
+        rectangle is not drawn; draw text or a shape there to show it.
+        ``contents`` describes the link for people who cannot see it (Contents).
+
+        In a tagged document, open a ``Link`` around the text and the link, so
+        that they are read together::
+
+            with page.mark("Link"):
+                page.draw_text("our site", 72, 700)
+                page.add_link(72, 697, 44, 14, "https://example.com", "Our web site")
+        """
         if not uri or any(not 0x20 <= ord(c) <= 0x7E for c in uri):
             raise ValueError("a link's URI is printable ASCII; percent-encode other characters")
-        self._link((_link_rect(x, y, width, height), uri, None, None))
+        self._link((_link_rect(x, y, width, height), uri, None, None, _contents(contents)))
 
     def add_page_link(self, x: float, y: float, width: float, height: float, target: Page,
-                      top: float | None = None) -> None:
+                      top: float | None = None, contents: str | None = None) -> None:
         """Make the rectangle with its lower left corner at (x, y) a link to a
         page of this document. With ``top``, the view opens with that height of
-        the page at its top edge; otherwise the whole page shows."""
+        the page at its top edge; otherwise the whole page shows.
+        ``contents`` describes the link, as in :meth:`add_link`."""
         self.document._check_page(target)
-        self._link((_link_rect(x, y, width, height), None, target, _check_top(top)))
+        self._link((_link_rect(x, y, width, height), None, target, _check_top(top), _contents(contents)))
 
-    def _link(self, link: tuple) -> None:
-        self.links.append((*link, _layers.current(self)))
+    def _link(self, link: tuple, element: _Element | None = None) -> None:
+        """Add a link, in ``element`` of the structure tree or the one :func:`~pdflib.structure.place` finds."""
+        self.links.append((*link, _layers.current(self), place(self, "Link", element)))
 
     # -- annotations (12.5): see the annotations module ---------------------
 
     def _annotate(self, annotation: _New) -> None:
         annotation.layer = _layers.current(self)
+        annotation.place = place(self, "Annot")
         self.annotations.append(annotation)
 
     def add_note(self, x: float, y: float, text: str, author: str | None = None,
@@ -336,6 +352,8 @@ class Page:
     def _add_field(self, field: _NewField) -> None:
         self.document._claim_field_name(field.name)
         field.layer = _layers.current(self)
+        if getattr(self.document, "_tagged", False):
+            field.places = [place(self, "Form") for _ in range(field.widget_count())]
         self.fields.append(field)
 
     def add_text_field(self, name: str, x: float, y: float, width: float, height: float, value: str = "", *,
@@ -811,6 +829,12 @@ def _check_finite(*values: float) -> None:
         raise ValueError("the numbers must be finite")
 
 
+def _contents(contents: str | None) -> str | None:
+    if contents is not None and not isinstance(contents, str):
+        raise TypeError("a link's contents is a string")
+    return contents or None
+
+
 def _check_top(top: float | None) -> float | None:
     if top is None:
         return None
@@ -1208,13 +1232,14 @@ class Document:
             for page in self.pages:
                 if page._next_mcid:
                     parent_keys[id(page)] = len(parent_keys)
+        annotation_keys = AnnotationKeys(len(parent_keys))
         objects = _Objects(writer.add, writer.reserve, writer.set)
         field_fonts = _FieldFonts(writer.add)
         form_fields: list[PdfReference] = []
         for page in self.pages:
             content = writer.add(PdfStream(page.content.data))
             annots = []
-            for rect, uri, target, top, layer in page.links:
+            for rect, uri, target, top, contents, layer, position in page.links:
                 annot = {"Type": PdfName("Annot"), "Subtype": PdfName("Link"), "Rect": list(rect), "Border": [0, 0, 0]}
                 if self._pdfa:
                     annot["F"] = 4  # printed (ISO 19005-2 6.3.2)
@@ -1222,12 +1247,15 @@ class Document:
                     annot["A"] = {"S": PdfName("URI"), "URI": PdfString(uri.encode("ascii"))}
                 else:
                     annot["Dest"] = _destination(page_refs[id(target)], top)
+                if contents is not None:
+                    annot["Contents"] = PdfString.text(contents)
                 if layer is not None:
                     annot["OC"] = layer_refs[id(layer)]
-                annots.append(writer.add(annot))
-            annots.extend(write_annotations(writer.add, page.annotations, layer_refs))
+                annots.append(annotation_keys.write(position, annot, writer.add))
+            annots.extend(write_annotations(writer.add, page.annotations, layer_refs, annotation_keys))
             if page.fields:
-                refs, widgets = write_fields(objects, page.fields, page_refs[id(page)], field_fonts, layer_refs)
+                refs, widgets = write_fields(objects, page.fields, page_refs[id(page)], field_fonts, layer_refs,
+                                             annotation_keys)
                 form_fields.extend(refs)
                 annots.extend(widgets)
             resources = PdfDictionary()
@@ -1264,7 +1292,8 @@ class Document:
         writer.set(pages_ref, {"Type": PdfName("Pages"), "Kids": kids, "Count": len(kids)})
         tree = None
         if self._tagged:
-            tree = write_structure(self._structure, writer.reserve, writer.set, writer.add, page_refs, parent_keys)
+            tree = write_structure(self._structure, writer.reserve, writer.set, writer.add, page_refs, parent_keys,
+                                   annotation_keys)
         pdfa_entries = {}
         if self._pdfa:
             from . import pdfa

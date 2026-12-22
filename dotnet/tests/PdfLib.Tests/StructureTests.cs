@@ -6,7 +6,7 @@ namespace PdfLib.Tests;
 
 public class StructureTests
 {
-    private const string TaggedSha256 = "aeb5af5f9fef65027b631e5946c75755ce9e2129670c06c6d9c101f29f2fd289";
+    private const string TaggedSha256 = "57083965e6ec845c283f9b73cb7b13177d7b091950e98ccd4a572d5a5376a194";
 
     private static byte[] Sample()
     {
@@ -87,13 +87,13 @@ public class StructureTests
         PdfDictionary catalog = reader.Catalog;
         Assert.Equal("en-US", ((PdfString)catalog["Lang"]!).ToText());
         var tree = (PdfDictionary)reader.Resolve(catalog["StructTreeRoot"])!;
-        Assert.Equal(2, ((PdfInteger)tree["ParentTreeNextKey"]!).Value);
+        Assert.Equal(3, ((PdfInteger)tree["ParentTreeNextKey"]!).Value); // two pages and a link
         var root = (PdfDictionary)reader.Resolve(tree["K"])!;
         Assert.Equal("Document", ((PdfName)root["S"]!).Value);
         var kids = ((PdfArray)root["K"]!).Select(k => (PdfDictionary)reader.Resolve(k)!).ToList();
-        Assert.Equal(new[] { "H1", "P", "L", "Figure", "Table" }, kids.Select(k => ((PdfName)k["S"]!).Value));
+        Assert.Equal(new[] { "H1", "P", "L", "Figure", "Link", "Table" }, kids.Select(k => ((PdfName)k["S"]!).Value));
         Assert.Equal("A red square", ((PdfString)kids[3]["Alt"]!).ToText());
-        Assert.Equal(43, ((PdfArray)kids[4]["K"]!).Count); // the header once, then 42 rows
+        Assert.Equal(43, ((PdfArray)kids[5]["K"]!).Count); // the header once, then 42 rows
     }
 
     [Fact]
@@ -136,5 +136,70 @@ public class StructureTests
         byte[] before = page.Content.Data;
         Assert.Throws<ArgumentException>(() => page.DrawText("中文", 72, 700));
         Assert.Equal(before, page.Content.Data);
+    }
+
+    private static byte[] Annotated()
+    {
+        var doc = new Document { Tagged = true };
+        Page page = doc.AddPage(), last = doc.AddPage();
+        using (page.Mark("Link"))
+        {
+            page.DrawText("our site", 72, 780);
+            page.AddLink(72, 777, 44, 14, "https://example.com/a", "Our web site");
+        }
+        using (doc.Group("Link")) // one link on two lines
+        {
+            page.DrawText("a link on", 72, 760);
+            page.AddPageLink(72, 757, 60, 14, last, 700, "The last page");
+            page.DrawText("two lines", 72, 746);
+            page.AddPageLink(72, 743, 60, 14, last, 700, "The last page");
+        }
+        using (page.Mark("P"))
+        {
+            page.DrawText("noted", 72, 720);
+            page.AddNote(110, 716, "A note", "Me");
+        }
+        page.AddHighlight(72, 717, 30, 12, contents: "Look here");
+        using (page.Mark("Artifact"))
+        {
+            page.DrawText("Page 1", 290, 30, size: 8);
+            page.AddSquare(280, 25, 60, 16);
+        }
+        using (doc.Group("Form", "Your name"))
+        {
+            page.AddTextField("name", 72, 680, 200, 18, "Ann");
+        }
+        page.AddCheckbox("agree", 72, 650, isChecked: true);
+        page.AddRadioGroup("size", new[] { ("S", 72.0, 630.0), ("L", 100.0, 630.0) }, "L");
+        page.AddComboBox("color", 72, 600, 100, 18, new[] { "red", "blue" }, "red");
+        last.AddLink(10, 10, 20, 20, "https://example.com/b");
+        doc.AddHtml("<h1 id=\"top\">Links</h1><p>Read <a href=\"https://example.com/r\">our <b>long report</b> about "
+            + string.Concat(Enumerable.Repeat("very ", 30))
+            + "many lines</a>, or <a href=\"#top\">go up</a><a href=\"#gone\">!</a>.</p>",
+            new HtmlOptions { PageSize = new PageSize(300, 400) });
+        return doc.ToBytes();
+    }
+
+    [Fact]
+    public void AnnotationsAreInTheStructureTree() =>
+        Assert.Equal("17abffd50f01a79a7eb8b67346ec517a6f3075754becd564368fef9f46d54e05",
+            Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Annotated())).ToLowerInvariant());
+
+    [Fact]
+    public void DeepGroupsAreWrittenWithoutRecursion()
+    {
+        var doc = new Document { Tagged = true };
+        Page page = doc.AddPage();
+        var groups = new Stack<StructureGroup>();
+        for (int i = 0; i < 20000; i++)
+        {
+            groups.Push(doc.Group("Sect"));
+        }
+        page.DrawText("deep", 72, 700);
+        foreach (StructureGroup group in groups)
+        {
+            group.Dispose();
+        }
+        Assert.NotEmpty(doc.ToBytes());
     }
 }

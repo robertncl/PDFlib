@@ -834,6 +834,9 @@ public final class Editor implements PageOwner {
                     } else {
                         annot.put("Dest", Document.destination(((EditPage) link.target()).ref(), link.top()));
                     }
+                    if (link.contents() != null) {
+                        annot.put("Contents", PdfString.text(link.contents()));
+                    }
                     if (link.layer() != null) {
                         annot.put("OC", layerRefs.get(link.layer()));
                     }

@@ -31,6 +31,7 @@ from .objects import (
 
 if TYPE_CHECKING:
     from .reader import PdfReader
+    from .structure import AnnotationKeys, _Place
 
 __all__ = ["FormField", "FieldWidget"]
 
@@ -506,6 +507,8 @@ class _NewField:
         self.flags = (READ_ONLY if read_only else 0) | (REQUIRED if required else 0)
         self.layer: object = None  # the Layer open when the field was added
         self.oc: PdfReference | None = None  # its group, while the field is written
+        self.places: list[_Place | None] = []  # its widgets' places in the structure tree, in a tagged document
+        self.keys: list[int] = []  # their keys in the parent tree not yet written, while the field is
 
     def look(self, width: float, height: float, font_name: str = "", align: int = 0) -> _Look:
         return _Look(width, height, self.font or standard_font("Helvetica"), font_name, self.size, self.color,
@@ -526,6 +529,11 @@ class _NewField:
             d["BS"] = {"W": 1, "S": PdfName("S")}
         if self.oc is not None:
             d["OC"] = self.oc
+        if self.keys:
+            d["StructParent"] = self.keys.pop(0)
+
+    def widget_count(self) -> int:
+        return 1
 
     def da(self, font_name: str) -> PdfString:
         r, g, b = self.color  # type: ignore[misc]
@@ -648,6 +656,9 @@ class _RadioGroup(_NewField):
         self.selected = selected
         self.flags |= RADIO | NO_TOGGLE_TO_OFF
 
+    def widget_count(self) -> int:
+        return len(self.buttons)
+
     def write(self, objects: _Objects, page: PdfReference,
               fonts: _FieldFonts) -> tuple[PdfReference, list[PdfReference]]:
         parent = objects.reserve()
@@ -718,15 +729,20 @@ class _Choice(_NewField):
 
 def write_fields(objects: _Objects, fields: Sequence[_NewField], page: PdfReference,
                  fonts: _FieldFonts, layers: dict[int, PdfReference] | None = None,
-                 ) -> tuple[list[PdfReference], list[PdfReference]]:
+                 tree: "AnnotationKeys | None" = None) -> tuple[list[PdfReference], list[PdfReference]]:
     """Writes a page's new fields; returns the fields' references (for the form's
     Fields) and the widgets' (for the page's Annots). ``layers`` are the groups'
-    references, by id of their Layer, for the widgets' OC entries."""
+    references, by id of their Layer, for the widgets' OC entries; ``tree``
+    notes the widgets in the structure tree."""
     field_refs: list[PdfReference] = []
     widget_refs: list[PdfReference] = []
     for f in fields:
         f.oc = None if f.layer is None or layers is None else layers[id(f.layer)]
+        keys = [tree.take() for _ in f.places] if tree is not None else []
+        f.keys = list(keys)
         ref, widgets = f.write(objects, page, fonts)
+        for place, key, widget in zip(f.places, keys, widgets):
+            tree.written[id(place)] = (key, widget)  # type: ignore[union-attr]
         field_refs.append(ref)
         widget_refs.extend(widgets)
     return field_refs, widget_refs

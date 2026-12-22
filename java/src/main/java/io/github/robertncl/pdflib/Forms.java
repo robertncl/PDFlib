@@ -589,6 +589,8 @@ final class Forms {
         int flags;
         Layer layer; // the layer open when the field was added
         PdfReference oc; // its group, while the field is written
+        final List<Structure.Place> places = new ArrayList<>(); // its widgets' in the structure tree, if tagged
+        int nextKey = -1; // the parent tree key of the widget written next, while the field is; -1 for none
 
         NewField(String name, String font, double size, FieldOptions o) {
             checkName(name);
@@ -631,6 +633,13 @@ final class Forms {
             if (oc != null) {
                 d.put("OC", oc);
             }
+            if (nextKey >= 0) {
+                d.put("StructParent", nextKey++);
+            }
+        }
+
+        int widgetCount() {
+            return 1;
         }
 
         PdfString da(String fontName) {
@@ -733,6 +742,11 @@ final class Forms {
         private final List<String> values = new ArrayList<>();
         private final List<double[]> rects = new ArrayList<>();
         private final String selected;
+
+        @Override
+        int widgetCount() {
+            return values.size();
+        }
 
         RadioGroup(String name, List<RadioButton> buttons, String selected, double size, FieldOptions o) {
             super(name, null, 0, o);
@@ -849,11 +863,24 @@ final class Forms {
      */
     static void writeFields(Objects objects, List<NewField> fields, PdfReference page, FieldFonts fonts,
             Map<Layer, PdfReference> layers, List<PdfReference> fieldRefs, List<PdfReference> widgetRefs) {
+        writeFields(objects, fields, page, fonts, layers, fieldRefs, widgetRefs, new Structure.AnnotationKeys(0));
+    }
+
+    /** As above; {@code keys} notes the widgets in the structure tree. */
+    static void writeFields(Objects objects, List<NewField> fields, PdfReference page, FieldFonts fonts,
+            Map<Layer, PdfReference> layers, List<PdfReference> fieldRefs, List<PdfReference> widgetRefs,
+            Structure.AnnotationKeys keys) {
         for (NewField field : fields) {
+            int first = keys.next;
+            field.nextKey = field.places.isEmpty() ? -1 : first;
+            keys.next += field.places.size();
             field.oc = field.layer == null ? null : layers.get(field.layer);
             List<PdfReference> refs = field.write(objects, page, fonts);
             fieldRefs.add(refs.get(0));
             widgetRefs.addAll(refs.subList(1, refs.size()));
+            for (int i = 0; i < field.places.size(); i++) {
+                keys.written.put(field.places.get(i), new Structure.AnnotationKeys.Written(first + i, refs.get(i + 1)));
+            }
         }
     }
 
