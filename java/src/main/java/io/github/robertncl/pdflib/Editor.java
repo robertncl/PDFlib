@@ -646,6 +646,8 @@ public final class Editor implements PageOwner {
         }
         d.remove("Thumb");
         d.remove("PieceInfo"); // an application's own data, often the page as it was
+        d.remove("Metadata"); // these describe the page as it was, or hold what it was made from
+        d.remove("AF");
         return out;
     }
 

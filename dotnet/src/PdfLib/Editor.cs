@@ -764,6 +764,8 @@ public sealed class Editor : IPageOwner
         }
         d.Remove("Thumb");
         d.Remove("PieceInfo"); // an application's own data, often the page as it was
+        d.Remove("Metadata"); // these describe the page as it was, or hold what it was made from
+        d.Remove("AF");
         return output;
     }
 
