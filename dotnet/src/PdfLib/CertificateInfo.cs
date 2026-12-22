@@ -13,6 +13,7 @@ public sealed class CertificateInfo : IEquatable<CertificateInfo>
     };
 
     internal const string Rsa = "1.2.840.113549.1.1.1";
+    internal const string RsassaPss = "1.2.840.113549.1.1.10";
     private const string SubjectKeyId = "2.5.29.14";
     private const string AuthorityInfoAccess = "1.3.6.1.5.5.7.1.1";
     private const string CrlDistributionPoints = "2.5.29.31";
@@ -62,6 +63,15 @@ public sealed class CertificateInfo : IEquatable<CertificateInfo>
     internal byte[] SerialRaw { get; }
 
     internal BigInteger? RsaModulus { get; }
+
+    /// <summary>An RSA key for RSA-PSS only (RFC 4055, 1.2).</summary>
+    internal bool PssOnly { get; private init; }
+
+    /// <summary>Whether such a key names no parameters.</summary>
+    internal bool PssAny { get; private init; }
+
+    /// <summary>The parameters it names; null if they are not supported.</summary>
+    internal Pss.Parameters? PssParameters { get; private init; }
 
     internal BigInteger? RsaExponent { get; }
 
@@ -180,7 +190,7 @@ public sealed class CertificateInfo : IEquatable<CertificateInfo>
                     point = null; // another curve, or a bad point: the certificate is still readable
                 }
             }
-            if (keyAlgorithm == Rsa)
+            if (keyAlgorithm is Rsa or RsassaPss)
             {
                 byte[] bits = spki.Child(1, Asn1.BitString).Content;
                 if (bits.Length == 0 || bits[0] != 0)
@@ -227,8 +237,15 @@ public sealed class CertificateInfo : IEquatable<CertificateInfo>
             keyBits = keyBits[Math.Min(1, keyBits.Length)..];
             var (subjectText, common) = Name(subject);
             var (issuerText, _) = Name(issuer);
+            List<Asn1.Node> given = spki.Child(0, Asn1.Sequence).Children().ToList();
+            bool pssOnly = keyAlgorithm == RsassaPss;
             return new CertificateInfo(cert.Raw, subjectText, issuerText, common, serial.ToBigInteger(), issuer.Raw,
-                serial.Raw, modulus, exponent, curve, point, keyId, subject.Raw, keyBits, ocsp, crls, issuers);
+                serial.Raw, modulus, exponent, curve, point, keyId, subject.Raw, keyBits, ocsp, crls, issuers)
+            {
+                PssOnly = pssOnly,
+                PssAny = pssOnly && given.Count == 1,
+                PssParameters = pssOnly && given.Count > 1 ? Pss.Read(given[1]) : null,
+            };
         }
         catch (Exception e) when (e is Asn1.Asn1Exception or ArgumentOutOfRangeException or IndexOutOfRangeException)
         {

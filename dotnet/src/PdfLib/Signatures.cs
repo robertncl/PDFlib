@@ -164,7 +164,7 @@ internal static class Signatures
     private static string? OptionalText(PdfReader reader, PdfDictionary d, string key) =>
         reader.Resolve(d.Get(key)) is PdfString s ? s.ToText() : null;
 
-    private static string? DigestByOid(string oid) =>
+    internal static string? DigestByOid(string oid) =>
         Signer.Digests.FirstOrDefault(entry => entry.Value.Oid == oid).Key;
 
     private static bool IsHex(byte b) => b is >= (byte)'0' and <= (byte)'9' or >= (byte)'a' and <= (byte)'f'
@@ -329,6 +329,10 @@ internal static class Signatures
                 i++;
             }
             Algorithm = fields[i].Child(0, Asn1.Oid).ToOid();
+            if (Algorithm == CertificateInfo.RsassaPss && fields[i].Children().Count > 1)
+            {
+                PssParameters = Pss.Read(fields[i].Child(1));
+            }
             Signature = fields[i + 1].ToOctets();
             foreach (Asn1.Node extra in fields.Skip(i + 2).Where(extra => extra.Tag == 0xA1)) // [1] unsigned attributes
             {
@@ -357,6 +361,9 @@ internal static class Signatures
 
         internal string Algorithm { get; }
 
+        /// <summary>Null if the algorithm is not RSA-PSS, or these are not supported.</summary>
+        internal Pss.Parameters? PssParameters { get; }
+
         internal byte[] Signature { get; }
 
         internal byte[]? TimestampToken { get; }
@@ -373,7 +380,14 @@ internal static class Signatures
             {
                 ecdsaDigest = digest;
             }
-            if (Algorithm != CertificateInfo.Rsa && Algorithm != PdfLib.Signer.Digests[digest].RsaOid && ecdsaDigest is null)
+            if (Algorithm == CertificateInfo.RsassaPss)
+            {
+                if (PssParameters?.Digest != digest) // the same digest (RFC 4056, 3)
+                {
+                    return (false, false, "the RSA-PSS parameters are not supported");
+                }
+            }
+            else if (Algorithm != CertificateInfo.Rsa && Algorithm != PdfLib.Signer.Digests[digest].RsaOid && ecdsaDigest is null)
             {
                 return (false, false, $"the signature algorithm {Algorithm} is not supported");
             }
@@ -422,6 +436,14 @@ internal static class Signatures
             else if (cert.RsaModulus is not BigInteger modulus || cert.RsaExponent is not BigInteger exponent)
             {
                 return (intact == true, false, "the signer's key is not an RSA key");
+            }
+            else if (PssParameters is { } pss)
+            {
+                verified = Pss.Allowed(cert, pss) && Pss.Verify(modulus, exponent, pss, message, Signature);
+            }
+            else if (cert.PssOnly)
+            {
+                verified = false;
             }
             else
             {

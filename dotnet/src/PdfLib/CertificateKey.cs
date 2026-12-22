@@ -220,7 +220,7 @@ internal static class Recipients
         }
         foreach (CertificateInfo cert in output)
         {
-            if (cert.RsaModulus is null)
+            if (cert.RsaModulus is null || cert.PssOnly)
             {
                 throw new ArgumentException($"only certificates with RSA keys can be recipients, not '{cert.Subject}'");
             }

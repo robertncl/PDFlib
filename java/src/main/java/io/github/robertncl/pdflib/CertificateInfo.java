@@ -16,6 +16,7 @@ public final class CertificateInfo {
             "2.5.4.8", "ST", "2.5.4.10", "O", "2.5.4.11", "OU", "2.5.4.5", "SERIALNUMBER",
             "1.2.840.113549.1.9.1", "E");
     static final String RSA = "1.2.840.113549.1.1.1";
+    static final String RSASSA_PSS = "1.2.840.113549.1.1.10";
     private static final String SUBJECT_KEY_ID = "2.5.29.14";
     private static final String AUTHORITY_INFO_ACCESS = "1.3.6.1.5.5.7.1.1";
     private static final String CRL_DISTRIBUTION_POINTS = "2.5.29.31";
@@ -29,6 +30,9 @@ public final class CertificateInfo {
     private final BigInteger serialNumber;
     final byte[] issuerRaw;
     final byte[] serialRaw;
+    boolean pssOnly; // an RSA key for RSA-PSS only (RFC 4055, 1.2)
+    boolean pssAny; // and it names no parameters
+    Pss.Parameters pss; // those it names; null if they are not supported
     final BigInteger rsaModulus; // null if the key is not an RSA key
     final BigInteger rsaExponent;
     final Ec.Curve ecCurve; // null if the key is not an EC key on a supported curve
@@ -92,7 +96,7 @@ public final class CertificateInfo {
                     point = null; // another curve, or a bad point: the certificate is still readable
                 }
             }
-            if (keyAlgorithm.equals(RSA)) {
+            if (keyAlgorithm.equals(RSA) || keyAlgorithm.equals(RSASSA_PSS)) {
                 byte[] bits = spki.child(1, Asn1.BIT_STRING).content;
                 if (bits.length == 0 || bits[0] != 0) {
                     throw new Asn1.Asn1Exception("bad public key");
@@ -132,9 +136,16 @@ public final class CertificateInfo {
             keyBits = java.util.Arrays.copyOfRange(keyBits, Math.min(1, keyBits.length), keyBits.length);
             String[] subjectName = name(subject);
             String[] issuerName = name(issuer);
-            return new CertificateInfo(cert.raw, subjectName[0], issuerName[0], subjectName[1],
+            CertificateInfo info = new CertificateInfo(cert.raw, subjectName[0], issuerName[0], subjectName[1],
                     serial.toBigInteger(), issuer.raw, serial.raw, modulus, exponent, curve, point, keyId,
                     subject.raw, keyBits, ocsp, crls, issuers);
+            if (keyAlgorithm.equals(RSASSA_PSS)) {
+                List<Asn1.Node> given = spki.child(0, Asn1.SEQUENCE).children();
+                info.pssOnly = true;
+                info.pssAny = given.size() == 1;
+                info.pss = info.pssAny ? null : Pss.parameters(given.get(1));
+            }
+            return info;
         } catch (Asn1.Asn1Exception | IndexOutOfBoundsException e) {
             throw new IllegalArgumentException("not an X.509 certificate: " + e.getMessage());
         }

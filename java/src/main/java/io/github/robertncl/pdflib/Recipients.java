@@ -81,7 +81,7 @@ final class Recipients {
             throw new IllegalArgumentException("no certificate given");
         }
         for (CertificateInfo cert : out) {
-            if (cert.rsaModulus == null) {
+            if (cert.rsaModulus == null || cert.pssOnly) {
                 throw new IllegalArgumentException(
                         "only certificates with RSA keys can be recipients, not '" + cert.subject() + "'");
             }
