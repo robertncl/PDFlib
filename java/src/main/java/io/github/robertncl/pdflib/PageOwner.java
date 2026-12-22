@@ -14,4 +14,7 @@ interface PageOwner {
 
     /** Throws IllegalArgumentException if the owner already has a field called {@code name}; else takes it. */
     void claimFieldName(String name);
+
+    /** Whether it is tagged, and the structure elements made so far. */
+    Structure.Tags tags();
 }

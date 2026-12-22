@@ -22,14 +22,8 @@ public sealed class EditPage : Page
 
         internal override double[] Area() => _page.Box.ToArray();
 
-        // Links, annotations and fields go on the page, in the layer open here.
-
-        internal override void AddLink(Link link, Structure.Element? element = null) =>
-            _page.KeepLink(link with { Layer = CurrentLayer() });
-
-        internal override void Annotate(Annotation.New annotation) => _page.Annotate(annotation, CurrentLayer());
-
-        internal override void AddField(Forms.NewField field) => _page.AddField(field, CurrentLayer());
+        /// <summary>Links, annotations and fields go on the page, in the layer open here.</summary>
+        internal override Page AnnotationPage => _page;
     }
 
     private readonly double[] _box;
@@ -97,6 +91,8 @@ public sealed class EditPage : Page
     internal bool Flatten { get; set; } // set by the editor when the page's fields are flattened
 
     internal bool Signature { get; set; } // set by the editor when a new signature field goes on the page
+
+    internal Structure.Place? SignaturePlace { get; set; } // its place in the structure tree
 
     internal List<double[]> Redactions { get; } = new();
 
@@ -181,6 +177,49 @@ public sealed class Editor : IPageOwner
 
     /// <summary>The number of pages.</summary>
     public int PageCount => _refs.Count;
+
+    private readonly Structure.Tags _tags = new(); // what is added; its root is not written itself
+    private Dictionary<string, string> _fileRoles = new(); // structure types the document has already
+
+    Structure.Tags IPageOwner.Tags => _tags;
+
+    /// <summary>
+    /// Whether what is added goes in the document's structure tree, as in a tagged
+    /// <see cref="Document"/>: drawing calls make elements, and <see cref="PdfLib.Page.Mark"/> and
+    /// <see cref="Group"/> name them. Off by default. The document must be tagged itself; set this
+    /// before changing pages. New elements go after what the tree has of their page.
+    /// </summary>
+    /// <exception cref="InvalidOperationException">The document is not tagged, or pages were changed already.</exception>
+    public bool Tagged
+    {
+        get => _tags.On;
+        set
+        {
+            if (value && Reader.Resolve(Reader.Catalog.Get("StructTreeRoot")) is not PdfDictionary)
+            {
+                throw new InvalidOperationException("the document is not tagged: it has no structure tree to add to");
+            }
+            if (_pages.Values.Any(p => p.Changed))
+            {
+                throw new InvalidOperationException("set Tagged before changing pages");
+            }
+            if (value && !_tags.On)
+            {
+                _fileRoles = StructureEdit.FileRoles(Reader);
+                foreach (var (name, role) in _fileRoles)
+                {
+                    _tags.Roles.TryAdd(name, role);
+                }
+            }
+            _tags.On = value;
+        }
+    }
+
+    /// <summary>Lets marks and groups take a structure type of your own; see <see cref="Document.AddRole"/>.</summary>
+    public void AddRole(string name, string role) => _tags.AddRole(name, role);
+
+    /// <summary>Opens a structure element that holds the elements made until it is disposed; see <see cref="Document.Group"/>.</summary>
+    public StructureGroup Group(string tag, string? alt = null) => _tags.Group(tag, alt);
 
     /// <summary>A page attribute, from the page or the nearest page tree node that has it (7.7.3.4).</summary>
     internal static PdfObject Inherited(PdfReader reader, PdfDictionary page, string key)
@@ -485,7 +524,12 @@ public sealed class Editor : IPageOwner
             owner.ClaimFieldName(field);
         }
         double[] rect = options.Rect is var (x, y, w, h) ? Annotation.Box(x, y, w, h) : new double[4];
-        Page(options.Page).Signature = true;
+        EditPage target = Page(options.Page);
+        if (options.Rect is not null)
+        {
+            target.SignaturePlace ??= Structure.PlaceOf(target, "Form");
+        }
+        target.Signature = true;
         _signing = new Signing(signer, field, null, options.Page, rect, options.Reason, options.Location,
             options.ContactInfo, time, options.Timestamp);
     }
@@ -739,6 +783,8 @@ public sealed class Editor : IPageOwner
 
         internal PdfReference? SignatureWidget { get; set; }
 
+        internal int? SignatureKey { get; set; } // the widget's in the parent tree
+
         internal PdfReference Add(PdfObject obj)
         {
             if ((long)Start + Added.Count + 1 >= int.MaxValue)
@@ -851,6 +897,15 @@ public sealed class Editor : IPageOwner
             return (PdfDictionary)entry.Object;
         }, fieldFonts);
         var formFields = new List<PdfReference>();
+        StructureEdit? structure = _tags.On ? new StructureEdit(Reader, _tags, _fileRoles) : null;
+        if (structure is not null)
+        {
+            foreach (Page layer in changed.SelectMany(p => new[] { p.Under, p }).Where(p => p.NextMcid > 0))
+            {
+                structure.TakeKey(layer);
+            }
+        }
+        Structure.AnnotationKeys keys = structure?.Keys ?? new Structure.AnnotationKeys(0);
         var redactors = new Dictionary<int, Redactor>(); // of the redacted pages, by object number
         var removed = new HashSet<int>(); // the annotations removed from them
         foreach (EditPage page in changed)
@@ -922,9 +977,18 @@ public sealed class Editor : IPageOwner
                         own.Set("Properties", OptionalContent.PropertiesResources(layer.Layers, layerRefs));
                     }
                     IReadOnlyList<double> box = page.Box;
-                    PdfReference form = c.Add(new PdfStream(layer.Content.Data, new PdfDictionary()
+                    PdfDictionary formDict = new PdfDictionary()
                         .Set("Type", new PdfName("XObject")).Set("Subtype", new PdfName("Form"))
-                        .Set("BBox", PdfArray.Of(box[0], box[1], box[2], box[3])).Set("Resources", own)));
+                        .Set("BBox", PdfArray.Of(box[0], box[1], box[2], box[3])).Set("Resources", own);
+                    if (structure is not null && structure.ParentKeys.TryGetValue(layer, out int formKey))
+                    {
+                        formDict.Set("StructParents", formKey);
+                    }
+                    PdfReference form = c.Add(new PdfStream(layer.Content.Data, formDict));
+                    if (structure is not null)
+                    {
+                        structure.Streams[layer] = form;
+                    }
                     int n = 1;
                     while (xobjects.ContainsKey(prefix + n))
                     {
@@ -1008,24 +1072,33 @@ public sealed class Editor : IPageOwner
                     {
                         annot.Set("OC", layerRefs[link.Layer]);
                     }
-                    annots.Add(c.Add(annot));
+                    annots.Add(keys.Write(link.Place, annot, c.Add));
                 }
-                annots.AddRange(Annotation.Write(c.Add, page.Annotations, layerRefs, fontRefs));
+                annots.AddRange(Annotation.Write(c.Add, page.Annotations, layerRefs, fontRefs, keys));
                 if (page.Fields.Count > 0)
                 {
                     var widgets = new List<PdfReference>();
-                    Forms.WriteFields(objects, page.Fields, page.Reference, fieldFonts, layerRefs, formFields, widgets);
+                    Forms.WriteFields(objects, page.Fields, page.Reference, fieldFonts, layerRefs, formFields, widgets, keys);
                     annots.AddRange(widgets);
                 }
                 if (page.Signature)
                 {
                     c.SignatureWidget = c.Reserve(); // written last, once the signature dictionary is
+                    if (structure is not null && page.SignaturePlace is not null)
+                    {
+                        c.SignatureKey = keys.Next++;
+                        keys.Written[page.SignaturePlace] = (c.SignatureKey.Value, c.SignatureWidget);
+                    }
                     formFields.Add(c.SignatureWidget);
                     annots.Add(c.SignatureWidget);
                 }
                 if (annots.Count > 0)
                 {
                     d.Set("Annots", new PdfArray(annots));
+                    if (structure is not null && !d.ContainsKey("Tabs"))
+                    {
+                        d.Set("Tabs", new PdfName("S"));
+                    }
                 }
                 else
                 {
@@ -1080,6 +1153,27 @@ public sealed class Editor : IPageOwner
             }
         }
 
+        if (structure is not null)
+        {
+            var pageRefs = new Dictionary<Page, PdfReference>(ReferenceEqualityComparer.Instance);
+            var indexes = new Dictionary<Page, int>(ReferenceEqualityComparer.Instance);
+            foreach (EditPage page in _pages.Values)
+            {
+                pageRefs[page] = pageRefs[page.Under] = page.Reference;
+                indexes[page] = indexes[page.Under] = page.Index;
+            }
+            var numbers = new Dictionary<int, int>();
+            for (int i = 0; i < _refs.Count; i++)
+            {
+                if (_refs[i] is { } reference)
+                {
+                    numbers.TryAdd(reference.Number, i);
+                }
+            }
+            structure.Write(new StructureEdit.Output(o => c.Add(o), c.Reserve, c.Set,
+                (reference, obj) => c.Replaced[reference.Number] = (reference, obj), Current), pageRefs, indexes, numbers);
+        }
+
         if (_layers.Count > 0 || _layerChanges.Count > 0)
         {
             WriteLayers(c, layerRefs, rootRef, Current);
@@ -1119,7 +1213,7 @@ public sealed class Editor : IPageOwner
             if (signing.Node is null)
             {
                 double[] r = signing.Rect;
-                c.Set(c.SignatureWidget!, new PdfDictionary()
+                PdfDictionary widget = new PdfDictionary()
                     .Set("Type", new PdfName("Annot"))
                     .Set("Subtype", new PdfName("Widget"))
                     .Set("FT", new PdfName("Sig"))
@@ -1128,7 +1222,12 @@ public sealed class Editor : IPageOwner
                     .Set("F", 132)
                     .Set("Rect", PdfArray.Of(r[0], r[1], r[2], r[3]))
                     .Set("P", _pages[signing.Page].Reference)
-                    .Set("AP", new PdfDictionary().Set("N", SignatureLook(c, lines, r[2] - r[0], r[3] - r[1]))));
+                    .Set("AP", new PdfDictionary().Set("N", SignatureLook(c, lines, r[2] - r[0], r[3] - r[1])));
+                if (c.SignatureKey is int signatureKey)
+                {
+                    widget.Set("StructParent", signatureKey);
+                }
+                c.Set(c.SignatureWidget!, widget);
             }
             else
             {
@@ -1250,6 +1349,7 @@ public sealed class Editor : IPageOwner
             throw new InvalidOperationException(
                 "a scope (opacity, transform, clip or layer) is still open on a page; close it first");
         }
+        _tags.CheckOpen(_pages.Values.SelectMany(p => new[] { p, p.Under }));
         long start = FirstNewNumber(incremental);
         Changes c = GetChanges((int)Math.Min(start, int.MaxValue));
         if (start + c.Added.Count >= int.MaxValue) // with room for an update's cross-reference stream

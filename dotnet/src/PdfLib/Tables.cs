@@ -104,10 +104,10 @@ public sealed class Table
     private double _padding = 4;
     private double? _leading;
     private double _borderWidth = 0.5;
-    private Document? _elementDocument; // with _element: the Table element, when drawn in a tagged document
+    private IPageOwner? _elementDocument; // with _element: the Table element, when drawn in a tagged document
     private Structure.Element? _element;
     // A row split between pages, when tagged: its document, body row index, TR element and cells.
-    private Document? _splitDocument;
+    private IPageOwner? _splitDocument;
     private int _splitRow;
     private Structure.Element? _splitTr;
     private List<Structure.Element?>? _splitCells;
@@ -426,15 +426,15 @@ public sealed class Table
         bool headersContent = true;
         if (Structure.Tagging(page))
         {
-            if ((start > 0 || done is not null) && _element is not null && ReferenceEquals(_elementDocument, page.Document))
+            if ((start > 0 || done is not null) && _element is not null && ReferenceEquals(_elementDocument, page.Owner))
             {
                 tableElement = _element;
                 headersContent = false;
             }
             else
             {
-                tableElement = _element = new Structure.Element("Table", page.Document!.CurrentGroup);
-                _elementDocument = page.Document;
+                tableElement = _element = new Structure.Element("Table", page.Owner.Tags.Current);
+                _elementDocument = page.Owner;
             }
         }
         ContentBuilder c = page.Content;
@@ -444,12 +444,12 @@ public sealed class Table
         {
             // A row split between pages is one TR element, its cells one element each.
             bool goOn = tableElement is not null && laid.Before is not null && _splitTr is not null
-                && ReferenceEquals(_splitDocument, page.Document) && _splitRow == laid.Number;
+                && ReferenceEquals(_splitDocument, page.Owner) && _splitRow == laid.Number;
             Tagged tagged = DrawRow(page, laid, y, resources, tableElement, !laid.Row.Header || headersContent,
                 goOn ? _splitTr : null, goOn ? _splitCells : null);
             if (tableElement is not null && stopped is not null && laid.Number == index)
             {
-                _splitDocument = page.Document;
+                _splitDocument = page.Owner;
                 _splitRow = index;
                 _splitTr = tagged.Tr;
                 _splitCells = tagged.Cells;

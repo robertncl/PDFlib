@@ -21,25 +21,9 @@ public final class EditPage extends Page {
             return page.getBox();
         }
 
-        // Links, annotations and fields go on the page, in the layer open here.
-
         @Override
-        void link(double[] rect, String uri, Page target, Double top, String contents, Structure.Element element) {
-            page.getLinks().add(new Link(rect, uri, target, top, contents == null || contents.isEmpty() ? null : contents,
-                    currentLayer(), null));
-        }
-
-        @Override
-        void annotate(Annotation.New annotation) {
-            annotation.layer = currentLayer();
-            page.getAnnotations().add(annotation);
-        }
-
-        @Override
-        void addField(Forms.NewField field) {
-            owner().claimFieldName(field.name);
-            field.layer = currentLayer();
-            page.getFields().add(field);
+        Page target() {
+            return page; // links, annotations and fields go on the page, in the layer open here
         }
     }
 
@@ -52,6 +36,7 @@ public final class EditPage extends Page {
     private boolean rotated;
     boolean flatten; // set by the editor when the page's fields are flattened
     boolean signature; // set by the editor when a new signature field goes on the page
+    Structure.Place signaturePlace; // its place in the structure tree
     final java.util.List<double[]> redactions = new java.util.ArrayList<>();
 
     EditPage(Editor editor, int index, PdfReference ref, PdfDictionary dictionary, double[] box, int rotation) {

@@ -58,12 +58,12 @@ final class Structure {
      * hold several, for text on several lines.
      */
     static Place place(Page page, String tag, Element element) {
-        Document doc = page.getDocument();
-        if (doc == null || !doc.isTagged()) {
+        Tags tags = page.owner().tags();
+        if (!tags.on) {
             return null;
         }
         if (element == null) {
-            element = page.marked != null ? page.marked : doc.currentGroup();
+            element = page.marked != null ? page.marked : tags.current();
             if (!element.role.equals(tag)
                     || (!tag.equals("Link") && element.kids.stream().anyMatch(kid -> kid instanceof Place))) {
                 element = new Element(tag, element, null, null);
@@ -123,10 +123,59 @@ final class Structure {
         }
     }
 
+    /** What a document and an editor share: whether they are tagged, and the elements made so far. */
+    static final class Tags {
+        boolean on;
+        final Element root = new Element("Document", null, null, null); // the element everything is in
+        final java.util.ArrayDeque<Element> groups = new java.util.ArrayDeque<>(); // open now
+        final Map<String, String> roles = new LinkedHashMap<>(); // structure types of its own -> standard types
+
+        Element current() {
+            return groups.isEmpty() ? root : groups.peek();
+        }
+
+        String role(String tag) {
+            return roles.getOrDefault(tag, tag);
+        }
+
+        void addRole(String name, String role) {
+            if (name == null || name.isEmpty() || STANDARD_TYPES.contains(name) || name.equals("Artifact")) {
+                throw new IllegalArgumentException("a structure type of your own needs a name that is not a standard one");
+            }
+            if (role == null || !STANDARD_TYPES.contains(role)) {
+                throw new IllegalArgumentException("'" + role + "' is not a standard structure type (14.8.4)");
+            }
+            if (!roles.getOrDefault(name, role).equals(role)) {
+                throw new IllegalArgumentException("'" + name + "' has the role '" + roles.get(name) + "' already");
+            }
+            roles.put(name, role);
+        }
+
+        StructureGroup group(String tag, String alt) {
+            if (!on) {
+                throw new IllegalStateException("the document is not tagged; call setTagged first");
+            }
+            checkTag(tag, roles, false);
+            Element element = new Element(tag, current(), alt, null);
+            element.role = role(tag);
+            groups.push(element);
+            return new StructureGroup(groups, element);
+        }
+
+        /** Throws IllegalStateException if a group, or marked content on a page, is still open. */
+        void checkOpen(java.util.Collection<? extends Page> pages) {
+            if (!groups.isEmpty()) {
+                throw new IllegalStateException("a structure group is still open; close it first");
+            }
+            if (pages.stream().anyMatch(page -> page.marking)) {
+                throw new IllegalStateException("marked content is still open on a page; close it first");
+            }
+        }
+    }
+
     /** Whether drawing on {@code page} now makes structure elements. */
     static boolean tagging(Page page) {
-        Document doc = page.getDocument();
-        return doc != null && doc.isTagged() && !page.marking;
+        return page.owner().tags().on && !page.marking;
     }
 
     static boolean begin(Page page, String tag) {
@@ -147,9 +196,9 @@ final class Structure {
             page.getContent().beginMarkedContent("Artifact");
             return true;
         }
-        Element element = new Element(tag, parent != null ? parent : page.getDocument().currentGroup(), alt,
+        Element element = new Element(tag, parent != null ? parent : page.owner().tags().current(), alt,
                 attributes);
-        element.role = page.getDocument().role(tag);
+        element.role = page.owner().tags().role(tag);
         int mcid = page.nextMcid++;
         element.kids.add(new Content(page, mcid));
         page.marked = element;
@@ -198,25 +247,22 @@ final class Structure {
     }
 
     /**
-     * Writes the structure tree root, the elements (in pre-order) and the parent tree;
-     * {@code noteIds} gives each Note an ID, as PDF/UA asks; {@code roles} is the role map (14.7.3).
+     * Writes {@code elements}, whose references (and those of the elements they are in) are in
+     * {@code refs}. Their entries in the parent tree go to {@code nums}, and those of notes in the ID
+     * tree to {@code notes}, if {@code noteIds}. {@code streams} are the forms that content drawn on a
+     * page being edited is in.
      */
-    static PdfReference write(Element root, PdfWriter writer, Map<Page, PdfReference> pageRefs,
-            Map<Page, Integer> parentKeys, AnnotationKeys annotations, boolean noteIds, Map<String, String> roles) {
-        PdfReference treeRef = writer.reserve();
-        List<Element> elements = preorder(root);
-        Map<Element, PdfReference> refs = new IdentityHashMap<>();
-        for (Element e : elements) {
-            refs.put(e, writer.reserve());
-        }
+    static void writeElements(List<Element> elements, Map<Element, PdfReference> refs,
+            java.util.function.BiConsumer<PdfReference, PdfObject> set, Map<Page, PdfReference> pageRefs,
+            Map<Page, Integer> parentKeys, AnnotationKeys annotations, boolean noteIds,
+            Map<Page, PdfReference> streams, PdfArray nums, PdfArray notes) {
         Map<Integer, Map<Integer, PdfReference>> byMcid = new TreeMap<>(); // parent tree key -> MCID -> element
-        PdfArray notes = new PdfArray(); // the names in the IDTree: each Note's ID and element
         Map<Integer, PdfReference> byKey = new TreeMap<>(); // an annotation's parent tree key -> element
         for (Element element : elements) {
             PdfDictionary d = new PdfDictionary()
                     .put("Type", new PdfName("StructElem"))
                     .put("S", new PdfName(element.tag))
-                    .put("P", element.parent != null ? refs.get(element.parent) : treeRef);
+                    .put("P", refs.get(element.parent));
             if (noteIds && element.role.equals("Note")) { // in the order of the names, as the tree must be
                 PdfString id = new PdfString(String.format("note-%08d", notes.size() / 2 + 1)
                         .getBytes(java.nio.charset.StandardCharsets.US_ASCII));
@@ -249,7 +295,10 @@ final class Structure {
                 }
                 Content c = (Content) kid;
                 byMcid.computeIfAbsent(parentKeys.get(c.page()), k -> new TreeMap<>()).put(c.mcid(), refs.get(element));
-                if (c.page() == pg) {
+                if (streams.containsKey(c.page())) {
+                    kids.add(new PdfDictionary().put("Type", new PdfName("MCR")).put("Pg", pageRefs.get(c.page()))
+                            .put("Stm", streams.get(c.page())).put("MCID", c.mcid()));
+                } else if (c.page() == pg) {
                     kids.add(new PdfInteger(c.mcid()));
                 } else {
                     kids.add(new PdfDictionary().put("Type", new PdfName("MCR")).put("Pg", pageRefs.get(c.page()))
@@ -275,9 +324,8 @@ final class Structure {
                 });
                 d.put("A", a);
             }
-            writer.set(refs.get(element), d);
+            set.accept(refs.get(element), d);
         }
-        PdfArray nums = new PdfArray();
         byMcid.forEach((key, mcids) -> {
             nums.add(new PdfInteger(key));
             PdfArray owners = new PdfArray();
@@ -288,6 +336,24 @@ final class Structure {
             nums.add(new PdfInteger(key));
             nums.add(owner);
         });
+    }
+
+    /**
+     * Writes the structure tree root, the elements (in pre-order) and the parent tree;
+     * {@code noteIds} gives each Note an ID, as PDF/UA asks; {@code roles} is the role map (14.7.3).
+     */
+    static PdfReference write(Element root, PdfWriter writer, Map<Page, PdfReference> pageRefs,
+            Map<Page, Integer> parentKeys, AnnotationKeys annotations, boolean noteIds, Map<String, String> roles) {
+        PdfReference treeRef = writer.reserve();
+        List<Element> elements = preorder(root);
+        Map<Element, PdfReference> refs = new IdentityHashMap<>();
+        for (Element e : elements) {
+            refs.put(e, writer.reserve());
+        }
+        refs.put(null, treeRef);
+        PdfArray nums = new PdfArray();
+        PdfArray notes = new PdfArray(); // the names in the IDTree: each Note's ID and element
+        writeElements(elements, refs, writer::set, pageRefs, parentKeys, annotations, noteIds, Map.of(), nums, notes);
         PdfReference parentTree = writer.add(new PdfDictionary().put("Nums", nums));
         PdfDictionary tree = new PdfDictionary()
                 .put("Type", new PdfName("StructTreeRoot"))

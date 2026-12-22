@@ -19,9 +19,9 @@ internal static class Structure
         "Ruby", "RB", "RT", "RP", "Warichu", "WT", "WP", "Figure", "Formula", "Form",
     };
 
-    internal static void CheckTag(string tag, IReadOnlyDictionary<string, string>? roles, bool artifact)
+    internal static void CheckTag(string tag, IReadOnlyDictionary<string, string> roles, bool artifact)
     {
-        if (tag is null || !(StandardTypes.Contains(tag) || (roles is not null && roles.ContainsKey(tag)) || (artifact && tag == "Artifact")))
+        if (tag is null || !(StandardTypes.Contains(tag) || roles.ContainsKey(tag) || (artifact && tag == "Artifact")))
         {
             throw new ArgumentException($"'{tag}' is not a standard structure type (14.8.4)" + (artifact ? " or Artifact" : "")
                 + "; give a type of your own a role with AddRole");
@@ -50,13 +50,14 @@ internal static class Structure
     /// </summary>
     internal static Place? PlaceOf(Page page, string tag, Element? element = null)
     {
-        if (page.Document is not { Tagged: true } document)
+        Tags tags = page.Owner.Tags;
+        if (!tags.On)
         {
             return null;
         }
         if (element is null)
         {
-            element = page.Marked ?? document.CurrentGroup;
+            element = page.Marked ?? tags.Current;
             if (element.Role != tag || (tag != "Link" && element.Kids.Exists(kid => kid is Place)))
             {
                 element = new Element(tag, element);
@@ -122,8 +123,73 @@ internal static class Structure
         internal List<(string Key, object Value)>? Attributes { get; }
     }
 
+    /// <summary>What a document and an editor share: whether they are tagged, and the elements made so far.</summary>
+    internal sealed class Tags
+    {
+        internal bool On { get; set; }
+
+        internal Element Root { get; } = new("Document", null); // the element everything is in
+
+        internal Stack<Element> Groups { get; } = new(); // open now
+
+        internal Dictionary<string, string> Roles { get; } = new(); // structure types of its own -> standard types
+
+        internal List<(string Name, string Role)> RoleOrder { get; } = new(); // those added here
+
+        internal Element Current => Groups.TryPeek(out Element? top) ? top : Root;
+
+        internal string RoleOf(string tag) => Roles.TryGetValue(tag, out string? role) ? role : tag;
+
+        internal void AddRole(string name, string role)
+        {
+            if (string.IsNullOrEmpty(name) || StandardTypes.Contains(name) || name == "Artifact")
+            {
+                throw new ArgumentException("a structure type of your own needs a name that is not a standard one");
+            }
+            if (role is null || !StandardTypes.Contains(role))
+            {
+                throw new ArgumentException($"'{role}' is not a standard structure type (14.8.4)");
+            }
+            if (Roles.TryGetValue(name, out string? had))
+            {
+                if (had != role)
+                {
+                    throw new ArgumentException($"'{name}' has the role '{had}' already");
+                }
+                return;
+            }
+            Roles[name] = role;
+            RoleOrder.Add((name, role));
+        }
+
+        internal StructureGroup Group(string tag, string? alt)
+        {
+            if (!On)
+            {
+                throw new InvalidOperationException("the document is not tagged; set Tagged first");
+            }
+            CheckTag(tag, Roles, false);
+            var element = new Element(tag, Current, alt, role: RoleOf(tag));
+            Groups.Push(element);
+            return new StructureGroup(Groups, element);
+        }
+
+        /// <summary>Throws InvalidOperationException if a group, or marked content on a page, is still open.</summary>
+        internal void CheckOpen(IEnumerable<Page> pages)
+        {
+            if (Groups.Count > 0)
+            {
+                throw new InvalidOperationException("a structure group is still open; close it first");
+            }
+            if (pages.Any(page => page.Marking))
+            {
+                throw new InvalidOperationException("marked content is still open on a page; close it first");
+            }
+        }
+    }
+
     /// <summary>Whether drawing on <paramref name="page"/> now makes structure elements.</summary>
-    internal static bool Tagging(Page page) => page.Document is { Tagged: true } && !page.Marking;
+    internal static bool Tagging(Page page) => page.Owner.Tags.On && !page.Marking;
 
     /// <summary>
     /// Opens marked content for a new element of <paramref name="tag"/> (or an artifact) on
@@ -143,7 +209,7 @@ internal static class Structure
             page.Content.BeginMarkedContent("Artifact");
             return true;
         }
-        var element = new Element(tag, parent ?? page.Document!.CurrentGroup, alt, attributes, page.Document!.RoleOf(tag));
+        var element = new Element(tag, parent ?? page.Owner.Tags.Current, alt, attributes, page.Owner.Tags.RoleOf(tag));
         int mcid = page.NextMcid++;
         element.Kids.Add(new Content(page, mcid));
         page.Marked = element;
@@ -217,30 +283,25 @@ internal static class Structure
     }
 
     /// <summary>
-    /// Writes the structure tree root, the elements (in pre-order) and the parent tree;
-    /// <paramref name="noteIds"/> gives each Note an ID, as PDF/UA asks;
-    /// <paramref name="roles"/> is the role map (14.7.3).
+    /// Writes <paramref name="elements"/>, whose references (and those of the elements they are in)
+    /// are in <paramref name="refs"/>. Their entries in the parent tree go to <paramref name="nums"/>,
+    /// and those of notes in the ID tree to <paramref name="notes"/>, if <paramref name="noteIds"/>.
+    /// <paramref name="streams"/> are the forms that content drawn on a page being edited is in, and
+    /// <paramref name="treeRef"/> the tree root, for an element in no other.
     /// </summary>
-    internal static PdfReference Write(Element root, PdfWriter writer, Dictionary<Page, PdfReference> pageRefs,
-        Dictionary<Page, int> parentKeys, AnnotationKeys annotations, bool noteIds = false,
-        List<(string Name, string Role)>? roles = null)
+    internal static void WriteElements(IEnumerable<Element> elements, Dictionary<Element, PdfReference> refs,
+        Action<PdfReference, PdfObject> set, Dictionary<Page, PdfReference> pageRefs, Dictionary<Page, int> parentKeys,
+        AnnotationKeys annotations, bool noteIds, Dictionary<Page, PdfReference>? streams, PdfArray nums, PdfArray notes,
+        PdfReference? treeRef = null)
     {
-        PdfReference treeRef = writer.Reserve();
-        List<Element> elements = Preorder(root);
-        var refs = new Dictionary<Element, PdfReference>(ReferenceEqualityComparer.Instance);
-        foreach (Element e in elements)
-        {
-            refs[e] = writer.Reserve();
-        }
         var byMcid = new SortedDictionary<int, SortedDictionary<int, PdfReference>>(); // parent tree key -> MCID -> element
-        var notes = new PdfArray(); // the names in the IDTree: each Note's ID and element
         var byKey = new SortedDictionary<int, PdfReference>(); // an annotation's parent tree key -> element
         foreach (Element element in elements)
         {
             var d = new PdfDictionary()
                 .Set("Type", new PdfName("StructElem"))
                 .Set("S", new PdfName(element.Tag))
-                .Set("P", element.Parent is null ? treeRef : refs[element.Parent]);
+                .Set("P", element.Parent is null ? treeRef! : refs[element.Parent]);
             if (noteIds && element.Role == "Note") // in the order of the names, as the tree must be
             {
                 var id = new PdfString(System.Text.Encoding.ASCII.GetBytes($"note-{notes.Count / 2 + 1:D8}"));
@@ -276,7 +337,12 @@ internal static class Structure
                     byMcid[key] = mcids = new SortedDictionary<int, PdfReference>();
                 }
                 mcids[c.Mcid] = refs[element];
-                if (ReferenceEquals(c.Page, pg))
+                if (streams is not null && streams.TryGetValue(c.Page, out PdfReference? stream))
+                {
+                    kids.Add(new PdfDictionary().Set("Type", new PdfName("MCR")).Set("Pg", pageRefs[c.Page])
+                        .Set("Stm", stream).Set("MCID", c.Mcid));
+                }
+                else if (ReferenceEquals(c.Page, pg))
                 {
                     kids.Add(new PdfInteger(c.Mcid));
                 }
@@ -306,9 +372,8 @@ internal static class Structure
                 }
                 d.Set("A", a);
             }
-            writer.Set(refs[element], d);
+            set(refs[element], d);
         }
-        var nums = new PdfArray();
         foreach (var (key, mcids) in byMcid)
         {
             nums.Add(new PdfInteger(key));
@@ -319,6 +384,28 @@ internal static class Structure
             nums.Add(new PdfInteger(key));
             nums.Add(owner);
         }
+    }
+
+    /// <summary>
+    /// Writes the structure tree root, the elements (in pre-order) and the parent tree;
+    /// <paramref name="noteIds"/> gives each Note an ID, as PDF/UA asks;
+    /// <paramref name="roles"/> is the role map (14.7.3).
+    /// </summary>
+    internal static PdfReference Write(Element root, PdfWriter writer, Dictionary<Page, PdfReference> pageRefs,
+        Dictionary<Page, int> parentKeys, AnnotationKeys annotations, bool noteIds = false,
+        List<(string Name, string Role)>? roles = null)
+    {
+        PdfReference treeRef = writer.Reserve();
+        List<Element> elements = Preorder(root);
+        var refs = new Dictionary<Element, PdfReference>(ReferenceEqualityComparer.Instance);
+        foreach (Element e in elements)
+        {
+            refs[e] = writer.Reserve();
+        }
+        var nums = new PdfArray();
+        var notes = new PdfArray(); // the names in the IDTree: each Note's ID and element
+        WriteElements(elements, refs, (reference, obj) => writer.Set(reference, obj), pageRefs, parentKeys, annotations,
+            noteIds, null, nums, notes, treeRef);
         PdfReference parentTree = writer.Add(new PdfDictionary().Set("Nums", nums));
         PdfDictionary tree = new PdfDictionary()
             .Set("Type", new PdfName("StructTreeRoot"))

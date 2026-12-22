@@ -38,12 +38,9 @@ public final class Document implements PageOwner {
     private final List<Bookmark> bookmarks = new ArrayList<>();
     private final java.util.Set<String> fieldNames = new java.util.HashSet<>();
     private String language;
-    private boolean tagged;
+    private final Structure.Tags tags = new Structure.Tags();
     private String pdfa;
     private boolean pdfua;
-    final Map<String, String> roles = new java.util.LinkedHashMap<>(); // structure types of its own -> standard types
-    private final Structure.Element structure = new Structure.Element("Document", null, null, null);
-    private final java.util.ArrayDeque<Structure.Element> groups = new java.util.ArrayDeque<>();
     private final java.util.TreeMap<Integer, Navigation.Label> labels = new java.util.TreeMap<>(); // by first page
     private final List<Navigation.NewFile> files = new ArrayList<>();
     private String pageLayout;
@@ -330,7 +327,7 @@ public final class Document implements PageOwner {
 
     /** Whether the document is tagged (14.8). */
     public boolean isTagged() {
-        return tagged;
+        return tags.on;
     }
 
     /**
@@ -343,7 +340,7 @@ public final class Document implements PageOwner {
         if (!pages.isEmpty()) {
             throw new IllegalStateException("set tagged before adding pages");
         }
-        this.tagged = tagged;
+        tags.on = tagged;
     }
 
     /** The PDF/A level the document is written to (such as "2U"), or null. */
@@ -377,17 +374,13 @@ public final class Document implements PageOwner {
      * @throws IllegalStateException if the document is not tagged and has pages already
      */
     public void setPdfUa(boolean pdfua) {
-        if (pdfua && !tagged) {
+        if (pdfua && !tags.on) {
             if (!pages.isEmpty()) {
                 throw new IllegalStateException("set pdfua before adding pages");
             }
-            tagged = true;
+            tags.on = true;
         }
         this.pdfua = pdfua;
-    }
-
-    String role(String tag) {
-        return roles.getOrDefault(tag, tag);
     }
 
     /**
@@ -396,16 +389,7 @@ public final class Document implements PageOwner {
      * the role map (14.7.3).
      */
     public void addRole(String name, String role) {
-        if (name == null || name.isEmpty() || Structure.STANDARD_TYPES.contains(name) || name.equals("Artifact")) {
-            throw new IllegalArgumentException("a structure type of your own needs a name that is not a standard one");
-        }
-        if (role == null || !Structure.STANDARD_TYPES.contains(role)) {
-            throw new IllegalArgumentException("'" + role + "' is not a standard structure type (14.8.4)");
-        }
-        if (!roles.getOrDefault(name, role).equals(role)) {
-            throw new IllegalArgumentException("'" + name + "' has the role '" + roles.get(name) + "' already");
-        }
-        roles.put(name, role);
+        tags.addRole(name, role);
     }
 
     /** As {@link #group(String, String)}, with no alternate text. */
@@ -427,18 +411,16 @@ public final class Document implements PageOwner {
      * @throws IllegalStateException if the document is not tagged
      */
     public StructureGroup group(String tag, String alt) {
-        if (!tagged) {
-            throw new IllegalStateException("the document is not tagged; call setTagged first");
-        }
-        Structure.checkTag(tag, roles, false);
-        Structure.Element element = new Structure.Element(tag, currentGroup(), alt, null);
-        element.role = role(tag);
-        groups.push(element);
-        return new StructureGroup(groups, element);
+        return tags.group(tag, alt);
     }
 
     Structure.Element currentGroup() {
-        return groups.isEmpty() ? structure : groups.peek();
+        return tags.current();
+    }
+
+    @Override
+    public Structure.Tags tags() {
+        return tags;
     }
 
     /** Whether streams are compressed when written; see {@link PdfWriter#setCompress}. */
@@ -500,20 +482,15 @@ public final class Document implements PageOwner {
         if (pages.isEmpty()) {
             throw new IllegalStateException("a document needs at least one page");
         }
-        if (!groups.isEmpty()) {
-            throw new IllegalStateException("a structure group is still open; close it first");
-        }
+        tags.checkOpen(pages);
         for (Page page : pages) {
-            if (page.marking) {
-                throw new IllegalStateException("marked content is still open on a page; close it first");
-            }
             if (!page.scopes.isEmpty()) {
                 throw new IllegalStateException(
                         "a scope (opacity, transform, clip or layer) is still open on a page; close it first");
             }
         }
         if (pdfa != null) {
-            if (pdfa.endsWith("A") && !(tagged && language != null && !language.isEmpty())) {
+            if (pdfa.endsWith("A") && !(tags.on && language != null && !language.isEmpty())) {
                 throw new IllegalStateException("PDF/A-" + pdfa + " needs a tagged document and its language");
             }
             Pdfa.check(pdfa, version, encryption != null || !recipients.isEmpty(), fonts.keySet(), pages, imageOrder);
@@ -534,7 +511,7 @@ public final class Document implements PageOwner {
                 granted.add((Integer) encryption[2]);
             }
             recipients.forEach(group -> granted.add(group.permissions()));
-            Pdfua.check(this, version, fonts.keySet(), granted, layers, structure);
+            Pdfua.check(this, version, fonts.keySet(), granted, layers, tags.root);
         }
         PdfWriter writer = new PdfWriter(version, compress);
         writer.setObjectStreams(objectStreams);
@@ -585,7 +562,7 @@ public final class Document implements PageOwner {
         List<PdfReference> formFields = new ArrayList<>();
         // In a tagged document, each page with marked content has a key in the parent tree (14.7.4.4).
         Map<Page, Integer> parentKeys = new java.util.IdentityHashMap<>();
-        if (tagged) {
+        if (tags.on) {
             for (Page page : pages) {
                 if (page.nextMcid > 0) {
                     parentKeys.put(page, parentKeys.size());
@@ -670,7 +647,7 @@ public final class Document implements PageOwner {
             if (parentKeys.containsKey(page)) {
                 pageDict.put("StructParents", parentKeys.get(page));
             }
-            if (tagged && annots.size() > 0) {
+            if (tags.on && annots.size() > 0) {
                 pageDict.put("Tabs", new PdfName("S")); // tab through the annotations in structure order
             }
             kids.add(pageRefs.get(page));
@@ -678,7 +655,7 @@ public final class Document implements PageOwner {
         }
         writer.set(pagesRef, new PdfDictionary()
                 .put("Type", new PdfName("Pages")).put("Kids", kids).put("Count", kids.size()));
-        PdfReference tree = tagged ? Structure.write(structure, writer, pageRefs, parentKeys, annotationKeys, pdfua, roles) : null;
+        PdfReference tree = tags.on ? Structure.write(tags.root, writer, pageRefs, parentKeys, annotationKeys, pdfua, tags.roles) : null;
         PdfReference metadata = null;
         PdfReference profile = null;
         if (pdfa != null) {
