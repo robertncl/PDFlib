@@ -108,4 +108,14 @@ public class PdfaTests
         plain.AddPage().AddLink(0, 0, 10, 10, "https://example.com");
         Assert.DoesNotContain("/F 4", Encoding.Latin1.GetString(plain.ToBytes()));
     }
+
+    [Fact]
+    public void LevelA()
+    {
+        var doc = new Document { PdfA = "2a", Tagged = true };
+        doc.AddPage().DrawText("Hello", 72, 700, TrueTypeFont.Open(TestData("font.ttf")));
+        Assert.Contains("tagged document and its language", Assert.Throws<InvalidOperationException>(() => doc.ToBytes()).Message);
+        doc.Language = "en";
+        Assert.Equal("0dd6543b391cde6baf8a03b3ee4fb828e740e3f1318392ee6286b7a93355c348", Sha256(doc.ToBytes()));
+    }
 }

@@ -14,6 +14,7 @@ DATA = Path(__file__).resolve().parents[2] / "testdata"
 
 # Built the same way in the Java and .NET suites.
 PDFA_SHA256 = "13e17fc26127cac785408d923ecb7b73bfad6a556b7cb1582d83082e0b64ea01"
+LEVEL_A_SHA256 = "0dd6543b391cde6baf8a03b3ee4fb828e740e3f1318392ee6286b7a93355c348"
 ICC_SHA256 = "bed0acb8cd91666ba651e6a0b1e3f5c8c5e85d4c06d74d65628effbfe57a57eb"
 
 RDF = "{http://www.w3.org/1999/02/22-rdf-syntax-ns#}"
@@ -47,6 +48,25 @@ def sample(object_streams: bool = False) -> bytes:
 def test_identical_across_languages():
     assert hashlib.sha256(srgb_profile()).hexdigest() == ICC_SHA256
     assert hashlib.sha256(sample()).hexdigest() == PDFA_SHA256
+
+
+def test_level_a():
+    font = TrueTypeFont.open(DATA / "font.ttf")
+    doc = Document()
+    doc.pdfa = "3a"
+    with pytest.raises(ValueError, match="tagged document and its language"):
+        doc.add_page()
+        doc.to_bytes()
+    doc = Document()
+    doc.pdfa = "2A"
+    doc.tagged = True
+    doc.add_page().draw_text("Hello", 72, 700, font=font)
+    with pytest.raises(ValueError, match="tagged document and its language"):
+        doc.to_bytes()
+    doc.language = "en"
+    assert hashlib.sha256(doc.to_bytes()).hexdigest() == LEVEL_A_SHA256
+    assert b"<pdfaid:conformance>A</pdfaid:conformance>" in (
+        pypdf.PdfReader(io.BytesIO(doc.to_bytes())).trailer["/Root"]["/Metadata"].get_data())
 
 
 def test_icc_profile():
@@ -162,7 +182,7 @@ def test_refuses_what_pdfa_does_not_allow():
     d.add_page().draw_image(Image.from_bytes(jpeg), 0, 0)
     with pytest.raises(ValueError, match="CMYK"):
         d.to_bytes()
-    with pytest.raises(ValueError, match="2B, 2U, 3B, 3U"):
+    with pytest.raises(ValueError, match="2A, 2B, 2U, 3A, 3B, 3U"):
         Document().pdfa = "1b"
     d = Document()
     d.pdfa = "3b"

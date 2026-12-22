@@ -23,7 +23,7 @@ if TYPE_CHECKING:
     from .document import Document, DocumentInfo
 
 #: The levels this library writes: part 2 or 3, level B or U.
-LEVELS = ("2B", "2U", "3B", "3U")
+LEVELS = ("2A", "2B", "2U", "3A", "3B", "3U")
 
 #: The output condition the profile describes, as the ICC registry names it.
 OUTPUT_CONDITION = "sRGB IEC61966-2.1"
@@ -181,6 +181,8 @@ def check(doc: "Document") -> None:
     level = doc.pdfa
     if _version(doc.version) > (1, 7):
         raise ValueError(f"PDF/A-{level} is based on PDF 1.7; the document is version {doc.version}")
+    if level[1] == "A" and not (doc.tagged and doc.language):
+        raise ValueError(f"PDF/A-{level} needs a tagged document and its language")
     if doc._encryption is not None or doc._recipients:
         raise ValueError("PDF/A does not allow encryption")
     standard = sorted(key for key in doc._fonts if isinstance(key, str))

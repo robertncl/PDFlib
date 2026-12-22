@@ -345,13 +345,14 @@ public final class Document implements PageOwner {
         this.tagged = tagged;
     }
 
-    /** The PDF/A level the document is written to ("2B", "2U", "3B" or "3U"), or null. */
+    /** The PDF/A level the document is written to (such as "2U"), or null. */
     public String getPdfA() {
         return pdfa;
     }
 
     /**
-     * Writes the document to a PDF/A level: "2B", "2U", "3B" or "3U" (ISO 19005-2 and -3), or null
+     * Writes the document to a PDF/A level: "2B", "2U", "3B" or "3U" (ISO 19005-2 and -3), or for
+     * tagged documents with a language "2A" or "3A"; or null
      * for none. Writing then adds the XMP metadata, an sRGB output intent and a file identifier,
      * and throws IllegalStateException for what PDF/A does not allow, such as standard (not
      * embedded) fonts or encryption.
@@ -488,6 +489,9 @@ public final class Document implements PageOwner {
             }
         }
         if (pdfa != null) {
+            if (pdfa.endsWith("A") && !(tagged && language != null && !language.isEmpty())) {
+                throw new IllegalStateException("PDF/A-" + pdfa + " needs a tagged document and its language");
+            }
             Pdfa.check(pdfa, version, encryption != null || !recipients.isEmpty(), fonts.keySet(), pages, imageOrder);
             if (!files.isEmpty() && pdfa.startsWith("2")) {
                 throw new IllegalStateException(

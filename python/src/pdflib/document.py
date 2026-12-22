@@ -1040,7 +1040,8 @@ class Document:
     @property
     def pdfa(self) -> str | None:
         """The PDF/A level the document is written to, or None: ``"2B"``,
-        ``"2U"``, ``"3B"`` or ``"3U"`` (see :mod:`pdflib.pdfa`). Writing then
+        ``"2U"``, ``"3B"`` or ``"3U"``, or for tagged documents ``"2A"`` or
+        ``"3A"`` (see :mod:`pdflib.pdfa`). Writing then
         adds the XMP metadata, an sRGB output intent and a file identifier, and
         raises ValueError for what PDF/A does not allow, such as standard
         (not embedded) fonts or encryption."""
