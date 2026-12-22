@@ -17,9 +17,11 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Callable, Sequence
 
 from .content import ContentBuilder, _num
-from .fonts import standard_font
+from .fonts import StandardFont
 from .objects import (PdfArray, PdfDictionary, PdfInteger, PdfName, PdfObject, PdfReal, PdfReference, PdfStream,
                       PdfString)
+
+from .truetype import TrueTypeFont
 
 if TYPE_CHECKING:
     from .reader import PdfReader
@@ -107,6 +109,8 @@ class _New:
         self.color = color
         self.opacity = _opacity(opacity)
         self.layer: object = None  # the Layer open when the annotation was added
+        self.font: StandardFont | TrueTypeFont | None = None  # of the text it shows
+        self.font_ref: PdfReference | None = None  # the embedded font, while the annotation is written
         self.place: "_Place | None" = None  # its place in the structure tree, in a tagged document
 
     def entries(self, d: dict) -> None:
@@ -323,16 +327,19 @@ class _Ink(_New):
 class _Text(_New):
     """FreeText (12.5.6.6) and Stamp (12.5.6.12): text shown on the page."""
 
-    def __init__(self, subtype: str, rect: tuple[float, float, float, float], text: str, font: str, size: float,
-                 color: Color, border: Color | None, align: str, author: str | None, opacity: float | None) -> None:
+    def __init__(self, subtype: str, rect: tuple[float, float, float, float], text: str,
+                 font: str | StandardFont | TrueTypeFont, size: float, color: Color, border: Color | None, align: str,
+                 author: str | None, opacity: float | None) -> None:
+        from .document import _font  # imported here: document imports this module
+
         _finite(size)
         if size <= 0:
             raise ValueError("font size must be positive")
         if align not in ("left", "center", "right"):
             raise ValueError("align must be left, center or right")
-        self.font = standard_font(font)
-        self.font.encode(text.replace("\n", ""))  # fails now for characters the font cannot show
         super().__init__(rect, text, author, color, opacity)
+        self.font: StandardFont | TrueTypeFont = _font(font)
+        self.font.encode(text.replace("\n", " "))  # fails now for characters the font cannot show
         self.subtype = subtype
         self.text = str(text)
         self.size = float(size)
@@ -354,7 +361,7 @@ class _Text(_New):
 
         x1, y1, x2, y2 = self.rect
         font = self.font
-        resources["Font"] = {"F1": font.to_dictionary()}
+        resources["Font"] = {"F1": font.to_dictionary() if isinstance(font, StandardFont) else self.font_ref}
         border = self.border if self.subtype == "FreeText" else self.color
         if border is not None:
             c.set_line_width(2 if self.subtype == "Stamp" else 1).set_stroke_rgb(*border)
@@ -378,18 +385,19 @@ class _Text(_New):
             offset = {"left": 0.0, "center": (width - line_width) / 2, "right": width - line_width}[self.align]
             c.set_text_matrix(1, 0, 0, 1, x1 + pad + offset, baseline)
             if codes:
-                c.show_text(codes)
+                c.show_kerned(font.kerned(codes))
             baseline -= leading
         c.end_text().restore_state()
 
 
 def write_annotations(add: Add, annotations: Sequence[_New], layers: dict[int, PdfReference],
-                      keys: "AnnotationKeys | None" = None) -> list[PdfReference]:
+                      fonts: "dict[Any, PdfReference]", keys: "AnnotationKeys | None" = None) -> list[PdfReference]:
     """Write each annotation's appearance stream, then the annotation; return their references.
     ``layers`` are the groups' references, by id of their Layer, for the OC entries;
-    ``keys`` notes those in the structure tree."""
+    ``fonts`` the embedded fonts'; ``keys`` notes those in the structure tree."""
     refs = []
     for annotation in annotations:
+        annotation.font_ref = fonts.get(annotation.font)
         d = annotation.to_dictionary(add)
         if annotation.layer is not None:
             d["OC"] = layers[id(annotation.layer)]

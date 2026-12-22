@@ -30,6 +30,7 @@ PARENTS = {
 def check(doc: "Document") -> None:
     """Raise ValueError if the document is not, as far as can be seen, PDF/UA-1."""
     from .annotations import _Text
+    from .fonts import StandardFont
     from .writer import _version
 
     if _version(doc.version) > (1, 7):
@@ -50,10 +51,13 @@ def check(doc: "Document") -> None:
     if any(layer.printable is not None for layer in doc._layers):
         raise ValueError("PDF/UA does not allow a layer's printing to differ from its showing (no AS entry)")
     for number, page in enumerate(doc.pages, 1):
-        if any(isinstance(a, _Text) for a in page.annotations):
-            raise ValueError("free text and stamp annotations use a standard font, which PDF/UA does not allow")
-        if page.fields:
-            raise ValueError("form fields use standard fonts, which PDF/UA does not allow")
+        if any(isinstance(a, _Text) and isinstance(a.font, StandardFont) for a in page.annotations):
+            raise ValueError("free text and stamp annotations need an embedded font for PDF/UA: a TrueTypeFont")
+        if any(isinstance(f.font, StandardFont) for f in page.fields):
+            raise ValueError("form fields need an embedded font for PDF/UA: a TrueTypeFont")
+        for f in page.fields:
+            if not (f.tooltip or "").strip():
+                raise ValueError(f"PDF/UA needs a tooltip, a description, for each form field; {f.name!r} has none")
         if any(not (a.contents or "").strip() for a in page.annotations):
             raise ValueError(f"PDF/UA needs contents, a description, for each annotation; one on page {number} has none")
         if any(link[1] is None and not (link[4] or "").strip() for link in page.links):

@@ -61,12 +61,18 @@ final class Pdfua {
         int number = 0;
         for (Page page : doc.getPages()) {
             number++;
-            if (page.getAnnotations().stream().anyMatch(a -> a instanceof Annotation.Text)) {
+            if (page.getAnnotations().stream().anyMatch(a -> a instanceof Annotation.Text t && t.font instanceof StandardFont)) {
                 throw new IllegalStateException(
-                        "free text and stamp annotations use a standard font, which PDF/UA does not allow");
+                        "free text and stamp annotations need an embedded font for PDF/UA: a TrueTypeFont");
             }
-            if (!page.getFields().isEmpty()) {
-                throw new IllegalStateException("form fields use standard fonts, which PDF/UA does not allow");
+            if (page.getFields().stream().anyMatch(f -> f.font instanceof StandardFont)) {
+                throw new IllegalStateException("form fields need an embedded font for PDF/UA: a TrueTypeFont");
+            }
+            for (Forms.NewField f : page.getFields()) {
+                if (blank(f.tooltip)) {
+                    throw new IllegalStateException(
+                            "PDF/UA needs a tooltip, a description, for each form field; '" + f.name + "' has none");
+                }
             }
             if (page.getAnnotations().stream().anyMatch(a -> blank(a.contents))) {
                 throw new IllegalStateException(

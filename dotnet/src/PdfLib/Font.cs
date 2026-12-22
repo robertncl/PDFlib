@@ -6,6 +6,10 @@ namespace PdfLib;
 /// </summary>
 public abstract class Font
 {
+    /// <summary>The standard font called <paramref name="name"/>, such as "Helvetica-Bold".</summary>
+    /// <exception cref="ArgumentException">There is no such standard font.</exception>
+    public static implicit operator Font(string name) => StandardFont.Of(name);
+
     private protected Font()
     {
     }

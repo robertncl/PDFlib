@@ -744,7 +744,7 @@ conformant:
 
 - standard (non-embedded) fonts, including the default Helvetica, so pass a `TrueTypeFont`;
 - encryption;
-- form fields and free-text or stamp annotations, which draw with standard fonts;
+- form fields and free-text or stamp annotations in a standard font, so give them a `TrueTypeFont`;
 - CMYK images and CMYK colors, since the output intent is sRGB;
 - PDF 2.0;
 - pages larger than 14,400 points.
@@ -780,7 +780,8 @@ bar, gives each `Note` an ID, and describes each web link by its address if you 
 It raises an error for what it can see does not conform:
 
 - no title or language, or PDF 2.0;
-- a font that is not embedded, and so form fields, free text and stamps, which use standard fonts;
+- a font that is not embedded, also in form fields, free text and stamps;
+- a form field without a `tooltip`, which describes it;
 - a `Figure` or `Formula` without alternate text (put decoration in an `Artifact`);
 - headings that skip a level, or mix `H` with `H1` to `H6`;
 - table and list parts outside a table or list;
@@ -926,7 +927,7 @@ sound, and editing or removing annotations a file already has.
 Interactive forms (AcroForm, ISO 32000-1, 12.7): text fields, check boxes,
 radio buttons, combo boxes and list boxes. Every field is written with
 appearance streams, so it shows its value in any viewer, and its text is
-drawn in one of the standard 14 fonts.
+drawn in one of the standard 14 fonts or in an embedded `TrueTypeFont`.
 
 ```python
 page.add_text_field("name", 140, 700, 200, 20, "Ann")
@@ -955,7 +956,8 @@ Field names are unique and have no periods; a field read from a file has its
 full name, the parts joined by periods (`address.city`). Options for new
 fields: `font`, `size` (0 fits the text to the field), `color`, `align`,
 `border` and `background` (None for none), `multiline`, `password`,
-`max_length`, `read_only`, `required`, and `editable` for a combo box. Java:
+`max_length`, `read_only`, `required`, `tooltip` (describes the field, also to
+people who cannot see it), and `editable` for a combo box. Java:
 `page.addTextField`, `addCheckbox`, `addRadioGroup` (with `RadioButton`s),
 `addComboBox`, `addListBox`, each with an optional `FieldOptions` built with
 chained setters; `reader.getFields()`, `editor.setField`, `editor.flattenFields()`.
@@ -968,7 +970,15 @@ Filling a field gives it a new appearance in the font, size, color and
 alignment its default appearance (DA) names, with its border and background,
 turned as its widget is (MK R). If the DA names a font that is not one of the
 standard 14 (a subset prefix such as `ABCDEF+` is ignored), Helvetica stands
-in; text the standard fonts cannot show (outside Windows-1252) is refused. Flattening draws
+in; text the standard fonts cannot show (outside Windows-1252) is refused. Give
+`set_field` a `TrueTypeFont` to draw the text in, and it becomes the field's font:
+`editor.set_field("name", "Ирина", font)`.
+
+An embedded font holds the characters of the values and options and, where a
+person may type, the Latin-1 characters the font has. A viewer shows other
+characters typed there in a font of its own.
+
+Flattening draws
 each visible widget's appearance into its page, as a viewer places it (12.5.5),
 drops hidden widgets and removes the form; fields added in the same edit must
 be saved before they can be flattened. Reading follows the field tree with

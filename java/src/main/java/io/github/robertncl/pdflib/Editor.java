@@ -204,20 +204,31 @@ public final class Editor implements PageOwner {
      * @throws IllegalArgumentException if there is no such field or it cannot take the value
      */
     public void setField(String name, String value) {
-        setFieldValue(name, java.util.Objects.requireNonNull(value, "value"));
+        setFieldValue(name, java.util.Objects.requireNonNull(value, "value"), null);
+    }
+
+    /**
+     * As {@link #setField(String, String)}, with the text drawn in {@code font}, which is embedded
+     * and becomes the field's font.
+     */
+    public void setField(String name, String value, TrueTypeFont font) {
+        setFieldValue(name, java.util.Objects.requireNonNull(value, "value"),
+                java.util.Objects.requireNonNull(font, "font"));
     }
 
     /** Checks or unchecks a check box, by its full name. */
     public void setField(String name, boolean checked) {
-        setFieldValue(name, checked);
+        setFieldValue(name, checked, null);
     }
 
-    private void setFieldValue(String name, Object value) {
+    private void setFieldValue(String name, Object value, TrueTypeFont font) {
         Forms.Node node = fields().get(name);
         if (node == null) {
             throw new IllegalArgumentException("the document has no field named '" + name + "'");
         }
-        fills.put(name, Forms.planFill(reader, node, value));
+        Forms.Fill fill = Forms.planFill(reader, node, value, font);
+        Forms.recordText(this, fill.font, fill.texts, fill.typed);
+        fills.put(name, fill);
     }
 
     /**
@@ -664,10 +675,12 @@ public final class Editor implements PageOwner {
         }
         Map<Font, PdfReference> fontRefs = new HashMap<>();
         Map<Image, PdfReference> imageRefs = new IdentityHashMap<>();
-        if (!changed.isEmpty()) {
-            for (Font font : fonts.keySet()) {
+        for (Font font : fonts.keySet()) {
+            if (!changed.isEmpty() || fills.values().stream().anyMatch(f -> f.font == font)) {
                 fontRefs.put(font, Font.write(c::add, font, glyphs));
             }
+        }
+        if (!changed.isEmpty()) {
             for (Image image : imageOrder) {
                 PdfStream xobject = image.getXObject();
                 if (image.getSMask() != null) {
@@ -678,15 +691,6 @@ public final class Editor implements PageOwner {
             }
         }
         Map<Layer, PdfReference> layerRefs = Layers.writeGroups(c::add, layers);
-        Forms.applyFills(new ArrayList<>(fills.values()), c::add, (ref, original) -> {
-            Replaced entry = c.replaced.get(ref.getNumber());
-            if (entry == null) {
-                entry = new Replaced(ref, new PdfDictionary(original.entries()));
-                c.replaced.put(ref.getNumber(), entry);
-            }
-            return (PdfDictionary) entry.obj();
-        });
-
         Forms.Objects objects = new Forms.Objects() {
             @Override
             public PdfReference add(PdfObject obj) {
@@ -712,7 +716,15 @@ public final class Editor implements PageOwner {
                 && reader.resolve(dr.get("Font")) instanceof PdfDictionary fontDict) {
             taken.addAll(fontDict.keySet());
         }
-        Forms.FieldFonts fieldFonts = new Forms.FieldFonts(c::add, taken);
+        Forms.FieldFonts fieldFonts = new Forms.FieldFonts(c::add, fontRefs, taken);
+        Forms.applyFills(new ArrayList<>(fills.values()), c::add, (ref, original) -> {
+            Replaced entry = c.replaced.get(ref.getNumber());
+            if (entry == null) {
+                entry = new Replaced(ref, new PdfDictionary(original.entries()));
+                c.replaced.put(ref.getNumber(), entry);
+            }
+            return (PdfDictionary) entry.obj();
+        }, fieldFonts);
         List<PdfReference> formFields = new ArrayList<>();
         for (EditPage page : changed) {
             PdfDictionary d = new PdfDictionary(page.dictionary().entries());
@@ -842,7 +854,7 @@ public final class Editor implements PageOwner {
                     }
                     annots.add(c.add(annot));
                 }
-                annots.addAll(Annotation.write(c::add, page.getAnnotations(), layerRefs));
+                annots.addAll(Annotation.write(c::add, page.getAnnotations(), layerRefs, fontRefs));
                 if (!page.getFields().isEmpty()) {
                     List<PdfReference> widgets = new ArrayList<>();
                     Forms.writeFields(objects, page.getFields(), page.ref(), fieldFonts, layerRefs, formFields,
@@ -868,7 +880,7 @@ public final class Editor implements PageOwner {
             PdfDictionary root = new PdfDictionary(((PdfDictionary) current.apply(catalogRef)).entries());
             root.remove("AcroForm");
             c.replaced.put(((PdfReference) catalogRef).getNumber(), new Replaced((PdfReference) catalogRef, root));
-        } else if (!formFields.isEmpty() || signing != null) {
+        } else if (!formFields.isEmpty() || !fieldFonts.used.isEmpty() || signing != null) {
             PdfDictionary form = Forms.formDictionary(formFields, fieldFonts, acro, current);
             if (signing != null) {
                 // SignaturesExist and AppendOnly (12.7.2, Table 219).

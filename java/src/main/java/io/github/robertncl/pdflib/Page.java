@@ -193,6 +193,7 @@ public class Page {
 
     void addField(Forms.NewField field) {
         owner().claimFieldName(field.name);
+        Forms.recordText(owner(), field.font, field.texts(), field.typed());
         field.layer = currentLayer();
         for (int i = 0; i < field.widgetCount(); i++) {
             Structure.Place place = Structure.place(this, "Form", null);
@@ -276,6 +277,9 @@ public class Page {
     }
 
     void annotate(Annotation.New annotation) {
+        if (annotation instanceof Annotation.Text t && t.font instanceof TrueTypeFont) {
+            owner().fontResource(t.font, t.text + " ");
+        }
         annotation.layer = currentLayer();
         annotation.place = Structure.place(this, "Annot", null);
         annotations.add(annotation);
@@ -413,11 +417,17 @@ public class Page {
         addFreeText(x, y, width, height, text, "Helvetica", 12, Color.BLACK, null, Align.LEFT, null, null);
     }
 
-    /**
-     * Text shown in a box on the page (FreeText, 12.5.6.6), wrapped to its width, in one of the
-     * standard fonts. {@code border} is the box's outline color, or null.
-     */
+    /** As the full form, in a standard font. */
     public void addFreeText(double x, double y, double width, double height, String text, String font, double size,
+            Color color, Color border, Align align, String author, Double opacity) {
+        addFreeText(x, y, width, height, text, StandardFont.of(font), size, color, border, align, author, opacity);
+    }
+
+    /**
+     * Text shown in a box on the page (FreeText, 12.5.6.6), wrapped to its width. An embedded font is
+     * written with the characters used. {@code border} is the box's outline color, or null.
+     */
+    public void addFreeText(double x, double y, double width, double height, String text, Font font, double size,
             Color color, Color border, Align align, String author, Double opacity) {
         annotate(new Annotation.Text("FreeText", Annotation.box(x, y, width, height), text, font, size, color, border,
                 align, author, opacity));
@@ -428,12 +438,17 @@ public class Page {
         addStamp(x, y, width, height, text, new Color(0.8, 0, 0), "Helvetica-Bold", null, null);
     }
 
-    /** A rubber stamp (12.5.6.12): {@code text} in a frame, centered, as large as fits on one line. */
+    /** As the full form, in a standard font. */
     public void addStamp(double x, double y, double width, double height, String text, Color color, String font,
             String author, Double opacity) {
+        addStamp(x, y, width, height, text, color, StandardFont.of(font), author, opacity);
+    }
+
+    /** A rubber stamp (12.5.6.12): {@code text} in a frame, centered, as large as fits on one line. */
+    public void addStamp(double x, double y, double width, double height, String text, Color color, Font font,
+            String author, Double opacity) {
         double[] rect = Annotation.box(x, y, width, height);
-        StandardFont f = StandardFont.of(font);
-        int textWidth = f.codeWidth(f.encode(text));
+        int textWidth = font.codeWidth(font.encode(text));
         double size = Math.min(height * 0.6, (width - 8) * 1000 / Math.max(1, textWidth));
         if (!(size > 0)) {
             throw new IllegalArgumentException("the stamp is too small for its text");

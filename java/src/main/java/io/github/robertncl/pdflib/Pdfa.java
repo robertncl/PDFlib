@@ -249,13 +249,13 @@ final class Pdfa {
                 throw new IllegalStateException("PDF/A pages are from 3 to 14400 points wide and high");
             }
             for (Annotation.New a : page.getAnnotations()) {
-                if (a instanceof Annotation.Text) {
+                if (a instanceof Annotation.Text t && t.font instanceof StandardFont) {
                     throw new IllegalStateException(
-                            "free text and stamp annotations use a standard font, which PDF/A does not allow");
+                        "free text and stamp annotations need an embedded font for PDF/A: a TrueTypeFont");
                 }
             }
-            if (!page.getFields().isEmpty()) {
-                throw new IllegalStateException("form fields use standard fonts, which PDF/A does not allow");
+            if (page.getFields().stream().anyMatch(f -> f.font instanceof StandardFont)) {
+                throw new IllegalStateException("form fields need an embedded font for PDF/A: a TrueTypeFont");
             }
             if (page.cmyk) {
                 throw new IllegalStateException("PDF/A with an sRGB output intent cannot use CMYK colors");

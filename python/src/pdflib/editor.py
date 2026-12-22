@@ -44,7 +44,7 @@ from .annotations import _box, write_annotations
 from .forms import (
     _FieldFonts, _Fill, _Node, _Objects, _check_name, _field_nodes, _form, _rect_of, apply_fills, flatten_page,
     form_dictionary, plan_fill,
-    write_fields,
+    record_text, write_fields,
 )
 from .document import DocumentInfo, Page, _destination, _use_font, _write_font
 from .filters import flate_encode
@@ -271,18 +271,22 @@ class Editor:
                 self._nodes.setdefault(node.name, node)
         return self._nodes
 
-    def set_field(self, name: str, value: str | bool) -> None:
+    def set_field(self, name: str, value: str | bool, font: TrueTypeFont | None = None) -> None:
         """Fill in the field with the full name ``name`` (as :meth:`PdfReader.fields`
         gives it): text for a text field or a choice; True, False or a state name
         for a check box; the value of a button for a radio group (``"Off"`` for
         none). The field gets a new appearance, drawn in the standard font its
-        default appearance names (Helvetica if it names another font).
+        default appearance names (Helvetica if it names another font), or in
+        ``font``, which is then embedded and becomes the field's font.
 
         Raises ValueError if there is no such field or it cannot take the value."""
         node = self._fields().get(name)
         if node is None:
             raise ValueError(f"the document has no field named {name!r}")
-        self._fills[name] = plan_fill(self.reader, node, value)
+        if font is not None and not isinstance(font, TrueTypeFont):
+            raise TypeError("font is a TrueTypeFont")
+        fill = self._fills[name] = plan_fill(self.reader, node, value, font)
+        record_text(self._use_font, fill.font, fill.texts, fill.typed)
 
     def add_layer(self, name: str, visible: bool = True, *, printable: bool | None = None, locked: bool = False,
                   parent: Layer | None = None) -> Layer:
@@ -475,7 +479,8 @@ class Editor:
                         for d in (reader.resolve(a) for a in annots)):
                     self.page(index)._flatten = True
         pages = [self._pages[i] for i in sorted(self._pages) if self._pages[i]._changed()]
-        font_refs = {key: _write_font(add, key, self._glyphs) for key in self._fonts if pages}
+        font_refs = {key: _write_font(add, key, self._glyphs) for key in self._fonts
+                     if pages or any(f.font is key for f in self._fills.values())}
         image_refs: dict[int, PdfReference] = {}
         for _, image in self._images.values():
             if not pages:
@@ -486,8 +491,6 @@ class Editor:
                 xobject.dictionary["SMask"] = add(image.smask)
             image_refs[id(image)] = add(xobject)
         layer_refs = _layers.write_groups(add, self._layers)
-        apply_fills(reader, list(self._fills.values()), add, replaced)
-
         objects = _Objects(add, reserve, set_new)
         catalog_ref = reader.trailer["Root"]
         catalog = reader.resolve(catalog_ref)
@@ -497,7 +500,8 @@ class Editor:
         acro = acro if isinstance(acro, PdfDictionary) else None
         dr = reader.resolve(acro.get("DR")) if acro is not None else None
         taken = reader.resolve(dr.get("Font")) if isinstance(dr, PdfDictionary) else None
-        field_fonts = _FieldFonts(add, dict(taken) if isinstance(taken, PdfDictionary) else None)
+        field_fonts = _FieldFonts(add, font_refs, dict(taken) if isinstance(taken, PdfDictionary) else None)
+        apply_fills(reader, list(self._fills.values()), add, replaced, field_fonts)
         form_fields: list[PdfReference] = []
         for page in pages:
             d = PdfDictionary(page._dictionary)
@@ -575,7 +579,7 @@ class Editor:
                     if layer is not None:
                         annot["OC"] = layer_refs[id(layer)]
                     annots.append(add(annot))
-                annots.extend(write_annotations(add, page.annotations, layer_refs))
+                annots.extend(write_annotations(add, page.annotations, layer_refs, font_refs))
                 if page.fields:
                     refs, widgets = write_fields(objects, page.fields, page._ref, field_fonts, layer_refs)
                     form_fields.extend(refs)
@@ -595,7 +599,7 @@ class Editor:
             changed = PdfDictionary(current(catalog_ref))  # type: ignore[arg-type]
             del changed["AcroForm"]
             replaced[catalog_ref.number] = (catalog_ref, changed)
-        elif form_fields or signing is not None:
+        elif form_fields or field_fonts.used or signing is not None:
             form = form_dictionary(form_fields, field_fonts, acro, current)
             if signing is not None:
                 # SignaturesExist and AppendOnly (12.7.2, Table 219).

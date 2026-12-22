@@ -55,14 +55,19 @@ internal static class Pdfua
         foreach (Page page in doc.Pages)
         {
             number++;
-            if (page.Annotations.Any(a => a is Annotation.TextBox))
+            if (page.Annotations.Any(a => a is Annotation.TextBox { Font: StandardFont }))
             {
                 throw new InvalidOperationException(
-                    "free text and stamp annotations use a standard font, which PDF/UA does not allow");
+                    "free text and stamp annotations need an embedded font for PDF/UA: a TrueTypeFont");
             }
-            if (page.Fields.Count > 0)
+            if (page.Fields.Any(f => f.Font is StandardFont))
             {
-                throw new InvalidOperationException("form fields use standard fonts, which PDF/UA does not allow");
+                throw new InvalidOperationException("form fields need an embedded font for PDF/UA: a TrueTypeFont");
+            }
+            if (page.Fields.FirstOrDefault(f => string.IsNullOrWhiteSpace(f.Tooltip)) is { } undescribed)
+            {
+                throw new InvalidOperationException(
+                    $"PDF/UA needs a tooltip, a description, for each form field; '{undescribed.Name}' has none");
             }
             if (page.Annotations.Any(a => string.IsNullOrWhiteSpace(a.Contents)))
             {

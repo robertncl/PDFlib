@@ -156,6 +156,10 @@ public class Page
     /// <summary>Adds <paramref name="annotation"/> to this page, in <paramref name="layer"/>.</summary>
     internal void Annotate(Annotation.New annotation, Layer? layer)
     {
+        if (annotation is Annotation.TextBox { Font: TrueTypeFont font } box)
+        {
+            _document.FontResource(font, box.Text + " ");
+        }
         annotation.Layer = layer;
         annotation.Place = Structure.PlaceOf(this, "Annot");
         _annotations.Add(annotation);
@@ -184,6 +188,7 @@ public class Page
     internal void AddField(Forms.NewField field, Layer? layer)
     {
         _document.ClaimFieldName(field.Name);
+        Forms.RecordText(_document, field.Font, field.Texts, field.Typed);
         field.Layer = layer;
         for (int i = 0; i < field.WidgetCount; i++)
         {
@@ -305,25 +310,25 @@ public class Page
         Annotate(new Annotation.Ink(strokes, color ?? new Color(1, 0, 0), lineWidth, contents, author, opacity));
 
     /// <summary>
-    /// Text shown in a box on the page (FreeText, 12.5.6.6), wrapped to its width, in one of the
-    /// standard fonts; black by default. <paramref name="border"/> is the box's outline color, or null.
+    /// Text shown in a box on the page (FreeText, 12.5.6.6), wrapped to its width, in
+    /// Helvetica and black by default. An embedded font is written with the characters used. <paramref name="border"/> is the box's outline color, or null.
     /// </summary>
-    public void AddFreeText(double x, double y, double width, double height, string text, string font = "Helvetica",
+    public void AddFreeText(double x, double y, double width, double height, string text, Font? font = null,
         double size = 12, Color? color = null, Color? border = null, Align align = Align.Left, string? author = null,
         double? opacity = null) =>
-        Annotate(new Annotation.TextBox("FreeText", Annotation.Box(x, y, width, height), text, font, size,
+        Annotate(new Annotation.TextBox("FreeText", Annotation.Box(x, y, width, height), text, font ?? "Helvetica", size,
             color ?? Color.Black, border, align, author, opacity));
 
     /// <summary>
     /// A rubber stamp (12.5.6.12): <paramref name="text"/> in a frame, centered, as large as fits on
-    /// one line; dark red by default.
+    /// one line; dark red Helvetica-Bold by default.
     /// </summary>
     public void AddStamp(double x, double y, double width, double height, string text, Color? color = null,
-        string font = "Helvetica-Bold", string? author = null, double? opacity = null)
+        Font? font = null, string? author = null, double? opacity = null)
     {
         double[] rect = Annotation.Box(x, y, width, height);
-        StandardFont f = StandardFont.Of(font);
-        int textWidth = f.CodeWidth(f.Encode(text));
+        font ??= "Helvetica-Bold";
+        int textWidth = font.CodeWidth(font.Encode(text));
         double size = Math.Min(height * 0.6, (width - 8) * 1000 / Math.Max(1, textWidth));
         if (!(size > 0))
         {
@@ -1683,7 +1688,7 @@ public sealed class Document : IPageOwner
         }
         var kids = new PdfArray();
         var objects = new Forms.Objects(o => writer.Add(o), writer.Reserve, (r, o) => writer.Set(r, o));
-        var fieldFonts = new Forms.FieldFonts(o => writer.Add(o));
+        var fieldFonts = new Forms.FieldFonts(o => writer.Add(o), fontRefs);
         var formFields = new List<PdfReference>();
         // In a tagged document, each page with marked content has a key in the parent tree (14.7.4.4).
         var parentKeys = new Dictionary<Page, int>(ReferenceEqualityComparer.Instance);
@@ -1734,7 +1739,7 @@ public sealed class Document : IPageOwner
                 }
                 annots.Add(annotationKeys.Write(link.Place, annot, writer.Add));
             }
-            foreach (PdfReference reference in Annotation.Write(writer.Add, page.Annotations, layerRefs, annotationKeys))
+            foreach (PdfReference reference in Annotation.Write(writer.Add, page.Annotations, layerRefs, fontRefs, annotationKeys))
             {
                 annots.Add(reference);
             }

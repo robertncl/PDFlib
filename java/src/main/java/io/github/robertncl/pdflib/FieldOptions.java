@@ -6,7 +6,8 @@ package io.github.robertncl.pdflib;
  */
 public final class FieldOptions {
 
-    String font = "Helvetica";
+    Font font = StandardFont.of("Helvetica");
+    String tooltip;
     double size = 12;
     Color color = Color.BLACK;
     Page.Align align = Page.Align.LEFT;
@@ -21,7 +22,22 @@ public final class FieldOptions {
 
     /** One of the standard 14 fonts, for the text of a text field or a choice; Helvetica by default. */
     public FieldOptions font(String font) {
-        this.font = font;
+        this.font = StandardFont.of(font);
+        return this;
+    }
+
+    /**
+     * The font for the text of a text field or a choice. A {@link TrueTypeFont} is embedded with the
+     * characters of the value and, for people to type, those of Latin-1.
+     */
+    public FieldOptions font(Font font) {
+        this.font = java.util.Objects.requireNonNull(font, "font");
+        return this;
+    }
+
+    /** Describes the field to people, also those who cannot see it (TU); null for none. */
+    public FieldOptions tooltip(String tooltip) {
+        this.tooltip = tooltip;
         return this;
     }
 
