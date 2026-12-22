@@ -210,9 +210,12 @@ internal static class Structure
         return a;
     }
 
-    /// <summary>Writes the structure tree root, the elements (in pre-order) and the parent tree.</summary>
+    /// <summary>
+    /// Writes the structure tree root, the elements (in pre-order) and the parent tree;
+    /// <paramref name="noteIds"/> gives each Note an ID, as PDF/UA asks.
+    /// </summary>
     internal static PdfReference Write(Element root, PdfWriter writer, Dictionary<Page, PdfReference> pageRefs,
-        Dictionary<Page, int> parentKeys, AnnotationKeys annotations)
+        Dictionary<Page, int> parentKeys, AnnotationKeys annotations, bool noteIds = false)
     {
         PdfReference treeRef = writer.Reserve();
         List<Element> elements = Preorder(root);
@@ -222,6 +225,7 @@ internal static class Structure
             refs[e] = writer.Reserve();
         }
         var byMcid = new SortedDictionary<int, SortedDictionary<int, PdfReference>>(); // parent tree key -> MCID -> element
+        var notes = new PdfArray(); // the names in the IDTree: each Note's ID and element
         var byKey = new SortedDictionary<int, PdfReference>(); // an annotation's parent tree key -> element
         foreach (Element element in elements)
         {
@@ -229,6 +233,13 @@ internal static class Structure
                 .Set("Type", new PdfName("StructElem"))
                 .Set("S", new PdfName(element.Tag))
                 .Set("P", element.Parent is null ? treeRef : refs[element.Parent]);
+            if (noteIds && element.Tag == "Note") // in the order of the names, as the tree must be
+            {
+                var id = new PdfString(System.Text.Encoding.ASCII.GetBytes($"note-{notes.Count / 2 + 1:D8}"));
+                d.Set("ID", id);
+                notes.Add(id);
+                notes.Add(refs[element]);
+            }
             Page? pg = element.Kids.OfType<Content>().FirstOrDefault()?.Page;
             if (pg is not null)
             {
@@ -301,11 +312,16 @@ internal static class Structure
             nums.Add(owner);
         }
         PdfReference parentTree = writer.Add(new PdfDictionary().Set("Nums", nums));
-        writer.Set(treeRef, new PdfDictionary()
+        PdfDictionary tree = new PdfDictionary()
             .Set("Type", new PdfName("StructTreeRoot"))
             .Set("K", refs[root])
             .Set("ParentTree", parentTree)
-            .Set("ParentTreeNextKey", annotations.Next));
+            .Set("ParentTreeNextKey", annotations.Next);
+        if (notes.Count > 0)
+        {
+            tree.Set("IDTree", new PdfDictionary().Set("Names", notes));
+        }
+        writer.Set(treeRef, tree);
         return treeRef;
     }
 }

@@ -194,9 +194,12 @@ final class Structure {
         return out;
     }
 
-    /** Writes the structure tree root, the elements (in pre-order) and the parent tree. */
+    /**
+     * Writes the structure tree root, the elements (in pre-order) and the parent tree;
+     * {@code noteIds} gives each Note an ID, as PDF/UA asks.
+     */
     static PdfReference write(Element root, PdfWriter writer, Map<Page, PdfReference> pageRefs,
-            Map<Page, Integer> parentKeys, AnnotationKeys annotations) {
+            Map<Page, Integer> parentKeys, AnnotationKeys annotations, boolean noteIds) {
         PdfReference treeRef = writer.reserve();
         List<Element> elements = preorder(root);
         Map<Element, PdfReference> refs = new IdentityHashMap<>();
@@ -204,12 +207,20 @@ final class Structure {
             refs.put(e, writer.reserve());
         }
         Map<Integer, Map<Integer, PdfReference>> byMcid = new TreeMap<>(); // parent tree key -> MCID -> element
+        PdfArray notes = new PdfArray(); // the names in the IDTree: each Note's ID and element
         Map<Integer, PdfReference> byKey = new TreeMap<>(); // an annotation's parent tree key -> element
         for (Element element : elements) {
             PdfDictionary d = new PdfDictionary()
                     .put("Type", new PdfName("StructElem"))
                     .put("S", new PdfName(element.tag))
                     .put("P", element.parent != null ? refs.get(element.parent) : treeRef);
+            if (noteIds && element.tag.equals("Note")) { // in the order of the names, as the tree must be
+                PdfString id = new PdfString(String.format("note-%08d", notes.size() / 2 + 1)
+                        .getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+                d.put("ID", id);
+                notes.add(id);
+                notes.add(refs.get(element));
+            }
             Page pg = null;
             for (Object kid : element.kids) {
                 if (kid instanceof Content c) {
@@ -275,11 +286,15 @@ final class Structure {
             nums.add(owner);
         });
         PdfReference parentTree = writer.add(new PdfDictionary().put("Nums", nums));
-        writer.set(treeRef, new PdfDictionary()
+        PdfDictionary tree = new PdfDictionary()
                 .put("Type", new PdfName("StructTreeRoot"))
                 .put("K", refs.get(root))
                 .put("ParentTree", parentTree)
-                .put("ParentTreeNextKey", annotations.next));
+                .put("ParentTreeNextKey", annotations.next);
+        if (notes.size() > 0) {
+            tree.put("IDTree", new PdfDictionary().put("Names", notes));
+        }
+        writer.set(treeRef, tree);
         return treeRef;
     }
 

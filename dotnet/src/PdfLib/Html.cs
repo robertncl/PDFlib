@@ -1310,6 +1310,8 @@ internal static class Html
         internal string Alt { get; }
 
         internal StringBuilder? Buffer { get; set; } // while the text is being collected
+
+        internal bool Decorative { get; init; } // an image with alt="": not read out
     }
 
     /// <summary>What lines break between: a word (perhaps in several styles, with images).</summary>
@@ -2019,7 +2021,10 @@ internal static class Html
             }
             if (w > 0 && h > 0)
             {
-                items.Add(new Item(ItemKind.Image, null, null, null, new Part(s, link, "", w, image, h, alt)));
+                items.Add(new Item(ItemKind.Image, null, null, null, new Part(s, link, "", w, image, h, alt)
+                {
+                    Decorative = node.Attrs.ContainsKey("alt") && Strip(alt).Length == 0 && link is null,
+                }));
             }
         }
 
@@ -2424,7 +2429,10 @@ internal static class Html
                 }
                 else
                 {
-                    runs.Add(new Part(part.Style, part.Link, part.Text, part.Width, part.Image, part.Height, part.Alt));
+                    runs.Add(new Part(part.Style, part.Link, part.Text, part.Width, part.Image, part.Height, part.Alt)
+                    {
+                        Decorative = part.Decorative,
+                    });
                 }
             }
             var codes = new List<byte[]>();
@@ -2562,7 +2570,8 @@ internal static class Html
                         elements[i] = LinkElement(run.Link);
                     }
                     string resource = pg.UseImage(run.Image);
-                    bool opened = Structure.Begin(pg, "Figure", run.Alt.Length == 0 ? null : run.Alt, null, elements[i]);
+                    bool opened = Structure.Begin(pg, run.Decorative ? "Artifact" : "Figure",
+                        run.Alt.Length == 0 ? null : run.Alt, null, elements[i]);
                     c.SaveState().Transform(run.Width, 0, 0, run.Height, xs[i], baseline + run.Style.Rise);
                     c.DrawXObject(resource).RestoreState();
                     Structure.End(pg, opened);

@@ -1258,6 +1258,7 @@ public sealed class Document : IPageOwner
     private readonly List<(List<CertificateInfo> Certificates, Permission Permissions)> _recipients = new();
     private bool _tagged;
     private string? _pdfa;
+    private bool _pdfua;
     private readonly Structure.Element _structure = new("Document", null);
     private readonly Stack<Structure.Element> _groups = new();
 
@@ -1271,6 +1272,31 @@ public sealed class Document : IPageOwner
     {
         get => _pdfa;
         set => _pdfa = value is null ? null : Pdfa.CheckLevel(value);
+    }
+
+    /// <summary>
+    /// Whether the document is written as PDF/UA-1 (ISO 14289-1), for people who use assistive
+    /// technology. Set it before adding pages: it makes the document tagged. Writing then adds the
+    /// XMP metadata, shows the title in the window's title bar, and throws
+    /// InvalidOperationException for what does not conform, such as a figure without alternate
+    /// text, a skipped heading level or a font that is not embedded.
+    /// </summary>
+    /// <exception cref="InvalidOperationException">The document is not tagged and has pages already.</exception>
+    public bool PdfUa
+    {
+        get => _pdfua;
+        set
+        {
+            if (value && !_tagged)
+            {
+                if (_pages.Count > 0)
+                {
+                    throw new InvalidOperationException("set PdfUa before adding pages");
+                }
+                _tagged = true;
+            }
+            _pdfua = value;
+        }
     }
 
     /// <summary>The natural language of the text, such as "en-US" (BCP 47; the catalog's Lang, 14.9.2), or null.</summary>
@@ -1604,6 +1630,15 @@ public sealed class Document : IPageOwner
                     $"PDF/A-3 needs each attachment's modification date; give one for '{f.Name}'");
             }
         }
+        if (_pdfua)
+        {
+            var granted = _recipients.Select(r => r.Permissions).ToList();
+            if (_encryption is var (_, _, allowed))
+            {
+                granted.Add(allowed);
+            }
+            Pdfua.Check(this, _fonts, granted, _layers, _structure);
+        }
         var writer = new PdfWriter(Version, Compress, ObjectStreams);
         PdfReference pagesRef = writer.Reserve();
         var pageRefs = new Dictionary<Page, PdfReference>(ReferenceEqualityComparer.Instance); // links may point ahead
@@ -1684,9 +1719,10 @@ public sealed class Document : IPageOwner
                 {
                     annot.Set("Dest", Destination(pageRefs[link.Target!], link.Top));
                 }
-                if (link.Contents is not null)
+                // Each link needs a description (ISO 14289-1 7.18.5).
+                if ((link.Contents ?? (_pdfua ? link.Uri : null)) is { } contents)
                 {
-                    annot.Set("Contents", PdfString.Text(link.Contents));
+                    annot.Set("Contents", PdfString.Text(contents));
                 }
                 if (link.Layer is not null)
                 {
@@ -1770,14 +1806,18 @@ public sealed class Document : IPageOwner
             writer.Set(pageRefs[page], pageDict);
         }
         writer.Set(pagesRef, new PdfDictionary().Set("Type", new PdfName("Pages")).Set("Kids", kids).Set("Count", kids.Count));
-        PdfReference? tree = _tagged ? Structure.Write(_structure, writer, pageRefs, parentKeys, annotationKeys) : null;
+        PdfReference? tree = _tagged ? Structure.Write(_structure, writer, pageRefs, parentKeys, annotationKeys, _pdfua) : null;
         PdfReference? metadata = null;
         PdfReference? profile = null;
         if (_pdfa is not null)
         {
             profile = writer.Add(Pdfa.ProfileStream());
-            metadata = writer.Add(Pdfa.MetadataStream(Info, _pdfa));
+            metadata = writer.Add(Pdfa.MetadataStream(Info, _pdfa, _pdfua));
             writer.Identify = true;
+        }
+        else if (_pdfua)
+        {
+            metadata = writer.Add(Pdfa.MetadataStream(Info, null, true));
         }
         (PdfDictionary Tree, List<PdfReference> Specs)? embedded = _files.Count == 0 ? null
             : Navigation.WriteFiles(o => writer.Add(o), _files, _pdfa is not null && _pdfa.StartsWith('3'));
@@ -1805,7 +1845,13 @@ public sealed class Document : IPageOwner
         {
             catalog.Set("PageMode", new PdfName(_pageMode));
         }
-        if (ViewerPreferences?.ToDictionary() is PdfDictionary preferences)
+        PdfDictionary? preferences = ViewerPreferences?.ToDictionary();
+        if (_pdfua)
+        {
+            preferences ??= new PdfDictionary();
+            preferences.Set("DisplayDocTitle", PdfBoolean.True);
+        }
+        if (preferences is not null)
         {
             catalog.Set("ViewerPreferences", preferences);
         }
@@ -1837,7 +1883,10 @@ public sealed class Document : IPageOwner
         if (metadata is not null)
         {
             catalog.Set("Metadata", metadata);
-            catalog.Set("OutputIntents", PdfArray.Of(Pdfa.OutputIntent(profile!)));
+        }
+        if (profile is not null)
+        {
+            catalog.Set("OutputIntents", PdfArray.Of(Pdfa.OutputIntent(profile)));
         }
         PdfReference root = writer.Add(catalog);
         PdfDictionary? infoDict = Info.ToDictionary();
