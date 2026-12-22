@@ -176,3 +176,47 @@ def test_an_image_drawn_again_is_copied_once():
     xobjects = reader.resolve(reader.resolve(reader.pages[0]["Resources"])["XObject"])
     assert len([n for n in xobjects if n != "Over1"]) == 1
     assert len(out) < 4 * len(doc.to_bytes()) + 10000
+
+
+# A tagged page whose secrets are said again in the structure tree, property lists and elsewhere:
+# the same bytes in the Java and .NET suites.
+TAGGED_SHA256 = "d352fcf4d7c42deebc3b20a2f15359f916db64760cb02af0da0baec71c061971"
+
+
+def tagged() -> bytes:
+    editor = Editor(PdfReader(SAMPLE.with_name("tagged.pdf").read_bytes()))
+    editor.page(0).redact(0, 500, 612, 300)
+    return editor.to_bytes()
+
+
+def test_what_repeats_the_content_goes_too():
+    data = tagged()
+    assert hashlib.sha256(data).hexdigest() == TAGGED_SHA256
+    everything = all_bytes(data)
+    assert b"SECRET" in all_bytes(SAMPLE.with_name("tagged.pdf").read_bytes())
+    assert b"SECRET" not in everything
+    for kept in (b"span", b"form words", b"paragraph", b"reply", b"this", b"last", b"in a form", b"list", b"inner"):
+        assert b"KEEP " + kept in everything
+    reader = PdfReader(data)
+    section = reader.structure()[0]
+    assert [e.role for e in section.children] == ["P", "Table", "Annot", "P"]
+    assert reader.structure_text(section) == "KEEP span\nKEEP in a form\nKEEP last"
+    (attributes,) = section.children[1].attributes  # the summary and the user properties are gone
+    assert set(attributes) == {"O", "ColSpan"}
+    assert section.children[2].kids == ()  # the note's object reference
+
+
+def test_tagged_by_this_library():
+    doc = Document()
+    doc.tagged = True
+    page = doc.add_page()
+    with page.mark("Figure", alt="SECRET figure"):
+        page.draw_rect(100, 100, 50, 50, fill=(1, 0, 0))
+    with page.mark("Figure", alt="another figure"):
+        page.draw_rect(100, 300, 50, 50, fill=(1, 0, 0))
+    page.add_link(100, 100, 20, 20, "https://example.com/SECRET", "SECRET link")
+    editor = Editor(PdfReader(doc.to_bytes()))
+    editor.page(0).redact(90, 90, 100, 100)
+    data = editor.to_bytes()
+    assert b"SECRET" not in all_bytes(data)
+    assert [e.alt for e in PdfReader(data).structure()[0].children] == [None, "another figure", None]

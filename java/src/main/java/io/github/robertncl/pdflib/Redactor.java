@@ -42,6 +42,72 @@ final class Redactor {
     private final Map<PdfStream, Map<List<Double>, java.util.Optional<PdfReference>>> copies =
             new java.util.IdentityHashMap<>();
 
+    /** Entries of property lists (14.6) and structure elements (14.7.2) that can repeat their content. */
+    static final Set<String> WORDS = Set.of("Alt", "ActualText", "E", "T", "Contents", "Phoneme", "AF");
+    /** Entries of a stream that are not for a copy with other data. */
+    private static final List<String> STALE = List.of("Filter", "DecodeParms", "Length", "PieceInfo", "Metadata");
+
+    /** Marked content open while the content is rewritten. */
+    private static final class Mark {
+        final TextExtractor.Mark key; // the form it is in and its MCID, or null
+        final int start; // where its BDC operation is in the output
+        final int end;
+        final PdfObject tag;
+        final PdfDictionary properties;
+        final String name; // of the property list, in the resources
+        boolean hit; // whether something in it was removed
+
+        Mark(TextExtractor.Mark key, int start, int end, PdfObject tag, PdfDictionary properties, String name) {
+            this.key = key;
+            this.start = start;
+            this.end = end;
+            this.tag = tag;
+            this.properties = properties;
+            this.name = name;
+        }
+    }
+
+    private final List<Mark> marks = new ArrayList<>(); // open now, through the forms being rewritten
+    private int removals; // how often something was removed
+    private final Map<PdfStream, Set<List<Double>>> emptied = new java.util.IdentityHashMap<>(); // copies with removals
+    /** The marked content something was removed from. */
+    final Set<TextExtractor.Mark> hitMarks = new HashSet<>();
+    /** What images and forms the page drew are now, by object number: a copy, or empty for no more. */
+    final Map<Integer, java.util.Optional<PdfReference>> replaced = new java.util.HashMap<>();
+
+    /** Notes that something was removed from the marked content open now. */
+    private void removed() {
+        removals++;
+        for (int i = marks.size() - 1; i >= 0 && !marks.get(i).hit; i--) { // if one is hit, so are those around it
+            marks.get(i).hit = true;
+            if (marks.get(i).key != null) {
+                hitMarks.add(marks.get(i).key);
+            }
+        }
+    }
+
+    private Mark mark(String op, List<PdfObject> args, PdfDictionary resources, int start, int end) {
+        PdfObject properties = op.equals("BDC") && !args.isEmpty() ? args.get(args.size() - 1) : null;
+        String name = null;
+        if (properties instanceof PdfName n) {
+            name = n.getValue();
+            properties = resources != null && reader.resolve(resources.get("Properties")) instanceof PdfDictionary lists
+                    ? reader.resolve(lists.get(name)) : null;
+        }
+        if (!(properties instanceof PdfDictionary d)) {
+            return new Mark(null, start, end, null, null, null);
+        }
+        TextExtractor.Mark key = reader.resolve(d.get("MCID")) instanceof PdfInteger mcid
+                ? new TextExtractor.Mark(forms.isEmpty() ? 0 : forms.peek(), mcid.getValue()) : null;
+        return new Mark(key, start, end, args.get(0), d, name);
+    }
+
+    static PdfDictionary withoutWords(PdfDictionary d) {
+        PdfDictionary out = new PdfDictionary(d.entries());
+        WORDS.forEach(out::remove);
+        return out;
+    }
+
     /** The content and the resources it needs (null if unchanged). */
     record Result(byte[] content, PdfDictionary resources) {
     }
@@ -162,6 +228,9 @@ final class Redactor {
         double lineWidth = 1;
         List<Subpath> path = new ArrayList<>();
         byte[] clip = new byte[0];
+        int base = marks.size();
+        List<Mark> listed = new ArrayList<>(); // marked content with property lists, in this content
+        Set<String> keptLists = new HashSet<>(); // property lists still used as they are
         extractor.countBytes(data.length);
         for (Span span : TextExtractor.contentOperations(data)) {
             if (++extractor.operations > TextExtractor.maxOperations) {
@@ -347,7 +416,25 @@ final class Redactor {
                 }
                 case "BI" -> {
                     if (hits(box(ctm, 0, 0, 1, 1), areas)) {
+                        removed();
                         continue;
+                    }
+                }
+                case "BMC", "BDC" -> {
+                    Mark mark = mark(op, args, resources, out.size(), out.size() + raw.length);
+                    marks.add(mark);
+                    if (mark.properties != null) {
+                        listed.add(mark);
+                    }
+                }
+                case "EMC" -> {
+                    if (marks.size() > base) {
+                        marks.remove(marks.size() - 1);
+                    }
+                }
+                case "DP" -> {
+                    if (!args.isEmpty() && args.get(args.size() - 1) instanceof PdfName name) {
+                        keptLists.add(name.getValue());
                     }
                 }
                 default -> {
@@ -356,23 +443,76 @@ final class Redactor {
             out.writeBytes(raw);
             out.write('\n');
         }
+        marks.subList(base, marks.size()).clear();
+        Map<String, String> newLists = new LinkedHashMap<>(); // stripped property lists: name -> name of the copy
+        byte[] content = stripMarks(out.toByteArray(), listed, keptLists, resources, newLists);
         droppedNames.removeAll(keptNames);
-        if (newXObjects.isEmpty() && droppedNames.isEmpty()) {
-            return new Result(out.toByteArray(), null);
+        if (newXObjects.isEmpty() && droppedNames.isEmpty() && newLists.isEmpty()) {
+            return new Result(content, null);
         }
         // What is drawn no more leaves the resources, so that it leaves the file too (unless
         // something else still uses it).
         PdfDictionary changed = resources != null ? new PdfDictionary(resources.entries()) : new PdfDictionary();
-        PdfDictionary xobjects = reader.resolve(changed.get("XObject")) instanceof PdfDictionary x
-                ? new PdfDictionary(x.entries()) : new PdfDictionary();
-        for (String name : droppedNames) {
-            xobjects.remove(name);
+        if (!newXObjects.isEmpty() || !droppedNames.isEmpty()) {
+            PdfDictionary xobjects = reader.resolve(changed.get("XObject")) instanceof PdfDictionary x
+                    ? new PdfDictionary(x.entries()) : new PdfDictionary();
+            for (String name : droppedNames) {
+                xobjects.remove(name);
+            }
+            for (Map.Entry<String, PdfObject> entry : newXObjects.entrySet()) {
+                xobjects.put(entry.getKey(), entry.getValue());
+            }
+            changed.put("XObject", xobjects);
         }
-        for (Map.Entry<String, PdfObject> entry : newXObjects.entrySet()) {
-            xobjects.put(entry.getKey(), entry.getValue());
+        if (!newLists.isEmpty()) {
+            PdfDictionary old = (PdfDictionary) reader.resolve(changed.get("Properties"));
+            PdfDictionary lists = new PdfDictionary(old.entries());
+            newLists.forEach((name, newName) -> {
+                if (!keptLists.contains(name)) {
+                    lists.remove(name);
+                }
+                lists.put(newName, withoutWords((PdfDictionary) reader.resolve(old.get(name))));
+            });
+            changed.put("Properties", lists);
         }
-        changed.put("XObject", xobjects);
-        return new Result(out.toByteArray(), changed);
+        return new Result(content, changed);
+    }
+
+    /**
+     * The content with the words taken out of the property lists of marked content that something
+     * was removed from. Lists named in the resources get stripped copies, whose names go in {@code copies}.
+     */
+    private byte[] stripMarks(byte[] out, List<Mark> listed, Set<String> kept, PdfDictionary resources,
+            Map<String, String> copies) {
+        ByteArrayOutputStream stripped = new ByteArrayOutputStream();
+        int at = 0;
+        for (Mark mark : listed) {
+            if (!mark.hit || mark.properties.keySet().stream().noneMatch(WORDS::contains)) {
+                if (mark.name != null) {
+                    kept.add(mark.name);
+                }
+                continue;
+            }
+            stripped.write(out, at, mark.start - at);
+            stripped.writeBytes(mark.tag.toBytes());
+            stripped.write(' ');
+            at = mark.end;
+            if (mark.name == null) {
+                stripped.writeBytes(withoutWords(mark.properties).toBytes());
+            } else {
+                stripped.writeBytes(new PdfName(copies.computeIfAbsent(mark.name, name -> {
+                    PdfDictionary taken = (PdfDictionary) reader.resolve(resources.get("Properties"));
+                    int number = 1;
+                    while (taken.containsKey(name + "R" + number)) {
+                        number++;
+                    }
+                    return name + "R" + number;
+                })).toBytes());
+            }
+            stripped.writeBytes(ascii(" BDC"));
+        }
+        stripped.write(out, at, out.length - at);
+        return stripped.toByteArray();
     }
 
     // -- paths ---------------------------------------------------------------------
@@ -428,6 +568,7 @@ final class Redactor {
                 continue;
             }
             changed = true;
+            removed();
             if (fillOnly && sub.rect != null && Math.abs(m[1]) < 1e-9 && Math.abs(m[2]) < 1e-9 && m[0] != 0
                     && m[3] != 0) {
                 for (double[] piece : subtract(new double[] {minX, minY, maxX, maxY})) { // back to the path's space
@@ -505,6 +646,7 @@ final class Redactor {
                         GLYPH_BOTTOM, width, GLYPH_TOP);
                 if (hits(glyphBox, areas)) {
                     changed = true;
+                    removed();
                     continue;
                 }
                 parts.add(data);
@@ -522,6 +664,7 @@ final class Redactor {
                         GLYPH_BOTTOM, Math.max(width, 0.0), GLYPH_TOP);
                 if (hits(glyphBox, areas)) {
                     changed = true;
+                    removed();
                     if (run.size() > 0) {
                         parts.add(run.toByteArray());
                         run = new ByteArrayOutputStream();
@@ -593,6 +736,10 @@ final class Redactor {
                     copies.computeIfAbsent(stream, s -> new java.util.HashMap<>()).put(key, copy);
                 }
             }
+            removed();
+            if (ref instanceof PdfReference r) {
+                replaced.putIfAbsent(r.getNumber(), copy);
+            }
             return copy.isPresent() ? newName(xobjects, name, created, copy.get()) : null;
         }
         if (!new PdfName("Form").equals(subtype)) {
@@ -621,6 +768,7 @@ final class Redactor {
         }
         int key = ref instanceof PdfReference r ? r.getNumber() : -1;
         if (forms.contains(key) || forms.size() >= TextExtractor.MAX_FORM_DEPTH) {
+            removed();
             return null; // a form that draws itself, or nested too deep: drawn no more
         }
         PdfObject own = reader.resolve(stream.getDictionary().get("Resources"));
@@ -628,11 +776,23 @@ final class Redactor {
         java.util.Optional<PdfReference> copy = copyKey != null
                 ? copies.getOrDefault(stream, Map.of()).get(copyKey) : null;
         if (copy == null) {
+            int before = removals;
             PdfReference drawn = form(stream, key, own, resources, formCtm);
             copy = java.util.Optional.ofNullable(drawn);
+            if (removals > before) {
+                removed();
+                if (copyKey != null) {
+                    emptied.computeIfAbsent(stream, s -> new HashSet<>()).add(copyKey);
+                }
+            }
+            if (ref instanceof PdfReference r) {
+                replaced.putIfAbsent(r.getNumber(), copy);
+            }
             if (copyKey != null) {
                 copies.computeIfAbsent(stream, s -> new java.util.HashMap<>()).put(copyKey, copy);
             }
+        } else if (emptied.getOrDefault(stream, Set.of()).contains(copyKey)) {
+            removed();
         }
         return copy.isPresent() ? newName(xobjects, name, created, copy.get()) : null;
     }
@@ -641,6 +801,7 @@ final class Redactor {
     private PdfReference form(PdfStream stream, int key, PdfObject own, PdfDictionary resources, double[] formCtm) {
         byte[] data = extractor.decoded(stream);
         if (data == null) {
+            removed();
             return null;
         }
         forms.push(key);
@@ -651,9 +812,7 @@ final class Redactor {
             forms.pop();
         }
         PdfDictionary d = new PdfDictionary(stream.getDictionary().entries());
-        d.remove("Filter");
-        d.remove("DecodeParms");
-        d.remove("Length");
+        STALE.forEach(d::remove);
         if (result.resources() != null) {
             d.put("Resources", result.resources());
         }
@@ -728,25 +887,49 @@ final class Redactor {
                 maskPixels = java.util.Arrays.copyOf(maskData, mw * mh);
             }
         }
+        // An explicit mask (8.9.6.3) can hold the shapes of what the image shows, such as scanned text.
+        byte[] stencilBits = null;
+        int sw = 0;
+        int sh = 0;
+        PdfObject stencilObject = reader.resolve(d.get("Mask"));
+        if (stencilObject instanceof PdfStream stencil) {
+            byte[] stencilData = extractor.decoded(stencil);
+            if (!(reader.resolve(stencil.getDictionary().get("Width")) instanceof PdfInteger stencilWidth)
+                    || !(reader.resolve(stencil.getDictionary().get("Height")) instanceof PdfInteger stencilHeight)
+                    || stencilData == null || stencilWidth.getValue() <= 0 || stencilHeight.getValue() <= 0
+                    || stencilWidth.getValue() > Integer.MAX_VALUE - 7 || stencilHeight.getValue() > Integer.MAX_VALUE
+                    || stencilData.length < (stencilWidth.getValue() + 7) / 8 * stencilHeight.getValue()) {
+                return null;
+            }
+            sw = (int) stencilWidth.getValue();
+            sh = (int) stencilHeight.getValue();
+            stencilBits = java.util.Arrays.copyOf(stencilData, (sw + 7) / 8 * sh);
+        }
         for (double[] area : areas) {
             double[] unit = box(inverse, area[0], area[1], area[2], area[3]); // the area in the image's unit square
             blank(pixels, (int) w, (int) h, n, unit);
             if (maskPixels != null) {
                 blank(maskPixels, mw, mh, 1, unit);
             }
+            if (stencilBits != null) {
+                blankBits(stencilBits, sw, sh, unit);
+            }
         }
         PdfDictionary copy = new PdfDictionary(d.entries());
-        for (String entry : List.of("Filter", "DecodeParms", "Length", "SMask")) {
-            copy.remove(entry);
-        }
+        STALE.forEach(copy::remove);
+        List.of("SMask", "Alternates", "OPI").forEach(copy::remove);
         copy.put("Filter", new PdfName("FlateDecode"));
         if (maskPixels != null) {
             PdfDictionary maskDict = new PdfDictionary(((PdfStream) smaskObject).getDictionary().entries());
-            for (String entry : List.of("Filter", "DecodeParms", "Length")) {
-                maskDict.remove(entry);
-            }
+            STALE.forEach(maskDict::remove);
             maskDict.put("Filter", new PdfName("FlateDecode"));
             copy.put("SMask", add.apply(new PdfStream(Filters.flateEncode(maskPixels), maskDict)));
+        }
+        if (stencilBits != null) {
+            PdfDictionary stencilDict = new PdfDictionary(((PdfStream) stencilObject).getDictionary().entries());
+            STALE.forEach(stencilDict::remove);
+            stencilDict.put("Filter", new PdfName("FlateDecode"));
+            copy.put("Mask", add.apply(new PdfStream(Filters.flateEncode(stencilBits), stencilDict)));
         }
         return new PdfStream(Filters.flateEncode(pixels), copy);
     }
@@ -762,6 +945,18 @@ final class Redactor {
         for (int row = r0; row < r1; row++) {
             int at = (row * width + c0) * step;
             java.util.Arrays.fill(buffer, at, at + (c1 - c0) * step, (byte) 0);
+        }
+    }
+
+    /** As blank(), for one bit per pixel, in whole bytes: what else the image shows in them is lost. */
+    private static void blankBits(byte[] buffer, int width, int height, double[] unit) {
+        int c0 = (int) Math.max(0, Math.floor(unit[0] * width)) / 8;
+        int c1 = ((int) Math.min(width, Math.ceil(unit[2] * width)) + 7) / 8;
+        int r0 = (int) Math.max(0, Math.floor((1 - unit[3]) * height));
+        int r1 = (int) Math.min(height, Math.ceil((1 - unit[1]) * height));
+        for (int row = r0; row < r1 && c0 < c1; row++) {
+            int at = row * ((width + 7) / 8);
+            java.util.Arrays.fill(buffer, at + c0, at + c1, (byte) 0);
         }
     }
 

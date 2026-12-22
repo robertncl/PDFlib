@@ -29,6 +29,77 @@ internal sealed class Redactor
     private readonly Dictionary<PdfStream, Dictionary<(double, double, double, double, double, double), PdfReference?>> _copies =
         new(ReferenceEqualityComparer.Instance);
 
+    /// <summary>Entries of property lists (14.6) and structure elements (14.7.2) that can repeat their content.</summary>
+    internal static readonly string[] Words = { "Alt", "ActualText", "E", "T", "Contents", "Phoneme", "AF" };
+
+    /// <summary>Entries of a stream that are not for a copy with other data.</summary>
+    private static readonly string[] Stale = { "Filter", "DecodeParms", "Length", "PieceInfo", "Metadata" };
+
+    /// <summary>
+    /// Marked content open while the content is rewritten: the form it is in and its MCID, where its
+    /// BDC operation is in the output, and its property list with the name it has in the resources.
+    /// </summary>
+    private sealed record Mark((int, long)? Key, int Start, int End, PdfObject? Tag, PdfDictionary? Properties, string? Name)
+    {
+        internal bool Hit { get; set; } // whether something in it was removed
+    }
+
+    private readonly List<Mark> _marks = new(); // open now, through the forms being rewritten
+    private int _removals; // how often something was removed
+    private readonly Dictionary<PdfStream, HashSet<(double, double, double, double, double, double)>> _emptied =
+        new(ReferenceEqualityComparer.Instance); // the copies that something was removed from
+
+    /// <summary>The marked content something was removed from: the form's object number (0 for the page) and MCID.</summary>
+    internal HashSet<(int Form, long Mcid)> HitMarks { get; } = new();
+
+    /// <summary>What images and forms the page drew are now, by object number: a copy, or null for no more.</summary>
+    internal Dictionary<int, PdfReference?> Replaced { get; } = new();
+
+    /// <summary>Notes that something was removed from the marked content open now.</summary>
+    private void Removed()
+    {
+        _removals++;
+        for (int i = _marks.Count - 1; i >= 0 && !_marks[i].Hit; i--) // if one is hit, so are those around it
+        {
+            _marks[i].Hit = true;
+            if (_marks[i].Key is { } key)
+            {
+                HitMarks.Add(key);
+            }
+        }
+    }
+
+    private Mark MakeMark(string op, IReadOnlyList<PdfObject> args, PdfDictionary? resources, int start, int end)
+    {
+        PdfObject? properties = op == "BDC" && args.Count > 0 ? args[^1] : null;
+        string? name = null;
+        if (properties is PdfName n)
+        {
+            name = n.Value;
+            properties = resources is not null && _reader.Resolve(resources.Get("Properties")) is PdfDictionary lists
+                ? _reader.Resolve(lists.Get(name)) : null;
+        }
+        if (properties is not PdfDictionary d)
+        {
+            return new Mark(null, start, end, null, null, null);
+        }
+        (int, long)? key = _reader.Resolve(d.Get("MCID")) is PdfInteger mcid
+            ? (_forms.Count > 0 ? _forms.Peek() : 0, mcid.Value) : null;
+        return new Mark(key, start, end, args[0], d, name);
+    }
+
+    internal static PdfDictionary WithoutWords(PdfDictionary d) => Without(d, Words);
+
+    internal static PdfDictionary Without(PdfDictionary d, IEnumerable<string> keys)
+    {
+        PdfDictionary copy = Copy(d);
+        foreach (string key in keys)
+        {
+            copy.Remove(key);
+        }
+        return copy;
+    }
+
     /// <summary>The content and the resources it needs (null if unchanged).</summary>
     internal readonly record struct Result(byte[] Content, PdfDictionary? Resources);
 
@@ -158,6 +229,9 @@ internal sealed class Redactor
         double lineWidth = 1;
         var path = new List<Subpath>();
         byte[] clip = Array.Empty<byte>();
+        int start = _marks.Count;
+        var listed = new List<Mark>(); // marked content with property lists, in this content
+        var keptLists = new HashSet<string>(); // property lists still used as they are
         _extractor.CountBytes(data.Length);
         foreach (TextExtractor.Span span in TextExtractor.ContentOperations(data))
         {
@@ -370,32 +444,123 @@ internal sealed class Redactor
                 case "BI":
                     if (Hits(Box(ctm, 0, 0, 1, 1), _areas))
                     {
+                        Removed();
                         continue;
+                    }
+                    break;
+                case "BMC" or "BDC":
+                    Mark mark = MakeMark(op, args, resources, (int)output.Length, (int)output.Length + raw.Length);
+                    _marks.Add(mark);
+                    if (mark.Properties is not null)
+                    {
+                        listed.Add(mark);
+                    }
+                    break;
+                case "EMC":
+                    if (_marks.Count > start)
+                    {
+                        _marks.RemoveAt(_marks.Count - 1);
+                    }
+                    break;
+                case "DP":
+                    if (args.Count > 0 && args[^1] is PdfName listName)
+                    {
+                        keptLists.Add(listName.Value);
                     }
                     break;
             }
             output.Write(raw);
             output.WriteByte((byte)'\n');
         }
+        _marks.RemoveRange(start, _marks.Count - start);
+        var newLists = new List<(string Name, string NewName)>(); // stripped property lists
+        byte[] content = StripMarks(output.ToArray(), listed, keptLists, resources, newLists);
         droppedNames.ExceptWith(keptNames);
-        if (newXObjects.Count == 0 && droppedNames.Count == 0)
+        if (newXObjects.Count == 0 && droppedNames.Count == 0 && newLists.Count == 0)
         {
-            return new Result(output.ToArray(), null);
+            return new Result(content, null);
         }
         // What is drawn no more leaves the resources, so that it leaves the file too (unless
         // something else still uses it).
         PdfDictionary changed = resources is not null ? Copy(resources) : new PdfDictionary();
-        PdfDictionary xobjects = _reader.Resolve(changed.Get("XObject")) is PdfDictionary existing ? Copy(existing) : new PdfDictionary();
-        foreach (string name in droppedNames)
+        if (newXObjects.Count > 0 || droppedNames.Count > 0)
         {
-            xobjects.Remove(name);
+            PdfDictionary xobjects = _reader.Resolve(changed.Get("XObject")) is PdfDictionary existing ? Copy(existing) : new PdfDictionary();
+            foreach (string name in droppedNames)
+            {
+                xobjects.Remove(name);
+            }
+            foreach (var (key, value) in newXObjects)
+            {
+                xobjects.Set(key, value);
+            }
+            changed.Set("XObject", xobjects);
         }
-        foreach (var (key, value) in newXObjects)
+        if (newLists.Count > 0)
         {
-            xobjects.Set(key, value);
+            var old = (PdfDictionary)_reader.Resolve(changed.Get("Properties"));
+            PdfDictionary lists = Copy(old);
+            foreach (var (name, newName) in newLists)
+            {
+                if (!keptLists.Contains(name))
+                {
+                    lists.Remove(name);
+                }
+                lists.Set(newName, WithoutWords((PdfDictionary)_reader.Resolve(old.Get(name))));
+            }
+            changed.Set("Properties", lists);
         }
-        changed.Set("XObject", xobjects);
-        return new Result(output.ToArray(), changed);
+        return new Result(content, changed);
+    }
+
+    /// <summary>
+    /// The content with the words taken out of the property lists of marked content that something
+    /// was removed from. Lists named in the resources get stripped copies, whose names go in
+    /// <paramref name="copies"/>.
+    /// </summary>
+    private byte[] StripMarks(byte[] content, List<Mark> listed, HashSet<string> kept, PdfDictionary? resources,
+        List<(string Name, string NewName)> copies)
+    {
+        var stripped = new MemoryStream();
+        var names = new Dictionary<string, string>();
+        int at = 0;
+        foreach (Mark mark in listed)
+        {
+            if (!mark.Hit || !Words.Any(mark.Properties!.ContainsKey))
+            {
+                if (mark.Name is not null)
+                {
+                    kept.Add(mark.Name);
+                }
+                continue;
+            }
+            stripped.Write(content, at, mark.Start - at);
+            stripped.Write(mark.Tag!.ToBytes());
+            stripped.WriteByte((byte)' ');
+            at = mark.End;
+            if (mark.Name is null)
+            {
+                stripped.Write(WithoutWords(mark.Properties!).ToBytes());
+            }
+            else
+            {
+                if (!names.TryGetValue(mark.Name, out string? newName))
+                {
+                    var taken = (PdfDictionary)_reader.Resolve(resources!.Get("Properties"));
+                    int number = 1;
+                    while (taken.ContainsKey(mark.Name + "R" + number))
+                    {
+                        number++;
+                    }
+                    names[mark.Name] = newName = mark.Name + "R" + number;
+                    copies.Add((mark.Name, newName));
+                }
+                stripped.Write(new PdfName(newName).ToBytes());
+            }
+            stripped.Write(Ascii(" BDC"));
+        }
+        stripped.Write(content, at, content.Length - at);
+        return stripped.ToArray();
     }
 
     private static PdfDictionary Copy(PdfDictionary source)
@@ -443,6 +608,7 @@ internal sealed class Redactor
                 continue;
             }
             changed = true;
+            Removed();
             if (fillOnly && sub.Rect is not null && Math.Abs(m[1]) < 1e-9 && Math.Abs(m[2]) < 1e-9 && m[0] != 0
                 && m[3] != 0)
             {
@@ -538,6 +704,7 @@ internal sealed class Redactor
                 if (Hits(runBox, _areas))
                 {
                     changed = true;
+                    Removed();
                     continue;
                 }
                 parts.Add(data);
@@ -555,6 +722,7 @@ internal sealed class Redactor
                 if (Hits(glyphBox, _areas))
                 {
                     changed = true;
+                    Removed();
                     if (run.Length > 0)
                     {
                         parts.Add(run.ToArray());
@@ -639,6 +807,11 @@ internal sealed class Redactor
                     Cache(stream, imageKey.Value, copy);
                 }
             }
+            Removed();
+            if (reference is PdfReference imageReference)
+            {
+                Replaced.TryAdd(imageReference.Number, copy);
+            }
             return copy is not null ? NewName(xobjects, name, created, copy) : null;
         }
         if (!new PdfName("Form").Equals(subtype))
@@ -666,17 +839,39 @@ internal sealed class Redactor
         int key = reference is PdfReference r ? r.Number : -1;
         if (_forms.Contains(key) || _forms.Count >= TextExtractor.MaxFormDepth)
         {
+            Removed();
             return null; // a form that draws itself, or nested too deep: drawn no more
         }
         PdfObject own = _reader.Resolve(stream.Dictionary.Get("Resources"));
         var copyKey = own is PdfDictionary ? CopyKey(formCtm) : null;
         if (copyKey is null || !Cached(stream, copyKey.Value, out PdfReference? formCopy))
         {
+            int before = _removals;
             formCopy = Form(stream, key, own, resources, formCtm);
+            if (_removals > before)
+            {
+                Removed();
+                if (copyKey is not null)
+                {
+                    if (!_emptied.TryGetValue(stream, out var matrices))
+                    {
+                        _emptied[stream] = matrices = new();
+                    }
+                    matrices.Add(copyKey.Value);
+                }
+            }
+            if (reference is PdfReference formReference)
+            {
+                Replaced.TryAdd(formReference.Number, formCopy);
+            }
             if (copyKey is not null)
             {
                 Cache(stream, copyKey.Value, formCopy);
             }
+        }
+        else if (_emptied.TryGetValue(stream, out var matrices) && matrices.Contains(copyKey.Value))
+        {
+            Removed();
         }
         return formCopy is not null ? NewName(xobjects, name, created, formCopy) : null;
     }
@@ -706,6 +901,7 @@ internal sealed class Redactor
         byte[]? data = _extractor.Decoded(stream);
         if (data is null)
         {
+            Removed();
             return null;
         }
         _forms.Push(key);
@@ -718,10 +914,7 @@ internal sealed class Redactor
         {
             _forms.Pop();
         }
-        PdfDictionary dict = Copy(stream.Dictionary);
-        dict.Remove("Filter");
-        dict.Remove("DecodeParms");
-        dict.Remove("Length");
+        PdfDictionary dict = Without(stream.Dictionary, Stale);
         if (result.Resources is not null)
         {
             dict.Set("Resources", result.Resources);
@@ -794,6 +987,25 @@ internal sealed class Redactor
                 maskPixels = maskData[..(mw * mh)];
             }
         }
+        // An explicit mask (8.9.6.3) can hold the shapes of what the image shows, such as scanned text.
+        byte[]? stencilBits = null;
+        int sw = 0, sh = 0;
+        PdfObject stencilObject = _reader.Resolve(d.Get("Mask"));
+        if (stencilObject is PdfStream stencil)
+        {
+            byte[]? stencilData = _extractor.Decoded(stencil);
+            if (_reader.Resolve(stencil.Dictionary.Get("Width")) is not PdfInteger stencilWidth
+                || _reader.Resolve(stencil.Dictionary.Get("Height")) is not PdfInteger stencilHeight
+                || stencilData is null || stencilWidth.Value <= 0 || stencilHeight.Value <= 0
+                || stencilWidth.Value > int.MaxValue - 7 || stencilHeight.Value > int.MaxValue
+                || stencilData.Length < (stencilWidth.Value + 7) / 8 * stencilHeight.Value)
+            {
+                return null;
+            }
+            sw = (int)stencilWidth.Value;
+            sh = (int)stencilHeight.Value;
+            stencilBits = stencilData[..((sw + 7) / 8 * sh)];
+        }
         foreach (double[] area in _areas)
         {
             double[] unit = Box(inverse, area[0], area[1], area[2], area[3]); // the area in the image's unit square
@@ -802,22 +1014,24 @@ internal sealed class Redactor
             {
                 Blank(maskPixels, mw, mh, 1, unit);
             }
+            if (stencilBits is not null)
+            {
+                BlankBits(stencilBits, sw, sh, unit);
+            }
         }
-        PdfDictionary copy = Copy(d);
-        foreach (string entry in new[] { "Filter", "DecodeParms", "Length", "SMask" })
-        {
-            copy.Remove(entry);
-        }
+        PdfDictionary copy = Without(d, Stale.Concat(new[] { "SMask", "Alternates", "OPI" }));
         copy.Set("Filter", new PdfName("FlateDecode"));
         if (maskPixels is not null)
         {
-            PdfDictionary maskDict = Copy(((PdfStream)smaskObject).Dictionary);
-            foreach (string entry in new[] { "Filter", "DecodeParms", "Length" })
-            {
-                maskDict.Remove(entry);
-            }
+            PdfDictionary maskDict = Without(((PdfStream)smaskObject).Dictionary, Stale);
             maskDict.Set("Filter", new PdfName("FlateDecode"));
             copy.Set("SMask", _add(new PdfStream(Filters.FlateEncode(maskPixels), maskDict)));
+        }
+        if (stencilBits is not null)
+        {
+            PdfDictionary stencilDict = Without(((PdfStream)stencilObject).Dictionary, Stale);
+            stencilDict.Set("Filter", new PdfName("FlateDecode"));
+            copy.Set("Mask", _add(new PdfStream(Filters.FlateEncode(stencilBits), stencilDict)));
         }
         return new PdfStream(Filters.FlateEncode(pixels), copy);
     }
@@ -835,6 +1049,19 @@ internal sealed class Redactor
         for (int row = r0; row < r1; row++)
         {
             Array.Clear(buffer, (row * width + c0) * step, (c1 - c0) * step);
+        }
+    }
+
+    /// <summary>As Blank, for one bit per pixel, in whole bytes: what else the image shows in them is lost.</summary>
+    private static void BlankBits(byte[] buffer, int width, int height, double[] unit)
+    {
+        int c0 = (int)Math.Max(0, Math.Floor(unit[0] * width)) / 8;
+        int c1 = ((int)Math.Min(width, Math.Ceiling(unit[2] * width)) + 7) / 8;
+        int r0 = (int)Math.Max(0, Math.Floor((1 - unit[3]) * height));
+        int r1 = (int)Math.Min(height, Math.Ceiling((1 - unit[1]) * height));
+        for (int row = r0; row < r1 && c0 < c1; row++)
+        {
+            Array.Clear(buffer, row * ((width + 7) / 8) + c0, c1 - c0);
         }
     }
 
