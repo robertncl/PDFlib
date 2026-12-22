@@ -127,7 +127,7 @@ final class Pdfa {
         for (int i = 0; i < value.length(); i++) {
             char ch = value.charAt(i);
             if (ch < 0x20 && ch != '\t' && ch != '\n' && ch != '\r') {
-                throw new IllegalArgumentException("document information for PDF/A cannot hold control characters");
+                throw new IllegalArgumentException("document information for PDF/A and PDF/UA cannot hold control characters");
             }
         }
         return value.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;");
@@ -137,20 +137,45 @@ final class Pdfa {
         return value != null && !value.isEmpty();
     }
 
+    /** Describes the PDF/UA identification, as PDF/A asks of properties it does not know (ISO 19005-2 6.6.2.3). */
+    private static final List<String> UA_SCHEMA = List.of(
+            "<rdf:Description rdf:about=\"\" xmlns:pdfaExtension=\"http://www.aiim.org/pdfa/ns/extension/\""
+                    + " xmlns:pdfaSchema=\"http://www.aiim.org/pdfa/ns/schema#\""
+                    + " xmlns:pdfaProperty=\"http://www.aiim.org/pdfa/ns/property#\">",
+            "<pdfaExtension:schemas><rdf:Bag><rdf:li rdf:parseType=\"Resource\">",
+            "<pdfaSchema:schema>PDF/UA identification</pdfaSchema:schema>",
+            "<pdfaSchema:namespaceURI>http://www.aiim.org/pdfua/ns/id/</pdfaSchema:namespaceURI>",
+            "<pdfaSchema:prefix>pdfuaid</pdfaSchema:prefix>",
+            "<pdfaSchema:property><rdf:Seq><rdf:li rdf:parseType=\"Resource\">",
+            "<pdfaProperty:name>part</pdfaProperty:name><pdfaProperty:valueType>Integer</pdfaProperty:valueType>",
+            "<pdfaProperty:category>internal</pdfaProperty:category>",
+            "<pdfaProperty:description>The part of ISO 14289 the document conforms to</pdfaProperty:description>",
+            "</rdf:li></rdf:Seq></pdfaSchema:property>",
+            "</rdf:li></rdf:Bag></pdfaExtension:schemas>",
+            "</rdf:Description>");
+
     /**
-     * The XMP metadata packet: the PDF/A identification, and the document information, which must
-     * match the Info dictionary (ISO 19005-2 6.6.3).
+     * The XMP metadata packet: the PDF/A identification if there is a {@code level}, the PDF/UA one
+     * with {@code ua}, and the document information, which must match the Info dictionary
+     * (ISO 19005-2 6.6.3).
      */
-    static byte[] xmp(DocumentInfo info, String level) {
+    static byte[] xmp(DocumentInfo info, String level, boolean ua) {
         List<String> lines = new ArrayList<>(List.of(
                 "<?xpacket begin=\"﻿\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>",
                 "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\">",
                 "<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">",
-                "<rdf:Description rdf:about=\"\" xmlns:pdfaid=\"http://www.aiim.org/pdfa/ns/id/\""
+                "<rdf:Description rdf:about=\"\""
+                        + (level != null ? " xmlns:pdfaid=\"http://www.aiim.org/pdfa/ns/id/\"" : "")
                         + " xmlns:dc=\"http://purl.org/dc/elements/1.1/\" xmlns:pdf=\"http://ns.adobe.com/pdf/1.3/\""
-                        + " xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\">",
-                "<pdfaid:part>" + level.charAt(0) + "</pdfaid:part>",
-                "<pdfaid:conformance>" + level.charAt(1) + "</pdfaid:conformance>"));
+                        + " xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\""
+                        + (ua ? " xmlns:pdfuaid=\"http://www.aiim.org/pdfua/ns/id/\">" : ">")));
+        if (level != null) {
+            lines.add("<pdfaid:part>" + level.charAt(0) + "</pdfaid:part>");
+            lines.add("<pdfaid:conformance>" + level.charAt(1) + "</pdfaid:conformance>");
+        }
+        if (ua) {
+            lines.add("<pdfuaid:part>1</pdfuaid:part>");
+        }
         if (present(info.getTitle())) {
             lines.add("<dc:title><rdf:Alt><rdf:li xml:lang=\"x-default\">" + xml(info.getTitle())
                     + "</rdf:li></rdf:Alt></dc:title>");
@@ -171,12 +196,16 @@ final class Pdfa {
         if (present(info.getCreator())) {
             lines.add("<xmp:CreatorTool>" + xml(info.getCreator()) + "</xmp:CreatorTool>");
         }
-        lines.addAll(List.of("</rdf:Description>", "</rdf:RDF>", "</x:xmpmeta>", "<?xpacket end=\"w\"?>"));
+        lines.add("</rdf:Description>");
+        if (level != null && ua) {
+            lines.addAll(UA_SCHEMA);
+        }
+        lines.addAll(List.of("</rdf:RDF>", "</x:xmpmeta>", "<?xpacket end=\"w\"?>"));
         return (String.join("\n", lines) + "\n").getBytes(StandardCharsets.UTF_8);
     }
 
-    static PdfStream metadataStream(DocumentInfo info, String level) {
-        return new PdfStream(xmp(info, level),
+    static PdfStream metadataStream(DocumentInfo info, String level, boolean ua) {
+        return new PdfStream(xmp(info, level, ua),
                 new PdfDictionary().put("Type", new PdfName("Metadata")).put("Subtype", new PdfName("XML")));
     }
 

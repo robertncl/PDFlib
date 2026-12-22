@@ -1095,6 +1095,7 @@ final class Html {
         final double height;
         final String alt;
         StringBuilder buffer; // while the text is being collected
+        boolean decorative; // an image with alt="": not read out
 
         Part(Style style, String link, String text, double width, Image image, double height, String alt) {
             this.style = style;
@@ -1714,7 +1715,9 @@ final class Html {
                 h = tallest;
             }
             if (w > 0 && h > 0) {
-                items.add(new Item(Item.IMAGE, null, null, null, new Part(s, link, "", w, image, h, alt)));
+                Part part = new Part(s, link, "", w, image, h, alt);
+                part.decorative = node.attrs.containsKey("alt") && strip(alt).isEmpty() && link == null;
+                items.add(new Item(Item.IMAGE, null, null, null, part));
             }
         }
 
@@ -2030,6 +2033,7 @@ final class Html {
                 } else {
                     runs.add(new Part(part.style, part.link, part.text, part.width, part.image, part.height,
                             part.alt));
+                    runs.get(runs.size() - 1).decorative = part.decorative;
                 }
             }
             List<byte[]> codes = new ArrayList<>();
@@ -2146,7 +2150,8 @@ final class Html {
                         elements[i] = linkElement(run.link);
                     }
                     String resource = pg.useImage(run.image);
-                    boolean opened = Structure.begin(pg, "Figure", run.alt.isEmpty() ? null : run.alt, null, elements[i]);
+                    boolean opened = Structure.begin(pg, run.decorative ? "Artifact" : "Figure",
+                            run.alt.isEmpty() ? null : run.alt, null, elements[i]);
                     c.saveState().transform(run.width, 0, 0, run.height, xs[i], baseline + run.style.rise);
                     c.drawXObject(resource).restoreState();
                     Structure.end(pg, opened);

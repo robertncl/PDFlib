@@ -98,23 +98,46 @@ def srgb_profile() -> bytes:
 def _xml(value: str) -> str:
     for ch in value:
         if ord(ch) < 0x20 and ch not in "\t\n\r":
-            raise ValueError("document information for PDF/A cannot hold control characters")
+            raise ValueError("document information for PDF/A and PDF/UA cannot hold control characters")
     return value.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
-def xmp(info: "DocumentInfo", level: str) -> bytes:
-    """The XMP metadata packet: the PDF/A identification, and the document
-    information, which must match the Info dictionary (ISO 19005-2 6.6.3)."""
+#: Describes the PDF/UA identification, as PDF/A asks of properties it does not know (ISO 19005-2 6.6.2.3).
+_UA_SCHEMA = [
+    '<rdf:Description rdf:about="" xmlns:pdfaExtension="http://www.aiim.org/pdfa/ns/extension/"'
+    ' xmlns:pdfaSchema="http://www.aiim.org/pdfa/ns/schema#"'
+    ' xmlns:pdfaProperty="http://www.aiim.org/pdfa/ns/property#">',
+    '<pdfaExtension:schemas><rdf:Bag><rdf:li rdf:parseType="Resource">',
+    "<pdfaSchema:schema>PDF/UA identification</pdfaSchema:schema>",
+    "<pdfaSchema:namespaceURI>http://www.aiim.org/pdfua/ns/id/</pdfaSchema:namespaceURI>",
+    "<pdfaSchema:prefix>pdfuaid</pdfaSchema:prefix>",
+    '<pdfaSchema:property><rdf:Seq><rdf:li rdf:parseType="Resource">',
+    "<pdfaProperty:name>part</pdfaProperty:name><pdfaProperty:valueType>Integer</pdfaProperty:valueType>",
+    "<pdfaProperty:category>internal</pdfaProperty:category>",
+    "<pdfaProperty:description>The part of ISO 14289 the document conforms to</pdfaProperty:description>",
+    "</rdf:li></rdf:Seq></pdfaSchema:property>",
+    "</rdf:li></rdf:Bag></pdfaExtension:schemas>",
+    "</rdf:Description>",
+]
+
+
+def xmp(info: "DocumentInfo", level: str | None, ua: bool = False) -> bytes:
+    """The XMP metadata packet: the PDF/A identification if there is a ``level``,
+    the PDF/UA one with ``ua``, and the document information, which must match
+    the Info dictionary (ISO 19005-2 6.6.3)."""
     lines = [
         '<?xpacket begin="﻿" id="W5M0MpCehiHzreSzNTczkc9d"?>',
         '<x:xmpmeta xmlns:x="adobe:ns:meta/">',
         '<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">',
-        '<rdf:Description rdf:about="" xmlns:pdfaid="http://www.aiim.org/pdfa/ns/id/"'
-        ' xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:pdf="http://ns.adobe.com/pdf/1.3/"'
-        ' xmlns:xmp="http://ns.adobe.com/xap/1.0/">',
-        f"<pdfaid:part>{level[0]}</pdfaid:part>",
-        f"<pdfaid:conformance>{level[1]}</pdfaid:conformance>",
+        '<rdf:Description rdf:about=""' + (' xmlns:pdfaid="http://www.aiim.org/pdfa/ns/id/"' if level else "")
+        + ' xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:pdf="http://ns.adobe.com/pdf/1.3/"'
+        ' xmlns:xmp="http://ns.adobe.com/xap/1.0/"'
+        + (' xmlns:pdfuaid="http://www.aiim.org/pdfua/ns/id/">' if ua else ">"),
     ]
+    if level:
+        lines += [f"<pdfaid:part>{level[0]}</pdfaid:part>", f"<pdfaid:conformance>{level[1]}</pdfaid:conformance>"]
+    if ua:
+        lines.append("<pdfuaid:part>1</pdfuaid:part>")
     if info.title:
         lines.append(f'<dc:title><rdf:Alt><rdf:li xml:lang="x-default">{_xml(info.title)}</rdf:li></rdf:Alt></dc:title>')
     if info.author:
@@ -128,12 +151,15 @@ def xmp(info: "DocumentInfo", level: str) -> bytes:
         lines.append(f"<pdf:Producer>{_xml(info.producer)}</pdf:Producer>")
     if info.creator:
         lines.append(f"<xmp:CreatorTool>{_xml(info.creator)}</xmp:CreatorTool>")
-    lines += ["</rdf:Description>", "</rdf:RDF>", "</x:xmpmeta>", '<?xpacket end="w"?>']
+    lines.append("</rdf:Description>")
+    if level and ua:
+        lines += _UA_SCHEMA
+    lines += ["</rdf:RDF>", "</x:xmpmeta>", '<?xpacket end="w"?>']
     return ("\n".join(lines) + "\n").encode("utf-8")
 
 
-def metadata_stream(info: "DocumentInfo", level: str) -> PdfStream:
-    return PdfStream(xmp(info, level), PdfDictionary({"Type": PdfName("Metadata"), "Subtype": PdfName("XML")}))
+def metadata_stream(info: "DocumentInfo", level: str | None, ua: bool = False) -> PdfStream:
+    return PdfStream(xmp(info, level, ua), PdfDictionary({"Type": PdfName("Metadata"), "Subtype": PdfName("XML")}))
 
 
 def output_intent(profile_ref: object) -> dict:

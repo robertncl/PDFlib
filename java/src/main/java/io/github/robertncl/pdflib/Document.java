@@ -40,6 +40,7 @@ public final class Document implements PageOwner {
     private String language;
     private boolean tagged;
     private String pdfa;
+    private boolean pdfua;
     private final Structure.Element structure = new Structure.Element("Document", null, null, null);
     private final java.util.ArrayDeque<Structure.Element> groups = new java.util.ArrayDeque<>();
     private final java.util.TreeMap<Integer, Navigation.Label> labels = new java.util.TreeMap<>(); // by first page
@@ -359,6 +360,30 @@ public final class Document implements PageOwner {
         this.pdfa = level == null ? null : Pdfa.checkLevel(level);
     }
 
+    /** Whether the document is written as PDF/UA-1. */
+    public boolean isPdfUa() {
+        return pdfua;
+    }
+
+    /**
+     * Writes the document as PDF/UA-1 (ISO 14289-1), for people who use assistive technology. Set it
+     * before adding pages: it makes the document tagged. Writing then adds the XMP metadata, shows
+     * the title in the window's title bar, and throws IllegalStateException for what does not
+     * conform, such as a figure without alternate text, a skipped heading level or a font that is
+     * not embedded.
+     *
+     * @throws IllegalStateException if the document is not tagged and has pages already
+     */
+    public void setPdfUa(boolean pdfua) {
+        if (pdfua && !tagged) {
+            if (!pages.isEmpty()) {
+                throw new IllegalStateException("set pdfua before adding pages");
+            }
+            tagged = true;
+        }
+        this.pdfua = pdfua;
+    }
+
     /** As {@link #group(String, String)}, with no alternate text. */
     public StructureGroup group(String tag) {
         return group(tag, null);
@@ -475,6 +500,14 @@ public final class Document implements PageOwner {
                 }
             }
         }
+        if (pdfua) {
+            List<Integer> granted = new ArrayList<>();
+            if (encryption != null) {
+                granted.add((Integer) encryption[2]);
+            }
+            recipients.forEach(group -> granted.add(group.permissions()));
+            Pdfua.check(this, version, fonts.keySet(), granted, layers, structure);
+        }
         PdfWriter writer = new PdfWriter(version, compress);
         writer.setObjectStreams(objectStreams);
         PdfReference pagesRef = writer.reserve();
@@ -551,8 +584,10 @@ public final class Document implements PageOwner {
                 } else {
                     annot.put("Dest", destination(pageRefs.get(link.target()), link.top()));
                 }
-                if (link.contents() != null) {
-                    annot.put("Contents", PdfString.text(link.contents()));
+                // Each link needs a description (ISO 14289-1 7.18.5).
+                String contents = link.contents() == null && pdfua ? link.uri() : link.contents();
+                if (contents != null) {
+                    annot.put("Contents", PdfString.text(contents));
                 }
                 if (link.layer() != null) {
                     annot.put("OC", layerRefs.get(link.layer()));
@@ -615,13 +650,15 @@ public final class Document implements PageOwner {
         }
         writer.set(pagesRef, new PdfDictionary()
                 .put("Type", new PdfName("Pages")).put("Kids", kids).put("Count", kids.size()));
-        PdfReference tree = tagged ? Structure.write(structure, writer, pageRefs, parentKeys, annotationKeys) : null;
+        PdfReference tree = tagged ? Structure.write(structure, writer, pageRefs, parentKeys, annotationKeys, pdfua) : null;
         PdfReference metadata = null;
         PdfReference profile = null;
         if (pdfa != null) {
             profile = writer.add(Pdfa.profileStream());
-            metadata = writer.add(Pdfa.metadataStream(info, pdfa));
+            metadata = writer.add(Pdfa.metadataStream(info, pdfa, pdfua));
             writer.setIdentify(true);
+        } else if (pdfua) {
+            metadata = writer.add(Pdfa.metadataStream(info, null, true));
         }
         Navigation.Files embedded = files.isEmpty() ? null
                 : Navigation.writeFiles(writer::add, files, pdfa != null && pdfa.startsWith("3"));
@@ -644,6 +681,10 @@ public final class Document implements PageOwner {
             catalog.put("PageMode", new PdfName(pageMode));
         }
         PdfDictionary preferences = viewerPreferences == null ? null : viewerPreferences.toDictionary();
+        if (pdfua) {
+            preferences = preferences != null ? preferences : new PdfDictionary();
+            preferences.put("DisplayDocTitle", PdfBoolean.TRUE);
+        }
         if (preferences != null) {
             catalog.put("ViewerPreferences", preferences);
         }
@@ -668,6 +709,8 @@ public final class Document implements PageOwner {
         }
         if (metadata != null) {
             catalog.put("Metadata", metadata);
+        }
+        if (profile != null) {
             catalog.put("OutputIntents", PdfArray.of(Pdfa.outputIntent(profile)));
         }
         PdfReference root = writer.add(catalog);

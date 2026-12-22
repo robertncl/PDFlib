@@ -1011,6 +1011,7 @@ class Document:
         self.language: str | None = None
         self._tagged = False
         self._pdfa: str | None = None
+        self._pdfua = False
         self._structure = _Element("Document", None)
         self._groups: list[_Element] = []
         self._labels: dict[int, _Label] = {}  # page labels by their first page
@@ -1050,6 +1051,24 @@ class Document:
         from .pdfa import check_level
 
         self._pdfa = None if level is None else check_level(level)
+
+    @property
+    def pdfua(self) -> bool:
+        """Whether the document is written as PDF/UA-1, for people who use
+        assistive technology (see :mod:`pdflib.pdfua`). Set it before adding
+        pages: it makes the document tagged. Writing then adds the XMP metadata,
+        shows the title in the window's title bar, and raises ValueError for
+        what does not conform, such as a figure without alternate text, a
+        skipped heading level or a font that is not embedded."""
+        return self._pdfua
+
+    @pdfua.setter
+    def pdfua(self, value: bool) -> None:
+        if value and not self._tagged:
+            if self.pages:
+                raise ValueError("set pdfua before adding pages")
+            self._tagged = True
+        self._pdfua = bool(value)
 
     def group(self, tag: str, alt: str | None = None) -> StructureGroup:
         """In a tagged document, open a structure element of type ``tag`` (such
@@ -1247,6 +1266,8 @@ class Document:
                     annot["A"] = {"S": PdfName("URI"), "URI": PdfString(uri.encode("ascii"))}
                 else:
                     annot["Dest"] = _destination(page_refs[id(target)], top)
+                if contents is None and self._pdfua:
+                    contents = uri  # each link needs a description (ISO 14289-1 7.18.5)
                 if contents is not None:
                     annot["Contents"] = PdfString.text(contents)
                 if layer is not None:
@@ -1293,15 +1314,19 @@ class Document:
         tree = None
         if self._tagged:
             tree = write_structure(self._structure, writer.reserve, writer.set, writer.add, page_refs, parent_keys,
-                                   annotation_keys)
+                                   annotation_keys, self._pdfua)
         pdfa_entries = {}
         if self._pdfa:
             from . import pdfa
 
             profile = writer.add(pdfa.profile_stream())
-            pdfa_entries = {"Metadata": writer.add(pdfa.metadata_stream(self.info, self._pdfa)),
+            pdfa_entries = {"Metadata": writer.add(pdfa.metadata_stream(self.info, self._pdfa, self._pdfua)),
                             "OutputIntents": [pdfa.output_intent(profile)]}
             writer.identify = True
+        elif self._pdfua:
+            from . import pdfa
+
+            pdfa_entries = {"Metadata": writer.add(pdfa.metadata_stream(self.info, None, True))}
         files = None
         if self._files:
             files = write_files(writer.add, self._files, bool(self._pdfa and self._pdfa.startswith("3")))
@@ -1319,6 +1344,9 @@ class Document:
         if check_choice("page_mode", self.page_mode, PAGE_MODES) is not None:
             catalog["PageMode"] = PdfName(self.page_mode)
         preferences = self.viewer_preferences.to_dictionary() if self.viewer_preferences is not None else None
+        if self._pdfua:
+            preferences = preferences if preferences is not None else PdfDictionary()
+            preferences["DisplayDocTitle"] = True
         if preferences is not None:
             catalog["ViewerPreferences"] = preferences
         if files is not None:
@@ -1372,6 +1400,10 @@ class Document:
             from .pdfa import check
 
             check(self)
+        if self._pdfua:
+            from .pdfua import check as check_pdfua
+
+            check_pdfua(self)
         writer, root, info = self._build()
         if self._encryption is not None:
             writer.encrypt(*self._encryption)

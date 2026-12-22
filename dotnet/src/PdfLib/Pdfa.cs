@@ -152,29 +152,57 @@ internal static class Pdfa
         {
             if (ch < 0x20 && ch != '\t' && ch != '\n' && ch != '\r')
             {
-                throw new ArgumentException("document information for PDF/A cannot hold control characters");
+                throw new ArgumentException("document information for PDF/A and PDF/UA cannot hold control characters");
             }
         }
         return value.Replace("&", "&amp;").Replace("<", "&lt;").Replace(">", "&gt;");
     }
 
+    /// <summary>Describes the PDF/UA identification, as PDF/A asks of properties it does not know (ISO 19005-2 6.6.2.3).</summary>
+    private static readonly string[] UaSchema =
+    {
+        "<rdf:Description rdf:about=\"\" xmlns:pdfaExtension=\"http://www.aiim.org/pdfa/ns/extension/\""
+            + " xmlns:pdfaSchema=\"http://www.aiim.org/pdfa/ns/schema#\""
+            + " xmlns:pdfaProperty=\"http://www.aiim.org/pdfa/ns/property#\">",
+        "<pdfaExtension:schemas><rdf:Bag><rdf:li rdf:parseType=\"Resource\">",
+        "<pdfaSchema:schema>PDF/UA identification</pdfaSchema:schema>",
+        "<pdfaSchema:namespaceURI>http://www.aiim.org/pdfua/ns/id/</pdfaSchema:namespaceURI>",
+        "<pdfaSchema:prefix>pdfuaid</pdfaSchema:prefix>",
+        "<pdfaSchema:property><rdf:Seq><rdf:li rdf:parseType=\"Resource\">",
+        "<pdfaProperty:name>part</pdfaProperty:name><pdfaProperty:valueType>Integer</pdfaProperty:valueType>",
+        "<pdfaProperty:category>internal</pdfaProperty:category>",
+        "<pdfaProperty:description>The part of ISO 14289 the document conforms to</pdfaProperty:description>",
+        "</rdf:li></rdf:Seq></pdfaSchema:property>",
+        "</rdf:li></rdf:Bag></pdfaExtension:schemas>",
+        "</rdf:Description>",
+    };
+
     /// <summary>
-    /// The XMP metadata packet: the PDF/A identification, and the document information, which must
-    /// match the Info dictionary (ISO 19005-2 6.6.3).
+    /// The XMP metadata packet: the PDF/A identification if there is a <paramref name="level"/>, the
+    /// PDF/UA one with <paramref name="ua"/>, and the document information, which must match the
+    /// Info dictionary (ISO 19005-2 6.6.3).
     /// </summary>
-    internal static byte[] Xmp(DocumentInfo info, string level)
+    internal static byte[] Xmp(DocumentInfo info, string? level, bool ua = false)
     {
         var lines = new List<string>
         {
             "<?xpacket begin=\"﻿\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>",
             "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\">",
             "<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">",
-            "<rdf:Description rdf:about=\"\" xmlns:pdfaid=\"http://www.aiim.org/pdfa/ns/id/\""
+            "<rdf:Description rdf:about=\"\"" + (level is not null ? " xmlns:pdfaid=\"http://www.aiim.org/pdfa/ns/id/\"" : "")
                 + " xmlns:dc=\"http://purl.org/dc/elements/1.1/\" xmlns:pdf=\"http://ns.adobe.com/pdf/1.3/\""
-                + " xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\">",
-            $"<pdfaid:part>{level[0]}</pdfaid:part>",
-            $"<pdfaid:conformance>{level[1]}</pdfaid:conformance>",
+                + " xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\""
+                + (ua ? " xmlns:pdfuaid=\"http://www.aiim.org/pdfua/ns/id/\">" : ">"),
         };
+        if (level is not null)
+        {
+            lines.Add($"<pdfaid:part>{level[0]}</pdfaid:part>");
+            lines.Add($"<pdfaid:conformance>{level[1]}</pdfaid:conformance>");
+        }
+        if (ua)
+        {
+            lines.Add("<pdfuaid:part>1</pdfuaid:part>");
+        }
         if (!string.IsNullOrEmpty(info.Title))
         {
             lines.Add($"<dc:title><rdf:Alt><rdf:li xml:lang=\"x-default\">{Xml(info.Title)}</rdf:li></rdf:Alt></dc:title>");
@@ -199,12 +227,17 @@ internal static class Pdfa
         {
             lines.Add($"<xmp:CreatorTool>{Xml(info.Creator)}</xmp:CreatorTool>");
         }
-        lines.AddRange(new[] { "</rdf:Description>", "</rdf:RDF>", "</x:xmpmeta>", "<?xpacket end=\"w\"?>" });
+        lines.Add("</rdf:Description>");
+        if (level is not null && ua)
+        {
+            lines.AddRange(UaSchema);
+        }
+        lines.AddRange(new[] { "</rdf:RDF>", "</x:xmpmeta>", "<?xpacket end=\"w\"?>" });
         return new UTF8Encoding(false).GetBytes(string.Join("\n", lines) + "\n");
     }
 
-    internal static PdfStream MetadataStream(DocumentInfo info, string level) =>
-        new(Xmp(info, level), new PdfDictionary().Set("Type", new PdfName("Metadata")).Set("Subtype", new PdfName("XML")));
+    internal static PdfStream MetadataStream(DocumentInfo info, string? level, bool ua = false) =>
+        new(Xmp(info, level, ua), new PdfDictionary().Set("Type", new PdfName("Metadata")).Set("Subtype", new PdfName("XML")));
 
     internal static PdfDictionary OutputIntent(PdfReference profile)
     {

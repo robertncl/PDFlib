@@ -239,18 +239,22 @@ def preorder(element: _Element) -> Iterator[_Element]:
 
 def write_structure(root: _Element, reserve: Callable[[], PdfReference], set_: Callable[[PdfReference, PdfObject], None],
                     add: Callable[[PdfObject], PdfReference], page_refs: dict[int, PdfReference],
-                    parent_keys: dict[int, int], annotations: AnnotationKeys) -> PdfReference:
+                    parent_keys: dict[int, int], annotations: AnnotationKeys, note_ids: bool = False) -> PdfReference:
     """Write the structure tree root, the elements (in pre-order) and the
-    parent tree; return the root's reference."""
+    parent tree; return the root's reference. ``note_ids`` gives each Note an ID, as PDF/UA asks."""
     tree_ref = reserve()
     elements = list(preorder(root))
     refs = {id(e): reserve() for e in elements}
     by_mcid: dict[int, dict[int, PdfReference]] = {}  # parent tree key -> MCID -> element
+    notes: list[Any] = []  # the names in the IDTree: each Note's ID and element
     by_key: dict[int, PdfReference] = {}  # an annotation's parent tree key -> element
     for element in elements:
         d = PdfDictionary({"Type": PdfName("StructElem"), "S": PdfName(element.tag),
                            "P": refs[id(element.parent)] if element.parent is not None else tree_ref})
         pg = next((kid[0] for kid in element.kids if isinstance(kid, tuple)), None)
+        if note_ids and element.tag == "Note":
+            d["ID"] = PdfString(b"note-%08d" % (len(notes) // 2 + 1))  # in the order of the names, as the tree must be
+            notes += [d["ID"], refs[id(element)]]
         if pg is not None:
             d["Pg"] = page_refs[id(pg)]
         kids: list[Any] = []
@@ -284,6 +288,9 @@ def write_structure(root: _Element, reserve: Callable[[], PdfReference], set_: C
     for key in sorted(by_key):  # after the pages' keys
         nums += [key, by_key[key]]
     parent_tree = add({"Nums": nums})
-    set_(tree_ref, {"Type": PdfName("StructTreeRoot"), "K": refs[id(root)], "ParentTree": parent_tree,
-                    "ParentTreeNextKey": annotations.next})
+    tree: dict[str, Any] = {"Type": PdfName("StructTreeRoot"), "K": refs[id(root)], "ParentTree": parent_tree,
+                            "ParentTreeNextKey": annotations.next}
+    if notes:
+        tree["IDTree"] = {"Names": notes}
+    set_(tree_ref, tree)
     return tree_ref

@@ -834,7 +834,7 @@ Font = StandardFont | TrueTypeFont
 class _Part:
     """Text in one style (a word, part of one, or a space), or an image."""
 
-    __slots__ = ("style", "link", "text", "width", "image", "height", "alt")
+    __slots__ = ("style", "link", "text", "width", "image", "height", "alt", "decorative")
 
     def __init__(self, style: _Style, link: str | None, text: str = "", width: float = 0.0,
                  image: Image | None = None, height: float = 0.0, alt: str = "") -> None:
@@ -845,6 +845,7 @@ class _Part:
         self.image = image
         self.height = height
         self.alt = alt
+        self.decorative = False  # an image with alt="": not read out
 
 
 class _Atom:
@@ -1253,7 +1254,9 @@ class _Layout:
             width = width * tallest / height
             height = tallest
         if width > 0 and height > 0:
-            items.append(("img", _Part(s, link, width=width, image=image, height=height, alt=alt)))
+            part = _Part(s, link, width=width, image=image, height=height, alt=alt)
+            part.decorative = "alt" in node.attrs and not alt.strip(_WS) and link is None
+            items.append(("img", part))
 
     def load(self, src: str) -> Image | None:
         """The image at ``src``; one image for each data URI or file, however often it is used."""
@@ -1474,6 +1477,7 @@ class _Layout:
                 last.text += part.text
             else:
                 runs.append(_Part(part.style, part.link, part.text, part.width, part.image, part.height, part.alt))
+                runs[-1].decorative = part.decorative
         codes: list[bytes] = []
         for run in runs:
             if run.image is None:
@@ -1561,7 +1565,8 @@ class _Layout:
                     elements[i] = self.link_element(run.link)
                 resource = self.doc._image_resource(run.image)
                 page.images[resource] = run.image
-                opened = begin(page, "Figure", run.alt or None, parent=elements[i])
+                opened = begin(page, "Artifact" if run.decorative else "Figure", run.alt or None,
+                               parent=elements[i])
                 c.save_state().transform(run.width, 0, 0, run.height, rx, baseline + run.style.rise)
                 c.draw_xobject(resource).restore_state()
                 end(page, opened)

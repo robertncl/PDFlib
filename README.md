@@ -35,6 +35,7 @@ same calls produce byte-identical files in every language.
 | Text extraction from predefined CJK CMaps (Shift-JIS, EUC, GBK, GB 18030, Big5, UHC, UTF-8/16/32) | ✅ | ✅ | ✅ |
 | Tagged PDF: structure tree, reading order, alternate text, artifacts, language; links, annotations and form fields | ✅ | ✅ | ✅ |
 | PDF/A-2 and PDF/A-3, levels B and U | ✅ | ✅ | ✅ |
+| PDF/UA-1 (accessible PDF) | ✅ | ✅ | ✅ |
 | TrueType fonts: embedding with subsetting, any Unicode text | ✅ | ✅ | ✅ |
 | OpenType CFF fonts (`.otf`, embedded whole) and font collections (`.ttc`, `.otc`) | ✅ | ✅ | ✅ |
 | Ligatures (GSUB `liga`) and kerning (GPOS `kern`, `kern` table) for TrueType/OpenType fonts | ✅ | ✅ | ✅ |
@@ -754,6 +755,43 @@ ToUnicode map, so here a document that meets level B also meets level U. Combine
 
 Not yet: level A, attachments for PDF/A-3, and converting existing files to PDF/A. The output has
 not been checked with a PDF/A validator such as veraPDF.
+
+## PDF/UA
+
+PDF/UA-1 (ISO 14289-1) is the format for documents that people who use screen readers and other
+assistive technology can read. Set it before adding pages; it makes the document tagged:
+
+```python
+doc = Document()
+doc.pdfua = True
+doc.language = "en"
+doc.info.title = "Annual report"
+page = doc.add_page()
+with page.mark("H1"):
+    page.draw_text("Annual report", 72, 760, font=font, size=24)
+with page.mark("Figure", alt="Sales rose by a third"):
+    page.draw_image(chart, 72, 500)
+```
+
+Java: `doc.setPdfUa(true)`. .NET: `PdfUa = true`.
+
+Writing adds the PDF/UA identification to the XMP metadata, shows the title in the window's title
+bar, gives each `Note` an ID, and describes each web link by its address if you give no `contents`.
+It raises an error for what it can see does not conform:
+
+- no title or language, or PDF 2.0;
+- a font that is not embedded, and so form fields, free text and stamps, which use standard fonts;
+- a `Figure` or `Formula` without alternate text (put decoration in an `Artifact`);
+- headings that skip a level, or mix `H` with `H1` to `H6`;
+- table and list parts outside a table or list;
+- a page link or other annotation without `contents`;
+- encryption that denies extraction for accessibility.
+
+In HTML, an image with `alt=""` is decoration, as browsers take it, and is left out of the reading
+order. PDF/UA goes together with PDF/A: set both.
+
+No program can tell whether the tags fit the content or the alternate text says what the picture
+shows; have a person check. The output has not been checked with a PDF/UA validator such as veraPDF.
 
 ## Links and bookmarks
 
