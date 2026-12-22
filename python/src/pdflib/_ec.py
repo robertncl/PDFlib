@@ -143,6 +143,18 @@ def _secret_multiply(c: Curve, k: int, pt: _Jacobian) -> _Jacobian:
     return _multiply(c, blinded, pt, c.n.bit_length() + 66)
 
 
+def shared_secret(c: Curve, d: int, point: tuple[int, int]) -> bytes:
+    """ECDH (SEC 1, 3.3.1): the x coordinate of d·point. The cofactor is 1."""
+    shared = _affine(c, _secret_multiply(c, d, (point[0], point[1], 1)))
+    assert shared is not None  # the point is on the curve, whose order is prime
+    return shared[0].to_bytes(c.size, "big")
+
+
+def encode_point(c: Curve, point: tuple[int, int]) -> bytes:
+    """The uncompressed SEC 1 encoding (2.3.3)."""
+    return b"\x04" + point[0].to_bytes(c.size, "big") + point[1].to_bytes(c.size, "big")
+
+
 def _generator(c: Curve) -> _Jacobian:
     return c.gx, c.gy, 1
 
@@ -219,6 +231,14 @@ class EcKey:
             raise ValueError("the EC private key is out of range")
         self.curve = curve
         self.d = d
+
+    @classmethod
+    def from_random(cls, curve: Curve, data: bytes) -> "EcKey":
+        """A key from random bytes, 8 more than a scalar has (FIPS 186-4, B.4.1)."""
+        key = cls.__new__(cls)
+        key.curve = curve
+        key.d = int.from_bytes(data, "big") % (curve.n - 1) + 1
+        return key
 
     def public(self) -> tuple[int, int]:
         point = _affine(self.curve, _secret_multiply(self.curve, self.d, _generator(self.curve)))

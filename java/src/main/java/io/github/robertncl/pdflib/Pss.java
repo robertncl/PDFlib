@@ -6,7 +6,7 @@ import java.util.Arrays;
 /** RSASSA-PSS (RFC 8017, 8.1), checked, and its parameters in ASN.1 (RFC 4055, 3.1). */
 final class Pss {
 
-    private static final String MGF1 = "1.2.840.113549.1.1.8";
+    static final String MGF1 = "1.2.840.113549.1.1.8";
     static final int MAX_RSA_BITS = 16384;
 
     /** The digest, that of MGF1 and the salt's length. */

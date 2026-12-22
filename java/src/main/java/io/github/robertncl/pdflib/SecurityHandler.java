@@ -539,7 +539,7 @@ final class SecurityHandler {
     // -- creating ----------------------------------------------------------------
 
     /** A group of certificates that get the same permissions. */
-    record Group(List<CertificateInfo> certificates, int permissions) {
+    record Group(List<CertificateInfo> certificates, int permissions, boolean oaep) {
     }
 
     /**
@@ -554,7 +554,7 @@ final class SecurityHandler {
         for (Group group : groups) {
             long p = (P_FIXED | (group.permissions() & Permission.ALL)) & 0xFFFFFFFFL;
             byte[] envelope = Recipients.envelope(group.certificates(), concat(seed,
-                    new byte[] {(byte) (p >>> 24), (byte) (p >>> 16), (byte) (p >>> 8), (byte) p}));
+                    new byte[] {(byte) (p >>> 24), (byte) (p >>> 16), (byte) (p >>> 8), (byte) p}), group.oaep());
             all.writeBytes(envelope);
             recipients.add(new PdfString(envelope, true));
         }

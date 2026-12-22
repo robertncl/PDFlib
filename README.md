@@ -20,7 +20,7 @@ same calls produce byte-identical files in every language.
 | Pages, text and standard 14 fonts | ✅ | ✅ | ✅ |
 | Images (JPEG, PNG, GIF, BMP) | ✅ | ✅ | ✅ |
 | Merge and split (bookmarks kept) | ✅ | ✅ | ✅ |
-| Encryption (passwords: RC4, AES-128, AES-256; certificates: public-key handler) | ✅ | ✅ | ✅ |
+| Encryption (passwords: RC4, AES-128, AES-256; certificates: public-key handler, with RSA or EC keys) | ✅ | ✅ | ✅ |
 | Text extraction | ✅ | ✅ | ✅ |
 | Links and bookmarks (write and read) | ✅ | ✅ | ✅ |
 | Annotations: notes, markup, shapes, ink, free text, stamps (write and read) | ✅ | ✅ | ✅ |
@@ -1433,16 +1433,24 @@ Java: `doc.encryptFor(List.of(eve), Permission.PRINT)` and
 
 Writing uses SubFilter `adbe.pkcs7.s5` with AES-256 (V 5). The file key is the SHA-256 of a
 random seed and of the recipients: one CMS EnvelopedData (RFC 5652) per set of permissions,
-holding the seed and the permissions, its content encrypted with AES-256-CBC and its key
-with each recipient's RSA key (RSAES-PKCS1-v1_5, the key transport every reader knows).
-Recipients need RSA certificates; EC key agreement is not supported. `encrypt_for` works on
+holding the seed and the permissions, its content encrypted with AES-256-CBC. How the
+envelope's key gets to each recipient depends on the certificate:
+
+- an RSA key: RSAES-PKCS1-v1_5, the key transport every reader knows, or RSAES-OAEP with
+  SHA-256 if you ask for it (`encrypt_for(cert, oaep=True)`; Java:
+  `encryptFor(certs, permissions, true)`; .NET: `EncryptFor(certs, oaep: true)`);
+- an EC key on P-256, P-384 or P-521: ECDH with a one-time key (RFC 5753) and AES-256 key wrap
+  (RFC 3394). Older readers may not know it.
+
+`encrypt_for` works on
 `Document` and `PdfWriter`, and replaces password encryption (and the other way round).
 
 Reading takes `adbe.pkcs7.s3`, `s4` and `s5` with RC4 (40 to 128 bits), AES-128 and
 AES-256, recipients in the encryption dictionary or in the crypt filter, identified by
 issuer and serial number or by subject key identifier, with envelopes in AES-128, AES-192
-or AES-256. RSA decryption uses the platform's implementation in Java and .NET, and a
-blinded, self-checked one in Python; a key that does not match any recipient raises
+or AES-256, and with RSAES-OAEP or ECDH in any of the usual digests. RSA decryption uses the platform's implementation in Java and .NET, and a
+blinded, self-checked one in Python (and in .NET for OAEP with two digests or a label, which
+its platform does not offer); a key that does not match any recipient raises
 `PdfPasswordError` without saying more. Files edited after opening with a `CertificateKey`
 stay encrypted for the same recipients. The tests check the envelopes with OpenSSL both
 ways (`openssl cms -decrypt` opens pdflib's, pdflib opens `openssl cms -encrypt`'s) and

@@ -161,6 +161,16 @@ final class Ec {
         return multiply(c, k.add(m.multiply(c.n)), pt, c.n.bitLength() + 66);
     }
 
+    /** ECDH (SEC 1, 3.3.1): the x coordinate of d·point. The cofactor is 1. */
+    static byte[] sharedSecret(Curve c, BigInteger d, Point point) {
+        return fixed(affine(c, secretMultiply(c, d, new BigInteger[] {point.x, point.y, BigInteger.ONE})).x, c.size());
+    }
+
+    /** The uncompressed SEC 1 encoding (2.3.3). */
+    static byte[] encodePoint(Curve c, Point point) {
+        return concat(new byte[] {4}, concat(fixed(point.x, c.size()), fixed(point.y, c.size())));
+    }
+
     private static BigInteger[] generator(Curve c) {
         return new BigInteger[] {c.gx, c.gy, BigInteger.ONE};
     }
@@ -222,6 +232,11 @@ final class Ec {
             }
             this.curve = curve;
             this.d = d;
+        }
+
+        /** A key from random bytes, 8 more than a scalar has (FIPS 186-4, B.4.1). */
+        static Key fromRandom(Curve curve, byte[] data) {
+            return new Key(curve, new BigInteger(1, data).mod(curve.n.subtract(BigInteger.ONE)).add(BigInteger.ONE));
         }
 
         static Key fromDer(byte[] der) {

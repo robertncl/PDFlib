@@ -589,15 +589,15 @@ internal sealed class SecurityHandler
     /// Makes keys for a new document encrypted for certificates (7.6.5): AES-256, SubFilter
     /// adbe.pkcs7.s5. Each group of certificates gets its permissions.
     /// </summary>
-    internal static SecurityHandler CreateFor(IReadOnlyList<(List<CertificateInfo> Certificates, Permission Permissions)> groups)
+    internal static SecurityHandler CreateFor(IReadOnlyList<(List<CertificateInfo> Certificates, Permission Permissions, bool Oaep)> groups)
     {
         byte[] seed = RandomBytes(20);
         var recipients = new List<byte[]>();
-        foreach (var (certificates, permissions) in groups)
+        foreach (var (certificates, permissions, oaep) in groups)
         {
             uint p = PFixed | ((uint)permissions & (uint)Permission.All);
             recipients.Add(Recipients.Envelope(certificates,
-                Concat(seed, new[] { (byte)(p >> 24), (byte)(p >> 16), (byte)(p >> 8), (byte)p })));
+                Concat(seed, new[] { (byte)(p >> 24), (byte)(p >> 16), (byte)(p >> 8), (byte)p }), oaep));
         }
         byte[] key = SHA256.HashData(Concat(seed, Concat(recipients.ToArray())));
         var handler = new SecurityHandler(key, 6, "AESV3", "AESV3",

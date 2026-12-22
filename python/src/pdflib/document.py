@@ -1021,7 +1021,7 @@ class Document(Tagging):
         self._field_names: set[str] = set()
         self._images: dict[int, tuple[str, Image]] = {}  # id(image) -> (resource name, image)
         self._encryption: tuple[str, str | None, int] | None = None
-        self._recipients: list[tuple[object, int]] = []
+        self._recipients: list[tuple[object, int, bool]] = []
         self.bookmarks: list[Bookmark] = []
         #: The natural language of the text, such as ``"en-US"`` (BCP 47; the catalog's Lang, 14.9.2).
         self.language: str | None = None
@@ -1369,10 +1369,10 @@ class Document(Tagging):
         """Encrypt the file when it is written, with AES-256; see :meth:`PdfWriter.encrypt`.
         New keys are made each time the file is written."""
         self._encryption = (user_password, owner_password, permissions)
-        self._recipients: list[tuple[object, int]] = []
+        self._recipients: list[tuple[object, int, bool]] = []
 
     def encrypt_for(self, certificates: "bytes | str | CertificateInfo | Sequence[bytes | str | CertificateInfo]",
-                    permissions: int = Permission.ALL) -> None:
+                    permissions: int = Permission.ALL, *, oaep: bool = False) -> None:
         """Encrypt the file when it is written for certificates, with AES-256; see
         :meth:`PdfWriter.encrypt_for`. Call it again to add certificates with other
         permissions. It replaces password encryption (:meth:`encrypt`)."""
@@ -1381,7 +1381,7 @@ class Document(Tagging):
         recipient_certificates(certificates)  # checked now
         if not self._recipients:
             self._encryption = None
-        self._recipients.append((certificates, permissions))
+        self._recipients.append((certificates, permissions, oaep))
 
     def to_bytes(self) -> bytes:
         if not self.pages:
@@ -1400,8 +1400,8 @@ class Document(Tagging):
         writer, root, info = self._build()
         if self._encryption is not None:
             writer.encrypt(*self._encryption)
-        for certificates, permissions in self._recipients:
-            writer.encrypt_for(certificates, permissions)  # type: ignore[arg-type]
+        for certificates, permissions, oaep in self._recipients:
+            writer.encrypt_for(certificates, permissions, oaep=oaep)  # type: ignore[arg-type]
         return writer.to_bytes(root, info)
 
     def save(self, path: str) -> None:
