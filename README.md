@@ -1109,8 +1109,10 @@ The page's content is rewritten when the document is saved:
   copied once.
 - **Annotations** that touch an area are removed, with their pop-ups. A form
   field under an area is an error: flatten the form (`flatten_fields`), save,
-  then redact. The page's thumbnail and private application data (`PieceInfo`)
-  are removed.
+  then redact. The page's thumbnail, private application data (`PieceInfo`),
+  metadata and associated files (`AF`) are removed. The copies of images and
+  forms go without theirs, and without a form's reference to a page of another
+  file (`Ref`).
 - **What says the same in words.** Where something was removed from marked
   content, that content, its structure elements and those around them lose their
   alternate and actual text, expansions and titles, table summaries and user
@@ -1128,8 +1130,8 @@ password needs the *modify* permission.
 Content is read with the same limits as text extraction, and the image copies
 count against them, so hostile content cannot make the work or the output run
 away. Not changed: text in other places that says the same thing, such as
-bookmarks, attached files, metadata and the document information, or form field
-values elsewhere. Check those yourself. All three languages write the same
+bookmarks, the document's own attached files (also when a page lists one as an
+associated file), its metadata and information, or form field values elsewhere. Check those yourself. All three languages write the same
 bytes for the same redaction.
 
 ## Digital signatures
