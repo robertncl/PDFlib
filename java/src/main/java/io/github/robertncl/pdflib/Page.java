@@ -84,7 +84,7 @@ public class Page {
         if (doc == null || !doc.isTagged()) {
             throw new IllegalStateException("the document is not tagged; call Document.setTagged first");
         }
-        Structure.checkTag(tag, true);
+        Structure.checkTag(tag, getDocument() != null ? getDocument().roles : java.util.Map.of(), true);
         if (marking) {
             throw new IllegalStateException("marked content is already open on this page");
         }

@@ -355,6 +355,26 @@ public final class PdfReader {
     }
 
     /**
+     * The top elements of a tagged document's structure tree (14.7), each with its kids. Usually one,
+     * a {@code Document}. Empty if the document is not tagged.
+     */
+    public List<StructureElement> getStructure() {
+        return StructureReader.read(this);
+    }
+
+    /**
+     * The text of an element of {@link #getStructure()}, in the tree's reading order: a line for each
+     * paragraph, heading or other block, however many lines it takes on the page, and one for each
+     * table row, its cells separated by tabs. Actual text stands in for what it replaces; alternate
+     * text ({@link StructureElement#alt()}) is left to the caller.
+     */
+    public String structureText(StructureElement element) {
+        return structureTexts.text(element);
+    }
+
+    private final StructureReader.PageTexts structureTexts = new StructureReader.PageTexts(this);
+
+    /**
      * What the document security store (DSS) holds for long-term validation: see
      * {@link ValidationData}.
      */
@@ -409,7 +429,7 @@ public final class PdfReader {
         return TextExtractor.extractChunks(this, page(page));
     }
 
-    private PdfDictionary page(int index) {
+    PdfDictionary page(int index) {
         List<PageEntry> pages = walkPages();
         if (index < 0 || index >= pages.size()) {
             throw new IndexOutOfBoundsException(

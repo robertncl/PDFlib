@@ -39,6 +39,7 @@ from .navigation import Attachment, ViewerPreferences
 from .validation import ValidationData
 from .recipients import CertificateKey
 from .svg import Svg
+from .structure_reader import StructureContent, StructureElement, StructureObject
 from .layers import Layer, LayerInfo, LayerScope
 from .page_images import PageImage
 from .parser import Parser
@@ -50,6 +51,9 @@ from .writer import SUPPORTED_VERSIONS, PdfWriter
 __version__ = "0.1.0"
 
 __all__ = [
+    "StructureContent",
+    "StructureElement",
+    "StructureObject",
     "Svg",
     "Attachment",
     "Barcode",

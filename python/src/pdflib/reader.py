@@ -31,6 +31,7 @@ from .parser import Parser
 from .security import Permission, SecurityHandler
 
 if TYPE_CHECKING:
+    from .structure_reader import PageTexts, StructureElement
     from .recipients import CertificateKey
     from .validation import ValidationData
     from .page_images import PageImage
@@ -87,6 +88,7 @@ class PdfReader:
             raise PdfSyntaxError("not a PDF file: no %PDF- header")
         self.header_version = self.data[header + 5 : header + 8].decode("latin-1")
 
+        self._structure_texts: "PageTexts | None" = None
         self._entries: dict[int, _Entry] = {}
         self._cache: dict[int, PdfObject] = {}
         self._object_streams: dict[int, tuple[bytes, list[tuple[int, int]], list[int]]] = {}
@@ -270,6 +272,26 @@ class PdfReader:
         from .layers import read_layers
 
         return read_layers(self)
+
+    def structure(self) -> list["StructureElement"]:
+        """The top elements of a tagged document's structure tree (14.7), each
+        with its kids: see :class:`~pdflib.structure_reader.StructureElement`.
+        Usually one, a ``Document``. Empty if the document is not tagged."""
+        from .structure_reader import read_structure
+
+        return read_structure(self)
+
+    def structure_text(self, element: "StructureElement") -> str:
+        """The text of an element of :meth:`structure`, in the tree's reading
+        order: a line for each paragraph, heading or other block, however many
+        lines it takes on the page, and one for each table row, its cells
+        separated by tabs. Actual text stands in for what it replaces;
+        alternate text (``alt``) is left to the caller."""
+        from .structure_reader import PageTexts, structure_text
+
+        if self._structure_texts is None:
+            self._structure_texts = PageTexts(self)
+        return structure_text(self._structure_texts, element, len(self._page_dicts()))
 
     def validation_data(self) -> "ValidationData":
         """What the document security store (DSS) holds for long-term validation:

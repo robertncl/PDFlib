@@ -49,7 +49,7 @@ from .layers import Layer, LayerScope
 from .security import Permission
 from .objects import PdfDictionary, PdfName, PdfObject, PdfReference, PdfStream, PdfString
 from .structure import (
-    AnnotationKeys, MarkedContent, StructureGroup, _Element, _Place, begin, check_tag, marked, place, write_structure,
+    STANDARD_TYPES, AnnotationKeys, MarkedContent, StructureGroup, _Element, _Place, begin, check_tag, marked, place, write_structure,
 )
 from .navigation import (
     PAGE_LAYOUTS,
@@ -216,7 +216,7 @@ class Page:
         """
         if not getattr(self.document, "_tagged", False):
             raise ValueError("the document is not tagged; set Document.tagged first")
-        check_tag(tag)
+        check_tag(tag, getattr(self.document, "_roles", {}))
         if self._marking:
             raise ValueError("marked content is already open on this page")
         begin(self, tag, alt)
@@ -1024,6 +1024,7 @@ class Document:
         self._tagged = False
         self._pdfa: str | None = None
         self._pdfua = False
+        self._roles: dict[str, str] = {}  # structure types of the document's own -> standard types
         self._structure = _Element("Document", None)
         self._groups: list[_Element] = []
         self._labels: dict[int, _Label] = {}  # page labels by their first page
@@ -1083,6 +1084,18 @@ class Document:
             self._tagged = True
         self._pdfua = bool(value)
 
+    def add_role(self, name: str, role: str) -> None:
+        """Lets :meth:`Page.mark` and :meth:`group` take ``name``, a structure type
+        of the document's own (such as ``"Chapter"``), which readers take as the
+        standard type ``role`` (such as ``"Sect"``): the role map (14.7.3)."""
+        if not isinstance(name, str) or not name or name in STANDARD_TYPES or name == "Artifact":
+            raise ValueError("a structure type of your own needs a name that is not a standard one")
+        if role not in STANDARD_TYPES:
+            raise ValueError(f"{role!r} is not a standard structure type (14.8.4)")
+        if self._roles.get(name, role) != role:
+            raise ValueError(f"{name!r} has the role {self._roles[name]!r} already")
+        self._roles[name] = role
+
     def group(self, tag: str, alt: str | None = None) -> StructureGroup:
         """In a tagged document, open a structure element of type ``tag`` (such
         as ``"Sect"``, ``"L"`` or ``"LI"``) that holds the elements made until
@@ -1097,8 +1110,8 @@ class Document:
         """
         if not self._tagged:
             raise ValueError("the document is not tagged; set Document.tagged first")
-        check_tag(tag, artifact=False)
-        element = _Element(tag, self._current_group(), alt)
+        check_tag(tag, self._roles, artifact=False)
+        element = _Element(tag, self._current_group(), alt, role=self._roles.get(tag))
         self._groups.append(element)
         return StructureGroup(self, element)
 
@@ -1327,7 +1340,7 @@ class Document:
         tree = None
         if self._tagged:
             tree = write_structure(self._structure, writer.reserve, writer.set, writer.add, page_refs, parent_keys,
-                                   annotation_keys, self._pdfua)
+                                   annotation_keys, self._pdfua, self._roles)
         pdfa_entries = {}
         if self._pdfa:
             from . import pdfa

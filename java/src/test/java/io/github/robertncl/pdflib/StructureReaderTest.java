@@ -1,0 +1,101 @@
+package io.github.robertncl.pdflib;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.security.MessageDigest;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HexFormat;
+import java.util.List;
+import java.util.stream.Collectors;
+import org.junit.jupiter.api.Test;
+
+class StructureReaderTest {
+
+    private static final Path DATA = Path.of("..", "testdata");
+
+    // Built the same way in the Python and .NET suites.
+    private static final String ROLES_SHA256 = "5865df8566184bb44fe04d430185cd162579a2e81d635c9cfbfadbf5ac6449f2";
+
+    private static void walk(StructureKid kid, String indent, List<String> lines) {
+        if (kid instanceof StructureElement e) {
+            lines.add(indent + Arrays.asList(e.type(), e.role(), e.title(), e.alt(), e.actualText(), e.language(), e.id())
+                    .stream().map(f -> f == null ? "-" : f).collect(Collectors.joining("|")) + "|" + e.attributes().size());
+            e.kids().forEach(inner -> walk(inner, indent + " ", lines));
+        } else if (kid instanceof StructureContent c) {
+            lines.add(indent + "#" + (c.page() == null ? "-" : c.page()) + " " + c.form() + " " + c.mcid());
+        } else if (kid instanceof StructureObject o) {
+            lines.add(indent + "@" + (o.page() == null ? "-" : o.page()) + " "
+                    + ((PdfName) o.dictionary().get("Subtype")).getValue());
+        }
+    }
+
+    /** The tree and its text; testdata/structure.txt holds what every language gives. */
+    @Test
+    void sameInEveryLanguage() throws Exception {
+        PdfReader reader = new PdfReader(Files.readAllBytes(DATA.resolve("structure.pdf")));
+        List<String> lines = new ArrayList<>();
+        for (StructureElement top : reader.getStructure()) {
+            walk(top, "", lines);
+            lines.add("--");
+            lines.add(reader.structureText(top));
+        }
+        assertEquals(Files.readString(DATA.resolve("structure.txt")), String.join("\n", lines) + "\n");
+        StructureElement paragraph = reader.getStructure().get(0).children().get(0).children().get(1);
+        assertEquals("The first line and the second line of it, a fish and more that goes on overleaf.",
+                reader.structureText(paragraph));
+    }
+
+    @Test
+    void roleMap() throws Exception {
+        TrueTypeFont font = TrueTypeFont.open(DATA.resolve("font.ttf"));
+        Document doc = new Document();
+        doc.setPdfUa(true);
+        doc.setLanguage("en");
+        doc.getInfo().setTitle("Roles");
+        doc.addRole("Chapter", "Sect");
+        doc.addRole("Heading", "H1");
+        doc.addRole("Aside", "Note");
+        Page page = doc.addPage();
+        try (var chapter = doc.group("Chapter")) {
+            try (var h = page.mark("Heading")) {
+                page.drawText("Hello", 72, 700, font, 12);
+            }
+            try (var a = page.mark("Aside")) {
+                page.drawText("world", 72, 680, font, 12);
+            }
+        }
+        assertEquals(ROLES_SHA256,
+                HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(doc.toBytes())));
+        assertThrows(IllegalArgumentException.class, () -> page.mark("Other"));
+        assertThrows(IllegalArgumentException.class, () -> doc.addRole("P", "H1"));
+        assertThrows(IllegalArgumentException.class, () -> doc.addRole("Mine", "Yours"));
+        assertThrows(IllegalArgumentException.class, () -> doc.addRole("Chapter", "Part"));
+    }
+
+    @Test
+    void untaggedAndDeep() {
+        Document plain = new Document();
+        plain.addPage();
+        assertTrue(new PdfReader(plain.toBytes()).getStructure().isEmpty());
+        Document doc = new Document();
+        doc.setTagged(true);
+        Page page = doc.addPage();
+        java.util.ArrayDeque<StructureGroup> groups = new java.util.ArrayDeque<>();
+        for (int i = 0; i < 500; i++) {
+            groups.push(doc.group("Sect"));
+        }
+        page.drawText("deep", 72, 700, "Helvetica", 12);
+        groups.forEach(StructureGroup::close);
+        StructureElement element = new PdfReader(doc.toBytes()).getStructure().get(0);
+        int depth = 1;
+        for (; !element.children().isEmpty(); depth++) {
+            element = element.children().get(0);
+        }
+        assertEquals(StructureReader.MAX_DEPTH, depth);
+    }
+}

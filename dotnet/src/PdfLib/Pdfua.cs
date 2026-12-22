@@ -84,13 +84,13 @@ internal static class Pdfua
         bool plain = false; // whether there is an H
         foreach (Structure.Element element in Structure.Preorder(structure))
         {
-            string tag = element.Tag;
+            string tag = element.Role;
             if (tag is "Figure" or "Formula" && string.IsNullOrWhiteSpace(element.Alt))
             {
                 throw new InvalidOperationException($"PDF/UA needs alternate text for each {tag}: "
                     + "draw it in Page.Mark with alt, or as an Artifact if it is decoration");
             }
-            if (Parents.TryGetValue(tag, out string[]? parents) && !parents.Contains(element.Parent?.Tag))
+            if (Parents.TryGetValue(tag, out string[]? parents) && !parents.Contains(element.Parent?.Role))
             {
                 throw new InvalidOperationException($"a {tag} element must be in a {string.Join(" or ", parents)}");
             }

@@ -608,6 +608,9 @@ class _Extractor:
     def __init__(self, reader: "PdfReader") -> None:
         self.reader = reader
         self.chunks: list[TextChunk] = []
+        # For each chunk, the marked content it is in: the form's object number (0 for the page), and the MCID.
+        self.marks: list[tuple[int, int] | None] = []
+        self._open: list[tuple[int, int] | None] = []  # of the marked content open now
         self.operations = 0
         self.content_bytes = 0
         self._fonts: dict[int, _Font | None] = {}  # by id of the font dictionary
@@ -645,6 +648,7 @@ class _Extractor:
         tm: Matrix = _IDENTITY
         tlm: Matrix = _IDENTITY
         self.count_bytes(len(data))
+        base = len(self._open)
         for op, args in parse_content(data):
             self.operations += 1
             if self.operations > MAX_OPERATIONS:
@@ -718,6 +722,24 @@ class _Extractor:
             elif op == "Do":
                 if args and isinstance(args[-1], PdfName):
                     self._form(resources, args[-1].value, ctm)
+            elif op in ("BMC", "BDC"):
+                mark = self._mcid(resources, args[-1]) if op == "BDC" and args else None
+                self._open.append(mark if mark is not None else self._open[-1] if self._open else None)
+            elif op == "EMC":
+                if len(self._open) > base:
+                    self._open.pop()
+        del self._open[base:]
+
+    def _mcid(self, resources: PdfDictionary | None, properties: PdfObject) -> tuple[int, int] | None:
+        """The marked content a property list, or the name of one, identifies (14.7.4.2)."""
+        r = self.reader.resolve
+        if isinstance(properties, PdfName):
+            lists = r(resources.get("Properties")) if resources is not None else None
+            properties = r(lists.get(properties.value)) if isinstance(lists, PdfDictionary) else None
+        mcid = r(properties.get("MCID")) if isinstance(properties, PdfDictionary) else None
+        if not isinstance(mcid, PdfInteger):
+            return None
+        return self._form_stack[-1] if self._form_stack else 0, mcid.value
 
     def _show(self, data: bytes, ts: _TextState, tm: Matrix, ctm: Matrix) -> Matrix:
         font = ts.font
@@ -748,6 +770,7 @@ class _Extractor:
             space = 0.25 * (1000 * font.scale if font.scale > 0 else 1)
         space_width = space * math.hypot(start[0], start[1])
         self.chunks.append(TextChunk("".join(parts), start[4], start[5], end[4], end[5], size, space_width))
+        self.marks.append(self._open[-1] if self._open else None)
         return tm
 
     def _font(self, resources: PdfDictionary | None, name: str) -> _Font | None:
@@ -858,6 +881,10 @@ def _layout(chunks: list[TextChunk]) -> str:
 
 def extract_chunks(reader: "PdfReader", page: PdfDictionary) -> list[TextChunk]:
     """The text on a page, as chunks in the order the content draws them."""
+    return _extract(reader, page).chunks
+
+
+def _extract(reader: "PdfReader", page: PdfDictionary) -> _Extractor:
     r = reader.resolve
     resources = _inherited(reader, page, "Resources")
     contents = r(page.get("Contents"))
@@ -876,7 +903,7 @@ def extract_chunks(reader: "PdfReader", page: PdfDictionary) -> list[TextChunk]:
             data += b"\n"  # streams split at token boundaries (7.8.2)
     extractor = _Extractor(reader)
     extractor.run(bytes(data), resources if isinstance(resources, PdfDictionary) else None, _IDENTITY)
-    return extractor.chunks
+    return extractor
 
 
 def extract_text(reader: "PdfReader", page: PdfDictionary) -> str:

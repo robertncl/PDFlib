@@ -86,13 +86,13 @@ final class Pdfua {
         int level = 0; // of the last heading
         boolean plain = false; // whether there is an H
         for (Structure.Element element : Structure.preorder(structure)) {
-            String tag = element.tag;
+            String tag = element.role;
             if ((tag.equals("Figure") || tag.equals("Formula")) && blank(element.alt)) {
                 throw new IllegalStateException("PDF/UA needs alternate text for each " + tag
                         + ": draw it in page.mark with alt, or as an Artifact if it is decoration");
             }
             List<String> parents = PARENTS.get(tag);
-            if (parents != null && (element.parent == null || !parents.contains(element.parent.tag))) {
+            if (parents != null && (element.parent == null || !parents.contains(element.parent.role))) {
                 throw new IllegalStateException("a " + tag + " element must be in a " + String.join(" or ", parents));
             }
             if (tag.equals("H")) {

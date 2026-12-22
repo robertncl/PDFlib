@@ -19,11 +19,12 @@ internal static class Structure
         "Ruby", "RB", "RT", "RP", "Warichu", "WT", "WP", "Figure", "Formula", "Form",
     };
 
-    internal static void CheckTag(string tag, bool artifact)
+    internal static void CheckTag(string tag, IReadOnlyDictionary<string, string>? roles, bool artifact)
     {
-        if (tag is null || !(StandardTypes.Contains(tag) || (artifact && tag == "Artifact")))
+        if (tag is null || !(StandardTypes.Contains(tag) || (roles is not null && roles.ContainsKey(tag)) || (artifact && tag == "Artifact")))
         {
-            throw new ArgumentException($"'{tag}' is not a standard structure type (14.8.4)" + (artifact ? " or Artifact" : ""));
+            throw new ArgumentException($"'{tag}' is not a standard structure type (14.8.4)" + (artifact ? " or Artifact" : "")
+                + "; give a type of your own a role with AddRole");
         }
     }
 
@@ -56,7 +57,7 @@ internal static class Structure
         if (element is null)
         {
             element = page.Marked ?? document.CurrentGroup;
-            if (element.Tag != tag || (tag != "Link" && element.Kids.Exists(kid => kid is Place)))
+            if (element.Role != tag || (tag != "Link" && element.Kids.Exists(kid => kid is Place)))
             {
                 element = new Element(tag, element);
             }
@@ -96,9 +97,11 @@ internal static class Structure
     /// <summary>A structure element: its type, parent, and kids, which are elements, marked content or annotations' places.</summary>
     internal sealed class Element
     {
-        internal Element(string tag, Element? parent, string? alt = null, List<(string Key, object Value)>? attributes = null)
+        internal Element(string tag, Element? parent, string? alt = null, List<(string Key, object Value)>? attributes = null,
+            string? role = null)
         {
             Tag = tag;
+            Role = role ?? tag;
             Parent = parent;
             Alt = alt;
             Attributes = attributes;
@@ -106,6 +109,9 @@ internal static class Structure
         }
 
         internal string Tag { get; }
+
+        /// <summary>The standard type it stands for.</summary>
+        internal string Role { get; }
 
         internal Element? Parent { get; }
 
@@ -137,7 +143,7 @@ internal static class Structure
             page.Content.BeginMarkedContent("Artifact");
             return true;
         }
-        var element = new Element(tag, parent ?? page.Document!.CurrentGroup, alt, attributes);
+        var element = new Element(tag, parent ?? page.Document!.CurrentGroup, alt, attributes, page.Document!.RoleOf(tag));
         int mcid = page.NextMcid++;
         element.Kids.Add(new Content(page, mcid));
         page.Marked = element;
@@ -212,10 +218,12 @@ internal static class Structure
 
     /// <summary>
     /// Writes the structure tree root, the elements (in pre-order) and the parent tree;
-    /// <paramref name="noteIds"/> gives each Note an ID, as PDF/UA asks.
+    /// <paramref name="noteIds"/> gives each Note an ID, as PDF/UA asks;
+    /// <paramref name="roles"/> is the role map (14.7.3).
     /// </summary>
     internal static PdfReference Write(Element root, PdfWriter writer, Dictionary<Page, PdfReference> pageRefs,
-        Dictionary<Page, int> parentKeys, AnnotationKeys annotations, bool noteIds = false)
+        Dictionary<Page, int> parentKeys, AnnotationKeys annotations, bool noteIds = false,
+        List<(string Name, string Role)>? roles = null)
     {
         PdfReference treeRef = writer.Reserve();
         List<Element> elements = Preorder(root);
@@ -233,7 +241,7 @@ internal static class Structure
                 .Set("Type", new PdfName("StructElem"))
                 .Set("S", new PdfName(element.Tag))
                 .Set("P", element.Parent is null ? treeRef : refs[element.Parent]);
-            if (noteIds && element.Tag == "Note") // in the order of the names, as the tree must be
+            if (noteIds && element.Role == "Note") // in the order of the names, as the tree must be
             {
                 var id = new PdfString(System.Text.Encoding.ASCII.GetBytes($"note-{notes.Count / 2 + 1:D8}"));
                 d.Set("ID", id);
@@ -320,6 +328,15 @@ internal static class Structure
         if (notes.Count > 0)
         {
             tree.Set("IDTree", new PdfDictionary().Set("Names", notes));
+        }
+        if (roles is { Count: > 0 })
+        {
+            var map = new PdfDictionary();
+            foreach (var (name, role) in roles)
+            {
+                map.Set(name, new PdfName(role));
+            }
+            tree.Set("RoleMap", map);
         }
         writer.Set(treeRef, tree);
         return treeRef;

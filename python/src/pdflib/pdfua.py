@@ -65,11 +65,11 @@ def check(doc: "Document") -> None:
     level = 0  # of the last heading
     plain = False  # whether there is an H
     for element in preorder(doc._structure):
-        tag = element.tag
+        tag = element.role
         if tag in ("Figure", "Formula") and not (element.alt or "").strip():
             raise ValueError(f"PDF/UA needs alternate text for each {tag}: "
                              "draw it in page.mark with alt, or as an Artifact if it is decoration")
-        if tag in PARENTS and (element.parent is None or element.parent.tag not in PARENTS[tag]):
+        if tag in PARENTS and (element.parent is None or element.parent.role not in PARENTS[tag]):
             raise ValueError(f"a {tag} element must be in a {' or '.join(PARENTS[tag])}")
         if tag == "H":
             plain = True

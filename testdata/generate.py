@@ -388,6 +388,60 @@ def text_pdf():
     return b.out
 
 
+def structure_pdf():
+    """A tagged document made by hand, for reading the structure tree: a role map
+    with a chain, marked content in a form and through a Properties resource,
+    actual text, a paragraph over two pages, a table, a loop and stray kids."""
+    b = Builder(b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n")
+    font = b"/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >>"
+
+    def stream(number, data, entries=b""):
+        b.obj(number, b"<< /Length %d%s >>\nstream\n" % (len(data), entries) + data + b"\nendstream")
+
+    def text(x, y, string):
+        return b"BT /F1 12 Tf %d %d Td (%s) Tj ET\n" % (x, y, string)
+
+    b.obj(1, b"<< /Type /Catalog /Pages 2 0 R /StructTreeRoot 10 0 R /MarkInfo << /Marked true >> /Lang (en) >>")
+    b.obj(2, b"<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 /MediaBox [0 0 612 792] >>")
+    b.obj(3, b"<< /Type /Page /Parent 2 0 R /Contents 5 0 R /StructParents 0 /Annots [8 0 R] /Resources << " + font
+          + b" /XObject << /Fm1 7 0 R >> /Properties << /MC1 << /MCID 1 >> >> >> >>")
+    b.obj(4, b"<< /Type /Page /Parent 2 0 R /Contents 6 0 R /StructParents 1 /Resources << " + font + b" >> >>")
+    stream(5, b"/Artifact BMC\n" + text(72, 770, b"Page header") + b"EMC\n"
+           + b"/H1 << /MCID 0 >> BDC\n" + text(72, 740, b"Chapter one") + b"EMC\n"
+           # drawn out of order: the tree has these the other way round
+           + b"/P << /MCID 2 >> BDC\n" + text(72, 690, b"second line of it, a") + b"EMC\n"
+           + b"/P /MC1 BDC\n" + text(72, 710, b"The first line and the") + b"EMC\n"
+           + b"/Span << /MCID 3 >> BDC\n" + text(182, 690, b"fi") + b"/Inner BMC\n" + text(191, 690, b"sh")
+           + b"EMC\nEMC\n" + b"/P << /MCID 4 >> BDC\n" + text(210, 690, b"and more that") + b"EMC\n"
+           + b"/Fm1 Do\nEMC\n/Figure << /MCID 5 >> BDC 0 0 9 9 re f EMC\n")
+    stream(6, b"/P << /MCID 0 >> BDC\n" + text(72, 740, b"goes on overleaf.") + b"EMC\n"
+           + b"".join(b"/TD << /MCID %d >> BDC\n" % (i + 1) + text(72 + 100 * (i % 2), 700 - 20 * (i // 2), cell) + b"EMC\n"
+                      for i, cell in enumerate((b"Item", b"Price", b"Fish", b"12")))
+           + b"/Formula << /MCID 5 >> BDC\n" + text(72, 640, b"E=mc2") + b"EMC\n")
+    stream(7, b"/P << /MCID 0 >> BDC\n" + text(72, 600, b"In a form") + b"EMC\n" + text(72, 580, b"unmarked"),
+           b" /Type /XObject /Subtype /Form /BBox [0 0 612 792] /Resources << " + font + b" >>")
+    b.obj(8, b"<< /Type /Annot /Subtype /Link /Rect [0 0 9 9] /StructParent 2 >>")
+    b.obj(10, b"<< /Type /StructTreeRoot /K 11 0 R /RoleMap << /Chapter /Section /Section /Sect /Loop1 /Loop2"
+              b" /Loop2 /Loop1 /Fish /Span >> >>")
+    b.obj(11, b"<< /Type /StructElem /S /Document /P 10 0 R /K [12 0 R 20 0 R 30 0 R] >>")
+    b.obj(12, b"<< /Type /StructElem /S /Chapter /P 11 0 R /Pg 3 0 R /T (One) /ID (c1) /Lang (fr) /K [13 0 R 14 0 R"
+              b" 16 0 R 17 0 R 12 0 R 13 0 R null (stray)] >>")
+    b.obj(13, b"<< /Type /StructElem /S /H1 /P 12 0 R /K 0 >>")
+    b.obj(14, b"<< /S /P /P 12 0 R /Lang (de) /K [1 2 15 0 R 4 << /Type /MCR /Pg 4 0 R /MCID 0 >> 1"
+              b" << /Type /OBJR /Pg 3 0 R /Obj 8 0 R >>] >>")
+    b.obj(15, b"<< /S /Fish /P 14 0 R /ActualText (fish) /K 3 >>")
+    b.obj(16, b"<< /S /P /P 12 0 R /K << /Type /MCR /Stm 7 0 R /MCID 0 >> >>")
+    b.obj(17, b"<< /S /Figure /P 12 0 R /Alt (A square) /K 5 /A [<< /O /Layout /BBox [0 0 9 9] >> 0] >>")
+    b.obj(20, b"<< /S /Table /P 11 0 R /Pg 4 0 R /K [21 0 R 22 0 R] >>")
+    b.obj(21, b"<< /S /TR /P 20 0 R /K [<< /S /TH /K 1 /A << /O /Table /Scope /Column >> >> << /S /TH /K 2 >>] >>")
+    b.obj(22, b"<< /S /TR /P 20 0 R /K [<< /S /TD /K 3 >> << /S /TD /K 4 >>] >>")
+    b.obj(30, b"<< /S /Loop1 /P 11 0 R /K [<< /S /Formula /Pg 4 0 R /ActualText (E = mc\\262) /K 5 >>"
+              b" << /S /Unknown /K 99 >>] >>")
+    b.xref_table([(0, ["f"]), (1, [1, 2, 3, 4, 5, 6, 7, 8, "f", 10, 11, 12, 13, 14, 15, 16, 17, "f", "f", 20, 21, 22]
+                               + ["f"] * 7 + [30])], b"<< /Size 31 /Root 1 0 R >>")
+    return b.out
+
+
 def lzw_encode(data, early_change=1):
     """LZW (ISO 32000-1 7.4.4.2), for test files: a clear code first, codes
     growing from 9 to 12 bits, a clear code whenever the table fills, and the
@@ -1257,6 +1311,7 @@ def main():
         "xref-stream-bomb.pdf": xref_stream_bomb(),
         "object-stream-cache.pdf": object_stream_cache(),
         "text.pdf": text_pdf(),
+        "structure.pdf": structure_pdf(),
         "lzw.pdf": lzw_pdf(),
         "font.ttf": ttf_font(),
         "font-bmp.ttf": ttf_font(with_format_12=False),
