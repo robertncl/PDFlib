@@ -419,6 +419,9 @@ final class Html {
 
     // -- CSS
 
+    /** The most work the style sheets may take: for each element, the rules that may apply to it and their declarations. */
+    static final long MAX_STYLE_WORK = 50_000_000;
+
     private static final Pattern SELECTOR = Pattern.compile("(\\*|[a-zA-Z][a-zA-Z0-9-]*)?((?:[.#][a-zA-Z0-9_-]+)*)");
     private static final Pattern PART = Pattern.compile("[.#][a-zA-Z0-9_-]+");
     static final Pattern NUMBER = Pattern.compile("([+-]?(?:[0-9]+(?:\\.[0-9]*)?|\\.[0-9]+))([a-z%]*)");
@@ -443,7 +446,19 @@ final class Html {
             this.declarations = declarations;
         }
 
-        boolean matches(Node node) {
+        /** The key the rule is found by: every element it matches has this key among its own. */
+        String bucket() {
+            if (!ids.isEmpty()) {
+                return "#" + ids.get(0);
+            }
+            if (!classes.isEmpty()) {
+                return "." + classes.get(0);
+            }
+            return tag != null ? tag : "*";
+        }
+
+        /** Whether the rule applies to {@code node}, whose class names are {@code have}. */
+        boolean matches(Node node, Set<String> have) {
             if (tag != null && !tag.equals(node.tag)) {
                 return false;
             }
@@ -452,11 +467,81 @@ final class Html {
                     return false;
                 }
             }
-            if (!classes.isEmpty()) {
-                List<String> have = split(node.attrs.getOrDefault("class", ""));
-                return have.containsAll(classes);
+            return have.containsAll(classes);
+        }
+    }
+
+    /**
+     * The rules of a document's style sheets, by what they select, so that each element is tried
+     * only against those that may apply to it.
+     */
+    static final class Rules {
+        private final Map<String, List<Rule>> buckets = new HashMap<>();
+
+        Rules(List<Rule> rules) {
+            for (Rule rule : rules) {
+                buckets.computeIfAbsent(rule.bucket(), k -> new ArrayList<>()).add(rule);
             }
-            return true;
+        }
+
+        private static Set<String> classes(Node node) {
+            return new java.util.HashSet<>(split(node.attrs.getOrDefault("class", "")));
+        }
+
+        private static List<String> keys(Node node, Set<String> classes) {
+            List<String> keys = new ArrayList<>(List.of("*", node.tag));
+            if (node.attrs.containsKey("id")) {
+                keys.add("#" + node.attrs.get("id"));
+            }
+            for (String name : classes) {
+                keys.add("." + name);
+            }
+            return keys;
+        }
+
+        /** The rules that apply to {@code node}, in the order they apply. */
+        List<Rule> matching(Node node) {
+            List<Rule> found = new ArrayList<>();
+            if (buckets.isEmpty()) {
+                return found;
+            }
+            Set<String> classes = classes(node);
+            for (String key : keys(node, classes)) {
+                for (Rule rule : buckets.getOrDefault(key, List.of())) {
+                    if (rule.matches(node, classes)) {
+                        found.add(rule);
+                    }
+                }
+            }
+            found.sort(Comparator.comparingInt((Rule r) -> r.specificity).thenComparingInt(r -> r.order));
+            return found;
+        }
+
+        /** Refuses style sheets that would take more than {@link #MAX_STYLE_WORK} to apply to {@code root} and what is in it. */
+        void checkWork(Node root) {
+            if (buckets.isEmpty()) {
+                return;
+            }
+            Map<String, Long> work = new HashMap<>();
+            buckets.forEach((key, rules) ->
+                    work.put(key, rules.stream().mapToLong(rule -> rule.declarations.size() + 1L).sum()));
+            long total = 0;
+            java.util.ArrayDeque<Node> stack = new java.util.ArrayDeque<>(List.of(root));
+            while (!stack.isEmpty()) {
+                Node node = stack.pop();
+                for (String key : keys(node, classes(node))) {
+                    total += work.getOrDefault(key, 0L);
+                }
+                if (total > MAX_STYLE_WORK) {
+                    throw new IllegalArgumentException(
+                            "the HTML's style sheets would take more than " + MAX_STYLE_WORK + " steps to apply");
+                }
+                for (Object kid : node.kids) {
+                    if (kid instanceof Node n) {
+                        stack.push(n);
+                    }
+                }
+            }
         }
     }
 
@@ -502,6 +587,8 @@ final class Html {
         text = uncommented.toString();
         int n = text.length();
         int i = 0;
+        int semicolon = -1; // the next of each, n for none: found once, not again for every at-rule
+        int nextBrace = -1;
         while (i < n) {
             while (i < n && ws(text.charAt(i))) {
                 i++;
@@ -510,14 +597,20 @@ final class Html {
                 break;
             }
             if (text.charAt(i) == '@') { // @media, @page, @import ...: skipped, with their blocks
-                int semicolon = text.indexOf(';', i);
-                int brace = text.indexOf('{', i);
-                if (brace < 0 || (semicolon >= 0 && semicolon < brace)) {
-                    i = semicolon < 0 ? n : semicolon + 1;
+                if (semicolon < i) {
+                    semicolon = text.indexOf(';', i);
+                    semicolon = semicolon < 0 ? n : semicolon;
+                }
+                if (nextBrace < i) {
+                    nextBrace = text.indexOf('{', i);
+                    nextBrace = nextBrace < 0 ? n : nextBrace;
+                }
+                if (nextBrace == n || semicolon < nextBrace) {
+                    i = semicolon + 1;
                     continue;
                 }
                 int depth = 0;
-                int k = brace;
+                int k = nextBrace;
                 while (k < n) {
                     if (text.charAt(k) == '{') {
                         depth++;
@@ -1077,7 +1170,7 @@ final class Html {
         final String defaultFamily;
         final Path baseDir;
         final boolean bookmarks;
-        final List<Rule> rules = new ArrayList<>();
+        final Rules rules;
         final Map<String, Font> fontCache = new HashMap<>();
         final Map<String, Image> images = new HashMap<>();
         Page page;
@@ -1095,7 +1188,8 @@ final class Html {
         final List<ListState> lists = new ArrayList<>();
         Structure.Element element; // the structure element of the paragraph being drawn
 
-        Layout(Document doc, HtmlOptions o) {
+        Layout(Document doc, HtmlOptions o, Rules rules) {
+            this.rules = rules;
             this.doc = doc;
             this.pageWidth = o.width;
             this.pageHeight = o.height;
@@ -1166,14 +1260,7 @@ final class Html {
                     && TYPE_ATTR.containsKey(a.getOrDefault("type", ""))) {
                 declarations.add(new Declaration("list-style-type", TYPE_ATTR.get(a.get("type"))));
             }
-            List<Rule> matched = new ArrayList<>();
-            for (Rule rule : rules) {
-                if (rule.matches(node)) {
-                    matched.add(rule);
-                }
-            }
-            matched.sort(Comparator.comparingInt((Rule r) -> r.specificity).thenComparingInt(r -> r.order));
-            for (Rule rule : matched) {
+            for (Rule rule : rules.matching(node)) {
                 declarations.addAll(rule.declarations);
             }
             if (a.containsKey("style")) {
@@ -2289,10 +2376,13 @@ final class Html {
             throw new IllegalArgumentException("size must be a positive number of points, up to 1000");
         }
         Parser parsed = parse(html);
-        Layout layout = new Layout(document, o);
+        List<Rule> sheets = new ArrayList<>();
         for (String sheet : parsed.styles) {
-            stylesheet(sheet, layout.rules);
+            stylesheet(sheet, sheets);
         }
+        Rules rules = new Rules(sheets);
+        rules.checkWork(parsed.root); // before anything is drawn
+        Layout layout = new Layout(document, o, rules);
         Style root = new Style();
         root.size = o.size;
         root.family = List.of(lower(o.font));

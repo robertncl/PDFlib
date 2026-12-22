@@ -189,5 +189,15 @@ public class HtmlTests
         Assert.Equal(new[] { "bold" }, Text(Render(string.Concat(Enumerable.Repeat("<b>", 3000)) + "bold")));
         Assert.Equal("?" + new string('<', 100),
             Text(Render("<p>&#99999999999;<" + new string('<', 100) + "a"))[0].Replace("\n", ""));
+        // thousands of rules and elements: each element is tried only against the rules that may apply to it
+        string page = "<style>" + string.Concat(Enumerable.Repeat("@x;", 300000))
+            + string.Concat(Enumerable.Range(0, 20000).Select(i => $".c{i}, #i{i} {{ font-weight: bold }}")) + "</style>"
+            + string.Concat(Enumerable.Range(0, 2000).Select(i => $"<p class=c{i}>x"));
+        Assert.StartsWith("x\nx\n", Text(Render(page))[0]);
+        // rules that all apply to every element are refused before anything is drawn
+        var document = new Document();
+        Assert.Throws<ArgumentException>(() => document.AddHtml("<style>" + string.Concat(Enumerable.Repeat("p{color:red}", 10000))
+            + "</style>" + string.Concat(Enumerable.Repeat("<p>x", 5000))));
+        Assert.Empty(document.Pages);
     }
 }

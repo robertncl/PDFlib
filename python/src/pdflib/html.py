@@ -55,6 +55,8 @@ __all__ = ["render"]
 _WS = " \t\n\r\f"
 _LOWER = {c: c + 32 for c in range(65, 91)}
 _MAX_DEPTH = 200  # deeper elements are folded into their parent
+#: The most work the style sheets may take: for each element, the rules that may apply to it and their declarations.
+MAX_STYLE_WORK = 50_000_000
 
 
 def _lower(text: str) -> str:
@@ -325,15 +327,64 @@ class _Rule:
         self.order = order
         self.declarations = declarations
 
-    def matches(self, node: _Node) -> bool:
+    def bucket(self) -> str:
+        """The key the rule is found by: every element it matches has this key among its own."""
+        if self.ids:
+            return "#" + self.ids[0]
+        if self.classes:
+            return "." + self.classes[0]
+        return self.tag or "*"
+
+    def matches(self, node: _Node, classes: set[str]) -> bool:
+        """Whether the rule applies to ``node``, whose class names are ``classes``."""
         if self.tag is not None and self.tag != node.tag:
             return False
         if self.ids and any(node.attrs.get("id") != i for i in self.ids):
             return False
-        if self.classes:
-            have = _split(node.attrs.get("class", ""))
-            return all(c in have for c in self.classes)
-        return True
+        return all(c in classes for c in self.classes)
+
+
+class _Rules:
+    """The rules of a document's style sheets, by what they select, so that each
+    element is tried only against those that may apply to it."""
+
+    def __init__(self, rules: list[_Rule]) -> None:
+        self._buckets: dict[str, list[_Rule]] = {}
+        for rule in rules:
+            self._buckets.setdefault(rule.bucket(), []).append(rule)
+
+    @staticmethod
+    def _keys(node: _Node, classes: set[str]) -> list[str]:
+        keys = ["*", node.tag]
+        if "id" in node.attrs:
+            keys.append("#" + node.attrs["id"])
+        keys.extend("." + name for name in classes)
+        return keys
+
+    def matching(self, node: _Node) -> list[_Rule]:
+        """The rules that apply to ``node``, in the order they apply."""
+        if not self._buckets:
+            return []
+        classes = set(_split(node.attrs.get("class", "")))
+        found = [rule for key in self._keys(node, classes) for rule in self._buckets.get(key, ())
+                 if rule.matches(node, classes)]
+        found.sort(key=lambda r: (r.specificity, r.order))
+        return found
+
+    def check_work(self, root: _Node) -> None:
+        """Raise ValueError if styling ``root`` and what is in it takes more than :data:`MAX_STYLE_WORK`."""
+        if not self._buckets:
+            return
+        work = {key: sum(len(rule.declarations) + 1 for rule in rules) for key, rules in self._buckets.items()}
+        total = 0
+        stack = [root]
+        while stack:
+            node = stack.pop()
+            for key in self._keys(node, set(_split(node.attrs.get("class", "")))):
+                total += work.get(key, 0)
+            if total > MAX_STYLE_WORK:
+                raise ValueError(f"the HTML's style sheets would take more than {MAX_STYLE_WORK} steps to apply")
+            stack.extend(kid for kid in node.kids if isinstance(kid, _Node))
 
 
 def _split(text: str) -> list[str]:
@@ -386,19 +437,24 @@ def _stylesheet(text: str, rules: list[_Rule]) -> None:
     text = "".join(pieces)
     n = len(text)
     i = 0
+    semicolon = next_brace = -1  # the next of each, n for none: found once, not again for every at-rule
     while i < n:
         while i < n and text[i] in _WS:
             i += 1
         if i >= n:
             break
         if text[i] == "@":  # @media, @page, @import ...: skipped, with their blocks
-            semicolon = text.find(";", i)
-            brace = text.find("{", i)
-            if brace < 0 or 0 <= semicolon < brace:
-                i = n if semicolon < 0 else semicolon + 1
+            if semicolon < i:
+                semicolon = text.find(";", i)
+                semicolon = n if semicolon < 0 else semicolon
+            if next_brace < i:
+                next_brace = text.find("{", i)
+                next_brace = n if next_brace < 0 else next_brace
+            if next_brace == n or semicolon < next_brace:
+                i = semicolon + 1
                 continue
             depth = 0
-            k = brace
+            k = next_brace
             while k < n:
                 if text[k] == "{":
                     depth += 1
@@ -815,7 +871,7 @@ class _Line:
 class _Layout:
     def __init__(self, document: "Document", width: float, height: float, margins: Sequence[float], font: str,
                  size: float, fonts: Mapping[str, Sequence[TrueTypeFont | None]], base_dir: str | None,
-                 bookmarks: bool) -> None:
+                 bookmarks: bool, rules: _Rules) -> None:
         self.doc = document
         self.page_width = width
         self.page_height = height
@@ -828,7 +884,7 @@ class _Layout:
         self.default_family = _lower(font)
         self.base_dir = base_dir
         self.bookmarks = bookmarks
-        self.rules: list[_Rule] = []
+        self.rules = rules
         self.font_cache: dict[tuple[tuple[str, ...], bool, bool], Font] = {}
         self.images: dict[str, Image | None] = {}
         self.page: Page = document.add_page(width, height)
@@ -878,9 +934,7 @@ class _Layout:
             declarations.append(("border", "none" if a["border"].strip(_WS) in ("", "0") else "1px"))
         if node.tag in ("ol", "ul", "li") and a.get("type", "") in _TYPE_ATTR:
             declarations.append(("list-style-type", _TYPE_ATTR[a["type"]]))
-        matched = [r for r in self.rules if r.matches(node)]
-        matched.sort(key=lambda r: (r.specificity, r.order))
-        for rule in matched:
+        for rule in self.rules.matching(node):
             declarations += rule.declarations
         if "style" in a:
             declarations += _declarations(a["style"])
@@ -1663,9 +1717,12 @@ def render(document: "Document", html: str, *, width: float, height: float, marg
                              "bold italic (None for a missing one)")
         families[name] = family
     parsed = _parse(html)
-    layout = _Layout(document, width, height, margins, font, size, families, base_dir, bookmarks)
+    sheets: list[_Rule] = []
     for sheet in parsed.styles:
-        _stylesheet(sheet, layout.rules)
+        _stylesheet(sheet, sheets)
+    rules = _Rules(sheets)
+    rules.check_work(parsed.root)  # before anything is drawn
+    layout = _Layout(document, width, height, margins, font, size, families, base_dir, bookmarks, rules)
     root = _Style()
     root.size = size
     root.family = [_lower(font)]

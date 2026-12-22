@@ -281,5 +281,11 @@ class SignatureTest {
         assertEquals(OffsetDateTime.of(2026, 1, 1, 0, 0, 0, 0, ZoneOffset.UTC), Signatures.parsePdfDate("D:2026"));
         assertNull(Signatures.parsePdfDate("D:20261399"));
         assertNull(Signatures.parsePdfDate("nonsense"));
+        // zones past 14 hours, year 0, and digits that are not ASCII
+        for (String bad : List.of("D:20260102030405+15'00'", "D:20260102030405-9900", "D:00000101", "D:202\u0666")) {
+            assertNull(Signatures.parsePdfDate(bad));
+        }
+        assertEquals(OffsetDateTime.of(2026, 1, 1, 0, 0, 0, 0, ZoneOffset.UTC),
+                Signatures.parsePdfDate("D:2026\u00b2\u00b2"));
     }
 }

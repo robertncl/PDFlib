@@ -289,6 +289,10 @@ def test_pdf_dates():
     assert signatures.parse_pdf_date("D:2026") == datetime(2026, 1, 1, tzinfo=timezone.utc)
     assert signatures.parse_pdf_date("D:20261399") is None
     assert signatures.parse_pdf_date("nonsense") is None
+    # zones past 14 hours, year 0, and digits that are not ASCII
+    for bad in ("D:20260102030405+15'00'", "D:20260102030405-9900", "D:00000101", "D:202\u0666"):
+        assert signatures.parse_pdf_date(bad) is None
+    assert signatures.parse_pdf_date("D:2026\u00b2\u00b2") == datetime(2026, 1, 1, tzinfo=timezone.utc)
 
 
 def test_fixture_signed_by_openssl():

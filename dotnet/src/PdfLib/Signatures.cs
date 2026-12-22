@@ -71,13 +71,14 @@ internal static class Signatures
             {
                 int hours = int.Parse(numbers[..2], CultureInfo.InvariantCulture);
                 int mins = numbers.Length >= 4 ? int.Parse(numbers.Substring(2, 2), CultureInfo.InvariantCulture) : 0;
-                if (hours < 24 && mins < 60)
+                if (mins > 59 || hours * 60 + mins > 14 * 60)
                 {
-                    zone = new TimeSpan(hours, mins, 0);
-                    if (rest[0] == '-')
-                    {
-                        zone = -zone;
-                    }
+                    return null; // no time zone is further from UTC than 14 hours
+                }
+                zone = new TimeSpan(hours, mins, 0);
+                if (rest[0] == '-')
+                {
+                    zone = -zone;
                 }
             }
         }

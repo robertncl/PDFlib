@@ -231,5 +231,11 @@ public class SignatureTests
         Assert.Equal(new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero), Signatures.ParsePdfDate("D:2026"));
         Assert.Null(Signatures.ParsePdfDate("D:20261399"));
         Assert.Null(Signatures.ParsePdfDate("nonsense"));
+        // zones past 14 hours, year 0, and digits that are not ASCII
+        foreach (string bad in new[] { "D:20260102030405+15'00'", "D:20260102030405-9900", "D:00000101", "D:202\u0666" })
+        {
+            Assert.Null(Signatures.ParsePdfDate(bad));
+        }
+        Assert.Equal(new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero), Signatures.ParsePdfDate("D:2026\u00b2\u00b2"));
     }
 }

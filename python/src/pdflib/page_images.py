@@ -95,7 +95,9 @@ def _walk(reader: "PdfReader", resources: PdfObject | None, prefix: str, seen: s
 
 def _int(reader: "PdfReader", d: PdfDictionary, key: str, default: int) -> int:
     value = reader.resolve(d.get(key))
-    return value.value if isinstance(value, PdfInteger) else default
+    if not isinstance(value, PdfInteger):
+        return default
+    return value.value if -(2**31) <= value.value < 2**31 else -1  # as in Java and .NET, whose sizes are 32 bits
 
 
 def _image(reader: "PdfReader", name: str, stream: PdfStream, lookups: _Lookups) -> PageImage:

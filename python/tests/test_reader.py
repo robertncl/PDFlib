@@ -283,3 +283,16 @@ def test_per_page_calls_on_many_pages_are_quick():
         out.add_pages(reader, [i])
     assert time.perf_counter() - start < 5
     assert count == 20_000
+
+
+def test_an_empty_page_tree_root_and_huge_image_sizes_read_as_in_java_and_net():
+    def pdf(pages: str, extra: str = "") -> bytes:
+        return (f"%PDF-1.7\n1 0 obj\n<</Type/Catalog/Pages {pages}>>\nendobj\n{extra}trailer\n<</Root 1 0 R>>\n").encode()
+
+    # an empty dictionary has no Type, so it counts as a page, like any dictionary that is not a page tree node
+    assert len(PdfReader(pdf("<<>>")).pages) == 1
+    assert len(PdfReader(pdf("null")).pages) == 0
+    page = ("2 0 obj\n<</Type/Page/Resources<</XObject<</I 3 0 R>>>>>>\nendobj\n"
+            "3 0 obj\n<</Subtype/Image/Width 2147483648/Height 1/Length 1>>\nstream\nx\nendstream\nendobj\n")
+    image = PdfReader(pdf("2 0 R", page)).images(0)[0]
+    assert (image.width, image.height, image.format) == (-1, 1, "raw")

@@ -150,6 +150,9 @@ class Page:
         self.patterns: dict[str, tuple[Pattern, Matrix]] = {}
         # The resource of each pattern drawn with each matrix, to find it again at once.
         self._pattern_names: dict[tuple[int, Matrix], str] = {}
+        # The same for gradients that fill shapes, and for soft masks with their boxes.
+        self._shading_names: dict[int, str] = {}
+        self._mask_names: dict[tuple[int, tuple[float, ...]], str] = {}
         self._scopes: list[GraphicsScope] = []  # opacity, transformation, clipping and layers, innermost last
         #: Layers (optional content groups) this page draws in: resource name -> layer, in order of first use.
         self.properties: dict[str, Layer] = {}
@@ -618,9 +621,9 @@ class Page:
             raise ValueError("fill_gradient needs a Shape with at least one subpath")
         if not isinstance(gradient, Gradient):
             raise TypeError("gradient must be a LinearGradient or a RadialGradient")
-        resource = next((name for name, g in self.shadings.items() if g is gradient), None)
+        resource = self._shading_names.get(id(gradient))
         if resource is None:
-            resource = f"Sh{len(self.shadings) + 1}"
+            resource = self._shading_names[id(gradient)] = f"Sh{len(self.shadings) + 1}"
             self.shadings[resource] = gradient
         if gradient.cmyk:
             self._cmyk = True
@@ -711,9 +714,10 @@ class Page:
         if len(gradient.colors[0]) != 1:
             raise ValueError("a soft mask's gradient is gray: 0 hides, 1 shows")
         bbox = area_in(self._matrix(), self._area())
-        resource = next((r for r, m in self.soft_masks.items() if m.gradient is gradient and m.bbox == bbox), None)
+        key = (id(gradient), tuple(bbox))
+        resource = self._mask_names.get(key)
         if resource is None:
-            resource = f"SM{len(self.soft_masks) + 1}"
+            resource = self._mask_names[key] = f"SM{len(self.soft_masks) + 1}"
             self.soft_masks[resource] = SoftMask(gradient, bbox)
         self.content.save_state().set_graphics_state(resource)
         return GraphicsScope(self)

@@ -496,6 +496,10 @@ Font families are `Helvetica`, `Times` and `Courier` (with `sans-serif`, `serif`
 `Arial`, `Georgia` and other common names mapped to them), or TrueType families you give. The
 standard fonts show only the Windows-1252 characters; other characters show as `?`.
 
+Style sheets are bounded too: a document whose rules would take more than 50 million steps to apply
+(each element, times the rules that may select it and their declarations) is refused before
+anything is drawn.
+
 Not supported: floats, positioning, flex and grid layout, borders and padding drawn as boxes,
 justified text, `rowspan`, rich text inside table cells (each cell is plain text in one style),
 backgrounds behind tables, scripts, forms, and CSS selectors beyond the simple ones above. A table
