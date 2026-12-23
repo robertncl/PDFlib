@@ -5,8 +5,8 @@ namespace PdfLib;
 /// <summary>
 /// Stream filters (decoding), from ISO 32000-1:2008 section 7.4.
 /// Supported: FlateDecode and LZWDecode (both with PNG and TIFF predictors), ASCIIHexDecode,
-/// ASCII85Decode, RunLengthDecode, CCITTFaxDecode, DCTDecode and JBIG2Decode; Crypt passes data
-/// through, because the reader decrypts streams before decoding them. JPXDecode throws
+/// ASCII85Decode, RunLengthDecode, CCITTFaxDecode, DCTDecode, JBIG2Decode and JPXDecode; Crypt passes data
+/// through, because the reader decrypts streams before decoding them. Others throw
 /// <see cref="PdfUnsupportedException"/>: see <see cref="PageImage"/> for getting those images out as
 /// they are. <see cref="FlateEncode"/>
 /// compresses data for writing.
@@ -16,7 +16,7 @@ public static class Filters
     /// <summary>The filters this version can decode.</summary>
     public static readonly IReadOnlyList<string> SupportedFilters =
         new[] { "FlateDecode", "LZWDecode", "ASCIIHexDecode", "ASCII85Decode", "RunLengthDecode", "CCITTFaxDecode",
-            "DCTDecode", "JBIG2Decode" };
+            "DCTDecode", "JBIG2Decode", "JPXDecode" };
 
     /// <summary>
     /// The most bytes one filter may produce (256 MiB). A few kilobytes of Flate data can expand
@@ -88,6 +88,7 @@ public static class Filters
             "JBIG2Decode" => Jbig2.Decode(data, parms?.Get("JBIG2Globals") is PdfStream shared
                 ? Decode(shared.Data, shared.Dictionary.Get("Filter"), shared.Dictionary.Get("DecodeParms"), maxSize)
                 : Array.Empty<byte>(), maxSize), // 7.4.7, Table 12
+            "JPXDecode" => Jpx.Decode(data, maxSize), // 7.4.9
             _ => throw new PdfUnsupportedException($"the {name} filter is not supported yet"),
         };
     }

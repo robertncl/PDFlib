@@ -851,12 +851,16 @@ final class Redactor {
     private PdfStream blankImage(PdfStream stream, double[] ctm) {
         PdfDictionary d = stream.getDictionary();
         boolean painted = PdfBoolean.TRUE.equals(reader.resolve(d.get("ImageMask")));
+        Jpx.Size jpx = PageImage.jpxSize(reader, stream); // what the PDF says of its bits does not count (7.4.9)
         if (!(reader.resolve(d.get("Width")) instanceof PdfInteger width)
                 || !(reader.resolve(d.get("Height")) instanceof PdfInteger height)
-                || !((painted ? new PdfInteger(1) : reader.resolve(d.get("BitsPerComponent"))) instanceof PdfInteger bits)) {
+                || !((painted ? new PdfInteger(1) : jpx != null ? new PdfInteger(jpx.bits())
+                        : reader.resolve(d.get("BitsPerComponent"))) instanceof PdfInteger bits)) {
             return null;
         }
-        Integer n = painted ? Integer.valueOf(1) : components(d.get("ColorSpace"));
+        boolean uncolored = jpx != null && reader.resolve(d.get("ColorSpace")) instanceof PdfNull;
+        Integer n = painted ? Integer.valueOf(1) : !uncolored ? components(d.get("ColorSpace"))
+                : PageImage.SPACES.containsKey(jpx.components()) ? Integer.valueOf(jpx.components()) : null;
         boolean single = bits.getValue() == 1 && n != null && n == 1;
         if (bits.getValue() != 8 && !single) {
             return null;
@@ -865,7 +869,7 @@ final class Redactor {
         long w = width.getValue();
         long h = height.getValue();
         if (n == null || inverse == null || w <= 0 || h <= 0 || w > Integer.MAX_VALUE - 7 || h > Integer.MAX_VALUE
-                || w * h * n > Integer.MAX_VALUE) {
+                || w * h > Integer.MAX_VALUE / n) {
             return null;
         }
         // Samples of another size than the PDF says would be blanked in the wrong places.
@@ -934,6 +938,13 @@ final class Redactor {
         STALE.forEach(copy::remove);
         List.of("SMask", "Alternates", "OPI").forEach(copy::remove);
         copy.put("Filter", new PdfName("FlateDecode"));
+        if (jpx != null) {
+            copy.remove("SMaskInData");
+            copy.put("BitsPerComponent", bits);
+            if (uncolored) {
+                copy.put("ColorSpace", new PdfName(PageImage.SPACES.get(n)));
+            }
+        }
         if (maskPixels != null) {
             PdfDictionary maskDict = new PdfDictionary(((PdfStream) smaskObject).getDictionary().entries());
             STALE.forEach(maskDict::remove);

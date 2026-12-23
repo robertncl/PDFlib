@@ -114,7 +114,7 @@ class FiltersTest {
 
     @Test
     void unsupportedFilters() {
-        assertThrows(PdfUnsupportedException.class, () -> run(new byte[0], "JPXDecode"));
+        assertThrows(PdfUnsupportedException.class, () -> run(new byte[0], "NoSuchDecode"));
     }
 
     @Test

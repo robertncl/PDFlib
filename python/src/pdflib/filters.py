@@ -1,10 +1,9 @@
 """Stream filters (decoding), implemented from ISO 32000-1:2008 section 7.4.
 
 Supported: FlateDecode and LZWDecode (both with PNG and TIFF predictors),
-ASCIIHexDecode, ASCII85Decode, RunLengthDecode, CCITTFaxDecode, DCTDecode and
-JBIG2Decode; Crypt passes data through, because the reader decrypts streams
-before decoding them. JPXDecode raises :class:`PdfUnsupportedError`: see
-:mod:`pdflib.page_images` for getting those images out as they are.
+ASCIIHexDecode, ASCII85Decode, RunLengthDecode, CCITTFaxDecode, DCTDecode,
+JBIG2Decode and JPXDecode; Crypt passes data through, because the reader
+decrypts streams before decoding them.
 :func:`flate_encode` compresses data for writing.
 """
 
@@ -13,7 +12,7 @@ from __future__ import annotations
 import zlib
 from collections.abc import Sequence
 
-from . import _ccitt, _jbig2, _jpeg
+from . import _ccitt, _jbig2, _jpeg, _jpx
 from .errors import PdfSyntaxError, PdfUnsupportedError
 from .objects import PdfArray, PdfBoolean, PdfDictionary, PdfInteger, PdfName, PdfNull, PdfObject, PdfStream
 
@@ -31,7 +30,7 @@ _ALIASES = {
 }
 
 SUPPORTED_FILTERS = ("FlateDecode", "LZWDecode", "ASCIIHexDecode", "ASCII85Decode", "RunLengthDecode",
-                     "CCITTFaxDecode", "DCTDecode", "JBIG2Decode")
+                     "CCITTFaxDecode", "DCTDecode", "JBIG2Decode", "JPXDecode")
 
 _WHITESPACE = b"\x00\t\n\x0c\r "
 
@@ -103,6 +102,8 @@ def _decode_one(data: bytes, name: str, parms: PdfDictionary | None, max_size: i
         return _jbig2.decode(data, decode(shared.data, shared.dictionary.get("Filter"),
                                           shared.dictionary.get("DecodeParms"), max_size)
                              if isinstance(shared, PdfStream) else b"", max_size)
+    if name == "JPXDecode":  # 7.4.9
+        return _jpx.decode(data, max_size)
     raise PdfUnsupportedError(f"the {name} filter is not supported yet")
 
 

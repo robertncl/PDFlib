@@ -338,7 +338,7 @@ public final class PdfReader {
         return getImages(page, false);
     }
 
-    /** The same; if {@code decode}, JPEG images are decoded and come back as PNG. */
+    /** The same; if {@code decode}, JPEG and JPEG 2000 images are decoded and come back as PNG. */
     public List<PageImage> getImages(int page, boolean decode) {
         return PageImage.read(this, TextExtractor.inherited(this, pageList().get(page), "Resources"), decode);
     }

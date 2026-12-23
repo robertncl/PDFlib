@@ -7,8 +7,8 @@ For each page with areas to redact, the page's content is rewritten:
   A glyph's box runs from 0.2 em below its baseline to 0.8 em above it, across
   its advance width.
 * Images under an area have the pixels under it set to zero when they can be
-  decoded (8-bit gray, RGB or CMYK, by any filter pdflib decodes, JPEG
-  included); others are removed whole. Inline images under an area are
+  decoded (8-bit gray, RGB or CMYK, by any filter pdflib decodes, or
+  1-bit of one component); others are removed whole. Inline images under an area are
   removed whole.
 * Subpaths under an area are removed, except that filled rectangles of a page
   that is not rotated or skewed keep the parts outside the areas.
@@ -38,12 +38,13 @@ from .objects import (
     PdfDictionary,
     PdfInteger,
     PdfName,
+    PdfNull,
     PdfObject,
     PdfReference,
     PdfStream,
     PdfString,
 )
-from .page_images import sized
+from .page_images import SPACES, jpx_size, sized
 from .text import (
     MAX_OPERATIONS,
     Matrix,
@@ -618,6 +619,11 @@ class Redactor:
         n = _components(self.reader, d.get("ColorSpace"))
         if r(d.get("ImageMask")) == PdfBoolean(True):
             bits, n = PdfInteger(1), 1
+        jpx = jpx_size(self.reader, stream)
+        if jpx is not None:  # what the PDF says of the bits does not count (7.4.9)
+            bits = PdfInteger(jpx[3])
+            if r(d.get("ColorSpace")) == PdfNull():
+                n = jpx[2] if jpx[2] in SPACES else None
         if not (isinstance(width, PdfInteger) and isinstance(height, PdfInteger) and isinstance(bits, PdfInteger)):
             return None
         if not (bits.value == 8 or bits.value == 1 and n == 1):
@@ -670,6 +676,11 @@ class Redactor:
         for entry in (*_STALE, "SMask", "Alternates", "OPI"):
             copy.pop(entry, None)
         copy["Filter"] = PdfName("FlateDecode")
+        if jpx is not None:
+            copy.pop("SMaskInData", None)
+            copy["BitsPerComponent"] = bits
+            if r(d.get("ColorSpace")) == PdfNull():
+                copy["ColorSpace"] = PdfName(SPACES[n])
         if mask_pixels is not None:
             assert isinstance(smask, PdfStream)
             mask_dict = PdfDictionary(smask.dictionary)

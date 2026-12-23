@@ -10,8 +10,8 @@ import java.util.zip.Inflater;
  * Stream filters (decoding), from ISO 32000-1:2008 section 7.4.
  *
  * <p>Supported: FlateDecode and LZWDecode (both with PNG and TIFF predictors),
- * ASCIIHexDecode, ASCII85Decode, RunLengthDecode, CCITTFaxDecode, DCTDecode and JBIG2Decode; Crypt
- * passes data through, because the reader decrypts streams before decoding them. JPXDecode throws
+ * ASCIIHexDecode, ASCII85Decode, RunLengthDecode, CCITTFaxDecode, DCTDecode, JBIG2Decode and JPXDecode;
+ * Crypt passes data through, because the reader decrypts streams before decoding them. Others throw
  * {@link PdfUnsupportedException}: see {@link PageImage} for getting those images out as they are.
  * {@link #flateEncode} compresses data for writing.
  */
@@ -19,7 +19,7 @@ public final class Filters {
 
     public static final List<String> SUPPORTED_FILTERS =
             List.of("FlateDecode", "LZWDecode", "ASCIIHexDecode", "ASCII85Decode", "RunLengthDecode",
-                    "CCITTFaxDecode", "DCTDecode", "JBIG2Decode");
+                    "CCITTFaxDecode", "DCTDecode", "JBIG2Decode", "JPXDecode");
 
     /**
      * The most bytes one filter may produce (256 MiB). A few kilobytes of Flate data can
@@ -108,6 +108,8 @@ public final class Filters {
                 return Jbig2.decode(data, parms != null && parms.get("JBIG2Globals") instanceof PdfStream s
                         ? decode(s.getData(), s.getDictionary().get("Filter"), s.getDictionary().get("DecodeParms"), maxSize)
                         : new byte[0], maxSize);
+            case "JPXDecode": // 7.4.9
+                return Jpx.decode(data, maxSize);
             default:
                 throw new PdfUnsupportedException("the " + name + " filter is not supported yet");
         }
