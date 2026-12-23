@@ -946,35 +946,39 @@ internal sealed class Redactor
     private PdfStream? BlankImage(PdfStream stream, double[] ctm)
     {
         PdfDictionary d = stream.Dictionary;
+        bool painted = _reader.Resolve(d.Get("ImageMask")) is PdfBoolean { Value: true };
         if (_reader.Resolve(d.Get("Width")) is not PdfInteger width
             || _reader.Resolve(d.Get("Height")) is not PdfInteger height
-            || _reader.Resolve(d.Get("BitsPerComponent")) is not PdfInteger bits)
+            || (painted ? new PdfInteger(1) : _reader.Resolve(d.Get("BitsPerComponent"))) is not PdfInteger bits)
         {
             return null;
         }
-        if (bits.Value != 8 || _reader.Resolve(d.Get("ImageMask")) is PdfBoolean { Value: true })
+        int? n = painted ? 1 : Components(d.Get("ColorSpace"));
+        bool single = bits.Value == 1 && n == 1;
+        if (bits.Value != 8 && !single)
         {
             return null;
         }
-        int? n = Components(d.Get("ColorSpace"));
         double[]? inverse = Invert(ctm);
         long w = width.Value, h = height.Value;
-        if (n is null || inverse is null || w <= 0 || h <= 0 || w * h * n.Value > int.MaxValue)
+        if (n is null || inverse is null || w <= 0 || h <= 0 || w > int.MaxValue - 7 || h > int.MaxValue
+            || w * h * n.Value > int.MaxValue)
         {
             return null;
         }
         // Samples of another size than the PDF says would be blanked in the wrong places.
-        if (!PageImage.Sized(_reader, stream, w, h, n.Value))
+        if (!PageImage.Sized(_reader, stream, w, h, n.Value, (int)bits.Value))
         {
             return null;
         }
+        long size = single ? (w + 7) / 8 * h : w * h * n.Value;
         byte[]? samples = _extractor.Decoded(stream);
-        if (samples is null || samples.Length < w * h * n.Value)
+        if (samples is null || samples.Length < size)
         {
             return null;
         }
-        _extractor.CountBytes(w * h * n.Value); // copies count against the limit on work
-        byte[] pixels = samples[..(int)(w * h * n.Value)];
+        _extractor.CountBytes(size); // copies count against the limit on work
+        byte[] pixels = samples[..(int)size];
         byte[]? maskPixels = null;
         int mw = 0, mh = 0;
         PdfObject smaskObject = _reader.Resolve(d.Get("SMask"));
@@ -983,7 +987,7 @@ internal sealed class Redactor
             && _reader.Resolve(smask.Dictionary.Get("Height")) is PdfInteger maskHeight
             && _reader.Resolve(smask.Dictionary.Get("BitsPerComponent")) is PdfInteger { Value: 8 }
             && maskWidth.Value > 0 && maskHeight.Value > 0 && maskWidth.Value * maskHeight.Value <= int.MaxValue
-            && PageImage.Sized(_reader, smask, maskWidth.Value, maskHeight.Value, 1))
+            && PageImage.Sized(_reader, smask, maskWidth.Value, maskHeight.Value, 1, 8))
         {
             byte[]? maskData = _extractor.Decoded(smask);
             if (maskData is not null && maskData.Length >= maskWidth.Value * maskHeight.Value)
@@ -1005,7 +1009,7 @@ internal sealed class Redactor
                 || stencilData is null || stencilWidth.Value <= 0 || stencilHeight.Value <= 0
                 || stencilWidth.Value > int.MaxValue - 7 || stencilHeight.Value > int.MaxValue
                 || stencilData.Length < (stencilWidth.Value + 7) / 8 * stencilHeight.Value
-                || !PageImage.Sized(_reader, stencil, -1, -1, 1)) // a JPEG image is no stencil
+                || !PageImage.Sized(_reader, stencil, stencilWidth.Value, stencilHeight.Value, 1, 1))
             {
                 return null;
             }
@@ -1016,7 +1020,14 @@ internal sealed class Redactor
         foreach (double[] area in _areas)
         {
             double[] unit = Box(inverse, area[0], area[1], area[2], area[3]); // the area in the image's unit square
-            Blank(pixels, (int)w, (int)h, n.Value, unit);
+            if (single)
+            {
+                BlankBits(pixels, (int)w, (int)h, unit);
+            }
+            else
+            {
+                Blank(pixels, (int)w, (int)h, n.Value, unit);
+            }
             if (maskPixels is not null)
             {
                 Blank(maskPixels, mw, mh, 1, unit);
@@ -1059,16 +1070,19 @@ internal sealed class Redactor
         }
     }
 
-    /// <summary>As Blank, for one bit per pixel, in whole bytes: what else the image shows in them is lost.</summary>
+    /// <summary>As Blank, for one bit per pixel.</summary>
     private static void BlankBits(byte[] buffer, int width, int height, double[] unit)
     {
-        int c0 = (int)Math.Max(0, Math.Floor(unit[0] * width)) / 8;
-        int c1 = ((int)Math.Min(width, Math.Ceiling(unit[2] * width)) + 7) / 8;
+        int c0 = (int)Math.Max(0, Math.Floor(unit[0] * width));
+        int c1 = (int)Math.Min(width, Math.Ceiling(unit[2] * width));
         int r0 = (int)Math.Max(0, Math.Floor((1 - unit[3]) * height));
         int r1 = (int)Math.Min(height, Math.Ceiling((1 - unit[1]) * height));
         for (int row = r0; row < r1 && c0 < c1; row++)
         {
-            Array.Clear(buffer, row * ((width + 7) / 8) + c0, c1 - c0);
+            for (int column = c0; column < c1; column++)
+            {
+                buffer[row * ((width + 7) / 8) + column / 8] &= (byte)~(0x80 >> column % 8);
+            }
         }
     }
 

@@ -8,11 +8,11 @@ namespace PdfLib;
 /// An image on a page (ISO 32000-1:2008, 8.9), from <see cref="PdfReader.GetImages"/>, as a file.
 /// DCTDecode images are the JPEG data they hold (<c>jpg</c>), and JPXDecode images JPEG 2000
 /// (<c>jp2</c>), unchanged; <see cref="PdfReader.GetImages"/> can decode JPEG images, which come back
-/// as PNG like the others if their size and components are those the PDF gives. Other images are decoded (CCITT fax included) and written as PNG
-/// (<c>png</c>): gray, RGB, indexed and CMYK (converted to RGB) color spaces, 1 to 16 bits a
+/// as PNG like the others if their size and components are those the PDF gives. Other images are
+/// decoded (CCITT fax and JBIG2 included) and written as PNG (<c>png</c>): gray, RGB, indexed and CMYK (converted to RGB) color spaces, 1 to 16 bits a
 /// component, with their Decode arrays applied (an image whose Decode array does more than invert
 /// is written with 8 bits a component). Stencil masks are black where they paint. Anything else
-/// (JBIG2, Lab, Separation, DeviceN) is its data with the filters before the image codec undone
+/// (Lab, Separation, DeviceN, damaged JBIG2) is its data with the filters before the image codec undone
 /// (<c>raw</c>).
 /// </summary>
 /// <remarks>
@@ -110,20 +110,42 @@ public sealed record PageImage(string Name, int Width, int Height, int BitsPerCo
     }
 
     /// <summary>
-    /// Whether an image's samples, decoded, are so many: false for a JPEG image that is of another size
-    /// or number of components than the PDF says.
+    /// Whether an image's samples, decoded, are so many: false for an image whose own data (JPEG, JBIG2,
+    /// fax) has another size, number of components or of bits than the PDF says.
     /// </summary>
-    internal static bool Sized(PdfReader reader, PdfStream stream, long width, long height, int components)
+    internal static bool Sized(PdfReader reader, PdfStream stream, long width, long height, int components,
+        int bits)
     {
         List<string> names = Names(reader, stream.Dictionary);
-        if (names.Count == 0 || names[^1] != "DCTDecode")
-        {
-            return true;
-        }
         try
         {
-            var size = Jpeg.Size(BeforeCodec(reader, stream, names));
-            return size.Width == width && size.Height == height && size.Components == components;
+            switch (names.LastOrDefault())
+            {
+                case "DCTDecode":
+                    var size = Jpeg.Size(BeforeCodec(reader, stream, names));
+                    return bits == 8 && size.Width == width && size.Height == height && size.Components == components;
+                case "JBIG2Decode":
+                    return bits == 1 && components == 1
+                        && Jbig2.Size(BeforeCodec(reader, stream, names)) == (width, height);
+                case "CCITTFaxDecode":
+                    PdfObject? parms = reader.Resolve(stream.Dictionary.Get("DecodeParms"));
+                    if (parms is PdfArray a)
+                    {
+                        parms = a.Count >= names.Count ? reader.Resolve(a[names.Count - 1]) : null;
+                    }
+                    long columns = 1728;
+                    if (parms is PdfDictionary d)
+                    {
+                        if (d.Keys.Any(k => d.Get(k) is PdfReference))
+                        {
+                            return false; // these are not read when decoding
+                        }
+                        columns = d.Get("Columns") is PdfInteger i ? i.Value : columns;
+                    }
+                    return bits == 1 && components == 1 && columns == width;
+                default:
+                    return true;
+            }
         }
         catch (PdfException)
         {
@@ -131,14 +153,14 @@ public sealed record PageImage(string Name, int Width, int Height, int BitsPerCo
         }
     }
 
-    /// <summary>A JPEG image as PNG, or null to leave it as it is.</summary>
+    /// <summary>A JPEG or JBIG2 image as PNG, or null to leave it as it is.</summary>
     private static byte[]? Decoded(PdfReader reader, PdfDictionary d, PdfStream stream, int width, int height,
-        Dictionary<PdfStream, byte[]> lookups)
+        int bits, bool mask, Dictionary<PdfStream, byte[]> lookups)
     {
         try
         {
-            return Sized(reader, stream, width, height, Components(reader, d.Get("ColorSpace"))?.N ?? 1)
-                ? Png(reader, d, width, height, 8, false, reader.DecodeStream(stream), lookups) : null;
+            return Sized(reader, stream, width, height, Components(reader, d.Get("ColorSpace"))?.N ?? 1, bits)
+                ? Png(reader, d, width, height, bits, mask, reader.DecodeStream(stream), lookups) : null;
         }
         catch (PdfException)
         {
@@ -161,7 +183,9 @@ public sealed record PageImage(string Name, int Width, int Height, int BitsPerCo
         {
             if (last is not null && Codecs.TryGetValue(last, out string? format))
             {
-                if (decode && last == "DCTDecode" && !mask && Decoded(reader, d, stream, width, height, lookups) is byte[] file)
+                bool jbig2 = last == "JBIG2Decode";
+                if ((jbig2 || decode && last == "DCTDecode" && !mask)
+                    && Decoded(reader, d, stream, width, height, jbig2 ? 1 : 8, mask, lookups) is byte[] file)
                 {
                     return new PageImage(name, width, height, bits, space, last, "png", file);
                 }

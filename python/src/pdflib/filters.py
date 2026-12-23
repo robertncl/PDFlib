@@ -1,11 +1,11 @@
 """Stream filters (decoding), implemented from ISO 32000-1:2008 section 7.4.
 
 Supported: FlateDecode and LZWDecode (both with PNG and TIFF predictors),
-ASCIIHexDecode, ASCII85Decode, RunLengthDecode, CCITTFaxDecode and DCTDecode; Crypt
-passes data through, because the reader decrypts streams before decoding
-them. The other image codecs (JPXDecode, JBIG2Decode) raise
-:class:`PdfUnsupportedError`: see :mod:`pdflib.page_images` for getting
-those images out as they are. :func:`flate_encode` compresses data for writing.
+ASCIIHexDecode, ASCII85Decode, RunLengthDecode, CCITTFaxDecode, DCTDecode and
+JBIG2Decode; Crypt passes data through, because the reader decrypts streams
+before decoding them. JPXDecode raises :class:`PdfUnsupportedError`: see
+:mod:`pdflib.page_images` for getting those images out as they are.
+:func:`flate_encode` compresses data for writing.
 """
 
 from __future__ import annotations
@@ -13,9 +13,9 @@ from __future__ import annotations
 import zlib
 from collections.abc import Sequence
 
-from . import _ccitt, _jpeg
+from . import _ccitt, _jbig2, _jpeg
 from .errors import PdfSyntaxError, PdfUnsupportedError
-from .objects import PdfArray, PdfBoolean, PdfDictionary, PdfInteger, PdfName, PdfNull, PdfObject
+from .objects import PdfArray, PdfBoolean, PdfDictionary, PdfInteger, PdfName, PdfNull, PdfObject, PdfStream
 
 __all__ = ["decode", "apply_predictor", "flate_encode", "SUPPORTED_FILTERS", "MAX_DECODED_SIZE"]
 
@@ -31,7 +31,7 @@ _ALIASES = {
 }
 
 SUPPORTED_FILTERS = ("FlateDecode", "LZWDecode", "ASCIIHexDecode", "ASCII85Decode", "RunLengthDecode",
-                     "CCITTFaxDecode", "DCTDecode")
+                     "CCITTFaxDecode", "DCTDecode", "JBIG2Decode")
 
 _WHITESPACE = b"\x00\t\n\x0c\r "
 
@@ -51,7 +51,8 @@ def decode(
 
     ``filters`` is the stream's ``Filter`` entry (a name or an array of names)
     and ``parms`` its ``DecodeParms`` entry (a dictionary, or an array with one
-    dictionary or null per filter). Both must already be resolved.
+    dictionary or null per filter). Both must already be resolved, and so must
+    the ``JBIG2Globals`` stream of JBIG2Decode's.
 
     Raises :class:`PdfSyntaxError` if any filter would produce more than
     ``max_size`` bytes.
@@ -97,6 +98,11 @@ def _decode_one(data: bytes, name: str, parms: PdfDictionary | None, max_size: i
     if name == "DCTDecode":  # 7.4.8, Table 13
         transform = parms.get("ColorTransform") if parms is not None else None
         return _jpeg.decode(data, transform.value if isinstance(transform, PdfInteger) else None, max_size)
+    if name == "JBIG2Decode":  # 7.4.7, Table 12
+        shared = parms.get("JBIG2Globals") if parms is not None else None
+        return _jbig2.decode(data, decode(shared.data, shared.dictionary.get("Filter"),
+                                          shared.dictionary.get("DecodeParms"), max_size)
+                             if isinstance(shared, PdfStream) else b"", max_size)
     raise PdfUnsupportedError(f"the {name} filter is not supported yet")
 
 

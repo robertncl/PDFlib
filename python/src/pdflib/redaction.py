@@ -615,23 +615,26 @@ class Redactor:
         r = self.reader.resolve
         d = stream.dictionary
         width, height, bits = r(d.get("Width")), r(d.get("Height")), r(d.get("BitsPerComponent"))
+        n = _components(self.reader, d.get("ColorSpace"))
+        if r(d.get("ImageMask")) == PdfBoolean(True):
+            bits, n = PdfInteger(1), 1
         if not (isinstance(width, PdfInteger) and isinstance(height, PdfInteger) and isinstance(bits, PdfInteger)):
             return None
-        if bits.value != 8 or r(d.get("ImageMask")) == PdfBoolean(True):
+        if not (bits.value == 8 or bits.value == 1 and n == 1):
             return None
-        n = _components(self.reader, d.get("ColorSpace"))
         inverse = _invert(ctm)
         w, h = width.value, height.value
         if n is None or inverse is None or w <= 0 or h <= 0:
             return None
         # Samples of another size than the PDF says would be blanked in the wrong places.
-        if not sized(self.reader, stream, w, h, n):
+        if not sized(self.reader, stream, w, h, n, bits.value):
             return None
+        size = w * h * n if bits.value == 8 else (w + 7) // 8 * h
         samples = self.extractor.decoded(stream)
-        if samples is None or len(samples) < w * h * n:
+        if samples is None or len(samples) < size:
             return None
-        self.extractor.count_bytes(w * h * n)  # copies count against the limit on work
-        pixels = bytearray(samples[: w * h * n])
+        self.extractor.count_bytes(size)  # copies count against the limit on work
+        pixels = bytearray(samples[:size])
         smask = r(d.get("SMask"))
         mask_pixels = None
         if isinstance(smask, PdfStream):
@@ -640,7 +643,7 @@ class Redactor:
             mask_data = self.extractor.decoded(smask)
             if (isinstance(mw, PdfInteger) and isinstance(mh, PdfInteger) and isinstance(mbits, PdfInteger)
                     and mbits.value == 8 and mask_data is not None and len(mask_data) >= mw.value * mh.value
-                    and mw.value > 0 and mh.value > 0 and sized(self.reader, smask, mw.value, mh.value, 1)):
+                    and mw.value > 0 and mh.value > 0 and sized(self.reader, smask, mw.value, mh.value, 1, 8)):
                 mask_pixels = (bytearray(mask_data[: mw.value * mh.value]), mw.value, mh.value)
         # An explicit mask (8.9.6.3) can hold the shapes of what the image shows, such as scanned text.
         stencil = r(d.get("Mask"))
@@ -650,32 +653,19 @@ class Redactor:
             stencil_data = self.extractor.decoded(stencil)
             if not (isinstance(sw, PdfInteger) and isinstance(sh, PdfInteger) and stencil_data is not None
                     and sw.value > 0 and sh.value > 0 and len(stencil_data) >= (sw.value + 7) // 8 * sh.value
-                    and sized(self.reader, stencil, -1, -1, 1)):  # a JPEG image is no stencil
+                    and sized(self.reader, stencil, sw.value, sh.value, 1, 1)):
                 return None
             stencil_bits = (bytearray(stencil_data[: (sw.value + 7) // 8 * sh.value]), sw.value, sh.value)
         for area in self.areas:
             u0, v0, u1, v1 = _box(inverse, *area)  # the area in the image's unit square
-            for buffer, bw, bh, step in ([(pixels, w, h, n)] +
-                                         ([(mask_pixels[0], mask_pixels[1], mask_pixels[2], 1)] if mask_pixels else [])):
-                c0 = max(0, math.floor(u0 * bw))
-                c1 = min(bw, math.ceil(u1 * bw))
-                r0 = max(0, math.floor((1 - v1) * bh))
-                r1 = min(bh, math.ceil((1 - v0) * bh))
-                if c0 >= c1 or r0 >= r1:
-                    continue
-                blank = bytes((c1 - c0) * step)
-                for row in range(r0, r1):
-                    at = (row * bw + c0) * step
-                    buffer[at:at + len(blank)] = blank
+            if bits.value == 1:
+                _blank_bits(pixels, w, h, u0, v0, u1, v1)
+            else:
+                _blank(pixels, w, h, n, u0, v0, u1, v1)
+            if mask_pixels is not None:
+                _blank(*mask_pixels, 1, u0, v0, u1, v1)
             if stencil_bits is not None:
-                bits_of, bw, bh = stencil_bits
-                # whole bytes: what else the image shows in them is lost, not what was to be removed kept
-                c0 = max(0, math.floor(u0 * bw)) // 8
-                c1 = (min(bw, math.ceil(u1 * bw)) + 7) // 8
-                for row in range(max(0, math.floor((1 - v1) * bh)), min(bh, math.ceil((1 - v0) * bh))):
-                    if c0 < c1:
-                        at = row * ((bw + 7) // 8)
-                        bits_of[at + c0:at + c1] = bytes(c1 - c0)
+                _blank_bits(*stencil_bits, u0, v0, u1, v1)
         copy = PdfDictionary(d)
         for entry in (*_STALE, "SMask", "Alternates", "OPI"):
             copy.pop(entry, None)
@@ -695,6 +685,33 @@ class Redactor:
             stencil_dict["Filter"] = PdfName("FlateDecode")
             copy["Mask"] = self.add(PdfStream(flate_encode(bytes(stencil_bits[0])), stencil_dict))
         return PdfStream(flate_encode(bytes(pixels)), copy)
+
+
+def _covered(width: int, height: int, u0: float, v0: float, u1: float, v1: float) -> tuple[int, int, range]:
+    """The columns and rows of an image that a part of its unit square touches."""
+    return (max(0, math.floor(u0 * width)), min(width, math.ceil(u1 * width)),
+            range(max(0, math.floor((1 - v1) * height)), min(height, math.ceil((1 - v0) * height))))
+
+
+def _blank(buffer: bytearray, width: int, height: int, step: int, u0: float, v0: float, u1: float, v1: float) -> None:
+    """Zero the pixels, of ``step`` bytes, in a part of the image's unit square."""
+    c0, c1, rows = _covered(width, height, u0, v0, u1, v1)
+    if c0 < c1:
+        for row in rows:
+            at = (row * width + c0) * step
+            buffer[at:at + (c1 - c0) * step] = bytes((c1 - c0) * step)
+
+
+def _blank_bits(buffer: bytearray, width: int, height: int, u0: float, v0: float, u1: float, v1: float) -> None:
+    """As ``_blank``, for one bit a pixel."""
+    c0, c1, rows = _covered(width, height, u0, v0, u1, v1)
+    if c0 >= c1:
+        return
+    size, first, last = (width + 7) // 8, c0 // 8, (c1 - 1) // 8
+    keep = ((1 << 8 * (last + 1 - first)) - 1) ^ ((1 << c1 - c0) - 1) << 8 * (last + 1) - c1
+    for row in rows:
+        at, end = row * size + first, row * size + last + 1
+        buffer[at:end] = (int.from_bytes(buffer[at:end], "big") & keep).to_bytes(end - at, "big")
 
 
 def _components(reader: "PdfReader", value: PdfObject | None) -> int | None:

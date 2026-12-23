@@ -850,31 +850,35 @@ final class Redactor {
     /** A copy of an image with the pixels under the areas set to zero; null if it cannot be changed that way. */
     private PdfStream blankImage(PdfStream stream, double[] ctm) {
         PdfDictionary d = stream.getDictionary();
+        boolean painted = PdfBoolean.TRUE.equals(reader.resolve(d.get("ImageMask")));
         if (!(reader.resolve(d.get("Width")) instanceof PdfInteger width)
                 || !(reader.resolve(d.get("Height")) instanceof PdfInteger height)
-                || !(reader.resolve(d.get("BitsPerComponent")) instanceof PdfInteger bits)) {
+                || !((painted ? new PdfInteger(1) : reader.resolve(d.get("BitsPerComponent"))) instanceof PdfInteger bits)) {
             return null;
         }
-        if (bits.getValue() != 8 || PdfBoolean.TRUE.equals(reader.resolve(d.get("ImageMask")))) {
+        Integer n = painted ? Integer.valueOf(1) : components(d.get("ColorSpace"));
+        boolean single = bits.getValue() == 1 && n != null && n == 1;
+        if (bits.getValue() != 8 && !single) {
             return null;
         }
-        Integer n = components(d.get("ColorSpace"));
         double[] inverse = invert(ctm);
         long w = width.getValue();
         long h = height.getValue();
-        if (n == null || inverse == null || w <= 0 || h <= 0 || w * h * n > Integer.MAX_VALUE) {
+        if (n == null || inverse == null || w <= 0 || h <= 0 || w > Integer.MAX_VALUE - 7 || h > Integer.MAX_VALUE
+                || w * h * n > Integer.MAX_VALUE) {
             return null;
         }
         // Samples of another size than the PDF says would be blanked in the wrong places.
-        if (!PageImage.sized(reader, stream, w, h, n)) {
+        if (!PageImage.sized(reader, stream, w, h, n, (int) bits.getValue())) {
             return null;
         }
+        long size = single ? (w + 7) / 8 * h : w * h * n;
         byte[] samples = extractor.decoded(stream);
-        if (samples == null || samples.length < w * h * n) {
+        if (samples == null || samples.length < size) {
             return null;
         }
-        extractor.countBytes(w * h * n); // copies count against the limit on work
-        byte[] pixels = java.util.Arrays.copyOf(samples, (int) (w * h * n));
+        extractor.countBytes(size); // copies count against the limit on work
+        byte[] pixels = java.util.Arrays.copyOf(samples, (int) size);
         byte[] maskPixels = null;
         int mw = 0;
         int mh = 0;
@@ -885,7 +889,7 @@ final class Redactor {
                 && reader.resolve(smask.getDictionary().get("BitsPerComponent")) instanceof PdfInteger maskBits
                 && maskBits.getValue() == 8 && maskWidth.getValue() > 0 && maskHeight.getValue() > 0
                 && (long) maskWidth.getValue() * maskHeight.getValue() <= Integer.MAX_VALUE
-                && PageImage.sized(reader, smask, maskWidth.getValue(), maskHeight.getValue(), 1)) {
+                && PageImage.sized(reader, smask, maskWidth.getValue(), maskHeight.getValue(), 1, 8)) {
             byte[] maskData = extractor.decoded(smask);
             if (maskData != null && maskData.length >= maskWidth.getValue() * maskHeight.getValue()) {
                 mw = (int) maskWidth.getValue();
@@ -905,7 +909,7 @@ final class Redactor {
                     || stencilData == null || stencilWidth.getValue() <= 0 || stencilHeight.getValue() <= 0
                     || stencilWidth.getValue() > Integer.MAX_VALUE - 7 || stencilHeight.getValue() > Integer.MAX_VALUE
                     || stencilData.length < (stencilWidth.getValue() + 7) / 8 * stencilHeight.getValue()
-                    || !PageImage.sized(reader, stencil, -1, -1, 1)) { // a JPEG image is no stencil
+                    || !PageImage.sized(reader, stencil, stencilWidth.getValue(), stencilHeight.getValue(), 1, 1)) {
                 return null;
             }
             sw = (int) stencilWidth.getValue();
@@ -914,7 +918,11 @@ final class Redactor {
         }
         for (double[] area : areas) {
             double[] unit = box(inverse, area[0], area[1], area[2], area[3]); // the area in the image's unit square
-            blank(pixels, (int) w, (int) h, n, unit);
+            if (single) {
+                blankBits(pixels, (int) w, (int) h, unit);
+            } else {
+                blank(pixels, (int) w, (int) h, n, unit);
+            }
             if (maskPixels != null) {
                 blank(maskPixels, mw, mh, 1, unit);
             }
@@ -955,15 +963,17 @@ final class Redactor {
         }
     }
 
-    /** As blank(), for one bit per pixel, in whole bytes: what else the image shows in them is lost. */
+    /** As blank(), for one bit per pixel. */
     private static void blankBits(byte[] buffer, int width, int height, double[] unit) {
-        int c0 = (int) Math.max(0, Math.floor(unit[0] * width)) / 8;
-        int c1 = ((int) Math.min(width, Math.ceil(unit[2] * width)) + 7) / 8;
+        int c0 = (int) Math.max(0, Math.floor(unit[0] * width));
+        int c1 = (int) Math.min(width, Math.ceil(unit[2] * width));
         int r0 = (int) Math.max(0, Math.floor((1 - unit[3]) * height));
         int r1 = (int) Math.min(height, Math.ceil((1 - unit[1]) * height));
         for (int row = r0; row < r1 && c0 < c1; row++) {
             int at = row * ((width + 7) / 8);
-            java.util.Arrays.fill(buffer, at + c0, at + c1, (byte) 0);
+            for (int column = c0; column < c1; column++) {
+                buffer[at + column / 8] &= (byte) ~(0x80 >> column % 8);
+            }
         }
     }
 
