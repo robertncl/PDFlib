@@ -321,13 +321,19 @@ class _RsaKey:
         em = _pss_encode(digest, value, secrets.token_bytes(len(value)), self.n.bit_length() - 1)
         return self._private(int.from_bytes(em, "big")).to_bytes(self.size, "big")
 
-    def decrypt(self, data: bytes) -> bytes | None:
-        """RSAES-PKCS1-v1_5 decryption (RFC 8017, 7.2.2); None if ``data`` was not
-        encrypted for this key."""
+    def decrypt_raw(self, data: bytes) -> bytes | None:
+        """The encoded message in ``data``; None if it is not of this key's size."""
         c = int.from_bytes(data, "big")
         if len(data) != self.size or c >= self.n:
             return None
-        em = self._private(c).to_bytes(self.size, "big")
+        return self._private(c).to_bytes(self.size, "big")
+
+    def decrypt(self, data: bytes) -> bytes | None:
+        """RSAES-PKCS1-v1_5 decryption (RFC 8017, 7.2.2); None if ``data`` was not
+        encrypted for this key."""
+        em = self.decrypt_raw(data)
+        if em is None:
+            return None
         separator = em.find(b"\0", 2)
         if em[:2] != b"\0\2" or separator < 10:  # at least 8 bytes of padding
             return None

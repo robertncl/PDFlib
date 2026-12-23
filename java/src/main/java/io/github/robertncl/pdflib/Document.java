@@ -465,11 +465,16 @@ public final class Document implements PageOwner {
      * permissions. It replaces password encryption ({@link #encrypt}).
      */
     public void encryptFor(List<?> certificates, int permissions) {
+        encryptFor(certificates, permissions, false);
+    }
+
+    /** The same, with RSAES-OAEP for RSA keys if {@code oaep}; see {@link PdfWriter#encryptFor(List, int, boolean)}. */
+    public void encryptFor(List<?> certificates, int permissions, boolean oaep) {
         List<CertificateInfo> checked = Recipients.recipientCertificates(certificates);
         if (recipients.isEmpty()) {
             encryption = null;
         }
-        recipients.add(new SecurityHandler.Group(checked, permissions));
+        recipients.add(new SecurityHandler.Group(checked, permissions, oaep));
     }
 
     /**
@@ -725,7 +730,7 @@ public final class Document implements PageOwner {
             writer.encrypt((String) encryption[0], (String) encryption[1], (Integer) encryption[2]);
         }
         for (SecurityHandler.Group group : recipients) {
-            writer.encryptFor(group.certificates(), group.permissions());
+            writer.encryptFor(group.certificates(), group.permissions(), group.oaep());
         }
         return writer.toBytes(root, infoRef);
     }

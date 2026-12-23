@@ -61,7 +61,7 @@ class PdfWriter:
         self.identify = False
         self._objects: list[PdfObject | None] = []
         self._security: SecurityHandler | None = None
-        self._recipients: list[tuple[list[CertificateInfo], int]] = []
+        self._recipients: list[tuple[list[CertificateInfo], int, bool]] = []
 
     def reserve(self) -> PdfReference:
         """Allocate an object number now and supply its object later with :meth:`set`.
@@ -111,18 +111,19 @@ class PdfWriter:
         self._recipients = []
 
     def encrypt_for(self, certificates: "bytes | str | CertificateInfo | Sequence[bytes | str | CertificateInfo]",
-                    permissions: int = Permission.ALL) -> None:
+                    permissions: int = Permission.ALL, *, oaep: bool = False) -> None:
         """Encrypt the file for certificates, with AES-256 (the public-key security
         handler, adbe.pkcs7.s5): it opens with the private key of any of them,
         with ``permissions``. Call it again to add certificates with other
         permissions. Certificates are PEM text, DER bytes or
-        :class:`~pdflib.CertificateInfo`, and must have RSA keys. Needs PDF 1.7 or
-        later. It replaces password encryption (:meth:`encrypt`)."""
+        :class:`~pdflib.CertificateInfo`, with RSA keys or with EC keys on P-256,
+        P-384 or P-521. RSA keys get RSAES-PKCS1-v1_5, which every reader knows,
+        or with ``oaep`` RSAES-OAEP with SHA-256. Needs PDF 1.7 or later. It replaces password encryption (:meth:`encrypt`)."""
         from .recipients import recipient_certificates
 
         if _version(self.version) < (1, 7):
             raise ValueError("AES-256 encryption needs PDF 1.7 or later")
-        self._recipients.append((recipient_certificates(certificates), int(permissions)))
+        self._recipients.append((recipient_certificates(certificates), int(permissions), oaep))
         self._security = SecurityHandler.create_for(self._recipients)
 
     def to_bytes(self, root: PdfReference, info: PdfReference | None = None) -> bytes:

@@ -130,7 +130,7 @@ class RecipientsTest {
         assertThrows(IllegalStateException.class, () -> writer.encryptFor(List.of(eve()), Permission.ALL));
         Document doc = new Document();
         assertTrue(assertThrows(IllegalArgumentException.class,
-                () -> doc.encryptFor(List.of(LtvTest.certificate("ec-signer.pem")), Permission.ALL)).getMessage()
+                () -> doc.encryptFor(List.of(LtvTest.certificate("pss-signer.pem")), Permission.ALL)).getMessage()
                 .contains("only certificates with RSA keys"));
         assertTrue(assertThrows(IllegalArgumentException.class,
                 () -> CertificateKey.fromPem(text("signer-key.pem"), text("recipient-a.pem"))).getMessage()
@@ -167,7 +167,7 @@ class RecipientsTest {
     @Test
     void damagedEnvelopesAreRefused() throws Exception {
         byte[] content = "x".repeat(24).getBytes(StandardCharsets.US_ASCII);
-        byte[] made = Recipients.envelope(List.of(eve()), content);
+        byte[] made = Recipients.envelope(List.of(eve()), content, false);
         CertificateKey k = key("a");
         assertArrayEquals(content, k.openEnvelope(made));
         int opened = 0;
@@ -180,5 +180,71 @@ class RecipientsTest {
         assertTrue(opened < made.length / 2);
         assertNull(k.openEnvelope(new byte[0]));
         assertNull(k.openEnvelope(new byte[] {0x30, 0}));
+    }
+
+    // -- elliptic curves and OAEP
+
+    /** The same bytes in the Python and .NET suites. */
+    private static final String FOR_CURVES_SHA256 = "43e1d09523f1180001417ffe4270bcff6998a992928c825186099a38a04e8498";
+
+    private static CertificateKey signerKey(String name) throws Exception {
+        return CertificateKey.fromPem(text(name + "-key.pem"), text(name + ".pem"));
+    }
+
+    private static byte[] forCurves() throws Exception {
+        Document doc = new Document();
+        doc.addPage().drawText("Secret for four", 72, 700);
+        doc.encryptFor(List.of(eve(), signerKey("ec-signer").certificate()), Permission.PRINT, true);
+        doc.encryptFor(List.of(signerKey("recipient-c").certificate(), signerKey("ec521-signer").certificate()),
+                Permission.ALL);
+        return doc.toBytes();
+    }
+
+    @Test
+    void curvesIdenticalAcrossLanguages() throws Exception {
+        IntFunction<byte[]> original = SecurityHandler.randomBytes;
+        SecurityHandler.randomBytes = SecurityTest.deterministicRandom();
+        try {
+            assertEquals(FOR_CURVES_SHA256,
+                    HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(forCurves())));
+        } finally {
+            SecurityHandler.randomBytes = original;
+        }
+    }
+
+    @Test
+    void curvesAndOaep() throws Exception {
+        byte[] data = forCurves();
+        for (String name : List.of("recipient-a", "ec-signer", "recipient-c", "ec521-signer")) {
+            PdfReader reader = new PdfReader(data, signerKey(name));
+            assertEquals("Secret for four", reader.extractText(0).strip());
+            assertEquals(name.equals("recipient-a") || name.equals("ec-signer") ? Permission.PRINT : Permission.ALL,
+                    reader.getPermissions());
+        }
+        CertificateKey fay = key("b");
+        assertThrows(PdfPasswordException.class, () -> new PdfReader(data, fay));
+        String gus = text("recipient-c.pem");
+        for (String other : List.of(text("ec-signer-key.pem"), text("recipient-a-key.pem"))) {
+            assertThrows(IllegalArgumentException.class, () -> CertificateKey.fromPem(other, gus));
+        }
+    }
+
+    @Test
+    void envelopesFromOpenSsl() throws Exception {
+        String[][] made = {{"ecdh", "recipient-c"}, {"cofactor", "ec521-signer"}, {"oaep", "recipient-a"},
+            {"label", "recipient-a"}};
+        for (String[] item : made) {
+            byte[] envelope = java.nio.file.Files.readAllBytes(SIGNING.resolve("envelope-" + item[0] + ".der"));
+            CertificateKey key = signerKey(item[1]);
+            assertArrayEquals("twenty-four bytes here!!".getBytes(StandardCharsets.US_ASCII),
+                    key.openEnvelope(envelope), item[0]);
+            assertNull(key("b").openEnvelope(envelope));
+            assertNull(signerKey("ec-signer").openEnvelope(envelope));
+            for (int i = 0; i < envelope.length; i += 7) { // never an exception
+                byte[] damaged = envelope.clone();
+                damaged[i] ^= 0x55;
+                key.openEnvelope(damaged);
+            }
+        }
     }
 }

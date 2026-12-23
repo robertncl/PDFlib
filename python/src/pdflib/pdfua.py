@@ -45,7 +45,7 @@ def check(doc: "Document") -> None:
     if standard:
         raise ValueError(f"PDF/UA needs every font embedded; use a TrueTypeFont instead of {', '.join(standard)}")
     granted = [doc._encryption[2]] if doc._encryption is not None else []
-    granted += [permissions for _, permissions in doc._recipients]
+    granted += [permissions for _, permissions, _ in doc._recipients]
     if any(not permissions & Permission.EXTRACT_FOR_ACCESSIBILITY for permissions in granted):
         raise ValueError("PDF/UA needs the permission to extract for accessibility")
     if any(layer.printable is not None for layer in doc._layers):

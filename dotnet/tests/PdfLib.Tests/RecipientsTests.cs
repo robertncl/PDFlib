@@ -118,7 +118,7 @@ public class RecipientsTests
         Assert.Throws<InvalidOperationException>(() => writer.EncryptFor(new object[] { Eve }));
         var doc = new Document();
         Assert.Contains("only certificates with RSA keys", Assert.Throws<ArgumentException>(
-            () => doc.EncryptFor(new object[] { LtvTests.Certificate("ec-signer.pem") })).Message);
+            () => doc.EncryptFor(new object[] { LtvTests.Certificate("pss-signer.pem") })).Message);
         Assert.Contains("does not belong", Assert.Throws<ArgumentException>(
             () => CertificateKey.FromPem(Text("signer-key.pem"), Text("recipient-a.pem"))).Message);
         doc.AddPage();
@@ -169,5 +169,73 @@ public class RecipientsTests
         Assert.True(opened < made.Length / 2);
         Assert.Null(k.OpenEnvelope(Array.Empty<byte>()));
         Assert.Null(k.OpenEnvelope(new byte[] { 0x30, 0 }));
+    }
+
+    // -- elliptic curves and OAEP
+
+    /// <summary>The same bytes in the Python and Java suites.</summary>
+    private const string ForCurvesSha256 = "43e1d09523f1180001417ffe4270bcff6998a992928c825186099a38a04e8498";
+
+    private static CertificateKey SignerKey(string name) => CertificateKey.FromPem(Text($"{name}-key.pem"), Text($"{name}.pem"));
+
+    private static byte[] ForCurves()
+    {
+        var doc = new Document();
+        doc.AddPage().DrawText("Secret for four", 72, 700);
+        doc.EncryptFor(new object[] { Eve, LtvTests.Certificate("ec-signer.pem") }, Permission.Print, oaep: true);
+        doc.EncryptFor(new object[] { LtvTests.Certificate("recipient-c.pem"), LtvTests.Certificate("ec521-signer.pem") });
+        return doc.ToBytes();
+    }
+
+    [Fact]
+    public void CurvesIdenticalAcrossLanguages()
+    {
+        Func<int, byte[]> original = SecurityHandler.RandomBytes;
+        SecurityHandler.RandomBytes = SecurityTests.DeterministicRandom();
+        try
+        {
+            Assert.Equal(ForCurvesSha256, Convert.ToHexString(SHA256.HashData(ForCurves())).ToLowerInvariant());
+        }
+        finally
+        {
+            SecurityHandler.RandomBytes = original;
+        }
+    }
+
+    [Fact]
+    public void CurvesAndOaep()
+    {
+        byte[] data = ForCurves();
+        foreach (string name in new[] { "recipient-a", "ec-signer", "recipient-c", "ec521-signer" })
+        {
+            var reader = new PdfReader(data, SignerKey(name));
+            Assert.Equal("Secret for four", reader.ExtractText(0).Trim());
+            Assert.Equal(name is "recipient-a" or "ec-signer" ? Permission.Print : Permission.All, reader.Permissions);
+        }
+        Assert.Throws<PdfPasswordException>(() => new PdfReader(data, Key("b")));
+        foreach (string other in new[] { "ec-signer-key.pem", "recipient-a-key.pem" })
+        {
+            Assert.Throws<ArgumentException>(() => CertificateKey.FromPem(Text(other), Text("recipient-c.pem")));
+        }
+    }
+
+    [Theory]
+    [InlineData("ecdh", "recipient-c")]
+    [InlineData("cofactor", "ec521-signer")]
+    [InlineData("oaep", "recipient-a")]
+    [InlineData("label", "recipient-a")]
+    public void EnvelopesFromOpenSsl(string name, string recipient)
+    {
+        byte[] made = File.ReadAllBytes(TestData(Path.Combine("signing", $"envelope-{name}.der")));
+        CertificateKey key = SignerKey(recipient);
+        Assert.Equal("twenty-four bytes here!!", Encoding.ASCII.GetString(key.OpenEnvelope(made)!));
+        Assert.Null(Key("b").OpenEnvelope(made));
+        Assert.Null(SignerKey("ec-signer").OpenEnvelope(made));
+        for (int i = 0; i < made.Length; i += 7) // never an exception
+        {
+            byte[] damaged = (byte[])made.Clone();
+            damaged[i] ^= 0x55;
+            key.OpenEnvelope(damaged);
+        }
     }
 }

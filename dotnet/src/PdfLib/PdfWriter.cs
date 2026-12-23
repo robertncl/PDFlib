@@ -35,7 +35,7 @@ public sealed class PdfWriter
 
     private readonly List<PdfObject?> _objects = new();
     private SecurityHandler? _security;
-    private readonly List<(List<CertificateInfo> Certificates, Permission Permissions)> _recipients = new();
+    private readonly List<(List<CertificateInfo> Certificates, Permission Permissions, bool Oaep)> _recipients = new();
 
     /// <summary>Makes a writer for the given PDF version.</summary>
     public PdfWriter(string version = "1.7", bool compress = false, bool objectStreams = false)
@@ -192,17 +192,20 @@ public sealed class PdfWriter
     /// Encrypts the file for certificates, with AES-256 (the public-key security handler,
     /// adbe.pkcs7.s5): it opens with the private key of any of them, with
     /// <paramref name="permissions"/>. Call it again to add certificates with other permissions.
-    /// Certificates are <see cref="CertificateInfo"/> or DER, and must have RSA keys. Needs PDF 1.7
+    /// Certificates are <see cref="CertificateInfo"/> or DER, with RSA keys or with EC keys on P-256,
+    /// P-384 or P-521. RSA keys get RSAES-PKCS1-v1_5, which every reader knows, or with
+    /// <paramref name="oaep"/> RSAES-OAEP with SHA-256. Needs PDF 1.7
     /// or later. It replaces password encryption (<see cref="Encrypt"/>).
     /// </summary>
-    public void EncryptFor(IEnumerable<object> certificates, Permission permissions = Permission.All)
+    public void EncryptFor(IEnumerable<object> certificates, Permission permissions = Permission.All,
+        bool oaep = false)
     {
         string[] parts = Version.Split('.');
         if (int.Parse(parts[0], CultureInfo.InvariantCulture) < 2 && int.Parse(parts[1], CultureInfo.InvariantCulture) < 7)
         {
             throw new InvalidOperationException("AES-256 encryption needs PDF 1.7 or later");
         }
-        _recipients.Add((Recipients.RecipientCertificates(certificates), permissions));
+        _recipients.Add((Recipients.RecipientCertificates(certificates), permissions, oaep));
         _security = SecurityHandler.CreateFor(_recipients);
     }
 

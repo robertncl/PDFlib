@@ -5,7 +5,7 @@ namespace PdfLib;
 /// <summary>RSASSA-PSS (RFC 8017, 8.1), checked, and its parameters in ASN.1 (RFC 4055, 3.1).</summary>
 internal static class Pss
 {
-    private const string Mgf1Oid = "1.2.840.113549.1.1.8";
+    internal const string Mgf1Oid = "1.2.840.113549.1.1.8";
     private const int MaxRsaBits = 16384;
 
     /// <summary>The digest, that of MGF1 and the salt's length.</summary>

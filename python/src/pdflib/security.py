@@ -404,16 +404,17 @@ class SecurityHandler:
         return handler
 
     @classmethod
-    def create_for(cls, groups: Sequence[tuple[Sequence[CertificateInfo], int]]) -> "SecurityHandler":
+    def create_for(cls, groups: Sequence[tuple[Sequence[CertificateInfo], int, bool]]) -> "SecurityHandler":
         """Make keys for a new document encrypted for certificates (7.6.5): AES-256,
-        SubFilter adbe.pkcs7.s5. Each group of certificates gets its permissions."""
+        SubFilter adbe.pkcs7.s5. Each group of certificates gets its permissions,
+        and RSA keys RSAES-OAEP if it says so."""
         from .recipients import envelope
 
         seed = random_bytes(20)
         recipients = []
-        for certificates, permissions in groups:
+        for certificates, permissions, oaep in groups:
             p = (_P_FIXED | (int(permissions) & int(Permission.ALL))) & 0xFFFFFFFF
-            recipients.append(envelope(certificates, seed + p.to_bytes(4, "big")))
+            recipients.append(envelope(certificates, seed + p.to_bytes(4, "big"), oaep))
         key = hashlib.sha256(seed + b"".join(recipients)).digest()
         handler = cls(key, 6, "AESV3", "AESV3", {"DefaultCryptFilter": "AESV3", "Identity": "None"},
                       int(Permission.ALL), True)

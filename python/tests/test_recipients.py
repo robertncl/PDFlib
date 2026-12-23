@@ -95,8 +95,8 @@ def test_writer_and_bad_recipients():
     with pytest.raises(ValueError, match="1.7"):
         writer.encrypt_for(EVE)
     doc = Document()
-    with pytest.raises(ValueError, match="only certificates with RSA keys"):
-        doc.encrypt_for((SIGNING / "ec-signer.pem").read_text())
+    with pytest.raises(ValueError, match="only certificates with RSA keys, or EC keys"):
+        doc.encrypt_for((SIGNING / "pss-signer.pem").read_text())
     with pytest.raises(ValueError, match="does not belong"):
         CertificateKey((SIGNING / "signer-key.pem").read_text(), EVE)
     # Password encryption and certificates replace each other.
@@ -189,3 +189,82 @@ def test_damaged_envelopes_are_refused():
         opened += k.open_envelope(bytes(damaged)) == b"x" * 24
     assert opened < len(made) // 2
     assert k.open_envelope(b"") is None and k.open_envelope(b"\x30\x00") is None
+
+
+# -- elliptic curves and OAEP --------------------------------------------------
+
+def signer_key(name: str) -> CertificateKey:
+    return CertificateKey((SIGNING / f"{name}-key.pem").read_text(), (SIGNING / f"{name}.pem").read_text())
+
+
+# The same bytes in the Java and .NET suites.
+FOR_CURVES_SHA256 = "43e1d09523f1180001417ffe4270bcff6998a992928c825186099a38a04e8498"
+
+
+def for_curves() -> bytes:
+    doc = Document()
+    doc.add_page().draw_text("Secret for four", 72, 700)
+    doc.encrypt_for([EVE, (SIGNING / "ec-signer.pem").read_text()], Permission.PRINT, oaep=True)
+    doc.encrypt_for([(SIGNING / "recipient-c.pem").read_text(), (SIGNING / "ec521-signer.pem").read_text()])
+    return doc.to_bytes()
+
+
+def pinned_curves() -> bytes:
+    original, security.random_bytes = security.random_bytes, deterministic_random()
+    try:
+        return for_curves()
+    finally:
+        security.random_bytes = original
+
+
+def test_curves_identical_across_languages():
+    assert hashlib.sha256(pinned_curves()).hexdigest() == FOR_CURVES_SHA256
+
+
+def test_curves_and_oaep(tmp_path):
+    data = for_curves()
+    for name, permissions in (("recipient-a", Permission.PRINT), ("ec-signer", Permission.PRINT),
+                              ("recipient-c", Permission.ALL), ("ec521-signer", Permission.ALL)):
+        reader = PdfReader(data, signer_key(name))
+        assert reader.extract_text(0).strip() == "Secret for four" and reader.permissions == permissions
+        if shutil.which("openssl"):  # it opens the envelopes too
+            encrypt = reader.resolve(reader.trailer["Encrypt"])
+            envelopes = [s.value for s in encrypt["CF"]["DefaultCryptFilter"]["Recipients"]]
+            (tmp_path / "env.der").write_bytes(envelopes[permissions == Permission.ALL])
+            out = subprocess.run(["openssl", "cms", "-decrypt", "-inform", "DER", "-in", tmp_path / "env.der",
+                                  "-recip", SIGNING / f"{name}.pem", "-inkey", SIGNING / f"{name}-key.pem"],
+                                 capture_output=True, check=True).stdout
+            assert hashlib.sha256(out[:20] + b"".join(envelopes)).digest() == reader._security.key
+    with pytest.raises(PdfPasswordError, match="not encrypted for this certificate"):
+        PdfReader(data, key("b"))
+    with pytest.raises(ValueError, match="does not belong"):
+        CertificateKey((SIGNING / "ec-signer-key.pem").read_text(), (SIGNING / "recipient-c.pem").read_text())
+    with pytest.raises(ValueError, match="does not belong"):
+        CertificateKey((SIGNING / "recipient-a-key.pem").read_text(), (SIGNING / "recipient-c.pem").read_text())
+
+
+ENVELOPES = [("ecdh", "recipient-c"), ("cofactor", "ec521-signer"), ("oaep", "recipient-a"), ("label", "recipient-a")]
+
+
+@pytest.mark.parametrize("name, recipient", ENVELOPES)
+def test_envelopes_from_openssl(name, recipient):
+    made = (SIGNING / f"envelope-{name}.der").read_bytes()
+    k = signer_key(recipient)
+    assert k.open_envelope(made) == b"twenty-four bytes here!!"
+    assert key("b").open_envelope(made) is None and signer_key("ec-signer").open_envelope(made) is None
+    for i in range(0, len(made), 7):  # never an exception
+        damaged = bytearray(made)
+        damaged[i] ^= 0x55
+        k.open_envelope(bytes(damaged))
+
+
+def test_aes_key_wrap():
+    """RFC 3394, 4.1 and 4.6."""
+    kek = bytes(range(32))
+    data = bytes.fromhex("00112233445566778899AABBCCDDEEFF")
+    wrapped = bytes.fromhex("1FA68B0A8112B447AEF34BD8FB5A7B829D3E862371D2CFE5")
+    assert _recipients._wrap(kek[:16], data) == wrapped and _recipients._unwrap(kek[:16], wrapped) == data
+    assert _recipients._unwrap(kek[16:], wrapped) is None
+    data += bytes(range(16))
+    wrapped = bytes.fromhex("28C9F404C4B810F4CBCCB35CFB87F8263F5786E2D80ED326CBC7F0E71A99F43BFB988B9B7A02DD21")
+    assert _recipients._wrap(kek, data) == wrapped and _recipients._unwrap(kek, wrapped) == data

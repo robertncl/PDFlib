@@ -1262,7 +1262,7 @@ public sealed class Document : IPageOwner
         }
     }
     private (string User, string? Owner, Permission Permissions)? _encryption;
-    private readonly List<(List<CertificateInfo> Certificates, Permission Permissions)> _recipients = new();
+    private readonly List<(List<CertificateInfo> Certificates, Permission Permissions, bool Oaep)> _recipients = new();
     private readonly Structure.Tags _tags = new();
     private string? _pdfa;
     private bool _pdfua;
@@ -1586,14 +1586,14 @@ public sealed class Document : IPageOwner
     /// <see cref="PdfWriter.EncryptFor"/>. Call it again to add certificates with other
     /// permissions. It replaces password encryption (<see cref="Encrypt"/>).
     /// </summary>
-    public void EncryptFor(IEnumerable<object> certificates, Permission permissions = Permission.All)
+    public void EncryptFor(IEnumerable<object> certificates, Permission permissions = Permission.All, bool oaep = false)
     {
         List<CertificateInfo> checkedCertificates = Recipients.RecipientCertificates(certificates);
         if (_recipients.Count == 0)
         {
             _encryption = null;
         }
-        _recipients.Add((checkedCertificates, permissions));
+        _recipients.Add((checkedCertificates, permissions, oaep));
     }
 
     /// <summary>
@@ -1896,9 +1896,9 @@ public sealed class Document : IPageOwner
         {
             writer.Encrypt(user, owner, permissions);
         }
-        foreach (var (certificates, recipientPermissions) in _recipients)
+        foreach (var (certificates, recipientPermissions, oaep) in _recipients)
         {
-            writer.EncryptFor(certificates, recipientPermissions);
+            writer.EncryptFor(certificates, recipientPermissions, oaep);
         }
         return writer.ToBytes(root, info);
     }

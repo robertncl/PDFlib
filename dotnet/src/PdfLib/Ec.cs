@@ -174,6 +174,22 @@ internal static class Ec
 
     private static (BigInteger X, BigInteger Y, BigInteger Z) Generator(Curve c) => (c.Gx, c.Gy, BigInteger.One);
 
+    /// <summary>ECDH (SEC 1, 3.3.1): the x coordinate of d·point. The cofactor is 1.</summary>
+    internal static byte[] SharedSecret(Curve c, BigInteger d, Point point) =>
+        FixedBytes(Affine(c, SecretMultiply(c, d, (point.X, point.Y, BigInteger.One)))!.Value.X, c.Size);
+
+    /// <summary>The uncompressed SEC 1 encoding (2.3.3).</summary>
+    internal static byte[] EncodePoint(Curve c, Point point) =>
+        Asn1.Concat(new byte[] { 4 }, FixedBytes(point.X, c.Size), FixedBytes(point.Y, c.Size));
+
+    private static byte[] FixedBytes(BigInteger value, int size)
+    {
+        byte[] raw = value.ToByteArray(isUnsigned: true, isBigEndian: true);
+        var output = new byte[size];
+        raw.CopyTo(output, size - raw.Length);
+        return output;
+    }
+
     private static BigInteger Rhs(Curve c, BigInteger x) => Mod(x * x * x - 3 * x + c.B, c.P);
 
     internal static bool OnCurve(Curve c, BigInteger x, BigInteger y) =>
@@ -239,6 +255,9 @@ internal static class Ec
         internal Curve Curve { get; }
 
         internal BigInteger D { get; }
+
+        /// <summary>A key from random bytes, 8 more than a scalar has (FIPS 186-4, B.4.1).</summary>
+        internal static Key FromRandom(Curve curve, byte[] data) => new(curve, Unsigned(data) % (curve.N - 1) + 1);
 
         internal static Key FromDer(byte[] der)
         {

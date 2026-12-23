@@ -206,15 +206,23 @@ public final class PdfWriter {
      * Encrypts the file for certificates, with AES-256 (the public-key security handler,
      * adbe.pkcs7.s5): it opens with the private key of any of them, with {@code permissions}.
      * Call it again to add certificates with other permissions. Certificates are
-     * {@link CertificateInfo} or DER, and must have RSA keys. Needs PDF 1.7 or later. It replaces
+     * {@link CertificateInfo} or DER, with RSA keys or with EC keys on P-256, P-384 or P-521. Needs PDF 1.7 or later. It replaces
      * password encryption ({@link #encrypt}).
      */
     public void encryptFor(List<?> certificates, int permissions) {
+        encryptFor(certificates, permissions, false);
+    }
+
+    /**
+     * The same; RSA keys get RSAES-OAEP with SHA-256 if {@code oaep}, or else RSAES-PKCS1-v1_5, which
+     * every reader knows.
+     */
+    public void encryptFor(List<?> certificates, int permissions, boolean oaep) {
         String[] parts = version.split("\\.");
         if (Integer.parseInt(parts[0]) < 2 && Integer.parseInt(parts[1]) < 7) {
             throw new IllegalStateException("AES-256 encryption needs PDF 1.7 or later");
         }
-        recipients.add(new SecurityHandler.Group(Recipients.recipientCertificates(certificates), permissions));
+        recipients.add(new SecurityHandler.Group(Recipients.recipientCertificates(certificates), permissions, oaep));
         security = SecurityHandler.createFor(recipients);
     }
 
