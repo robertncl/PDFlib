@@ -17,12 +17,12 @@ import java.util.zip.Deflater;
  *   <li>DCTDecode images are the JPEG data they hold ({@code jpg}), and JPXDecode images JPEG 2000
  *       ({@code jp2}), unchanged; {@link PdfReader#getImages(int, boolean)} can decode JPEG images,
  *       which come back as PNG like the others if their size and components are those the PDF gives.
- *   <li>Other images are decoded (CCITT fax included) and written as PNG ({@code png}): gray, RGB,
+ *   <li>Other images are decoded (CCITT fax and JBIG2 included) and written as PNG ({@code png}): gray, RGB,
  *       indexed and CMYK (converted to RGB) color spaces, 1 to 16 bits a component, with their
  *       Decode arrays applied (an image whose Decode array does more than invert is written with
  *       8 bits a component). Stencil masks are black where they paint.
- *   <li>Anything else (JBIG2, Lab, Separation, DeviceN) is its data with the filters before the
- *       image codec undone ({@code raw}).
+ *   <li>Anything else (Lab, Separation, DeviceN, damaged JBIG2) is its data with the filters before
+ *       the image codec undone ({@code raw}).
  * </ul>
  *
  * <p>A color table (an Indexed color space's lookup stream) shared by many images is decoded once
@@ -110,17 +110,35 @@ public record PageImage(String name, int width, int height, int bitsPerComponent
     }
 
     /**
-     * Whether an image's samples, decoded, are so many: false for a JPEG image that is of another size or
-     * number of components than the PDF says.
+     * Whether an image's samples, decoded, are so many: false for an image whose own data (JPEG, JBIG2, fax)
+     * has another size, number of components or of bits than the PDF says.
      */
-    static boolean sized(PdfReader reader, PdfStream stream, long width, long height, int components) {
+    static boolean sized(PdfReader reader, PdfStream stream, long width, long height, int components, int bits) {
         List<String> names = names(reader, stream.getDictionary());
-        if (names.isEmpty() || !names.get(names.size() - 1).equals("DCTDecode")) {
-            return true;
-        }
         try {
-            int[] size = Jpeg.size(beforeCodec(reader, stream, names));
-            return size[0] == width && size[1] == height && size[2] == components;
+            switch (names.isEmpty() ? "" : names.get(names.size() - 1)) {
+                case "DCTDecode":
+                    int[] size = Jpeg.size(beforeCodec(reader, stream, names));
+                    return bits == 8 && size[0] == width && size[1] == height && size[2] == components;
+                case "JBIG2Decode":
+                    long[] page = Jbig2.size(beforeCodec(reader, stream, names));
+                    return bits == 1 && components == 1 && page[0] == width && page[1] == height;
+                case "CCITTFaxDecode":
+                    PdfObject parms = reader.resolve(stream.getDictionary().get("DecodeParms"));
+                    if (parms instanceof PdfArray a) {
+                        parms = a.size() >= names.size() ? reader.resolve(a.get(names.size() - 1)) : null;
+                    }
+                    long columns = 1728;
+                    if (parms instanceof PdfDictionary d) {
+                        if (d.entries().values().stream().anyMatch(v -> v instanceof PdfReference)) {
+                            return false; // these are not read when decoding
+                        }
+                        columns = d.get("Columns") instanceof PdfInteger i ? i.getValue() : columns;
+                    }
+                    return bits == 1 && components == 1 && columns == width;
+                default:
+                    return true;
+            }
         } catch (PdfException e) {
             return false;
         }
@@ -138,8 +156,9 @@ public record PageImage(String name, int width, int height, int bitsPerComponent
         String space = mask ? "ImageMask" : family(reader, d.get("ColorSpace"));
         try {
             if (last != null && CODECS.containsKey(last)) {
-                if (decode && last.equals("DCTDecode") && !mask) {
-                    byte[] png = decoded(reader, d, stream, width, height, lookups);
+                boolean jbig2 = last.equals("JBIG2Decode");
+                if (jbig2 || decode && last.equals("DCTDecode") && !mask) {
+                    byte[] png = decoded(reader, d, stream, width, height, jbig2 ? 1 : 8, mask, lookups);
                     if (png != null) {
                         return new PageImage(name, width, height, bits, space, last, "png", png);
                     }
@@ -156,13 +175,13 @@ public record PageImage(String name, int width, int height, int bitsPerComponent
         }
     }
 
-    /** A JPEG image as PNG, or null to leave it as it is. */
+    /** A JPEG or JBIG2 image as PNG, or null to leave it as it is. */
     private static byte[] decoded(PdfReader reader, PdfDictionary d, PdfStream stream, int width, int height,
-            Map<PdfStream, byte[]> lookups) {
+            int bits, boolean mask, Map<PdfStream, byte[]> lookups) {
         try {
             int[] found = components(reader, d.get("ColorSpace"));
-            return sized(reader, stream, width, height, found != null ? found[1] : 1)
-                    ? png(reader, d, width, height, 8, false, reader.decodeStream(stream), lookups) : null;
+            return sized(reader, stream, width, height, found != null ? found[1] : 1, bits)
+                    ? png(reader, d, width, height, bits, mask, reader.decodeStream(stream), lookups) : null;
         } catch (PdfException e) {
             return null;
         }

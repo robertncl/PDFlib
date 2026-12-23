@@ -335,4 +335,35 @@ internal static class Ccitt
         }
         return output.ToArray();
     }
+
+    /// <summary>
+    /// The bitmap of so many rows that JBIG2 codes as in Group 4 (T.88, 6.2.6), black as 1 bits, and the
+    /// number of bytes read, an end-of-block code included if there is one.
+    /// </summary>
+    public static (byte[] Data, int Read) DecodeMmr(byte[] data, int columns, int rows)
+    {
+        var bits = new Bits(data);
+        int rowSize = (columns + 7) / 8;
+        var output = new byte[rowSize * rows];
+        var reference = new List<int>();
+        try
+        {
+            for (int y = 0; y < rows; y++)
+            {
+                reference = Line2D(bits, columns, reference);
+                Row(reference, columns, true).CopyTo(output, y * rowSize);
+            }
+        }
+        catch (EndException)
+        {
+            // the rest is white
+        }
+        int code = 0;
+        for (int i = 0; i < 24; i++)
+        {
+            long at = bits.Pos + i;
+            code = code << 1 | (at < bits.Size ? data[at >> 3] >> (int)(7 - (at & 7)) & 1 : 0);
+        }
+        return (output, (int)Math.Min((bits.Pos + (code == 0x001001 ? 24 : 0) + 7) / 8, data.Length));
+    }
 }

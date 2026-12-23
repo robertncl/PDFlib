@@ -5,10 +5,10 @@ namespace PdfLib;
 /// <summary>
 /// Stream filters (decoding), from ISO 32000-1:2008 section 7.4.
 /// Supported: FlateDecode and LZWDecode (both with PNG and TIFF predictors), ASCIIHexDecode,
-/// ASCII85Decode, RunLengthDecode, CCITTFaxDecode and DCTDecode; Crypt passes data through, because
-/// the reader decrypts streams before decoding them. The other image codecs (JPXDecode,
-/// JBIG2Decode) throw <see cref="PdfUnsupportedException"/>: see <see cref="PageImage"/> for
-/// getting those images out as they are. <see cref="FlateEncode"/>
+/// ASCII85Decode, RunLengthDecode, CCITTFaxDecode, DCTDecode and JBIG2Decode; Crypt passes data
+/// through, because the reader decrypts streams before decoding them. JPXDecode throws
+/// <see cref="PdfUnsupportedException"/>: see <see cref="PageImage"/> for getting those images out as
+/// they are. <see cref="FlateEncode"/>
 /// compresses data for writing.
 /// </summary>
 public static class Filters
@@ -16,7 +16,7 @@ public static class Filters
     /// <summary>The filters this version can decode.</summary>
     public static readonly IReadOnlyList<string> SupportedFilters =
         new[] { "FlateDecode", "LZWDecode", "ASCIIHexDecode", "ASCII85Decode", "RunLengthDecode", "CCITTFaxDecode",
-            "DCTDecode" };
+            "DCTDecode", "JBIG2Decode" };
 
     /// <summary>
     /// The most bytes one filter may produce (256 MiB). A few kilobytes of Flate data can expand
@@ -41,7 +41,8 @@ public static class Filters
     /// <param name="data">The encoded data.</param>
     /// <param name="filters">The stream's Filter entry (a name or an array of names), or null.</param>
     /// <param name="parms">The stream's DecodeParms entry (a dictionary, or an array with one dictionary
-    /// or null per filter), or null. Both must already be resolved.</param>
+    /// or null per filter), or null. Both must already be resolved, and so must the JBIG2Globals stream of
+    /// JBIG2Decode's.</param>
     /// <param name="maxSize">The most bytes any filter may produce; more throws
     /// <see cref="PdfSyntaxException"/>.</param>
     public static byte[] Decode(byte[] data, PdfObject? filters, PdfObject? parms = null,
@@ -84,6 +85,9 @@ public static class Filters
                 BoolParm(parms, "EndOfBlock", true), BoolParm(parms, "BlackIs1", false), maxSize), // 7.4.6, Table 11
             "DCTDecode" => Jpeg.Decode(data, parms?.Get("ColorTransform") is PdfInteger t
                 ? t.Value == 0 ? 0 : t.Value == 1 ? 1 : 2 : null, maxSize), // 7.4.8, Table 13
+            "JBIG2Decode" => Jbig2.Decode(data, parms?.Get("JBIG2Globals") is PdfStream shared
+                ? Decode(shared.Data, shared.Dictionary.Get("Filter"), shared.Dictionary.Get("DecodeParms"), maxSize)
+                : Array.Empty<byte>(), maxSize), // 7.4.7, Table 12
             _ => throw new PdfUnsupportedException($"the {name} filter is not supported yet"),
         };
     }

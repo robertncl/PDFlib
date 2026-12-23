@@ -630,7 +630,25 @@ public final class PdfReader {
 
     private byte[] decode(PdfStream stream) {
         PdfDictionary d = stream.getDictionary();
-        return Filters.decode(stream.getData(), resolve(d.get("Filter")), resolve(d.get("DecodeParms")));
+        PdfObject parms = resolve(d.get("DecodeParms"));
+        if (parms instanceof PdfArray array) {
+            PdfArray resolved = new PdfArray();
+            array.items().forEach(p -> resolved.add(withGlobals(resolve(p))));
+            parms = resolved;
+        }
+        return Filters.decode(stream.getData(), resolve(d.get("Filter")), withGlobals(parms));
+    }
+
+    /** A filter's parameters, with the JBIG2Globals stream in them. */
+    private PdfObject withGlobals(PdfObject parms) {
+        if (!(parms instanceof PdfDictionary own) || !(resolve(own.get("JBIG2Globals")) instanceof PdfStream shared)) {
+            return parms;
+        }
+        PdfDictionary d = shared.getDictionary();
+        PdfDictionary out = new PdfDictionary(own.entries());
+        out.put("JBIG2Globals", new PdfStream(
+                Filters.decode(shared.getData(), resolve(d.get("Filter")), resolve(d.get("DecodeParms")))));
+        return out;
     }
 
     // -- cross-reference information ---------------------------------------

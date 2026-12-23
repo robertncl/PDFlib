@@ -10,17 +10,16 @@ import java.util.zip.Inflater;
  * Stream filters (decoding), from ISO 32000-1:2008 section 7.4.
  *
  * <p>Supported: FlateDecode and LZWDecode (both with PNG and TIFF predictors),
- * ASCIIHexDecode, ASCII85Decode, RunLengthDecode, CCITTFaxDecode and DCTDecode; Crypt passes data
- * through, because the reader decrypts streams before decoding them. The other image codecs
- * (JPXDecode, JBIG2Decode) throw {@link PdfUnsupportedException}: see {@link PageImage} for getting
- * those images out as they are.
+ * ASCIIHexDecode, ASCII85Decode, RunLengthDecode, CCITTFaxDecode, DCTDecode and JBIG2Decode; Crypt
+ * passes data through, because the reader decrypts streams before decoding them. JPXDecode throws
+ * {@link PdfUnsupportedException}: see {@link PageImage} for getting those images out as they are.
  * {@link #flateEncode} compresses data for writing.
  */
 public final class Filters {
 
     public static final List<String> SUPPORTED_FILTERS =
             List.of("FlateDecode", "LZWDecode", "ASCIIHexDecode", "ASCII85Decode", "RunLengthDecode",
-                    "CCITTFaxDecode", "DCTDecode");
+                    "CCITTFaxDecode", "DCTDecode", "JBIG2Decode");
 
     /**
      * The most bytes one filter may produce (256 MiB). A few kilobytes of Flate data can
@@ -47,7 +46,8 @@ public final class Filters {
      *
      * @param filters the stream's Filter entry (a name or an array of names), or null
      * @param parms the stream's DecodeParms entry (a dictionary, or an array with one
-     *     dictionary or null per filter), or null. Both must already be resolved.
+     *     dictionary or null per filter), or null. Both must already be resolved, and so must the
+     *     JBIG2Globals stream of JBIG2Decode's.
      */
     public static byte[] decode(byte[] data, PdfObject filters, PdfObject parms) {
         return decode(data, filters, parms, MAX_DECODED_SIZE);
@@ -104,6 +104,10 @@ public final class Filters {
             case "DCTDecode": // 7.4.8, Table 13
                 return Jpeg.decode(data, parms != null && parms.get("ColorTransform") instanceof PdfInteger t
                         ? Integer.valueOf(t.getValue() == 0 ? 0 : t.getValue() == 1 ? 1 : 2) : null, maxSize);
+            case "JBIG2Decode": // 7.4.7, Table 12
+                return Jbig2.decode(data, parms != null && parms.get("JBIG2Globals") instanceof PdfStream s
+                        ? decode(s.getData(), s.getDictionary().get("Filter"), s.getDictionary().get("DecodeParms"), maxSize)
+                        : new byte[0], maxSize);
             default:
                 throw new PdfUnsupportedException("the " + name + " filter is not supported yet");
         }

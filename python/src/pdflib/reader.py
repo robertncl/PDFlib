@@ -455,7 +455,24 @@ class PdfReader:
 
     def _decode(self, stream: PdfStream) -> bytes:
         d = stream.dictionary
-        return filters.decode(stream.data, self.resolve(d.get("Filter")), self.resolve(d.get("DecodeParms")))
+        return filters.decode(stream.data, self.resolve(d.get("Filter")), self._with_globals(d.get("DecodeParms")))
+
+    def _with_globals(self, parms: PdfObject | None) -> PdfObject:
+        """A stream's DecodeParms resolved, with the JBIG2Globals stream in it."""
+        parms = self.resolve(parms)
+        if isinstance(parms, PdfArray):
+            return PdfArray([self._own_globals(self.resolve(p)) for p in parms])
+        return self._own_globals(parms)
+
+    def _own_globals(self, parms: PdfObject) -> PdfObject:
+        shared = self.resolve(parms.get("JBIG2Globals")) if isinstance(parms, PdfDictionary) else None
+        if not isinstance(parms, PdfDictionary) or not isinstance(shared, PdfStream):
+            return parms
+        d = shared.dictionary
+        parms = PdfDictionary(parms)
+        parms["JBIG2Globals"] = PdfStream(
+            filters.decode(shared.data, self.resolve(d.get("Filter")), self.resolve(d.get("DecodeParms"))))
+        return parms
 
     # -- cross-reference information ---------------------------------------
 

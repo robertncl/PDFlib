@@ -227,3 +227,25 @@ def decode(data: bytes, k: int = 0, end_of_line: bool = False, byte_align: bool 
     if rows and decoded < rows:  # missing lines are white
         out += _row([], columns, black_is_1) * (rows - decoded)
     return bytes(out)
+
+
+def decode_mmr(data: bytes, columns: int, rows: int) -> tuple[bytes, int]:
+    """The bitmap of so many rows that JBIG2 codes as in Group 4 (T.88, 6.2.6), black as 1
+    bits, and the number of bytes read, an end-of-block code included if there is one."""
+    bits = _Bits(data)
+    out = bytearray()
+    reference: list[int] = []
+    decoded = 0
+    try:
+        while decoded < rows:
+            reference = _line_2d(bits, columns, reference)
+            out += _row(reference, columns, True)
+            decoded += 1
+    except _End:
+        pass
+    out += bytes((columns + 7) // 8 * (rows - decoded))
+    at = bits.pos
+    ahead = int.from_bytes(data[at >> 3:(at >> 3) + 4].ljust(4, b"\0"), "big")
+    if ahead >> 8 - (at & 7) & 0xFFFFFF == 0x001001:
+        at += 24
+    return bytes(out), min((at + 7) // 8, len(data))

@@ -293,4 +293,30 @@ final class Ccitt {
         }
         return out.toByteArray();
     }
+
+    /**
+     * The bitmap of so many rows that JBIG2 codes as in Group 4 (T.88, 6.2.6), black as 1 bits; {@code read}
+     * gets the number of bytes read, an end-of-block code included if there is one.
+     */
+    static byte[] decodeMmr(byte[] data, int columns, int rows, int[] read) {
+        Bits bits = new Bits(data);
+        int rowSize = (columns + 7) / 8;
+        byte[] out = new byte[rowSize * rows];
+        List<Integer> reference = new ArrayList<>();
+        try {
+            for (int y = 0; y < rows; y++) {
+                reference = line2d(bits, columns, reference);
+                System.arraycopy(row(reference, columns, true), 0, out, y * rowSize, rowSize);
+            }
+        } catch (End e) {
+            // the rest is white
+        }
+        int code = 0;
+        for (int i = 0; i < 24; i++) {
+            long at = bits.pos + i;
+            code = code << 1 | (at < bits.size ? data[(int) (at >> 3)] >> 7 - (int) (at & 7) & 1 : 0);
+        }
+        read[0] = (int) Math.min((bits.pos + (code == 0x001001 ? 24 : 0) + 7) / 8, data.length);
+        return out;
+    }
 }

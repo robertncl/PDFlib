@@ -551,7 +551,29 @@ public sealed class PdfReader
     private byte[] Decode(PdfStream stream)
     {
         PdfDictionary d = stream.Dictionary;
-        return Filters.Decode(stream.Data, Resolve(d.Get("Filter")), Resolve(d.Get("DecodeParms")));
+        PdfObject? parms = Resolve(d.Get("DecodeParms"));
+        if (parms is PdfArray array)
+        {
+            parms = new PdfArray(array.Select(p => (object?)WithGlobals(Resolve(p))));
+        }
+        return Filters.Decode(stream.Data, Resolve(d.Get("Filter")), WithGlobals(parms));
+    }
+
+    /// <summary>A filter's parameters, with the JBIG2Globals stream in them.</summary>
+    private PdfObject? WithGlobals(PdfObject? parms)
+    {
+        if (parms is not PdfDictionary own || Resolve(own.Get("JBIG2Globals")) is not PdfStream shared)
+        {
+            return parms;
+        }
+        var output = new PdfDictionary();
+        foreach (string key in own.Keys)
+        {
+            output.Set(key, own.Get(key));
+        }
+        output.Set("JBIG2Globals", new PdfStream(Filters.Decode(shared.Data, Resolve(shared.Dictionary.Get("Filter")),
+            Resolve(shared.Dictionary.Get("DecodeParms")))));
+        return output;
     }
 
     // -- cross-reference information ---------------------------------------

@@ -6,12 +6,12 @@ in the resources of the forms it uses, each as a file:
 - DCTDecode images as the JPEG data they hold (``jpg``), and JPXDecode images
   as JPEG 2000 (``jp2``), unchanged; with ``decode``, JPEG images as PNG like the
   others, if their size and components are those the PDF gives;
-- other images decoded (CCITT fax included) and written as PNG (``png``):
+- other images decoded (CCITT fax and JBIG2 included) and written as PNG (``png``):
   gray, RGB, indexed and CMYK (converted to RGB) color spaces, 1 to 16 bits a
   component, with their Decode arrays applied (an image whose Decode array
   does more than invert is written with 8 bits a component); stencil masks are
   black where they paint;
-- anything else (JBIG2, Lab, Separation, DeviceN) as its data with the
+- anything else (Lab, Separation, DeviceN, damaged JBIG2) as its data with the
   filters before the image codec undone (``raw``).
 
 A color table (an Indexed color space's lookup stream) shared by many images
@@ -29,7 +29,7 @@ import zlib
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from . import _jpeg, filters
+from . import _jbig2, _jpeg, filters
 from .errors import PdfError
 from .objects import PdfArray, PdfBoolean, PdfDictionary, PdfInteger, PdfName, PdfObject, PdfReal, PdfReference, \
     PdfStream, PdfString
@@ -115,16 +115,28 @@ def _before_codec(reader: "PdfReader", stream: PdfStream, names: list[str]) -> b
                           PdfArray(list(parms)[:len(names) - 1]) if isinstance(parms, PdfArray) else None)
 
 
-def sized(reader: "PdfReader", stream: PdfStream, width: int, height: int, components: int) -> bool:
-    """Whether an image's samples, decoded, are so many: False for a JPEG image that is of
-    another size or number of components than the PDF says."""
+def sized(reader: "PdfReader", stream: PdfStream, width: int, height: int, components: int, bits: int) -> bool:
+    """Whether an image's samples, decoded, are so many: False for an image whose own data
+    (JPEG, JBIG2, fax) has another size, number of components or of bits than the PDF says."""
     names = _names(reader, stream.dictionary)
-    if not names or names[-1] != "DCTDecode":
-        return True
+    last = names[-1] if names else None
     try:
-        return _jpeg.size(_before_codec(reader, stream, names)) == (width, height, components)
+        if last == "DCTDecode":
+            return bits == 8 and _jpeg.size(_before_codec(reader, stream, names)) == (width, height, components)
+        if last == "JBIG2Decode":
+            return bits == components == 1 and _jbig2.size(_before_codec(reader, stream, names)) == (width, height)
     except PdfError:
         return False
+    if last == "CCITTFaxDecode":
+        parms = reader.resolve(stream.dictionary.get("DecodeParms"))
+        if isinstance(parms, PdfArray):
+            parms = reader.resolve(parms[len(names) - 1]) if len(parms) >= len(names) else None
+        if not isinstance(parms, PdfDictionary):
+            parms = PdfDictionary()
+        # entries that are references are not read when decoding
+        return (bits == components == 1 and filters._int_parm(parms, "Columns", 1728) == width
+                and not any(isinstance(v, PdfReference) for v in parms.values()))
+    return True
 
 
 def _image(reader: "PdfReader", name: str, stream: PdfStream, lookups: _Lookups, decode: bool) -> PageImage:
@@ -141,11 +153,12 @@ def _image(reader: "PdfReader", name: str, stream: PdfStream, lookups: _Lookups,
 
     try:
         if last in _CODECS:
-            if decode and last == "DCTDecode" and not mask:
+            if last == "JBIG2Decode" or decode and last == "DCTDecode" and not mask:
                 try:
                     found = _components(reader, d.get("ColorSpace"))
-                    if sized(reader, stream, width, height, found[1] if found is not None else 1):
-                        png = _png(reader, d, width, height, 8, mask, reader.decode_stream(stream), lookups)
+                    sample = 1 if last == "JBIG2Decode" else 8
+                    if sized(reader, stream, width, height, found[1] if found is not None else 1, sample):
+                        png = _png(reader, d, width, height, sample, mask, reader.decode_stream(stream), lookups)
                         if png is not None:
                             return image("png", png)
                 except PdfError:
