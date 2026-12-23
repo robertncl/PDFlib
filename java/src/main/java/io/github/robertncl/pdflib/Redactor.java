@@ -865,6 +865,10 @@ final class Redactor {
         if (n == null || inverse == null || w <= 0 || h <= 0 || w * h * n > Integer.MAX_VALUE) {
             return null;
         }
+        // Samples of another size than the PDF says would be blanked in the wrong places.
+        if (!PageImage.sized(reader, stream, w, h, n)) {
+            return null;
+        }
         byte[] samples = extractor.decoded(stream);
         if (samples == null || samples.length < w * h * n) {
             return null;
@@ -880,7 +884,8 @@ final class Redactor {
                 && reader.resolve(smask.getDictionary().get("Height")) instanceof PdfInteger maskHeight
                 && reader.resolve(smask.getDictionary().get("BitsPerComponent")) instanceof PdfInteger maskBits
                 && maskBits.getValue() == 8 && maskWidth.getValue() > 0 && maskHeight.getValue() > 0
-                && (long) maskWidth.getValue() * maskHeight.getValue() <= Integer.MAX_VALUE) {
+                && (long) maskWidth.getValue() * maskHeight.getValue() <= Integer.MAX_VALUE
+                && PageImage.sized(reader, smask, maskWidth.getValue(), maskHeight.getValue(), 1)) {
             byte[] maskData = extractor.decoded(smask);
             if (maskData != null && maskData.length >= maskWidth.getValue() * maskHeight.getValue()) {
                 mw = (int) maskWidth.getValue();
@@ -899,7 +904,8 @@ final class Redactor {
                     || !(reader.resolve(stencil.getDictionary().get("Height")) instanceof PdfInteger stencilHeight)
                     || stencilData == null || stencilWidth.getValue() <= 0 || stencilHeight.getValue() <= 0
                     || stencilWidth.getValue() > Integer.MAX_VALUE - 7 || stencilHeight.getValue() > Integer.MAX_VALUE
-                    || stencilData.length < (stencilWidth.getValue() + 7) / 8 * stencilHeight.getValue()) {
+                    || stencilData.length < (stencilWidth.getValue() + 7) / 8 * stencilHeight.getValue()
+                    || !PageImage.sized(reader, stencil, -1, -1, 1)) { // a JPEG image is no stencil
                 return null;
             }
             sw = (int) stencilWidth.getValue();

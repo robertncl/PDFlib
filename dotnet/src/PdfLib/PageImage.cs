@@ -7,7 +7,8 @@ namespace PdfLib;
 /// <summary>
 /// An image on a page (ISO 32000-1:2008, 8.9), from <see cref="PdfReader.GetImages"/>, as a file.
 /// DCTDecode images are the JPEG data they hold (<c>jpg</c>), and JPXDecode images JPEG 2000
-/// (<c>jp2</c>), unchanged. Other images are decoded (CCITT fax included) and written as PNG
+/// (<c>jp2</c>), unchanged; <see cref="PdfReader.GetImages"/> can decode JPEG images, which come back
+/// as PNG like the others if their size and components are those the PDF gives. Other images are decoded (CCITT fax included) and written as PNG
 /// (<c>png</c>): gray, RGB, indexed and CMYK (converted to RGB) color spaces, 1 to 16 bits a
 /// component, with their Decode arrays applied (an image whose Decode array does more than invert
 /// is written with 8 bits a component). Stencil masks are black where they paint. Anything else
@@ -42,17 +43,17 @@ public sealed record PageImage(string Name, int Width, int Height, int BitsPerCo
     private const int Cmyk = 2;
     private const int Indexed = 3;
 
-    internal static List<PageImage> Read(PdfReader reader, PdfObject? resources)
+    internal static List<PageImage> Read(PdfReader reader, PdfObject? resources, bool decode)
     {
         var output = new List<PageImage>();
         Walk(reader, resources, "", new HashSet<int>(), 0, output,
-            new Dictionary<PdfStream, byte[]>(ReferenceEqualityComparer.Instance));
+            new Dictionary<PdfStream, byte[]>(ReferenceEqualityComparer.Instance), decode);
         return output;
     }
 
     // lookups: decoded color tables, by their stream, since many images can share one.
     private static void Walk(PdfReader reader, PdfObject? resources, string prefix, HashSet<int> seen, int depth,
-        List<PageImage> output, Dictionary<PdfStream, byte[]> lookups)
+        List<PageImage> output, Dictionary<PdfStream, byte[]> lookups, bool decode)
     {
         if (reader.Resolve(resources) is not PdfDictionary dict || depth > MaxDepth)
         {
@@ -76,11 +77,11 @@ public sealed record PageImage(string Name, int Width, int Height, int BitsPerCo
             PdfObject? subtype = stream.Dictionary.Get("Subtype");
             if (new PdfName("Image").Equals(subtype))
             {
-                output.Add(Image(reader, prefix + name, stream, lookups));
+                output.Add(Image(reader, prefix + name, stream, lookups, decode));
             }
             else if (new PdfName("Form").Equals(subtype))
             {
-                Walk(reader, stream.Dictionary.Get("Resources"), prefix + name + "/", seen, depth + 1, output, lookups);
+                Walk(reader, stream.Dictionary.Get("Resources"), prefix + name + "/", seen, depth + 1, output, lookups, decode);
             }
         }
     }
@@ -90,28 +91,81 @@ public sealed record PageImage(string Name, int Width, int Height, int BitsPerCo
             ? (i.Value is > int.MaxValue or < int.MinValue ? -1 : (int)i.Value)
             : defaultValue;
 
-    private static PageImage Image(PdfReader reader, string name, PdfStream stream, Dictionary<PdfStream, byte[]> lookups)
+    /// <summary>The full names of the filters.</summary>
+    private static List<string> Names(PdfReader reader, PdfDictionary d)
+    {
+        PdfObject? entry = reader.Resolve(d.Get("Filter"));
+        return (entry is PdfArray a ? a.Cast<PdfObject?>().ToList() : new List<PdfObject?> { entry })
+            .OfType<PdfName>().Select(n => Filters.CanonicalName(n.Value)).ToList();
+    }
+
+    /// <summary>The data with all filters but the last undone.</summary>
+    private static byte[] BeforeCodec(PdfReader reader, PdfStream stream, List<string> names)
+    {
+        var before = new PdfArray(names.Take(names.Count - 1).Select(n => (object?)new PdfName(n)));
+        PdfArray? parms = reader.Resolve(stream.Dictionary.Get("DecodeParms")) is PdfArray p
+            ? new PdfArray(p.Take(Math.Min(p.Count, names.Count - 1)).Select(o => (object?)o))
+            : null;
+        return Filters.Decode(stream.Data, before, parms);
+    }
+
+    /// <summary>
+    /// Whether an image's samples, decoded, are so many: false for a JPEG image that is of another size
+    /// or number of components than the PDF says.
+    /// </summary>
+    internal static bool Sized(PdfReader reader, PdfStream stream, long width, long height, int components)
+    {
+        List<string> names = Names(reader, stream.Dictionary);
+        if (names.Count == 0 || names[^1] != "DCTDecode")
+        {
+            return true;
+        }
+        try
+        {
+            var size = Jpeg.Size(BeforeCodec(reader, stream, names));
+            return size.Width == width && size.Height == height && size.Components == components;
+        }
+        catch (PdfException)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>A JPEG image as PNG, or null to leave it as it is.</summary>
+    private static byte[]? Decoded(PdfReader reader, PdfDictionary d, PdfStream stream, int width, int height,
+        Dictionary<PdfStream, byte[]> lookups)
+    {
+        try
+        {
+            return Sized(reader, stream, width, height, Components(reader, d.Get("ColorSpace"))?.N ?? 1)
+                ? Png(reader, d, width, height, 8, false, reader.DecodeStream(stream), lookups) : null;
+        }
+        catch (PdfException)
+        {
+            return null;
+        }
+    }
+
+    private static PageImage Image(PdfReader reader, string name, PdfStream stream, Dictionary<PdfStream, byte[]> lookups,
+        bool decode)
     {
         PdfDictionary d = stream.Dictionary;
         int width = IntOf(reader, d, "Width", 0);
         int height = IntOf(reader, d, "Height", 0);
         bool mask = reader.Resolve(d.Get("ImageMask")) is PdfBoolean { Value: true };
         int bits = mask ? 1 : IntOf(reader, d, "BitsPerComponent", 8);
-        PdfObject? filterEntry = reader.Resolve(d.Get("Filter"));
-        var names = (filterEntry is PdfArray a ? a.Cast<PdfObject?>().ToList() : new List<PdfObject?> { filterEntry })
-            .OfType<PdfName>().Select(n => Filters.CanonicalName(n.Value)).ToList();
+        List<string> names = Names(reader, d);
         string? last = names.Count > 0 ? names[^1] : null;
         string space = mask ? "ImageMask" : Family(reader, d.Get("ColorSpace"));
         try
         {
             if (last is not null && Codecs.TryGetValue(last, out string? format))
             {
-                var before = new PdfArray(names.Take(names.Count - 1).Select(n => (object?)new PdfName(n)));
-                PdfArray? beforeParms = reader.Resolve(d.Get("DecodeParms")) is PdfArray p
-                    ? new PdfArray(p.Take(Math.Min(p.Count, names.Count - 1)).Select(o => (object?)o))
-                    : null;
-                return new PageImage(name, width, height, bits, space, last, format,
-                    Filters.Decode(stream.Data, before, beforeParms));
+                if (decode && last == "DCTDecode" && !mask && Decoded(reader, d, stream, width, height, lookups) is byte[] file)
+                {
+                    return new PageImage(name, width, height, bits, space, last, "png", file);
+                }
+                return new PageImage(name, width, height, bits, space, last, format, BeforeCodec(reader, stream, names));
             }
             byte[] samples = reader.DecodeStream(stream);
             byte[]? png = Png(reader, d, width, height, bits, mask, samples, lookups);

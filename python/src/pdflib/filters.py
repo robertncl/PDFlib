@@ -1,9 +1,9 @@
 """Stream filters (decoding), implemented from ISO 32000-1:2008 section 7.4.
 
 Supported: FlateDecode and LZWDecode (both with PNG and TIFF predictors),
-ASCIIHexDecode, ASCII85Decode, RunLengthDecode and CCITTFaxDecode; Crypt
+ASCIIHexDecode, ASCII85Decode, RunLengthDecode, CCITTFaxDecode and DCTDecode; Crypt
 passes data through, because the reader decrypts streams before decoding
-them. The other image codecs (DCTDecode, JPXDecode, JBIG2Decode) raise
+them. The other image codecs (JPXDecode, JBIG2Decode) raise
 :class:`PdfUnsupportedError`: see :mod:`pdflib.page_images` for getting
 those images out as they are. :func:`flate_encode` compresses data for writing.
 """
@@ -13,7 +13,7 @@ from __future__ import annotations
 import zlib
 from collections.abc import Sequence
 
-from . import _ccitt
+from . import _ccitt, _jpeg
 from .errors import PdfSyntaxError, PdfUnsupportedError
 from .objects import PdfArray, PdfBoolean, PdfDictionary, PdfInteger, PdfName, PdfNull, PdfObject
 
@@ -31,7 +31,7 @@ _ALIASES = {
 }
 
 SUPPORTED_FILTERS = ("FlateDecode", "LZWDecode", "ASCIIHexDecode", "ASCII85Decode", "RunLengthDecode",
-                     "CCITTFaxDecode")
+                     "CCITTFaxDecode", "DCTDecode")
 
 _WHITESPACE = b"\x00\t\n\x0c\r "
 
@@ -94,6 +94,9 @@ def _decode_one(data: bytes, name: str, parms: PdfDictionary | None, max_size: i
                              columns=_int_parm(parms, "Columns", 1728), rows=_int_parm(parms, "Rows", 0),
                              end_of_block=_bool_parm(parms, "EndOfBlock", True),
                              black_is_1=_bool_parm(parms, "BlackIs1", False), max_size=max_size)
+    if name == "DCTDecode":  # 7.4.8, Table 13
+        transform = parms.get("ColorTransform") if parms is not None else None
+        return _jpeg.decode(data, transform.value if isinstance(transform, PdfInteger) else None, max_size)
     raise PdfUnsupportedError(f"the {name} filter is not supported yet")
 
 

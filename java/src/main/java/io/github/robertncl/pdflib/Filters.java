@@ -10,9 +10,9 @@ import java.util.zip.Inflater;
  * Stream filters (decoding), from ISO 32000-1:2008 section 7.4.
  *
  * <p>Supported: FlateDecode and LZWDecode (both with PNG and TIFF predictors),
- * ASCIIHexDecode, ASCII85Decode, RunLengthDecode and CCITTFaxDecode; Crypt passes data through,
- * because the reader decrypts streams before decoding them. The other image codecs (DCTDecode,
- * JPXDecode, JBIG2Decode) throw {@link PdfUnsupportedException}: see {@link PageImage} for getting
+ * ASCIIHexDecode, ASCII85Decode, RunLengthDecode, CCITTFaxDecode and DCTDecode; Crypt passes data
+ * through, because the reader decrypts streams before decoding them. The other image codecs
+ * (JPXDecode, JBIG2Decode) throw {@link PdfUnsupportedException}: see {@link PageImage} for getting
  * those images out as they are.
  * {@link #flateEncode} compresses data for writing.
  */
@@ -20,7 +20,7 @@ public final class Filters {
 
     public static final List<String> SUPPORTED_FILTERS =
             List.of("FlateDecode", "LZWDecode", "ASCIIHexDecode", "ASCII85Decode", "RunLengthDecode",
-                    "CCITTFaxDecode");
+                    "CCITTFaxDecode", "DCTDecode");
 
     /**
      * The most bytes one filter may produce (256 MiB). A few kilobytes of Flate data can
@@ -101,6 +101,9 @@ public final class Filters {
                         boolParm(parms, "EncodedByteAlign", false), intParm(parms, "Columns", 1728),
                         intParm(parms, "Rows", 0), boolParm(parms, "EndOfBlock", true),
                         boolParm(parms, "BlackIs1", false), maxSize);
+            case "DCTDecode": // 7.4.8, Table 13
+                return Jpeg.decode(data, parms != null && parms.get("ColorTransform") instanceof PdfInteger t
+                        ? Integer.valueOf(t.getValue() == 0 ? 0 : t.getValue() == 1 ? 1 : 2) : null, maxSize);
             default:
                 throw new PdfUnsupportedException("the " + name + " filter is not supported yet");
         }

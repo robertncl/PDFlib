@@ -114,7 +114,7 @@ class FiltersTest {
 
     @Test
     void unsupportedFilters() {
-        for (String name : new String[] {"DCTDecode", "JPXDecode", "JBIG2Decode"}) {
+        for (String name : new String[] {"JPXDecode", "JBIG2Decode"}) {
             assertThrows(PdfUnsupportedException.class, () -> run(new byte[0], name));
         }
     }

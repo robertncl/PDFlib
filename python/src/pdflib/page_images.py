@@ -4,7 +4,8 @@
 in the resources of the forms it uses, each as a file:
 
 - DCTDecode images as the JPEG data they hold (``jpg``), and JPXDecode images
-  as JPEG 2000 (``jp2``), unchanged;
+  as JPEG 2000 (``jp2``), unchanged; with ``decode``, JPEG images as PNG like the
+  others, if their size and components are those the PDF gives;
 - other images decoded (CCITT fax included) and written as PNG (``png``):
   gray, RGB, indexed and CMYK (converted to RGB) color spaces, 1 to 16 bits a
   component, with their Decode arrays applied (an image whose Decode array
@@ -28,7 +29,7 @@ import zlib
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from . import filters
+from . import _jpeg, filters
 from .errors import PdfError
 from .objects import PdfArray, PdfBoolean, PdfDictionary, PdfInteger, PdfName, PdfObject, PdfReal, PdfReference, \
     PdfStream, PdfString
@@ -60,9 +61,9 @@ class PageImage:
     data: bytes
 
 
-def page_images(reader: "PdfReader", resources: PdfObject | None) -> list[PageImage]:
+def page_images(reader: "PdfReader", resources: PdfObject | None, decode: bool = False) -> list[PageImage]:
     out: list[PageImage] = []
-    _walk(reader, resources, "", set(), 0, out, {})
+    _walk(reader, resources, "", set(), 0, out, {}, decode)
     return out
 
 
@@ -71,7 +72,7 @@ _Lookups = dict[int, tuple[PdfStream, bytes]]
 
 
 def _walk(reader: "PdfReader", resources: PdfObject | None, prefix: str, seen: set[int], depth: int,
-          out: list[PageImage], lookups: _Lookups) -> None:
+          out: list[PageImage], lookups: _Lookups, decode: bool) -> None:
     resources = reader.resolve(resources)
     if not isinstance(resources, PdfDictionary) or depth > _MAX_DEPTH:
         return
@@ -88,9 +89,9 @@ def _walk(reader: "PdfReader", resources: PdfObject | None, prefix: str, seen: s
             continue
         subtype = stream.dictionary.get("Subtype")
         if subtype == PdfName("Image"):
-            out.append(_image(reader, prefix + name, stream, lookups))
+            out.append(_image(reader, prefix + name, stream, lookups, decode))
         elif subtype == PdfName("Form"):
-            _walk(reader, stream.dictionary.get("Resources"), f"{prefix}{name}/", seen, depth + 1, out, lookups)
+            _walk(reader, stream.dictionary.get("Resources"), f"{prefix}{name}/", seen, depth + 1, out, lookups, decode)
 
 
 def _int(reader: "PdfReader", d: PdfDictionary, key: str, default: int) -> int:
@@ -100,15 +101,38 @@ def _int(reader: "PdfReader", d: PdfDictionary, key: str, default: int) -> int:
     return value.value if -(2**31) <= value.value < 2**31 else -1  # as in Java and .NET, whose sizes are 32 bits
 
 
-def _image(reader: "PdfReader", name: str, stream: PdfStream, lookups: _Lookups) -> PageImage:
+def _names(reader: "PdfReader", d: PdfDictionary) -> list[str]:
+    """The full names of the filters."""
+    entry = reader.resolve(d.get("Filter"))
+    names = [f.value for f in (entry if isinstance(entry, PdfArray) else [entry]) if isinstance(f, PdfName)]
+    return [filters._ALIASES.get(n, n) for n in names]
+
+
+def _before_codec(reader: "PdfReader", stream: PdfStream, names: list[str]) -> bytes:
+    """The data with all filters but the last undone."""
+    parms = reader.resolve(stream.dictionary.get("DecodeParms"))
+    return filters.decode(stream.data, PdfArray([PdfName(n) for n in names[:-1]]),
+                          PdfArray(list(parms)[:len(names) - 1]) if isinstance(parms, PdfArray) else None)
+
+
+def sized(reader: "PdfReader", stream: PdfStream, width: int, height: int, components: int) -> bool:
+    """Whether an image's samples, decoded, are so many: False for a JPEG image that is of
+    another size or number of components than the PDF says."""
+    names = _names(reader, stream.dictionary)
+    if not names or names[-1] != "DCTDecode":
+        return True
+    try:
+        return _jpeg.size(_before_codec(reader, stream, names)) == (width, height, components)
+    except PdfError:
+        return False
+
+
+def _image(reader: "PdfReader", name: str, stream: PdfStream, lookups: _Lookups, decode: bool) -> PageImage:
     d = stream.dictionary
     width, height = _int(reader, d, "Width", 0), _int(reader, d, "Height", 0)
     mask = reader.resolve(d.get("ImageMask")) == PdfBoolean(True)
     bits = 1 if mask else _int(reader, d, "BitsPerComponent", 8)
-    filter_entry = reader.resolve(d.get("Filter"))
-    names = [f.value for f in (filter_entry if isinstance(filter_entry, PdfArray) else [filter_entry])
-             if isinstance(f, PdfName)]
-    names = [filters._ALIASES.get(n, n) for n in names]
+    names = _names(reader, d)
     last = names[-1] if names else None
     space = "ImageMask" if mask else _family(reader, d.get("ColorSpace"))
 
@@ -117,10 +141,16 @@ def _image(reader: "PdfReader", name: str, stream: PdfStream, lookups: _Lookups)
 
     try:
         if last in _CODECS:
-            parms = reader.resolve(d.get("DecodeParms"))
-            before = filters.decode(stream.data, PdfArray([PdfName(n) for n in names[:-1]]),
-                                    PdfArray(list(parms)[:len(names) - 1]) if isinstance(parms, PdfArray) else None)
-            return image(_CODECS[last], before)
+            if decode and last == "DCTDecode" and not mask:
+                try:
+                    found = _components(reader, d.get("ColorSpace"))
+                    if sized(reader, stream, width, height, found[1] if found is not None else 1):
+                        png = _png(reader, d, width, height, 8, mask, reader.decode_stream(stream), lookups)
+                        if png is not None:
+                            return image("png", png)
+                except PdfError:
+                    pass  # as it is
+            return image(_CODECS[last], _before_codec(reader, stream, names))
         samples = reader.decode_stream(stream)
         png = _png(reader, d, width, height, bits, mask, samples, lookups)
     except PdfError:

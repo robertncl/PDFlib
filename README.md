@@ -42,7 +42,7 @@ same calls produce byte-identical files in every language.
 | OpenType CFF fonts (`.otf`, subset) and font collections (`.ttc`, `.otc`) | ✅ | ✅ | ✅ |
 | Ligatures (GSUB `liga`) and kerning (GPOS `kern`, `kern` table) for TrueType/OpenType fonts | ✅ | ✅ | ✅ |
 | Object streams and cross-reference streams on output | ✅ | ✅ | ✅ |
-| Image extraction (JPEG and JPEG 2000 as they are, others as PNG); CCITT fax decoding | ✅ | ✅ | ✅ |
+| Image extraction (JPEG and JPEG 2000 as they are, others as PNG); CCITT fax and JPEG decoding | ✅ | ✅ | ✅ |
 | HTML and CSS to PDF (basic: blocks, inline styles, lists, tables, images, links) | ✅ | ✅ | ✅ |
 | Page labels, page boxes and rotation, page layout and mode, viewer preferences | ✅ | ✅ | ✅ |
 | File attachments (embedded files; PDF/A-3 associated files) | ✅ | ✅ | ✅ |
@@ -91,7 +91,7 @@ The whole file is still read into memory, so cap the size of files you accept.
 
 The shared test files in `testdata/` are built byte by byte by
 `testdata/generate.py`, without using this library. The exceptions are the
-JPEGs (`make_jpegs.java`, Java's ImageIO), the GIFs and BMPs (`make_bitmaps.py`, partly
+JPEGs (`make_jpegs.java`, Java's ImageIO, and `make_jpeg_decoding.py`, Pillow), the GIFs and BMPs (`make_bitmaps.py`, partly
 Pillow and partly byte by byte) and the encrypted files
 (`make_encrypted.java` with PDFBox, `make_encrypted_pypdf.py` with pypdf), which
 come from independent implementations on purpose. `testdata/signing/` holds keys and
@@ -156,13 +156,15 @@ for image in reader.images(0):           # first page
 ```
 
 Java: `reader.getImages(0)`, a list of `PageImage` records. .NET: `reader.GetImages(0)`.
+To get JPEG images decoded, as PNG: `reader.images(0, decode=True)`; Java: `getImages(0, true)`;
+.NET: `GetImages(0, decode: true)`.
 
 The images are the page's image XObjects, including those in the forms it uses: an image in form
 `Fm1` is named `Fm1/Im1`. An image used twice is listed once. Each comes back as a file:
 
 | Image | `format` | `data` |
 | --- | --- | --- |
-| DCTDecode | `jpg` | the JPEG data, unchanged |
+| DCTDecode | `jpg` | the JPEG data, unchanged (or `png`, decoded, if you ask for it) |
 | JPXDecode | `jp2` | the JPEG 2000 data, unchanged |
 | Gray, RGB, CMYK, indexed or ICC-based, 1 to 16 bits a component, any other filter (CCITT fax included) | `png` | a PNG of the decoded pixels |
 | Anything else: JBIG2, Lab, Separation, DeviceN | `raw` | the data with the filters before the image codec undone |
@@ -180,7 +182,16 @@ without EOL codes, byte alignment, `Rows` and the end-of-block code. A damaged l
 there, and missing lines up to `Rows` are white. Uncompressed mode, a rarely used T.4 extension, is
 not supported.
 
-Not yet: decoding the pixels of JPEG, JPEG 2000 and JBIG2 images (they come back as they are);
+`DCTDecode` is a filter too (7.4.8): baseline, extended sequential and progressive JPEG images with
+Huffman coding and 8 bits a sample, in gray, YCbCr, RGB, CMYK or YCCK, with the colors told by the
+Adobe marker, then `ColorTransform`, then the components' names. The samples are the same in all three
+languages, and within 3 levels of what libjpeg-turbo gives for the test images. A damaged image is
+decoded as far as it goes, and the rest is gray. Python takes about half a second to a second for a
+million pixels. A JPEG image whose own size or number of components is not what the PDF says stays
+`jpg`.
+
+Not yet: decoding the pixels of JPEG 2000 and JBIG2 images (they come back as they are), and of
+arithmetic-coded, lossless and 12-bit JPEG images;
 inline images (`BI` … `EI` in content streams); soft masks (`SMask`) and color-key masking,
 which are not applied; color management, since ICC profiles are read only for their number of
 components.
@@ -1119,8 +1130,10 @@ The page's content is rewritten when the document is saved:
   text after it stays where it was.
 - **Images.** An 8-bit image in gray, RGB or CMYK (also ICC-based, indexed,
   separation, calibrated or Lab) gets a copy with the pixels under the area set
-  to zero, its soft mask or stencil mask too; its alternates are dropped. Other images under an area are removed whole:
-  JPEG and JPEG 2000 images, 1-bit images and masks. So are inline images.
+  to zero, its soft mask or stencil mask too; its alternates are dropped. A JPEG image is decoded for
+  this, and its copy compressed without loss, so it takes more room. Other images under an area are
+  removed whole: JPEG 2000 images, 1-bit images and masks, and JPEG images whose own size is not what
+  the PDF says. So are inline images.
 - **Paths.** Subpaths whose bounds (with half the line width for strokes)
   touch an area are removed. A filled rectangle that is not rotated or skewed
   keeps its parts outside the areas, as up to four new rectangles. Clipping
