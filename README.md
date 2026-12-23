@@ -29,7 +29,7 @@ same calls produce byte-identical files in every language.
 | Editing: stamps, watermarks, rotation, links, info; incremental update | ✅ | ✅ | ✅ |
 | Editing encrypted files (same passwords, permissions enforced) | ✅ | ✅ | ✅ |
 | Redaction: text, images, paths, forms and annotations removed from areas of a page | ✅ | ✅ | ✅ |
-| Digital signatures: sign (PAdES B-B; RSA PKCS #1 v1.5, RSA-PSS, or ECDSA on P-256/P-384/P-521) and verify; RFC 3161 time stamps on signatures (B-T) and documents; validation data in a DSS (B-LT, B-LTA) | ✅ | ✅ | ✅ |
+| Digital signatures: sign (PAdES B-B; RSA PKCS #1 v1.5, RSA-PSS, or ECDSA on P-256/P-384/P-521) and verify; RFC 3161 time stamps on signatures (B-T) and documents; validation data in a DSS (B-LT, B-LTA); certification (DocMDP) | ✅ | ✅ | ✅ |
 | Tables: wrapped cells, column spans, repeated headers, page breaks, rows split across pages | ✅ | ✅ | ✅ |
 | Barcodes: Code 128, QR Code | ✅ | ✅ | ✅ |
 | Text extraction from predefined CJK CMaps (Shift-JIS, EUC, GBK, GB 18030, Big5, UHC, UTF-8/16/32) | ✅ | ✅ | ✅ |
@@ -1217,9 +1217,34 @@ or a key service and use `Signer.external`.
 - `covers_document` is false if anything was appended after signing.
 
 It does not decide whether to trust the certificate: chains and revocation are the
-application's business. Not yet:
-certification signatures (DocMDP), encrypted private keys, and reading what changed after
-a signature.
+application's business. A signature that names its signing certificate, as
+PAdES ones do, must name the one it carries. Not yet: encrypted private keys, and reading what
+changed after a signature.
+
+### Certification signatures
+
+The author of a document can certify it: the first signature then also says what others may
+change afterwards (the DocMDP transform, ISO 32000-1, 12.8.2.2).
+
+```python
+from pdflib import Certification
+
+editor.sign(signer, certify=Certification.FORM_FILLING)
+editor.save("form.pdf")
+
+PdfReader("form.pdf").signatures()[0].certification  # Certification.FORM_FILLING
+```
+
+- `NO_CHANGES`: nothing but validation data and document time stamps;
+- `FORM_FILLING`: forms filled in, and more signatures;
+- `ANNOTATIONS`: that, and annotations.
+
+An `Editor` keeps to this: an incremental save with a change the certification does not allow
+raises `PdfPermissionError`. Saving the whole file anew is allowed, but its signatures are no
+longer valid. For a signature someone else has added to, `certification` says what was allowed,
+not whether later changes kept to it. Java: `new
+SignatureOptions().certify(Certification.FORM_FILLING)`; .NET: `new SignatureOptions { Certify =
+Certification.FormFilling }`. Not yet: locking single fields (FieldMDP).
 
 ### Time stamps
 

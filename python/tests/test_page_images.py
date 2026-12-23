@@ -170,3 +170,9 @@ def test_shared_color_table_is_decoded_once(monkeypatch):
     assert len(found) == 20 and all(im.format == "png" for im in found)
     assert pixels(found[0].data) == [b"\x80"]
     assert len(calls) == 21  # each image's samples, and the table once
+
+
+def test_ccitt_with_as_many_columns_as_there_can_be():
+    from pdflib import _ccitt
+    with pytest.raises(PdfSyntaxError, match="exceeds"):
+        _ccitt.decode(b"\x00", columns=2**31 - 1, rows=2)

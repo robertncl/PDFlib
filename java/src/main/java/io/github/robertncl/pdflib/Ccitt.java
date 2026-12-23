@@ -224,7 +224,7 @@ final class Ccitt {
 
     /** The row's pixels, one bit each, padded to a byte. */
     private static byte[] row(List<Integer> changes, int columns, boolean blackIs1) {
-        byte[] out = new byte[(columns + 7) / 8];
+        byte[] out = new byte[(int) ((columns + 7L) / 8)];
         int color = 0;
         int start = 0;
         for (int k = 0; k <= changes.size(); k++) {
@@ -245,7 +245,7 @@ final class Ccitt {
         if (columns <= 0 || columns > maxSize * 8L || rows < 0) {
             throw new PdfSyntaxException("CCITTFaxDecode needs positive Columns and Rows of at least 0");
         }
-        int rowSize = (columns + 7) / 8;
+        int rowSize = (int) ((columns + 7L) / 8);
         if ((long) rows * rowSize > maxSize) {
             throw new PdfSyntaxException("decoded stream data exceeds " + maxSize + " bytes");
         }

@@ -81,7 +81,8 @@ public final class Editor implements PageOwner {
 
     /** A signature to make: see {@link #sign(Signer, SignatureOptions)}. */
     private record Signing(Signer signer, String name, Forms.Node node, int page, double[] rect, String reason,
-            String location, String contactInfo, OffsetDateTime time, TimestampAuthority timestamp) {
+            String location, String contactInfo, OffsetDateTime time, TimestampAuthority timestamp,
+            Certification certify) {
         // signer is null for a document time stamp
     }
 
@@ -392,6 +393,10 @@ public final class Editor implements PageOwner {
      */
     public void sign(Signer signer, SignatureOptions options) {
         java.util.Objects.requireNonNull(signer, "signer");
+        if (options.certify != null && fields().values().stream()
+                .anyMatch(node -> node.kind().equals("signature") && node.inherited.get("V") != null)) {
+            throw new IllegalArgumentException("a certification signature must be the document's first signature");
+        }
         newSignature(signer, options);
     }
 
@@ -435,7 +440,7 @@ public final class Editor implements PageOwner {
                 throw new PdfUnsupportedException("the signature field is not an indirect object with a widget");
             }
             signing = new Signing(signer, node.name, node, 0, new double[4], options.reason, options.location,
-                    options.contactInfo, time, options.timestamp);
+                    options.contactInfo, time, options.timestamp, options.certify);
             return;
         }
         if (field == null) {
@@ -459,7 +464,8 @@ public final class Editor implements PageOwner {
         }
         target.signature = true;
         signing = new Signing(signer, field, null, options.page, options.rect != null ? options.rect : new double[4],
-                options.reason, options.location, options.contactInfo, time, options.timestamp);
+                options.reason, options.location, options.contactInfo, time, options.timestamp,
+                options.certify);
     }
 
     @Override
@@ -1065,7 +1071,15 @@ public final class Editor implements PageOwner {
             List<String> lines;
             if (signing.signer() != null) {
                 c.signature = c.add(Signatures.signatureDictionary(signing.signer(), signing.time(), signing.reason(),
-                        signing.location(), signing.contactInfo(), signing.timestamp()));
+                        signing.location(), signing.contactInfo(), signing.timestamp(), signing.certify()));
+                if (signing.certify() != null) {
+                    PdfReference ref = (PdfReference) catalogRef;
+                    PdfDictionary changedCatalog = new PdfDictionary(((PdfDictionary) current.apply(ref)).entries());
+                    PdfDictionary perms = current.apply(changedCatalog.get("Perms")) instanceof PdfDictionary had
+                            ? new PdfDictionary(had.entries()) : new PdfDictionary();
+                    changedCatalog.put("Perms", perms.put("DocMDP", c.signature));
+                    c.replaced.put(ref.getNumber(), new Replaced(ref, changedCatalog));
+                }
                 lines = Signatures.appearanceLines(signing.signer(), signing.time(), signing.reason(),
                         signing.location());
             } else {
@@ -1183,6 +1197,9 @@ public final class Editor implements PageOwner {
      */
     public byte[] toBytes(boolean incremental) {
         checkPermissions();
+        if (incremental) {
+            checkCertification();
+        }
         if (incremental && pages.values().stream().anyMatch(p -> !p.redactions.isEmpty())) {
             throw new IllegalStateException(
                     "redaction needs the document saved whole: an incremental save keeps what was removed");
@@ -1215,6 +1232,37 @@ public final class Editor implements PageOwner {
 
     public void save(Path path, boolean incremental) throws IOException {
         Files.write(path, toBytes(incremental));
+    }
+
+    /**
+     * Throws PdfPermissionException if the document is certified and its signature does not allow
+     * the changes (12.8.2.2): an update would make it invalid.
+     */
+    private void checkCertification() {
+        Signatures.Certified certified = Signatures.certification(reader);
+        if (certified == null) {
+            return;
+        }
+        Certification allowed = certified.allowed();
+        String refused = null;
+        if (flatten || info.toDictionary() != null || !layers.isEmpty() || !layerChanges.isEmpty()
+                || pages.values().stream().anyMatch(p -> p.rotated() || !p.boxes.isEmpty()
+                        || p.getContent().getData().length > 0 || p.getUnder().getContent().getData().length > 0)) {
+            refused = "change its content";
+        } else if (pages.values().stream().anyMatch(p -> !p.getFields().isEmpty())) {
+            refused = "add form fields";
+        } else if (allowed != Certification.ANNOTATIONS && pages.values().stream()
+                .anyMatch(p -> !p.getLinks().isEmpty() || !p.getAnnotations().isEmpty())) {
+            refused = "add annotations";
+        } else if (allowed == Certification.NO_CHANGES && !fills.isEmpty()) {
+            refused = "fill in its form";
+        } else if (allowed == Certification.NO_CHANGES && signing != null && signing.signer() != null) {
+            refused = "sign it";
+        }
+        if (refused != null) {
+            throw new PdfPermissionException("the document's certification signature does not allow you to " + refused
+                    + "; saved whole, the document loses its signatures");
+        }
     }
 
     /**

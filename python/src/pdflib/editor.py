@@ -64,8 +64,8 @@ from .structure import StructureEdit, Tagging, _Element, _Place, check_open, fil
 from .reader import _MAX_OBJECT_NUMBER, PdfReader
 from .security import Permission
 from .signatures import (
-    CertificateInfo, Signer, TimestampAuthority, appearance, appearance_lines, finish, finish_timestamp,
-    signature_dictionary, timestamp_dictionary,
+    Certification, CertificateInfo, Signer, TimestampAuthority, appearance, appearance_lines, finish, finish_timestamp,
+    read_certification, signature_dictionary, timestamp_dictionary,
 )
 
 if TYPE_CHECKING:
@@ -190,6 +190,7 @@ class _Signing:
     contact_info: str | None
     time: datetime
     timestamp: TimestampAuthority | None = None
+    certify: Certification | None = None
 
 
 class Editor(Tagging):
@@ -367,7 +368,7 @@ class Editor(Tagging):
     def sign(self, signer: Signer, field: str | None = None, *, page: int = 0,
              rect: tuple[float, float, float, float] | None = None, reason: str | None = None,
              location: str | None = None, contact_info: str | None = None, time: datetime | None = None,
-             timestamp: TimestampAuthority | None = None) -> None:
+             timestamp: TimestampAuthority | None = None, certify: Certification | None = None) -> None:
         """Sign the document when it is written (12.8). The signature covers the
         whole file as written, so it is the last change: sign once an edit, and
         write incrementally to keep earlier signatures valid.
@@ -379,12 +380,23 @@ class Editor(Tagging):
         ``time`` is the signing time (now by default; a time without a zone is
         UTC); ``reason``, ``location`` and ``contact_info`` are recorded with it.
         With ``timestamp``, the authority stamps the signature as it is made
-        (PAdES B-T): the token proves the signature existed at that time."""
+        (PAdES B-T): the token proves the signature existed at that time.
+
+        ``certify`` makes it a certification signature (12.8.2.2), which says
+        what others may change afterwards: the author's, and so the document's
+        first signature."""
         if not isinstance(signer, Signer):
             raise TypeError("signer must be a Signer")
         if timestamp is not None and not isinstance(timestamp, TimestampAuthority):
             raise TypeError("timestamp must be a TimestampAuthority")
+        if certify is not None:
+            certify = Certification(certify)
+            if any(node.kind(self.reader) == "signature" and node.inherited.get("V") is not None
+                   for node in self._fields().values()):
+                raise ValueError("a certification signature must be the document's first signature")
         self._new_signature(signer, field, page, rect, reason, location, contact_info, time, timestamp)
+        assert self._signing is not None
+        self._signing.certify = certify
 
     def timestamp(self, authority: TimestampAuthority, field: str | None = None) -> None:
         """Add a document time stamp when the document is written (ISO 32000-2,
@@ -691,7 +703,13 @@ class Editor(Tagging):
         if signing is not None:
             if signing.signer is not None:
                 signature = add(signature_dictionary(signing.signer, signing.time, signing.reason, signing.location,
-                                                     signing.contact_info, signing.timestamp))
+                                                     signing.contact_info, signing.timestamp, signing.certify))
+                if signing.certify is not None:
+                    changed = PdfDictionary(current(catalog_ref))  # type: ignore[arg-type]
+                    perms = current(changed.get("Perms"))
+                    changed["Perms"] = perms = PdfDictionary(perms) if isinstance(perms, PdfDictionary) else PdfDictionary()
+                    perms["DocMDP"] = signature
+                    replaced[catalog_ref.number] = (catalog_ref, changed)
                 lines = appearance_lines(signing.signer, signing.time, signing.reason, signing.location)
             else:
                 assert signing.timestamp is not None
@@ -850,6 +868,30 @@ class Editor(Tagging):
                 raise PdfPermissionError(f"the document's permissions do not allow you to {what}; "
                                          "open it with the owner password")
 
+    def _check_certification(self) -> None:
+        """Raises PdfPermissionError if the document is certified and its signature
+        does not allow the changes (12.8.2.2): an update would make it invalid."""
+        certified = read_certification(self.reader)
+        if certified is None:
+            return
+        allowed = certified[0]
+        pages = list(self._pages.values())
+        refused = None
+        if (self._flatten or self.info.to_dictionary() is not None or self._layers or self._layer_changes
+                or any(p._rotated or p._boxes or p.content.data or p.under.content.data for p in pages)):
+            refused = "change its content"
+        elif any(p.fields for p in pages):
+            refused = "add form fields"
+        elif any(p.links or p.annotations for p in pages) and allowed < Certification.ANNOTATIONS:
+            refused = "add annotations"
+        elif self._fills and allowed < Certification.FORM_FILLING:
+            refused = "fill in its form"
+        elif self._signing is not None and self._signing.signer is not None and allowed < Certification.FORM_FILLING:
+            refused = "sign it"
+        if refused is not None:
+            raise PdfPermissionError(f"the document's certification signature does not allow you to {refused}; "
+                                     "saved whole, the document loses its signatures")
+
     def _seal(self, number: int, generation: int, obj: PdfObject) -> PdfObject:
         """An object as it is written: encrypted with the document's keys, if it is
         encrypted, except for the encryption dictionary itself (7.6.1)."""
@@ -887,6 +929,8 @@ class Editor(Tagging):
         self._check_permissions()
         if incremental and any(p._redactions for p in self._pages.values()):
             raise ValueError("redaction needs the document saved whole: an incremental save keeps what was removed")
+        if incremental:
+            self._check_certification()
         for page in self._pages.values():
             if page._scopes or page.under._scopes:
                 raise ValueError("a scope (opacity, transform, clip or layer) is still open on a page; close it first")

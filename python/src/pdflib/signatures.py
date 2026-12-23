@@ -17,6 +17,7 @@ the application's business.
 
 from __future__ import annotations
 
+import enum
 import hashlib
 import math
 import secrets
@@ -27,7 +28,7 @@ from typing import TYPE_CHECKING, Callable, Sequence
 from . import _asn1 as asn1
 from . import _ec
 from ._asn1 import Asn1Error, Node
-from .objects import PdfArray, PdfDictionary, PdfInteger, PdfName, PdfString
+from .objects import NULL, PdfArray, PdfDictionary, PdfInteger, PdfName, PdfString
 
 if TYPE_CHECKING:
     from .reader import PdfReader
@@ -37,6 +38,7 @@ _DATA = "1.2.840.113549.1.7.1"
 _SIGNED_DATA = "1.2.840.113549.1.7.2"
 _CONTENT_TYPE = "1.2.840.113549.1.9.3"
 _MESSAGE_DIGEST = "1.2.840.113549.1.9.4"
+_SIGNING_CERTIFICATE = "1.2.840.113549.1.9.16.2.12"
 _SIGNING_CERTIFICATE_V2 = "1.2.840.113549.1.9.16.2.47"
 _SIGNATURE_TIME_STAMP = "1.2.840.113549.1.9.16.2.14"  # id-aa-signatureTimeStampToken (RFC 3161, A)
 _TST_INFO = "1.2.840.113549.1.9.16.1.4"  # id-ct-TSTInfo
@@ -633,6 +635,18 @@ def parse_pdf_date(text: str) -> datetime | None:
 # -- reading and verifying -----------------------------------------------------------
 
 
+class Certification(enum.IntEnum):
+    """What a certification signature lets others change in the document
+    (the DocMDP transform, 12.8.2.2, Table 254)."""
+
+    #: Nothing; validation data and document time stamps can still be added.
+    NO_CHANGES = 1
+    #: Forms can be filled in, and the document signed.
+    FORM_FILLING = 2
+    #: That, and annotations added, changed and deleted.
+    ANNOTATIONS = 3
+
+
 @dataclass(frozen=True)
 class SignatureInfo:
     """A signature of a document, and what checking it found.
@@ -662,6 +676,8 @@ class SignatureInfo:
     #: The time stamp of the signature (PAdES B-T), or, for a document time stamp
     #: (``sub_filter`` ``ETSI.RFC3161``), the time stamp itself; None if there is none.
     timestamp: "TimestampInfo | None" = None
+    #: What the signature lets others change, if it is the document's certification signature.
+    certification: Certification | None = None
 
 
 @dataclass(frozen=True)
@@ -812,6 +828,31 @@ def read_signatures(reader: "PdfReader") -> list[SignatureInfo]:
     return out
 
 
+def read_certification(reader: "PdfReader") -> tuple[Certification, PdfDictionary] | None:
+    """The document's certification signature, the one its catalog's Perms name
+    (12.8.4), and what it lets others change. A value that means nothing is
+    taken as the strictest."""
+    perms = reader.resolve(reader.catalog.get("Perms"))
+    signature = reader.resolve(perms.get("DocMDP")) if isinstance(perms, PdfDictionary) else None
+    references = reader.resolve(signature.get("Reference")) if isinstance(signature, PdfDictionary) else None
+    if not isinstance(references, PdfArray):
+        return None
+    for item in references:
+        reference = reader.resolve(item)
+        if not (isinstance(reference, PdfDictionary)
+                and reader.resolve(reference.get("TransformMethod")) == PdfName("DocMDP")):
+            continue
+        parameters = reader.resolve(reference.get("TransformParams"))
+        p = reader.resolve(parameters.get("P")) if isinstance(parameters, PdfDictionary) else NULL
+        assert isinstance(signature, PdfDictionary)
+        if p is NULL:
+            return Certification.FORM_FILLING, signature  # the default
+        if isinstance(p, PdfInteger) and p.value in (2, 3):
+            return Certification(p.value), signature
+        return Certification.NO_CHANGES, signature
+    return None
+
+
 def _check(reader: "PdfReader", name: str, d: PdfDictionary) -> SignatureInfo:
     data = reader.data
     sub_filter = reader.resolve(d.get("SubFilter"))
@@ -824,6 +865,13 @@ def _check(reader: "PdfReader", name: str, d: PdfDictionary) -> SignatureInfo:
                    location=_optional_text(d, "Location", reader),
                    contact_info=_optional_text(d, "ContactInfo", reader), sub_filter=sub, byte_range=ranges)
     signing_time = parse_pdf_date(time_text) if time_text else None
+    certified = read_certification(reader)
+    contents = reader.resolve(d.get("Contents"))
+    certification = None
+    if certified is not None and isinstance(contents, PdfString):
+        value = reader.resolve(certified[1].get("Contents"))
+        if isinstance(value, PdfString) and value.value == contents.value:
+            certification = certified[0]
 
     def result(problem: str | None, intact: bool = False, valid: bool = False, signer: str = "",
                certificates: tuple[CertificateInfo, ...] = (), cert: CertificateInfo | None = None,
@@ -831,7 +879,8 @@ def _check(reader: "PdfReader", name: str, d: PdfDictionary) -> SignatureInfo:
                time: datetime | None = None) -> SignatureInfo:
         return SignatureInfo(signer=signer, signing_time=time or signing_time, signed_length=signed_length,
                              covers_document=covers, intact=intact, valid=valid, problem=problem,
-                             certificates=certificates, signer_certificate=cert, timestamp=timestamp, **details)
+                             certificates=certificates, signer_certificate=cert, timestamp=timestamp,
+                             certification=certification, **details)
 
     if len(ranges) != 4 or len(numbers) != 4 or ranges[0] != 0 or min(ranges) < 0:
         return result("the byte range is not two parts that start at the beginning of the file")
@@ -840,7 +889,6 @@ def _check(reader: "PdfReader", name: str, d: PdfDictionary) -> SignatureInfo:
     if not hole_start < hole_end <= end <= len(data):
         return result("the byte range is outside the file")
     hole = data[hole_start:hole_end]
-    contents = reader.resolve(d.get("Contents"))
     if (len(hole) < 2 or hole[:1] != b"<" or hole[-1:] != b">" or not all(c in _HEX for c in hole[1:-1])
             or len(hole) % 2 or not isinstance(contents, PdfString)
             or bytes.fromhex(hole[1:-1].decode("ascii")) != contents.value):
@@ -927,6 +975,25 @@ class _SignedData:
                     if attribute.child(0, asn1.OID).to_oid() == _SIGNATURE_TIME_STAMP:
                         self.timestamp_token = attribute.child(1, asn1.SET).child(0).raw
 
+    def _names_certificate(self, cert: CertificateInfo) -> bool:
+        """False if the signed attributes name another signing certificate than
+        ``cert`` (RFC 5035, 5.4). They are signed, and the certificates are not."""
+        try:
+            for attribute in self.attributes.children() if self.attributes is not None else ():
+                kind = attribute.child(0, asn1.OID).to_oid()
+                if kind not in (_SIGNING_CERTIFICATE, _SIGNING_CERTIFICATE_V2):
+                    continue
+                parts = attribute.child(1, asn1.SET).child(0).child(0).child(0).children()  # the first ESSCertID
+                digest: str | None = "SHA-1" if kind == _SIGNING_CERTIFICATE else "SHA-256"
+                if parts[0].tag == asn1.SEQUENCE:
+                    digest = _digest_by_oid(parts[0].child(0, asn1.OID).to_oid())
+                    parts = parts[1:]
+                if digest is not None and parts[0].to_octets() != _hash(digest, cert.der):
+                    return False
+        except (Asn1Error, IndexError):
+            pass  # not readable: it names none
+        return True
+
     def verify(self, content: bytes) -> tuple[bool, bool, str | None]:
         """Whether ``content`` is what was signed (intact), whether the signature
         matches the signer's certificate (valid), and the problem if not valid."""
@@ -958,6 +1025,8 @@ class _SignedData:
             message = content
         if cert is None:
             return bool(intact), False, "the signer's certificate is not in the signature"
+        if not self._names_certificate(cert):
+            return bool(intact), False, "the signature names another certificate as its signer's"
         if ecdsa_digest is not None:
             if cert._ec is None:
                 return bool(intact), False, "the signer's key is not an EC key on P-256, P-384 or P-521"
@@ -987,7 +1056,8 @@ _PLACEHOLDER = 9_999_999_999  # wide enough for any offset in a file pdflib can 
 
 
 def signature_dictionary(signer: Signer, time: datetime, reason: str | None, location: str | None,
-                         contact_info: str | None, timestamp: "TimestampAuthority | None" = None) -> PdfDictionary:
+                         contact_info: str | None, timestamp: "TimestampAuthority | None" = None,
+                         certify: Certification | None = None) -> PdfDictionary:
     """The signature dictionary (12.8.1, Table 252), with room for the byte range
     and the signature, which are filled in when the file is written."""
     d = PdfDictionary({
@@ -1001,6 +1071,11 @@ def signature_dictionary(signer: Signer, time: datetime, reason: str | None, loc
     for key, value in (("Reason", reason), ("Location", location), ("ContactInfo", contact_info)):
         if value is not None:
             d[key] = PdfString.text(value)
+    if certify is not None:  # the DocMDP transform (12.8.2.2)
+        d["Reference"] = PdfArray([PdfDictionary({
+            "Type": PdfName("SigRef"), "TransformMethod": PdfName("DocMDP"),
+            "TransformParams": PdfDictionary({"Type": PdfName("TransformParams"), "P": PdfInteger(int(certify)),
+                                              "V": PdfName("1.2")})})])
     return d
 
 

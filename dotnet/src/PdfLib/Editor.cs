@@ -435,7 +435,8 @@ public sealed class Editor : IPageOwner
     /// <summary>A signature to make: see <see cref="Sign(PdfLib.Signer, SignatureOptions?)"/>.</summary>
     /// <remarks>Signer is null for a document time stamp.</remarks>
     private sealed record Signing(Signer? Signer, string Name, Forms.Node? Node, int Page, double[] Rect,
-        string? Reason, string? Location, string? ContactInfo, DateTimeOffset Time, TimestampAuthority? Timestamp);
+        string? Reason, string? Location, string? ContactInfo, DateTimeOffset Time, TimestampAuthority? Timestamp,
+        Certification? Certify);
 
     private Signing? _signing;
 
@@ -453,6 +454,11 @@ public sealed class Editor : IPageOwner
     public void Sign(Signer signer, SignatureOptions? options = null)
     {
         ArgumentNullException.ThrowIfNull(signer);
+        if (options?.Certify is not null
+            && FieldNodes().Values.Any(node => node.Kind() == "signature" && node.Get("V") is not null))
+        {
+            throw new ArgumentException("a certification signature must be the document's first signature");
+        }
         NewSignature(signer, options ?? new SignatureOptions());
     }
 
@@ -497,7 +503,7 @@ public sealed class Editor : IPageOwner
                 throw new PdfUnsupportedException("the signature field is not an indirect object with a widget");
             }
             _signing = new Signing(signer, node.Name, node, 0, new double[4], options.Reason, options.Location,
-                options.ContactInfo, time, options.Timestamp);
+                options.ContactInfo, time, options.Timestamp, options.Certify);
             return;
         }
         IPageOwner owner = this;
@@ -531,7 +537,7 @@ public sealed class Editor : IPageOwner
         }
         target.Signature = true;
         _signing = new Signing(signer, field, null, options.Page, rect, options.Reason, options.Location,
-            options.ContactInfo, time, options.Timestamp);
+            options.ContactInfo, time, options.Timestamp, options.Certify);
     }
 
     void IPageOwner.ClaimFieldName(string name)
@@ -1204,7 +1210,14 @@ public sealed class Editor : IPageOwner
             if (signing.Signer is Signer signer)
             {
                 c.Signature = c.Add(Signatures.SignatureDictionary(signer, signing.Time, signing.Reason,
-                    signing.Location, signing.ContactInfo, signing.Timestamp));
+                    signing.Location, signing.ContactInfo, signing.Timestamp, signing.Certify));
+                if (signing.Certify is not null)
+                {
+                    PdfDictionary changedCatalog = Copy((PdfDictionary)Current(rootRef));
+                    PdfDictionary perms = Current(changedCatalog.Get("Perms")) is PdfDictionary had ? Copy(had) : new PdfDictionary();
+                    changedCatalog.Set("Perms", perms.Set("DocMDP", c.Signature));
+                    c.Replaced[rootRef.Number] = (rootRef, changedCatalog);
+                }
                 lines = Signatures.AppearanceLines(signer, signing.Time, signing.Reason, signing.Location);
             }
             else
@@ -1341,6 +1354,10 @@ public sealed class Editor : IPageOwner
     public byte[] ToBytes(bool incremental = false)
     {
         CheckPermissions();
+        if (incremental)
+        {
+            CheckCertification();
+        }
         if (incremental && _pages.Values.Any(p => p.Redactions.Count > 0))
         {
             throw new InvalidOperationException(
@@ -1376,6 +1393,46 @@ public sealed class Editor : IPageOwner
 
     /// <summary>Writes the edited document to <paramref name="path"/>; see <see cref="ToBytes"/>.</summary>
     public void Save(string path, bool incremental = false) => File.WriteAllBytes(path, ToBytes(incremental));
+
+    /// <summary>
+    /// Throws PdfPermissionException if the document is certified and its signature does not allow
+    /// the changes (12.8.2.2): an update would make it invalid.
+    /// </summary>
+    private void CheckCertification()
+    {
+        if (Signatures.ReadCertification(Reader) is not var (allowed, _))
+        {
+            return;
+        }
+        string? refused = null;
+        if (_flatten || Info.ToDictionary() is not null || _layers.Count > 0 || _layerChanges.Count > 0
+            || _pages.Values.Any(p => p.RotationChanged || p.Boxes.Count > 0 || p.Content.Data.Length > 0
+                || p.Under.Content.Data.Length > 0))
+        {
+            refused = "change its content";
+        }
+        else if (_pages.Values.Any(p => p.Fields.Count > 0))
+        {
+            refused = "add form fields";
+        }
+        else if (allowed < Certification.Annotations && _pages.Values.Any(p => p.Links.Count > 0 || p.Annotations.Count > 0))
+        {
+            refused = "add annotations";
+        }
+        else if (allowed < Certification.FormFilling && _fills.Count > 0)
+        {
+            refused = "fill in its form";
+        }
+        else if (allowed < Certification.FormFilling && _signing is { Signer: not null })
+        {
+            refused = "sign it";
+        }
+        if (refused is not null)
+        {
+            throw new PdfPermissionException($"the document's certification signature does not allow you to {refused}; "
+                + "saved whole, the document loses its signatures");
+        }
+    }
 
     /// <summary>
     /// Throws PdfPermissionException if the changes need a permission the document does not give

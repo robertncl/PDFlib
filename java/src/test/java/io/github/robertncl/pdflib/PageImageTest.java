@@ -158,4 +158,10 @@ class PageImageTest {
             assertEquals("png", image.format());
         }
     }
+
+    @Test
+    void ccittWithAsManyColumnsAsThereCanBe() {
+        org.junit.jupiter.api.Assertions.assertThrows(PdfSyntaxException.class, () -> Ccitt.decode(new byte[1], 0,
+                false, false, Integer.MAX_VALUE, 2, true, false, 1 << 28));
+    }
 }

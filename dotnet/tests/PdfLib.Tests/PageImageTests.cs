@@ -134,4 +134,9 @@ public class PageImageTests
         Assert.Equal(20, found.Count);
         Assert.All(found, image => Assert.Equal("png", image.Format));
     }
+
+    [Fact]
+    public void CcittWithAsManyColumnsAsThereCanBe() =>
+        Assert.Throws<PdfSyntaxException>(
+            () => Ccitt.Decode(new byte[1], 0, false, false, int.MaxValue, 2, true, false, 1 << 28));
 }

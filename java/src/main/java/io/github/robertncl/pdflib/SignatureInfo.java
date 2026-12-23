@@ -17,9 +17,11 @@ import java.util.List;
  * @param problem why the signature is not valid, or null if it is
  * @param timestamp the time stamp of the signature (PAdES B-T), or, for a document time stamp
  *     ({@code subFilter} {@code ETSI.RFC3161}), the time stamp itself; null if there is none
+ * @param certification what the signature lets others change, if it is the document's certification
+ *     signature, or null
  */
 public record SignatureInfo(String name, String signer, OffsetDateTime signingTime, String reason, String location,
         String contactInfo, String subFilter, List<Long> byteRange, long signedLength, boolean coversDocument,
         boolean intact, boolean valid, String problem, List<CertificateInfo> certificates,
-        CertificateInfo signerCertificate, TimestampInfo timestamp) {
+        CertificateInfo signerCertificate, TimestampInfo timestamp, Certification certification) {
 }
