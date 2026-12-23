@@ -7,7 +7,7 @@ namespace PdfLib;
 /// <summary>
 /// An image on a page (ISO 32000-1:2008, 8.9), from <see cref="PdfReader.GetImages"/>, as a file.
 /// DCTDecode images are the JPEG data they hold (<c>jpg</c>), and JPXDecode images JPEG 2000
-/// (<c>jp2</c>), unchanged; <see cref="PdfReader.GetImages"/> can decode JPEG images, which come back
+/// (<c>jp2</c>), unchanged; <see cref="PdfReader.GetImages"/> can decode both, which come back
 /// as PNG like the others if their size and components are those the PDF gives. Other images are
 /// decoded (CCITT fax and JBIG2 included) and written as PNG (<c>png</c>): gray, RGB, indexed and CMYK (converted to RGB) color spaces, 1 to 16 bits a
 /// component, with their Decode arrays applied (an image whose Decode array does more than invert
@@ -109,8 +109,36 @@ public sealed record PageImage(string Name, int Width, int Height, int BitsPerCo
         return Filters.Decode(stream.Data, before, parms);
     }
 
+    /// <summary>The color space of a JPEG 2000 image whose own the PDF does not give, by components.</summary>
+    internal static readonly IReadOnlyDictionary<int, string> Spaces = new Dictionary<int, string>
+    {
+        [1] = "DeviceGray", [3] = "DeviceRGB", [4] = "DeviceCMYK",
+    };
+
     /// <summary>
-    /// Whether an image's samples, decoded, are so many: false for an image whose own data (JPEG, JBIG2,
+    /// What a JPEG 2000 image is, decoded; null if the stream is no such image, or a damaged one, or one of
+    /// indexes that decoding would scale.
+    /// </summary>
+    internal static Jpx.Info? JpxSize(PdfReader reader, PdfStream stream)
+    {
+        List<string> names = Names(reader, stream.Dictionary);
+        if (names.LastOrDefault() != "JPXDecode")
+        {
+            return null;
+        }
+        try
+        {
+            Jpx.Info size = Jpx.Size(BeforeCodec(reader, stream, names));
+            return size.Exact || Family(reader, stream.Dictionary.Get("ColorSpace")) is not ("Indexed" or "I") ? size : null;
+        }
+        catch (PdfException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// Whether an image's samples, decoded, are so many: false for an image whose own data (JPEG, JPEG 2000, JBIG2,
     /// fax) has another size, number of components or of bits than the PDF says.
     /// </summary>
     internal static bool Sized(PdfReader reader, PdfStream stream, long width, long height, int components,
@@ -127,6 +155,9 @@ public sealed record PageImage(string Name, int Width, int Height, int BitsPerCo
                 case "JBIG2Decode":
                     return bits == 1 && components == 1
                         && Jbig2.Size(BeforeCodec(reader, stream, names)) == (width, height);
+                case "JPXDecode":
+                    return JpxSize(reader, stream) is { } jpx
+                        && (jpx.Width, jpx.Height, jpx.Components, jpx.Bits) == (width, height, components, bits);
                 case "CCITTFaxDecode":
                     PdfObject? parms = reader.Resolve(stream.Dictionary.Get("DecodeParms"));
                     if (parms is PdfArray a)
@@ -153,12 +184,20 @@ public sealed record PageImage(string Name, int Width, int Height, int BitsPerCo
         }
     }
 
-    /// <summary>A JPEG or JBIG2 image as PNG, or null to leave it as it is.</summary>
+    /// <summary>A JPEG, JPEG 2000 or JBIG2 image as PNG, or null to leave it as it is.</summary>
     private static byte[]? Decoded(PdfReader reader, PdfDictionary d, PdfStream stream, int width, int height,
         int bits, bool mask, Dictionary<PdfStream, byte[]> lookups)
     {
         try
         {
+            if (JpxSize(reader, stream) is { } jpx)
+            {
+                bits = jpx.Bits;
+                if (reader.Resolve(d.Get("ColorSpace")) is PdfNull && Spaces.TryGetValue(jpx.Components, out string? own))
+                {
+                    d = Redactor.Without(d, Array.Empty<string>()).Set("ColorSpace", new PdfName(own));
+                }
+            }
             return Sized(reader, stream, width, height, Components(reader, d.Get("ColorSpace"))?.N ?? 1, bits)
                 ? Png(reader, d, width, height, bits, mask, reader.DecodeStream(stream), lookups) : null;
         }
@@ -184,7 +223,7 @@ public sealed record PageImage(string Name, int Width, int Height, int BitsPerCo
             if (last is not null && Codecs.TryGetValue(last, out string? format))
             {
                 bool jbig2 = last == "JBIG2Decode";
-                if ((jbig2 || decode && last == "DCTDecode" && !mask)
+                if ((jbig2 || decode && !mask)
                     && Decoded(reader, d, stream, width, height, jbig2 ? 1 : 8, mask, lookups) is byte[] file)
                 {
                     return new PageImage(name, width, height, bits, space, last, "png", file);

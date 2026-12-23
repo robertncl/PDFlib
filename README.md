@@ -42,7 +42,7 @@ same calls produce byte-identical files in every language.
 | OpenType CFF fonts (`.otf`, subset) and font collections (`.ttc`, `.otc`) | ✅ | ✅ | ✅ |
 | Ligatures (GSUB `liga`) and kerning (GPOS `kern`, `kern` table) for TrueType/OpenType fonts | ✅ | ✅ | ✅ |
 | Object streams and cross-reference streams on output | ✅ | ✅ | ✅ |
-| Image extraction (JPEG and JPEG 2000 as they are, others as PNG); CCITT fax, JPEG and JBIG2 decoding | ✅ | ✅ | ✅ |
+| Image extraction (JPEG and JPEG 2000 as they are, others as PNG); CCITT fax, JPEG, JPEG 2000 and JBIG2 decoding | ✅ | ✅ | ✅ |
 | HTML and CSS to PDF (basic: blocks, inline styles, lists, tables, images, links) | ✅ | ✅ | ✅ |
 | Page labels, page boxes and rotation, page layout and mode, viewer preferences | ✅ | ✅ | ✅ |
 | File attachments (embedded files; PDF/A-3 associated files) | ✅ | ✅ | ✅ |
@@ -92,7 +92,7 @@ The whole file is still read into memory, so cap the size of files you accept.
 The shared test files in `testdata/` are built byte by byte by
 `testdata/generate.py`, without using this library. The exceptions are the
 JPEGs (`make_jpegs.java`, Java's ImageIO, and `make_jpeg_decoding.py`, Pillow), the JBIG2 images (`make_jbig2.py`, which has an encoder and
-checks each image with PDFium), the GIFs and BMPs (`make_bitmaps.py`, partly
+checks each image with PDFium), the JPEG 2000 images (`make_jpeg2000.py`, OpenJPEG), the GIFs and BMPs (`make_bitmaps.py`, partly
 Pillow and partly byte by byte) and the encrypted files
 (`make_encrypted.java` with PDFBox, `make_encrypted_pypdf.py` with pypdf), which
 come from independent implementations on purpose. `testdata/signing/` holds keys and
@@ -157,7 +157,7 @@ for image in reader.images(0):           # first page
 ```
 
 Java: `reader.getImages(0)`, a list of `PageImage` records. .NET: `reader.GetImages(0)`.
-To get JPEG images decoded, as PNG: `reader.images(0, decode=True)`; Java: `getImages(0, true)`;
+To get JPEG and JPEG 2000 images decoded, as PNG: `reader.images(0, decode=True)`; Java: `getImages(0, true)`;
 .NET: `GetImages(0, decode: true)`.
 
 The images are the page's image XObjects, including those in the forms it uses: an image in form
@@ -166,7 +166,7 @@ The images are the page's image XObjects, including those in the forms it uses: 
 | Image | `format` | `data` |
 | --- | --- | --- |
 | DCTDecode | `jpg` | the JPEG data, unchanged (or `png`, decoded, if you ask for it) |
-| JPXDecode | `jp2` | the JPEG 2000 data, unchanged |
+| JPXDecode | `jp2` | the JPEG 2000 data, unchanged (or `png`, decoded, if you ask for it) |
 | Gray, RGB, CMYK, indexed or ICC-based, 1 to 16 bits a component, any other filter (CCITT fax and JBIG2 included) | `png` | a PNG of the decoded pixels |
 | Anything else: Lab, Separation, DeviceN, damaged JBIG2 | `raw` | the data with the filters before the image codec undone |
 
@@ -198,8 +198,17 @@ in all three languages and in PDFium. The extended templates and colors of the s
 amendments are not supported. An image that is damaged, or whose own size is not what the PDF says,
 comes back as `raw`. The work for one image is limited to 2^28 pixels, decoded or copied.
 
-Not yet: decoding the pixels of JPEG 2000 images (they come back as they are), and of
-arithmetic-coded, lossless and 12-bit JPEG images;
+`JPXDecode` is a filter too (7.4.9), written from ITU-T T.800: all of the standard's part 1, with both
+wavelets, tiles, layers, precincts, every progression and code-block style, regions of interest and
+subsampled components, up to 16 bits each. It gives the colors only: palettes are applied, opacity
+channels left out, and sYCC becomes RGB. Samples come out with 8 bits, or 16 if any component has more
+than 8. They are the same in all three languages; for the test images they are exactly OpenJPEG's where
+the coding is reversible, and within 1 level elsewhere. A damaged image is decoded as far as it goes.
+Python is slow at this: allow several seconds for a million pixels. A JPEG 2000 image whose own size or
+number of components is not what the PDF says stays `jp2`; if the PDF gives no color space, the number
+of components tells which it is.
+
+Not yet: decoding the pixels of arithmetic-coded, lossless and 12-bit JPEG images;
 inline images (`BI` … `EI` in content streams); soft masks (`SMask`) and color-key masking,
 which are not applied; color management, since ICC profiles are read only for their number of
 components.
@@ -1138,9 +1147,9 @@ The page's content is rewritten when the document is saved:
   text after it stays where it was.
 - **Images.** An 8-bit image in gray, RGB or CMYK (also ICC-based, indexed,
   separation, calibrated or Lab), and a 1-bit image or mask of one component, gets a copy with the pixels under the area set
-  to zero, its soft mask or stencil mask too; its alternates are dropped. A JPEG, JBIG2 or fax image is decoded for
+  to zero, its soft mask or stencil mask too; its alternates are dropped. A JPEG, JPEG 2000, JBIG2 or fax image is decoded for
   this, and its copy compressed without loss, so it takes more room. Other images under an area are
-  removed whole: JPEG 2000 images, images of 2, 4 or 16 bits, and images whose own size is not what
+  removed whole: images of 2, 4 or 16 bits, and images whose own size is not what
   the PDF says. So are inline images.
 - **Paths.** Subpaths whose bounds (with half the line width for strokes)
   touch an area are removed. A filled rectangle that is not rotated or skewed

@@ -65,7 +65,7 @@ def test_filter_chain():
 
 def test_unsupported_filters():
     with pytest.raises(PdfUnsupportedError):
-        run(b"", "JPXDecode")
+        run(b"", "NoSuchDecode")
 
 
 def test_crypt_filter_passes_data_through():

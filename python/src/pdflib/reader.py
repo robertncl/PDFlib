@@ -255,7 +255,7 @@ class PdfReader:
     def images(self, page: int, decode: bool = False) -> list["PageImage"]:
         """The images of a page (index from 0), from its resources and those of
         the forms it uses: see :class:`~pdflib.page_images.PageImage`. With ``decode``,
-        JPEG images are decoded and come back as PNG."""
+        JPEG and JPEG 2000 images are decoded and come back as PNG."""
         from .page_images import page_images
         from .text import _inherited
         return page_images(self, _inherited(self, self._page_dicts()[page], "Resources"), decode)

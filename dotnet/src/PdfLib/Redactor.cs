@@ -947,13 +947,16 @@ internal sealed class Redactor
     {
         PdfDictionary d = stream.Dictionary;
         bool painted = _reader.Resolve(d.Get("ImageMask")) is PdfBoolean { Value: true };
+        Jpx.Info? jpx = PageImage.JpxSize(_reader, stream); // what the PDF says of its bits does not count (7.4.9)
         if (_reader.Resolve(d.Get("Width")) is not PdfInteger width
             || _reader.Resolve(d.Get("Height")) is not PdfInteger height
-            || (painted ? new PdfInteger(1) : _reader.Resolve(d.Get("BitsPerComponent"))) is not PdfInteger bits)
+            || (painted ? new PdfInteger(1) : jpx is not null ? new PdfInteger(jpx.Bits) : _reader.Resolve(d.Get("BitsPerComponent"))) is not PdfInteger bits)
         {
             return null;
         }
-        int? n = painted ? 1 : Components(d.Get("ColorSpace"));
+        bool uncolored = jpx is not null && _reader.Resolve(d.Get("ColorSpace")) is PdfNull;
+        int? n = painted ? 1 : !uncolored ? Components(d.Get("ColorSpace"))
+            : PageImage.Spaces.ContainsKey(jpx!.Components) ? jpx.Components : null;
         bool single = bits.Value == 1 && n == 1;
         if (bits.Value != 8 && !single)
         {
@@ -962,7 +965,7 @@ internal sealed class Redactor
         double[]? inverse = Invert(ctm);
         long w = width.Value, h = height.Value;
         if (n is null || inverse is null || w <= 0 || h <= 0 || w > int.MaxValue - 7 || h > int.MaxValue
-            || w * h * n.Value > int.MaxValue)
+            || w * h > int.MaxValue / n.Value)
         {
             return null;
         }
@@ -1039,6 +1042,15 @@ internal sealed class Redactor
         }
         PdfDictionary copy = Without(d, Stale.Concat(new[] { "SMask", "Alternates", "OPI" }));
         copy.Set("Filter", new PdfName("FlateDecode"));
+        if (jpx is not null)
+        {
+            copy = Without(copy, new[] { "SMaskInData" });
+            copy.Set("BitsPerComponent", bits);
+            if (uncolored)
+            {
+                copy.Set("ColorSpace", new PdfName(PageImage.Spaces[n.Value]));
+            }
+        }
         if (maskPixels is not null)
         {
             PdfDictionary maskDict = Without(((PdfStream)smaskObject).Dictionary, Stale);

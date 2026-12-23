@@ -15,7 +15,7 @@ import java.util.zip.Deflater;
  *
  * <ul>
  *   <li>DCTDecode images are the JPEG data they hold ({@code jpg}), and JPXDecode images JPEG 2000
- *       ({@code jp2}), unchanged; {@link PdfReader#getImages(int, boolean)} can decode JPEG images,
+ *       ({@code jp2}), unchanged; {@link PdfReader#getImages(int, boolean)} can decode both,
  *       which come back as PNG like the others if their size and components are those the PDF gives.
  *   <li>Other images are decoded (CCITT fax and JBIG2 included) and written as PNG ({@code png}): gray, RGB,
  *       indexed and CMYK (converted to RGB) color spaces, 1 to 16 bits a component, with their
@@ -109,8 +109,29 @@ public record PageImage(String name, int width, int height, int bitsPerComponent
         return Filters.decode(stream.getData(), before, beforeParms);
     }
 
+    /** The color space of a JPEG 2000 image whose own the PDF does not give, by components. */
+    static final Map<Integer, String> SPACES = Map.of(1, "DeviceGray", 3, "DeviceRGB", 4, "DeviceCMYK");
+
     /**
-     * Whether an image's samples, decoded, are so many: false for an image whose own data (JPEG, JBIG2, fax)
+     * What a JPEG 2000 image is, decoded; null if the stream is no such image, or a damaged one, or one of
+     * indexes that decoding would scale.
+     */
+    static Jpx.Size jpxSize(PdfReader reader, PdfStream stream) {
+        List<String> names = names(reader, stream.getDictionary());
+        if (names.isEmpty() || !names.get(names.size() - 1).equals("JPXDecode")) {
+            return null;
+        }
+        try {
+            Jpx.Size size = Jpx.size(beforeCodec(reader, stream, names));
+            String family = family(reader, stream.getDictionary().get("ColorSpace"));
+            return size.exact() || !family.equals("Indexed") && !family.equals("I") ? size : null;
+        } catch (PdfException e) {
+            return null;
+        }
+    }
+
+    /**
+     * Whether an image's samples, decoded, are so many: false for an image whose own data (JPEG, JPEG 2000, JBIG2, fax)
      * has another size, number of components or of bits than the PDF says.
      */
     static boolean sized(PdfReader reader, PdfStream stream, long width, long height, int components, int bits) {
@@ -123,6 +144,10 @@ public record PageImage(String name, int width, int height, int bitsPerComponent
                 case "JBIG2Decode":
                     long[] page = Jbig2.size(beforeCodec(reader, stream, names));
                     return bits == 1 && components == 1 && page[0] == width && page[1] == height;
+                case "JPXDecode":
+                    Jpx.Size jpx = jpxSize(reader, stream);
+                    return jpx != null && jpx.width() == width && jpx.height() == height
+                            && jpx.components() == components && jpx.bits() == bits;
                 case "CCITTFaxDecode":
                     PdfObject parms = reader.resolve(stream.getDictionary().get("DecodeParms"));
                     if (parms instanceof PdfArray a) {
@@ -157,7 +182,7 @@ public record PageImage(String name, int width, int height, int bitsPerComponent
         try {
             if (last != null && CODECS.containsKey(last)) {
                 boolean jbig2 = last.equals("JBIG2Decode");
-                if (jbig2 || decode && last.equals("DCTDecode") && !mask) {
+                if (jbig2 || decode && !mask) {
                     byte[] png = decoded(reader, d, stream, width, height, jbig2 ? 1 : 8, mask, lookups);
                     if (png != null) {
                         return new PageImage(name, width, height, bits, space, last, "png", png);
@@ -175,10 +200,17 @@ public record PageImage(String name, int width, int height, int bitsPerComponent
         }
     }
 
-    /** A JPEG or JBIG2 image as PNG, or null to leave it as it is. */
+    /** A JPEG, JPEG 2000 or JBIG2 image as PNG, or null to leave it as it is. */
     private static byte[] decoded(PdfReader reader, PdfDictionary d, PdfStream stream, int width, int height,
             int bits, boolean mask, Map<PdfStream, byte[]> lookups) {
         try {
+            Jpx.Size jpx = jpxSize(reader, stream);
+            if (jpx != null) {
+                bits = jpx.bits();
+                if (reader.resolve(d.get("ColorSpace")) instanceof PdfNull && SPACES.containsKey(jpx.components())) {
+                    d = new PdfDictionary(d.entries()).put("ColorSpace", new PdfName(SPACES.get(jpx.components())));
+                }
+            }
             int[] found = components(reader, d.get("ColorSpace"));
             return sized(reader, stream, width, height, found != null ? found[1] : 1, bits)
                     ? png(reader, d, width, height, bits, mask, reader.decodeStream(stream), lookups) : null;

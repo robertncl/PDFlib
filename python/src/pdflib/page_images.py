@@ -4,7 +4,7 @@
 in the resources of the forms it uses, each as a file:
 
 - DCTDecode images as the JPEG data they hold (``jpg``), and JPXDecode images
-  as JPEG 2000 (``jp2``), unchanged; with ``decode``, JPEG images as PNG like the
+  as JPEG 2000 (``jp2``), unchanged; with ``decode``, both as PNG like the
   others, if their size and components are those the PDF gives;
 - other images decoded (CCITT fax and JBIG2 included) and written as PNG (``png``):
   gray, RGB, indexed and CMYK (converted to RGB) color spaces, 1 to 16 bits a
@@ -29,9 +29,9 @@ import zlib
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from . import _jbig2, _jpeg, filters
+from . import _jbig2, _jpeg, _jpx, filters
 from .errors import PdfError
-from .objects import PdfArray, PdfBoolean, PdfDictionary, PdfInteger, PdfName, PdfObject, PdfReal, PdfReference, \
+from .objects import PdfArray, PdfBoolean, PdfDictionary, PdfInteger, PdfName, PdfNull, PdfObject, PdfReal, PdfReference, \
     PdfStream, PdfString
 
 if TYPE_CHECKING:
@@ -115,9 +115,28 @@ def _before_codec(reader: "PdfReader", stream: PdfStream, names: list[str]) -> b
                           PdfArray(list(parms)[:len(names) - 1]) if isinstance(parms, PdfArray) else None)
 
 
+#: The color space of a JPEG 2000 image whose own the PDF does not give, by components.
+SPACES = {1: "DeviceGray", 3: "DeviceRGB", 4: "DeviceCMYK"}
+
+
+def jpx_size(reader: "PdfReader", stream: PdfStream) -> tuple[int, int, int, int] | None:
+    """The width, height, components and bits of a JPEG 2000 image, decoded; None if the stream is no such
+    image, or a damaged one, or one of indexes that decoding would scale."""
+    names = _names(reader, stream.dictionary)
+    if not names or names[-1] != "JPXDecode":
+        return None
+    try:
+        width, height, components, bits, exact = _jpx.size(_before_codec(reader, stream, names))
+    except PdfError:
+        return None
+    if not exact and _family(reader, stream.dictionary.get("ColorSpace")) in ("Indexed", "I"):
+        return None
+    return width, height, components, bits
+
+
 def sized(reader: "PdfReader", stream: PdfStream, width: int, height: int, components: int, bits: int) -> bool:
     """Whether an image's samples, decoded, are so many: False for an image whose own data
-    (JPEG, JBIG2, fax) has another size, number of components or of bits than the PDF says."""
+    (JPEG, JPEG 2000, JBIG2, fax) has another size, number of components or of bits than the PDF says."""
     names = _names(reader, stream.dictionary)
     last = names[-1] if names else None
     try:
@@ -127,6 +146,8 @@ def sized(reader: "PdfReader", stream: PdfStream, width: int, height: int, compo
             return bits == components == 1 and _jbig2.size(_before_codec(reader, stream, names)) == (width, height)
     except PdfError:
         return False
+    if last == "JPXDecode":
+        return jpx_size(reader, stream) == (width, height, components, bits)
     if last == "CCITTFaxDecode":
         parms = reader.resolve(stream.dictionary.get("DecodeParms"))
         if isinstance(parms, PdfArray):
@@ -153,10 +174,16 @@ def _image(reader: "PdfReader", name: str, stream: PdfStream, lookups: _Lookups,
 
     try:
         if last in _CODECS:
-            if last == "JBIG2Decode" or decode and last == "DCTDecode" and not mask:
+            if last == "JBIG2Decode" or decode and not mask:
                 try:
-                    found = _components(reader, d.get("ColorSpace"))
                     sample = 1 if last == "JBIG2Decode" else 8
+                    jpx = jpx_size(reader, stream)
+                    if jpx is not None:
+                        sample = jpx[3]
+                        if reader.resolve(d.get("ColorSpace")) == PdfNull() and jpx[2] in SPACES:
+                            d = PdfDictionary(d)
+                            d["ColorSpace"] = PdfName(SPACES[jpx[2]])
+                    found = _components(reader, d.get("ColorSpace"))
                     if sized(reader, stream, width, height, found[1] if found is not None else 1, sample):
                         png = _png(reader, d, width, height, sample, mask, reader.decode_stream(stream), lookups)
                         if png is not None:
