@@ -39,7 +39,7 @@ same calls produce byte-identical files in every language.
 | PDF/A-2 and PDF/A-3, levels A, B and U | ✅ | ✅ | ✅ |
 | PDF/UA-1 (accessible PDF) | ✅ | ✅ | ✅ |
 | TrueType fonts: embedding with subsetting, any Unicode text | ✅ | ✅ | ✅ |
-| OpenType CFF fonts (`.otf`, embedded whole) and font collections (`.ttc`, `.otc`) | ✅ | ✅ | ✅ |
+| OpenType CFF fonts (`.otf`, subset) and font collections (`.ttc`, `.otc`) | ✅ | ✅ | ✅ |
 | Ligatures (GSUB `liga`) and kerning (GPOS `kern`, `kern` table) for TrueType/OpenType fonts | ✅ | ✅ | ✅ |
 | Object streams and cross-reference streams on output | ✅ | ✅ | ✅ |
 | Image extraction (JPEG and JPEG 2000 as they are, others as PNG); CCITT fax decoding | ✅ | ✅ | ✅ |
@@ -429,10 +429,13 @@ copied, searched and extracted. Any character the font has a glyph for works,
 including characters past U+FFFF. One font object can be shared by any number
 of documents.
 
-Fonts with CFF outlines (`.otf`, `isCff` / `IsCff`) are embedded whole, without subsetting. They are
-written as an OpenType font program (`FontFile3`, subtype `OpenType`) under a CIDFontType0 font,
-whose CIDs are the font's glyph numbers. A font taken from a collection (`.ttc` or `.otc`, by index)
-is written out as a font file of its own.
+Fonts with CFF outlines (`.otf`, `isCff` / `IsCff`) are subset too: the PDF gets a CID-keyed CFF
+font program (`FontFile3`, subtype `CIDFontType0C`) of the glyphs used and the subroutines they
+call, under a CIDFontType0 font whose CIDs are the font's glyph numbers. Such a font is embedded
+whole, as an OpenType font program, if it may not be subset, or if one of the glyphs used is
+drawn in a way the subsetter does not follow (arithmetic, or an accented letter put together from
+two others). A font taken from a collection (`.ttc` or `.otc`, by index) is written out as a font
+file of its own.
 
 Text is shaped simply. The font's ligatures (GSUB `liga`: single and ligature substitutions) are
 formed within words. Pairs are kerned with the GPOS `kern` feature (pair adjustment, by glyph and
@@ -451,8 +454,7 @@ cannot loop through composite glyphs.
 
 Not yet: complex shaping (contextual lookups, mark positioning, lookup flags,
 Arabic, Indic and other complex scripts, right-to-left order), kerning for the
-standard fonts, vertical writing, and subsetting CFF outlines, which makes large
-`.otf` fonts large in the PDF. CFF2 (variable `.otf`) fonts are refused.
+standard fonts, and vertical writing. CFF2 (variable `.otf`) fonts are refused.
 
 ## HTML
 
