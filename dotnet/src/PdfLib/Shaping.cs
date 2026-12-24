@@ -404,6 +404,7 @@ internal sealed class Shaping
             if (!lookup.Candidates.TryGetValue(glyph, out var found))
             {
                 found = new List<(long, int)>();
+                Step(lookup.Subtables.Length);
                 foreach (long at in lookup.Subtables)
                 {
                     long offset = at + 2;
@@ -439,9 +440,10 @@ internal sealed class Shaping
             _form = "";
         }
 
-        private protected void Step()
+        private protected void Step(int count = 1)
         {
-            if (--_work < 0)
+            _work -= count;
+            if (_work < 0)
             {
                 throw new FontFormatException("the font's layout tables take too much work");
             }
@@ -462,6 +464,7 @@ internal sealed class Shaping
                 {
                     for (int k = Run.Count - 1; k >= 0; k--)
                     {
+                        Step();
                         if (Takes(k) && !Skips(lookup, k))
                         {
                             Apply(lookup, k, 0);
@@ -986,18 +989,24 @@ internal sealed class Shaping
                     return -1;
                 }
                 long sequence = at + R.U16(at + 6 + 2L * index);
-                var glyphs = new int[R.U16(sequence)];
-                for (int k = 0; k < glyphs.Length; k++)
+                int count = R.U16(sequence);
+                if (kind == 3)
                 {
-                    glyphs[k] = R.U16(sequence + 2 + 2L * k);
-                }
-                if (kind == 3) // the first alternate
-                {
-                    if (glyphs.Length == 0)
+                    if (count == 0)
                     {
                         return -1;
                     }
-                    glyphs = new[] { glyphs[0] };
+                    count = 1; // the first alternate
+                }
+                if (Run.Count + count > _longest) // before they are read: subtables can share a long sequence
+                {
+                    return -1;
+                }
+                Step(count);
+                var glyphs = new int[count];
+                for (int k = 0; k < count; k++)
+                {
+                    glyphs[k] = R.U16(sequence + 2 + 2L * k);
                 }
                 return Multiple(i, glyphs);
             }
@@ -1021,10 +1030,6 @@ internal sealed class Shaping
                 {
                     return -1;
                 }
-            }
-            if (Run.Count + glyphs.Length > _longest)
-            {
-                return -1;
             }
             if (glyphs.Length == 0)
             {

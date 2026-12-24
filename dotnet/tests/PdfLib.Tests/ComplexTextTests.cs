@@ -283,4 +283,45 @@ public class ComplexTextTests
         new TrueTypeFont(data).Encode("fi");
         Assert.True(watch.Elapsed.TotalSeconds < 5);
     }
+
+    private static byte[] Words(params int[] values) =>
+        values.SelectMany(v => new[] { (byte)(v >> 8), (byte)v }).ToArray();
+
+    private static byte[] Same(int count, int value) => Words(Enumerable.Repeat(value, count).ToArray());
+
+    /// <summary>A GSUB table whose <c>ccmp</c> feature has the same lookup many times.</summary>
+    private static byte[] SubstitutionTable(int lookups, params byte[][] lookup) =>
+        Words(1, 0, 10, 30, 42 + 2 * lookups, 1).Concat("DFLT"u8.ToArray()).Concat(Words(8, 4, 0, 0, 0xFFFF, 1, 0, 1))
+            .Concat("ccmp"u8.ToArray()).Concat(Words(8, 0, lookups)).Concat(Words(Enumerable.Range(0, lookups).ToArray()))
+            .Concat(Words(lookups)).Concat(Same(lookups, 2 + 2 * lookups)).Concat(lookup.SelectMany(part => part))
+            .ToArray();
+
+    /// <summary>Each table asks for much more work than a run of text may take, from few bytes.</summary>
+    [Theory]
+    [InlineData("sequences")]
+    [InlineData("subtables")]
+    [InlineData("reverse")]
+    public void WorkIsLimited(string kind)
+    {
+        byte[] table = kind switch
+        {
+            // Subtables that all replace a glyph with the same 65535 glyphs.
+            "sequences" => SubstitutionTable(1, Words(2, 0, 30000), Same(30000, 60006), Words(1, 1030, 512),
+                Same(512, 1040), Words(2, 1, 0, 0xFFFF, 0, 0xFFFF), new byte[131070]),
+            // Subtables that cover none of the glyphs.
+            "subtables" => SubstitutionTable(15, Words(1, 0, 30000), Same(30000, 60006), Words(1, 6, 0, 1, 1, 0xFFFF)),
+            // Reverse chaining that covers none of the glyphs.
+            _ => SubstitutionTable(30000, Words(8, 0, 1, 8, 1, 6, 0, 1, 1, 0xFFFF)),
+        };
+        byte[] original = File.ReadAllBytes(TestData("font-complex.ttf"));
+        byte[] data = original.Concat(table).ToArray();
+        int record = Record(data, "GSUB");
+        BinaryPrimitives.WriteInt32BigEndian(data.AsSpan(record + 8), original.Length);
+        BinaryPrimitives.WriteInt32BigEndian(data.AsSpan(record + 12), table.Length);
+        var font = new TrueTypeFont(data);
+        var watch = Stopwatch.StartNew();
+        new Document().AddPage().DrawText("لا بلم مهر", 72, 700, font);
+        Assert.True(watch.Elapsed.TotalSeconds < 5);
+        Assert.True(font.LayoutTables().GlyphSubstitutions.Damaged);
+    }
 }

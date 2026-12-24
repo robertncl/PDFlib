@@ -282,3 +282,36 @@ def test_layout_tables_that_repeat_themselves():
     start = time.perf_counter()
     f.encode("fi")
     assert time.perf_counter() - start < 5
+
+
+def words(*values: int) -> bytes:
+    return struct.pack(f">{len(values)}H", *values)
+
+
+def substitutions(lookups: int, lookup: bytes) -> bytes:
+    """A GSUB table whose ``ccmp`` feature has the same lookup many times."""
+    table = words(1, 0, 10, 30, 42 + 2 * lookups) + words(1) + b"DFLT" + words(8, 4, 0, 0, 0xFFFF, 1, 0)
+    table += words(1) + b"ccmp" + words(8, 0, lookups, *range(lookups))
+    return table + words(lookups, *[2 + 2 * lookups] * lookups) + lookup
+
+
+# Each asks for much more work than a run of text may take, from few bytes.
+@pytest.mark.parametrize("table", [
+    # subtables that all replace a glyph with the same 65535 glyphs
+    substitutions(1, words(2, 0, 30000, *[60006] * 30000) + words(1, 1030, 512, *[1040] * 512)
+                  + words(2, 1, 0, 0xFFFF, 0) + words(0xFFFF) + bytes(131070)),
+    # subtables that cover none of the glyphs
+    substitutions(15, words(1, 0, 30000, *[60006] * 30000) + words(1, 6, 0) + words(1, 1, 0xFFFF)),
+    # reverse chaining that covers none of the glyphs
+    substitutions(30000, words(8, 0, 1, 8) + words(1, 6, 0) + words(1, 1, 0xFFFF)),
+], ids=["sequences", "subtables", "reverse"])
+def test_work_is_limited(table):
+    from pdflib.truetype import _assemble
+    font_file = TTFont(DATA / "font-complex.ttf")
+    tables = {tag.encode(): font_file.reader[tag] for tag in font_file.reader.keys()}
+    tables[b"GSUB"] = table
+    f = TrueTypeFont(_assemble(tables, 0x00010000))
+    start = time.perf_counter()
+    Document().add_page().draw_text("لا بلم مهر", 72, 700, font=f)
+    assert time.perf_counter() - start < 5
+    assert f._tables_for_shaping()[1].damaged
