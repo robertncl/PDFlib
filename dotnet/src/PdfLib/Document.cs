@@ -401,7 +401,7 @@ public class Page
     public double Height { get; }
 
     /// <summary>The page's content stream.</summary>
-    public ContentBuilder Content { get; } = new();
+    public ContentBuilder Content { get; internal set; } = new();
 
     /// <summary>Resource names of the fonts this page uses, with font names, in order of first use.</summary>
     public IReadOnlyList<KeyValuePair<string, string>> Fonts =>

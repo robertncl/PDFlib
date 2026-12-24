@@ -45,7 +45,7 @@ same calls produce byte-identical files in every language.
 | Scripts written in syllables: Devanagari and the other scripts of India, Sinhala, Khmer, Myanmar, Thai and Lao | ✅ | ✅ | ✅ |
 | Object streams and cross-reference streams on output | ✅ | ✅ | ✅ |
 | Image extraction (JPEG and JPEG 2000 as they are, others as PNG); CCITT fax, JPEG, JPEG 2000 and JBIG2 decoding | ✅ | ✅ | ✅ |
-| HTML and CSS to PDF (basic: blocks, inline styles, lists, tables, images, links) | ✅ | ✅ | ✅ |
+| HTML and CSS to PDF (basic: blocks, inline styles, lists, tables, images, links, floats) | ✅ | ✅ | ✅ |
 | Page labels, page boxes and rotation, page layout and mode, viewer preferences | ✅ | ✅ | ✅ |
 | File attachments (embedded files; PDF/A-3 associated files) | ✅ | ✅ | ✅ |
 | Vector graphics: paths, circles, ellipses, polygons, rounded rectangles, dashes, caps, joins; gray, RGB and CMYK; opacity, blend modes and soft masks; transforms; clipping; linear and radial gradients; tiling and gradient patterns | ✅ | ✅ | ✅ |
@@ -569,6 +569,10 @@ returns the last one. The three languages write the same bytes. What it does:
   put `dir="rtl"` (or `auto`) on `html` or any element, or use `direction` in CSS. It turns lines,
   alignment, list markers and indents, and the columns of tables. `bdi`, `bdo` and `unicode-bidi`
   work too, and letters stay joined where the style changes inside a word.
+- **Floats.** `float` puts an element (or `<img align="left">`) at a side, and text, tables and
+  blocks with `overflow: hidden` go beside it. `clear`, `width`, `box-sizing` and columns made of
+  floats work as in browsers. A float that does not fit on the rest of the page starts the next
+  page, with its line; one taller than a page is laid out as a block of its width.
 - **Links.** `<a href>` makes a link to a web address, or to an element's `id` in the document.
 - **Images.** `img` loads JPEG, PNG, GIF or BMP from `data:` URIs, and from files under `base_dir` (never
   outside it); `alt` text stands in for an image that cannot be loaded. Nothing is fetched over a
@@ -581,7 +585,8 @@ CSS properties: `display` (none, block, inline, list-item), `color`, `background
 `font-family`, `font-size`, `font-weight`, `font-style`, `text-align` (left, center, right, start,
 end, and justify, but not in table cells), `direction`, `unicode-bidi`,
 `text-decoration`, `line-height`, `white-space` (pre or not), `margin`, `padding` (added to the
-margin; also `-inline-start` and `-inline-end`), `vertical-align` (sub, super), `list-style-type`, `width` and `height` (images and tables)
+margin; also `-inline-start` and `-inline-end`), `vertical-align` (sub, super), `list-style-type`, `width` and `height` (images and
+tables; `width` also on floats), `float`, `clear`, `overflow`, `box-sizing` (on floats)
 and `border` (on tables: borders drawn or not).
 
 Font families are `Helvetica`, `Times` and `Courier` (with `sans-serif`, `serif`, `monospace`,
@@ -592,7 +597,7 @@ Style sheets are bounded too: a document whose rules would take more than 50 mil
 (each element, times the rules that may select it and their declarations) is refused before
 anything is drawn.
 
-Not supported: floats, positioning, flex and grid layout, borders and padding drawn as boxes,
+Not supported: positioning, flex and grid layout, borders and padding drawn as boxes,
 rich text inside table cells (each cell is plain text in one style),
 backgrounds behind tables, scripts, forms, and CSS selectors beyond the simple ones above. A table
 row taller than a page is split between pages, as `add_table` does.

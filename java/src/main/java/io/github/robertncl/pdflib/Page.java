@@ -20,7 +20,7 @@ public class Page {
     private final PageOwner document;
     private final double width;
     private final double height;
-    private final ContentBuilder content = new ContentBuilder();
+    private ContentBuilder content = new ContentBuilder();
     private final Map<String, Font> fonts = new LinkedHashMap<>(); // resource name -> font
     private final Map<String, Image> images = new LinkedHashMap<>(); // resource name -> image
     private final List<Link> links = new java.util.ArrayList<>();
@@ -151,6 +151,13 @@ public class Page {
 
     public ContentBuilder getContent() {
         return content;
+    }
+
+    /** Makes what is drawn from now on go to {@code other}; returns where it went until now. */
+    ContentBuilder replaceContent(ContentBuilder other) {
+        ContentBuilder before = content;
+        content = other;
+        return before;
     }
 
     /** Resource names of the fonts this page uses, mapped to font names, in order of first use. */
