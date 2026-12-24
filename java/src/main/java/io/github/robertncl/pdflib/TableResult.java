@@ -1,5 +1,6 @@
 package io.github.robertncl.pdflib;
 
+import java.util.List;
 import java.util.Objects;
 
 /**
@@ -13,18 +14,22 @@ public final class TableResult {
     private final Page page;
     private final int nextRow;
     private final double bottom;
-    private final int[] lines; // for a row split between pages: how many lines of each cell are drawn
+    private final List<Done> done;
+
+    /** A cell that goes on: its row, its index there, and how many of its lines are drawn. */
+    record Done(int row, int index, int lines) {
+    }
 
     /** A result without a split row. */
     public TableResult(Page page, int nextRow, double bottom) {
-        this(page, nextRow, bottom, null);
+        this(page, nextRow, bottom, List.of());
     }
 
-    TableResult(Page page, int nextRow, double bottom, int[] lines) {
+    TableResult(Page page, int nextRow, double bottom, List<Done> done) {
         this.page = page;
         this.nextRow = nextRow;
         this.bottom = bottom;
-        this.lines = lines;
+        this.done = done;
     }
 
     /** The page drawing ended on. */
@@ -44,11 +49,11 @@ public final class TableResult {
 
     /** Whether the row {@link #nextRow()} was split: part of it is drawn. */
     public boolean isSplit() {
-        return lines != null;
+        return done.stream().anyMatch(d -> d.row() == nextRow);
     }
 
-    int[] lines() {
-        return lines;
+    List<Done> done() {
+        return done;
     }
 
     @Override
@@ -64,6 +69,6 @@ public final class TableResult {
 
     @Override
     public String toString() {
-        return "TableResult[nextRow=" + nextRow + ", bottom=" + bottom + (lines != null ? ", split" : "") + "]";
+        return "TableResult[nextRow=" + nextRow + ", bottom=" + bottom + (isSplit() ? ", split" : "") + "]";
     }
 }

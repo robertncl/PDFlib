@@ -2,17 +2,20 @@
 pages as they need.
 
 A table has columns of relative widths and rows of cells. A cell holds text,
-wrapped to its width, and may span several columns. Header rows are drawn
-again at the top of every page the table continues on. Each row is as tall as
-its tallest cell. A row that does not fit on a page is split between lines of
-its cells' text, when the caller asks for that: each part shows the lines of
-each cell that fit, aligned to the top, and the rest goes on the next page.
+wrapped to its width, and may span several columns and rows. Header rows are
+drawn again at the top of every page the table continues on. Each row is as
+tall as its tallest cell; the last row of a cell that spans several makes up
+the height the cell still needs. A row that does not fit on a page is split
+between lines of its cells' text, when the caller asks for that: each part
+shows the lines of each cell that fit, aligned to the top, and the rest goes on
+the next page. Rows that a cell joins stay together, as if they were one row;
+where they are split, it is between rows if that is possible.
 """
 
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Sequence
 
 from .fonts import StandardFont
@@ -43,23 +46,27 @@ def _positive(value: float, name: str, zero: bool = False) -> float:
 
 
 class Cell:
-    """A cell of a :class:`Table`: its text, the columns it spans, and its own
-    style, where it differs from the row's and the table's (None means: as
-    the table says)."""
+    """A cell of a :class:`Table`: its text, the columns and rows it spans, and
+    its own style, where it differs from the row's and the table's (None
+    means: as the table says). A cell that spans more rows than there are ends
+    with the header rows, or with the table."""
 
-    def __init__(self, text: str = "", *, colspan: int = 1, font: str | TrueTypeFont | None = None,
+    def __init__(self, text: str = "", *, colspan: int = 1, rowspan: int = 1, font: str | TrueTypeFont | None = None,
                  size: float | None = None, color: Color | None = None, background: Color | None = None,
                  align: str | None = None, valign: str | None = None) -> None:
         if not isinstance(text, str):
             raise TypeError("a cell's text is a string")
         if not isinstance(colspan, int) or colspan < 1:
             raise ValueError("colspan is a positive whole number")
+        if not isinstance(rowspan, int) or rowspan < 1:
+            raise ValueError("rowspan is a positive whole number")
         if align is not None and align not in _ALIGNS:
             raise ValueError(f"align must be left, center or right, got {align!r}")
         if valign is not None and valign not in _VALIGNS:
             raise ValueError(f"valign must be top, middle or bottom, got {valign!r}")
         self.text = text
         self.colspan = colspan
+        self.rowspan = rowspan
         self.font = _check_font(font) if font is not None else None
         self.size = _positive(size, "size") if size is not None else None
         self.color = _color(color, "color")
@@ -80,6 +87,8 @@ class _Row:
     cells: list[Cell]
     background: Color | None
     header: bool
+    columns: list[int]  # the first column of each cell
+    above: list[tuple[int, int]]  # the cells of rows above that reach into it: row, index in the row
 
 
 @dataclass(frozen=True)
@@ -93,13 +102,13 @@ class TableResult:
     page: "Page"
     next_row: int
     bottom: float
-    # For a row split between pages: how many lines of each of its cells are drawn.
-    _lines: tuple[int, ...] | None = field(default=None, repr=False, compare=False)
+    # The cells that go on: row, index in the row, and how many of their lines are drawn.
+    _done: tuple[tuple[int, int, int], ...] = field(default=(), repr=False, compare=False)
 
     @property
     def split(self) -> bool:
         """Whether the row ``next_row`` was split: part of it is drawn."""
-        return self._lines is not None
+        return any(row == self.next_row for row, _, _ in self._done)
 
 
 class Table:
@@ -144,28 +153,53 @@ class Table:
         self.align = align
         self.valign = valign
         self.rtl = bool(rtl)
-        self._rows: list[_Row] = []
+        self._headers: list[_Row] = []
+        self._body: list[_Row] = []
+        # For each column, the cell that covers it in the rows to come: its row, index and the row after its last.
+        self._covers: list[tuple[int, int, int] | None] = [None] * len(weights)
         self._element: tuple[object, _Element] | None = None  # (document, Table element) when tagged
-        # A row split between pages, when tagged: (document, body row index, TR element, cell elements).
-        self._split: tuple[object, int, _Element, list[_Element | None]] | None = None
-        # The layout of the row split last: (row, x, widths, cells), so that a very tall row is
-        # wrapped once, not again on every page it goes on.
-        self._split_layout: tuple[_Row, float, list[float], list[_Placed]] | None = None
+        # What goes on on another page, when tagged: the document, the elements of the cells, by row and
+        # index, and the row that was split and its TR element, if one was.
+        self._going: tuple[object, dict[tuple[int, int], _Element | None], int, _Element | None] | None = None
+        # The layout of rows with cells that go on: (x, widths, cells by row), so that a very tall
+        # cell is wrapped once, not again on every page it goes on.
+        self._kept: tuple[float, list[float], dict[int, list[_Placed]]] | None = None
 
     @property
     def header_rows(self) -> int:
-        return sum(1 for r in self._rows if r.header)
+        return len(self._headers)
 
     @property
     def body_rows(self) -> int:
-        return sum(1 for r in self._rows if not r.header)
+        return len(self._body)
 
     def _add(self, cells: Sequence[str | Cell], background: Color | None, header: bool) -> None:
         row = [c if isinstance(c, Cell) else Cell(c) for c in cells]
+        rows = self._headers if header else self._body
+        number = len(rows)
+        covers = [c if c is not None and c[2] > number else None for c in self._covers] if number \
+            else [None] * len(self.weights)
+        above = list(dict.fromkeys(c[:2] for c in covers if c is not None))
+        if above and above == rows[-1].above:
+            above = rows[-1].above  # one list for all the rows of a tall cell
         spans = sum(c.colspan for c in row)
-        if spans != len(self.weights):
-            raise ValueError(f"the row's cells span {spans} columns; the table has {len(self.weights)}")
-        self._rows.append(_Row(row, _color(background, "background"), header))
+        free = sum(1 for c in covers if c is None)
+        if spans != free:
+            raise ValueError(f"the row's cells span {spans} columns; the table has {len(self.weights)}"
+                             + (f", {free} of them not covered by cells of rows above" if above else ""))
+        columns = []
+        column = 0
+        for index, cell in enumerate(row):
+            while covers[column] is not None:
+                column += 1
+            columns.append(column)
+            for k in range(column, column + cell.colspan):
+                if covers[k] is not None:
+                    raise ValueError("a cell that spans columns runs into a cell of a row above")
+                covers[k] = (number, index, number + cell.rowspan)
+            column += cell.colspan
+        rows.append(_Row(row, _color(background, "background"), header, columns, above))
+        self._covers = covers
 
     def add_header_row(self, cells: Sequence[str | Cell], background: Color | None = None) -> None:
         """Add a row drawn at the top of the table on every page. Header rows
@@ -176,11 +210,11 @@ class Table:
 
     def add_row(self, cells: Sequence[str | Cell], background: Color | None = None) -> None:
         """Add a row: its cells (text, or :class:`Cell` for more control) must
-        span every column."""
+        span every column, but for those that cells of rows above reach into."""
         self._add(cells, background, False)
 
 
-@dataclass
+@dataclass(eq=False)
 class _Placed:
     """A cell laid out: where it is, its style and its lines."""
 
@@ -191,69 +225,81 @@ class _Placed:
     size: float
     leading: float
     lines: list[TextLine]
-    content_height: float
+
+
+@dataclass(eq=False)
+class _Shown:
+    """What a page shows of a cell: ``count`` lines from ``first`` on, from ``top`` down."""
+
+    placed: _Placed
+    row: _Row
+    key: tuple[int, int]  # its row and its index there
+    end: int  # the row after its last one
+    first: int
+    top: float
+    part: bool  # some of it is on another page: its text is aligned to the top
+    count: int = 0
+    height: float = 0.0
     resource: str = ""
-    split: bool = False  # part of a split row: aligned to the top
+
+    @property
+    def rest(self) -> int:
+        return len(self.placed.lines) - self.first
 
 
-def _content_height(font: StandardFont | TrueTypeFont, size: float, leading: float, lines: int) -> float:
+def _content_height(p: _Placed, lines: int) -> float:
     if lines == 0:
         return 0.0
-    return (font.ascent - font.descent) * size / 1000 + (lines - 1) * leading
+    return (p.font.ascent - p.font.descent) * p.size / 1000 + (lines - 1) * p.leading
 
 
-def _part_height(table: Table, placed: list[_Placed], counts: list[int]) -> float:
-    """The height of a part of a row that shows ``counts[i]`` lines of each cell."""
+def _need(table: Table, shown: _Shown, lines: int) -> float:
+    """The height of a cell that shows so many lines."""
+    return _content_height(shown.placed, lines) + 2 * table.padding
+
+
+def _fitting(table: Table, shown: _Shown, bottom: float) -> int:
+    """How many of the lines left in a cell fit between its top and ``bottom``: the test is
+    the one a whole row passes, so the count agrees with it."""
+    p = shown.placed
+    left = shown.rest
+
+    def fits(k: int) -> bool:
+        return shown.top - _need(table, shown, k) >= bottom
+
+    space = shown.top - bottom - 2 * table.padding - (p.font.ascent - p.font.descent) * p.size / 1000
+    k = 0 if space < 0 else min(left, 1 + int(min(space / p.leading, left)))
+    while k > 0 and not fits(k):
+        k -= 1
+    while k < left and fits(k + 1):
+        k += 1
+    return k
+
+
+def _row_height(table: Table, own: list[_Shown], above: list[_Shown], number: int, y: float) -> float:
+    """The height of row ``number`` from ``y`` down: that of its tallest cell, or what the cells
+    from rows above that end with it still need."""
     height = 0.0
-    for p, count in zip(placed, counts):
-        height = max(height, _content_height(p.font, p.size, p.leading, count) + 2 * table.padding)
+    for shown in own:
+        if shown.end == number + 1:
+            height = max(height, _need(table, shown, shown.rest))
+    for shown in above:
+        if shown.end == number + 1:
+            height = max(height, _need(table, shown, shown.rest) - (shown.top - y))
     return height
 
 
-def _part(table: Table, placed: list[_Placed], starts: list[int], counts: list[int]) -> tuple[list[_Placed], float]:
-    """The lines ``starts[i]`` to ``starts[i] + counts[i]`` of each cell, and the height they need."""
-    part = []
-    for p, start, count in zip(placed, starts, counts):
-        lines = p.lines[start:start + count]
-        part.append(replace(p, lines=lines, content_height=_content_height(p.font, p.size, p.leading, len(lines)),
-                            split=True))
-    return part, _part_height(table, placed, counts)
-
-
-def _fitting(table: Table, placed: list[_Placed], starts: list[int], y: float, bottom: float) -> list[int]:
-    """How many of the lines left in each cell, from ``starts``, fit between ``y`` and ``bottom``:
-    the test is the one a whole row passes, so the counts agree with it."""
-    counts = []
-    for p, start in zip(placed, starts):
-        left = len(p.lines) - start
-
-        def fits(k: int) -> bool:
-            return y - (_content_height(p.font, p.size, p.leading, k) + 2 * table.padding) >= bottom
-
-        space = y - bottom - 2 * table.padding - (p.font.ascent - p.font.descent) * p.size / 1000
-        k = 0 if space < 0 else min(left, 1 + int(min(space / p.leading, left)))
-        while k > 0 and not fits(k):
-            k -= 1
-        while k < left and fits(k + 1):
-            k += 1
-        counts.append(k)
-    return counts
-
-
-def _layout(table: Table, row: _Row, x: float, widths: list[float]) -> tuple[list[_Placed], float]:
+def _layout(table: Table, row: _Row, x: float, widths: list[float]) -> list[_Placed]:
     from .document import wrap_lines
 
     placed = []
-    height = 0.0
-    column = 0
-    for cell in row.cells:
+    for cell, column in zip(row.cells, row.columns):
         left = x
         for w in widths[column + cell.colspan:] if table.rtl else widths[:column]:
             left += w
         width = 0.0
         for w in widths[column:column + cell.colspan]:
             width += w
-        column += cell.colspan
         inner = width - 2 * table.padding
         if inner <= 0:
             raise ValueError("a column is too narrow for the padding")
@@ -261,10 +307,82 @@ def _layout(table: Table, row: _Row, x: float, widths: list[float]) -> tuple[lis
         size = cell.size or table.size
         leading = table.leading if table.leading is not None else size * 1.2
         lines = wrap_lines(font, cell.text, size, inner, cell._base)
-        content = _content_height(font, size, leading, len(lines))
-        placed.append(_Placed(cell, left, width, font, size, leading, lines, content))
-        height = max(height, content + 2 * table.padding)
-    return placed, height
+        placed.append(_Placed(cell, left, width, font, size, leading, lines))
+    return placed
+
+
+class _Section:
+    """The header rows or the body rows of a table, laid out as they are needed."""
+
+    def __init__(self, table: Table, rows: list[_Row], x: float, widths: list[float],
+                 done: dict[tuple[int, int], int]) -> None:
+        self.table = table
+        self.rows = rows
+        self.x = x
+        self.widths = widths
+        self.done = done  # lines drawn on earlier pages, of cells that go on
+        self.placed: dict[int, list[_Placed]] = {}
+
+    def layout(self, number: int) -> list[_Placed]:
+        found = self.placed.get(number)
+        if found is None:
+            found = self.placed[number] = _layout(self.table, self.rows[number], self.x, self.widths)
+        return found
+
+    def _shown(self, number: int, index: int, y: float) -> _Shown:
+        placed = self.layout(number)[index]
+        end = min(number + placed.cell.rowspan, len(self.rows))
+        first = min(self.done.get((number, index), 0), len(placed.lines))
+        return _Shown(placed, self.rows[number], (number, index), end, first, y, (number, index) in self.done)
+
+    def own(self, number: int, y: float) -> list[_Shown]:
+        """The cells of a row whose top is at ``y``."""
+        return [self._shown(number, index, y) for index in range(len(self.rows[number].cells))]
+
+    def above(self, number: int, y: float) -> list[_Shown]:
+        """The cells of rows above that reach into a row, from ``y`` on."""
+        return [self._shown(row, index, y) for row, index in self.rows[number].above]
+
+    def fits(self, number: int, y: float, bottom: float) -> bool:
+        """Whether a row, and those that cells join to it, fit between ``y`` and ``bottom``."""
+        above = self.above(number, y)
+        while True:
+            own = self.own(number, y)
+            y -= _row_height(self.table, own, above, number, y)
+            if not y >= bottom:
+                return False
+            number += 1
+            if number == len(self.rows) or not self.rows[number].above:
+                return True
+            above = [s for s in above + own if s.end > number]
+
+
+#: A row on a page: its number, itself, the cells that begin there, and its top and height.
+_Drawn = tuple[int, _Row, "list[_Shown]", float, float]
+
+
+def _finish(own: list[_Shown], above: list[_Shown], number: int, y: float, height: float) -> list[_Shown]:
+    """Ends the cells that end with a row, whose height is known now; returns those that go on."""
+    for shown in own:
+        if shown.end == number + 1:
+            shown.count = shown.rest
+            shown.height = height
+    for shown in above:
+        if shown.end == number + 1:
+            shown.count = shown.rest
+            shown.height = shown.top - y
+    return [s for s in above + own if s.end > number + 1]
+
+
+def _known(body: list[_Row], start: int, done: Sequence[tuple[int, int, int]]) -> dict[tuple[int, int], int]:
+    """The lines drawn of the cells that go on in row ``start``; empty if they are not of this table."""
+    found = {(row, index): max(lines, 0) for row, index, lines in done}
+    if not found or start == len(body):
+        return {}
+    own = [index for row, index in found if row == start]
+    if own and sorted(own) != list(range(len(body[start].cells))):
+        return {}
+    return found if all(key[0] == start or key in body[start].above for key in found) else {}
 
 
 def draw_table(page: "Page", table: Table, x: float, top: float, width: float, bottom: float,
@@ -275,151 +393,174 @@ def draw_table(page: "Page", table: Table, x: float, top: float, width: float, b
         if not isinstance(value, (int, float)) or not math.isfinite(value):
             raise ValueError(f"{name} must be a finite number")
     _positive(width, "width")
-    body = [r for r in table._rows if not r.header]
-    done: tuple[int, ...] | None = None  # lines of each cell drawn already, if the first row was split
+    body = table._body
+    given: tuple[tuple[int, int, int], ...] = ()
     if isinstance(start, TableResult):
-        start, done = start.next_row, start._lines
+        start, given = start.next_row, start._done
     if not isinstance(start, int) or isinstance(start, bool) or not 0 <= start <= len(body):
         raise ValueError(f"start must be a body row index from 0 to {len(body)}")
-    if done is not None and (start == len(body) or len(done) != len(body[start].cells)):
-        done = None  # not from this table: start the row from its beginning
+    done = _known(body, start, given)
     total = 0.0
     for w in table.weights:
         total += w
     widths = [width * w / total for w in table.weights]
-    headers = [_layout(table, r, x, widths) + (r,) for r in table._rows if r.header]
     y = top
     fresh = next_top  # where rows start on a new page
-    for _, height, _ in headers:
+    drawn: list[_Drawn] = []
+    header = _Section(table, table._headers, x, widths, {})
+    active: list[_Shown] = []  # cells that reach into the next row
+    for number, row in enumerate(table._headers):
+        own = header.own(number, y)
+        height = _row_height(table, own, active, number, y)
+        drawn.append((-1, row, own, y, height))
         y -= height
+        active = _finish(own, active, number, y, height)
         if fresh is not None:
             fresh -= height
     if y < bottom:
-        return TableResult(page, start, top, done)  # not even the header rows fit
-    rows = []  # (cells, height, row, body index, lines drawn before this part or None)
+        return TableResult(page, start, top, given)  # not even the header rows fit
+    section = _Section(table, body, x, widths, done)
+    if table._kept is not None and table._kept[0] == x and table._kept[1] == widths:
+        section.placed.update(table._kept[2])
     index = start
-    stopped: tuple[int, ...] | None = None  # lines of each cell drawn, if the last row drawn was split
+    going: list[_Shown] = []  # the cells that go on on another page
+    if start < len(body):
+        active = section.above(start, y)
+    first = active
     while index < len(body):
-        before = done if index == start else None
-        cached = table._split_layout
-        if before is not None and cached is not None and cached[0] is body[index] and cached[1] == x \
-                and cached[2] == widths:
-            full, height = cached[3], 0.0  # the height of the rest is worked out below
-        else:
-            full, height = _layout(table, body[index], x, widths)
-        placed = full
-        starts = [0] * len(full)
-        if before is not None:  # the rest of a row split on an earlier page
-            starts = [min(d, len(p.lines)) for d, p in zip(before, full)]
-            rest = [len(p.lines) - s for p, s in zip(full, starts)]
-            height = _part_height(table, full, rest)
-            if y - height >= bottom:
-                placed, height = _part(table, full, starts, rest)
+        if index == start or not body[index].above:  # rows that cells join stay together, if they fit on a page
+            if not section.fits(index, y, bottom) and not split \
+                    and (fresh is None or section.fits(index, fresh, bottom)):
+                break
+        own = section.own(index, y)
+        height = _row_height(table, own, active, index, y)
         if y - height >= bottom:
-            rows.append((placed, height, body[index], index, before))
+            drawn.append((index, body[index], first + own, y, height))
+            first = []
             y -= height
+            active = _finish(own, active, index, y, height)
             index += 1
             continue
         if split or (fresh is not None and fresh - height < bottom):  # draw the lines that fit; the rest goes on
-            counts = _fitting(table, full, starts, y, bottom)
-            if any(counts):
-                part, height = _part(table, full, starts, counts)
-                rows.append((part, height, body[index], index, before))
+            counts = [_fitting(table, shown, bottom) for shown in active + own]
+            # Lines of the row's own cells; only of those from above if it has none, or is the first on the page.
+            alone = len(drawn) == len(table._headers) or not any(shown.rest for shown in own)
+            if any(counts[len(active):]) or alone and any(
+                    count > _fitting(table, shown, y) for count, shown in zip(counts, active)):
+                height = 0.0
+                for count, shown in zip(counts, active + own):
+                    height = max(height, _need(table, shown, count) - (shown.top - y))
+                drawn.append((index, body[index], first + own, y, height))
+                first = []
                 y -= height
-                stopped = tuple(s + c for s, c in zip(starts, counts))
-                table._split_layout = (body[index], x, widths, full)
+                for count, shown in zip(counts, active + own):
+                    shown.count = count
+                    shown.height = shown.top - y
+                for shown in own:
+                    shown.height = height
+                going = active + own
         break
-    if body and not rows:
-        return TableResult(page, start, top, done)  # nothing drawn: no room for the next row, or none left
-    drawn = [(placed, height, row, None, None) for placed, height, row in headers] + rows
-    for placed, _, _, _, _ in drawn:  # every font is checked before anything is drawn
-        for p in placed:
+    if body and len(drawn) == len(table._headers):
+        return TableResult(page, start, top, given)  # nothing drawn: no room for the next row, or none left
+    if not going:  # the page ends between rows, perhaps inside cells that join them
+        going = active
+        for shown in going:
+            shown.count = _fitting(table, shown, y)
+            shown.height = shown.top - y
+    for shown in going:
+        shown.part = True
+    table._kept = (x, widths, {s.key[0]: section.layout(s.key[0]) for s in going}) if going else None
+    for _, _, cells, _, _ in drawn:  # every font is checked before anything is drawn
+        for shown in cells:
+            p = shown.placed
             if p.cell.text:
-                p.resource = page._use_font(p.font, p.cell.text, p.lines)
+                shown.resource = page._use_font(p.font, p.cell.text, p.lines[shown.first:shown.first + shown.count])
     # In a tagged document the table is a Table element of TR rows of TH and TD cells. A table
     # drawn on several pages is one element; its header rows on the later pages are artifacts.
     element = None
     headers_content = True
+    before: dict[tuple[int, int], _Element | None] = {}  # the elements of cells that go on from an earlier page
+    before_row, before_tr = -1, None
     if tagging(page):
-        if (start > 0 or done is not None) and table._element is not None and table._element[0] is page.document:
+        if (start > 0 or done) and table._element is not None and table._element[0] is page.document:
             element = table._element[1]
             headers_content = False
+            if done and table._going is not None and table._going[0] is page.document:
+                _, before, before_row, before_tr = table._going
         else:
             element = _Element("Table", page.document._current_group())
             table._element = (page.document, element)
+    elements: dict[tuple[int, int], _Element | None] = {}
+    going_tr = None
     c = page.content
     c.save_state()
-    y = top
-    for placed, height, row, number, before in drawn:
+    for number, row, cells, row_top, height in drawn:
+        content = not row.header or headers_content
         # A row split between pages is one TR element, its cells one element each.
-        elements = None
-        if element is not None and before is not None and table._split is not None:
-            document, split_row, tr, cells = table._split
-            if document is page.document and split_row == number:
-                elements = (tr, cells)
-        made = _draw_row(page, table, row, placed, y, height, element, not row.header or headers_content, elements)
-        if element is not None and number is not None and stopped is not None and number == index:
-            table._split = (page.document, number, *made)
-        y -= height
+        tr = None
+        if element is not None and content:
+            tr = before_tr if before_tr is not None and number == before_row else _Element("TR", element)
+        _draw_row(page, table, cells, row_top, tr, element is not None and not content, before,
+                  elements if number >= 0 else {})
+        if number == index:
+            going_tr = tr
     c.restore_state()
-    return TableResult(page, index, y, stopped)
+    if element is not None and going:
+        table._going = (page.document, {s.key: elements.get(s.key) for s in going}, index, going_tr)
+    return TableResult(page, index, y, tuple((*s.key, s.first + s.count) for s in going))
 
 
-def _draw_row(page: "Page", table: Table, row: _Row, placed: list[_Placed], top: float, height: float,
-              element: _Element | None, content: bool,
-              elements: tuple[_Element, list[_Element | None]] | None = None) -> tuple[_Element | None, list[_Element | None]]:
-    """Draws one row, or part of one; returns its TR element and its cells' elements, if tagged.
-    ``elements`` are those of the row's part on an earlier page, to go on with."""
+def _draw_row(page: "Page", table: Table, cells: list[_Shown], top: float, tr: _Element | None, repeated: bool,
+              before: dict[tuple[int, int], _Element | None], elements: dict[tuple[int, int], _Element | None]) -> None:
+    """Draws the cells that begin in a row on this page. With ``tr``, the row's element, those
+    whose elements are in ``before`` go on, and the others get one, which goes into ``elements``."""
     c = page.content
-    tr = None
-    cells: list[_Element | None] = []
-    artifact: _Element | None | bool = False
-    if element is not None:
-        if content:
-            tr = elements[0] if elements is not None else _Element("TR", element)
-        else:
-            artifact = begin(page, "Artifact")
-    backgrounds = [(p, p.cell.background or row.background or (table.header_background if row.header else None))
-                   for p in placed]
+    artifact = begin(page, "Artifact") if repeated else False
+    backgrounds = [(s, s.placed.cell.background or s.row.background
+                    or (table.header_background if s.row.header else None)) for s in cells]
     if any(b is not None for _, b in backgrounds):
         with marked(page, "Artifact"):
-            for p, background in backgrounds:
+            for s, background in backgrounds:
                 if background is not None:
-                    c.set_fill_rgb(*background).rectangle(p.x, top - height, p.width, height).fill()
-    for i, p in enumerate(placed):
+                    c.set_fill_rgb(*background).rectangle(s.placed.x, top - s.height, s.placed.width, s.height).fill()
+    for s in cells:
+        p = s.placed
+        lines = p.lines[s.first:s.first + s.count]
         cell: _Element | None | bool = False  # marked content opened for the cell
         if tr is not None:
-            if elements is not None:  # the rest of a split row: its cells go on
-                made = elements[1][i]
-                cells.append(made)
-                if made is not None and p.cell.text and p.lines:
+            if s.key in before and not s.row.header:  # the rest of a cell
+                made = elements[s.key] = before[s.key]
+                if made is not None and p.cell.text and lines:
                     cell = made if begin_part(page, made) else False
             else:
                 attributes: dict = {"O": "Table"}
-                if row.header:
+                if s.row.header:
                     attributes["Scope"] = "Column"
                 if p.cell.colspan > 1:
                     attributes["ColSpan"] = p.cell.colspan
-                tag = "TH" if row.header else "TD"
-                if p.cell.text and p.lines:
+                if s.end - s.key[0] > 1:
+                    attributes["RowSpan"] = s.end - s.key[0]
+                tag = "TH" if s.row.header else "TD"
+                if p.cell.text and lines:
                     cell = begin(page, tag, attributes=attributes, parent=tr)
-                    cells.append(cell if isinstance(cell, _Element) else None)
+                    elements[s.key] = cell if isinstance(cell, _Element) else None
                 else:  # an empty cell, or one whose lines all go on the next page
-                    cells.append(_Element(tag, tr, attributes=attributes))
-        if not p.cell.text or not p.lines:
+                    elements[s.key] = _Element(tag, tr, attributes=attributes)
+        if not p.cell.text or not lines:
             continue
-        valign = "top" if p.split else p.cell.valign or table.valign
+        content = _content_height(p, len(lines))
+        valign = "top" if s.part else p.cell.valign or table.valign
         if valign == "top":
             text_top = top - table.padding
         elif valign == "middle":
-            text_top = top - (height - p.content_height) / 2
+            text_top = top - (s.height - content) / 2
         else:
-            text_top = top - height + table.padding + p.content_height
+            text_top = top - s.height + table.padding + content
         align = p.cell.align or table.align
         c.set_fill_rgb(*(p.cell.color or table.color))  # type: ignore[misc]
-        c.begin_text().set_font(p.resource, p.size)
+        c.begin_text().set_font(s.resource, p.size)
         baseline = text_top - p.font.ascent * p.size / 1000
-        for line in p.lines:
+        for line in lines:
             line_width = line.width * p.size / 1000
             if align == "left":
                 left = p.x + table.padding
@@ -432,12 +573,10 @@ def _draw_row(page: "Page", table: Table, row: _Row, placed: list[_Placed], top:
             baseline -= p.leading
         c.end_text()
         end(page, cell)
-    if table.border_width > 0:
+    if table.border_width > 0 and cells:
         with marked(page, "Artifact"):
             c.set_line_width(table.border_width).set_stroke_rgb(*table.border_color)  # type: ignore[misc]
-            for p in placed:
-                c.rectangle(p.x, top - height, p.width, height)
+            for s in cells:
+                c.rectangle(s.placed.x, top - s.height, s.placed.width, s.height)
             c.stroke()
     end(page, artifact)
-    return tr, cells
-

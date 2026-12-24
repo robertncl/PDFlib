@@ -1205,6 +1205,8 @@ class Document(Tagging):
         would not fit on a new page either: then it is split at once, between
         lines of its cells' text, over as many pages as it needs. With
         ``split_rows``, every row that reaches the end of a page is split there.
+        Rows that a cell joins (``rowspan``) count as one row here, but are split
+        between them where that is possible.
 
         Raises ValueError if the header rows and one line of a row do not fit
         on a page."""
@@ -1219,7 +1221,7 @@ class Document(Tagging):
             before = result
             page = self.add_page(page.width, page.height)
             result = draw_table(page, table, x, rest, width, bottom, before, split_rows, rest)
-            if result.next_row == before.next_row and result._lines == before._lines:  # not even on a new page
+            if result.next_row == before.next_row and result._done == before._done:  # not even on a new page
                 raise ValueError(f"row {before.next_row} of the table, with the header rows, "
                                  "does not fit on a page, not even one line of it")
         return result

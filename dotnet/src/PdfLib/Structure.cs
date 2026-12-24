@@ -268,7 +268,7 @@ internal static class Structure
     }
 
     /// <summary>Attributes of a table cell (14.8.5.7): the owner, the scope of a header, the columns spanned.</summary>
-    internal static List<(string Key, object Value)> CellAttributes(bool header, int colspan)
+    internal static List<(string Key, object Value)> CellAttributes(bool header, int colspan, int rowspan)
     {
         var a = new List<(string, object)> { ("O", "Table") };
         if (header)
@@ -278,6 +278,10 @@ internal static class Structure
         if (colspan > 1)
         {
             a.Add(("ColSpan", colspan));
+        }
+        if (rowspan > 1)
+        {
+            a.Add(("RowSpan", rowspan));
         }
         return a;
     }
