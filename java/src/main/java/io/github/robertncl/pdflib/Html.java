@@ -421,6 +421,10 @@ final class Html {
 
     /** The most work the style sheets may take: for each element, the rules that may apply to it and their declarations. */
     static final long MAX_STYLE_WORK = 50_000_000;
+    private static final int MAX_BOXES = 8; // floats deeper in each other are laid out as if they did not float
+    private static final int MAX_BESIDE = 200; // floats next to each other; more go below them
+    private static final double SLACK = 0.001; // added to the width of text, for it not to wrap
+    private static final double NEAR = 1e-6; // lengths closer than this are the same
 
     private static final Pattern SELECTOR = Pattern.compile("(\\*|[a-zA-Z][a-zA-Z0-9-]*)?((?:[.#][a-zA-Z0-9_-]+)*)");
     private static final Pattern PART = Pattern.compile("[.#][a-zA-Z0-9_-]+");
@@ -822,6 +826,10 @@ final class Html {
         boolean border;
         boolean rtl;
         String bidi = "normal"; // the unicode-bidi property
+        String floats = "none"; // left, right or none
+        String clear = "none"; // left, right, both or none
+        boolean contain; // floats inside do not reach out of the block, nor do those outside reach in
+        boolean borderBox; // the width includes the padding
 
         /** A new style with this one's inherited properties. */
         Style child() {
@@ -840,6 +848,27 @@ final class Html {
             s.listStyle = listStyle;
             s.rise = rise;
             s.rtl = rtl;
+            return s;
+        }
+
+        /** A style with all the same properties. */
+        Style copy() {
+            Style s = child();
+            s.display = display;
+            s.background = background;
+            s.margin = margin;
+            s.padding = padding;
+            s.breakBefore = breakBefore;
+            s.breakAfter = breakAfter;
+            s.width = width;
+            s.widthPct = widthPct;
+            s.height = height;
+            s.border = border;
+            s.bidi = bidi;
+            s.floats = floats;
+            s.clear = clear;
+            s.contain = contain;
+            s.borderBox = borderBox;
             return s;
         }
 
@@ -931,9 +960,37 @@ final class Html {
                 switch (v) {
                     case "none", "block", "inline", "list-item", "table" -> s.display = v;
                     case "inline-block", "inline-flex", "inline-grid" -> s.display = "inline";
-                    case "flex", "grid", "flow-root" -> s.display = "block";
+                    case "flex", "grid", "flow-root" -> {
+                        s.display = "block";
+                        s.contain = true;
+                    }
                     default -> {
                     }
+                }
+            }
+            case "float", "clear" -> {
+                if (v.equals("inline-start") || v.equals("inline-end")) {
+                    v = parent.rtl == v.equals("inline-start") ? "right" : "left";
+                }
+                if (Set.of("left", "right", "none").contains(v) || (v.equals("both") && name.equals("clear"))) {
+                    if (name.equals("float")) {
+                        s.floats = v;
+                    } else {
+                        s.clear = v;
+                    }
+                }
+            }
+            case "overflow", "overflow-x", "overflow-y" -> {
+                switch (v) {
+                    case "hidden", "auto", "scroll" -> s.contain = true;
+                    case "visible", "clip" -> s.contain = false;
+                    default -> {
+                    }
+                }
+            }
+            case "box-sizing" -> {
+                if (v.equals("border-box") || v.equals("content-box")) {
+                    s.borderBox = v.equals("border-box");
                 }
             }
             case "color" -> {
@@ -1210,8 +1267,26 @@ final class Html {
         }
     }
 
-    /** What lines break between: a word (perhaps in several styles, with images). */
-    record Atom(Part space, List<Part> parts, List<String> anchors, double width) {
+    /**
+     * What lines break between: a word (perhaps in several styles, with images). The floats are those
+     * that come before it, or in it; there may be no parts then.
+     */
+    record Atom(Part space, List<Part> parts, List<String> anchors, double width, List<Box> floats) {
+    }
+
+    /**
+     * An element laid out on its own, at a place that others leave to it: a float. The link is the
+     * address of the one it is in; the width and height are with its margins.
+     */
+    record Box(Node node, Style style, String link, double width, double height, String clear) {
+    }
+
+    /** A float drawn on this page, at the left or not, with the side of it that faces the text. */
+    record Beside(boolean left, double edge, double top, double bottom) {
+    }
+
+    /** The narrowest and the widest that content makes an element. */
+    record Widths(double low, double high) {
     }
 
     static final class Line {
@@ -1221,14 +1296,23 @@ final class Html {
         boolean full; // the text goes on on the next line, and not because of a line break
     }
 
-    /** Inline content: text, a line break, an image, an anchor, or the controls around an element. */
-    record Item(int kind, String text, Style style, String link, Part part) {
+    /** Inline content: text, a line break, an image, an anchor, the controls around an element, or a float. */
+    record Item(int kind, String text, Style style, String link, Part part, Box box) {
         static final int TEXT = 0;
         static final int BREAK = 1;
         static final int IMAGE = 2;
         static final int ANCHOR = 3;
         static final int OPEN = 4;
         static final int CLOSE = 5;
+        static final int FLOAT = 6;
+
+        Item(int kind, String text, Style style, String link, Part part) {
+            this(kind, text, style, link, part, null);
+        }
+
+        Item(int kind, Box box) {
+            this(kind, null, null, null, null, box);
+        }
     }
 
     static final class ListState {
@@ -1267,23 +1351,23 @@ final class Html {
         final double pageWidth;
         final double pageHeight;
         final double top;
-        final double bottom;
+        double bottom;
         double left;
         double right;
         final double base;
-        final Map<String, TrueTypeFont[]> fonts = new LinkedHashMap<>();
+        final Map<String, TrueTypeFont[]> fonts;
         final String defaultFamily;
         final Path baseDir;
         final boolean bookmarks;
         final Rules rules;
-        final Map<String, Font> fontCache = new HashMap<>();
-        final Map<String, Image> images = new HashMap<>();
+        final Map<String, Font> fontCache;
+        final Map<String, Image> images;
         Page page;
         double y;
         double pending; // a vertical margin not yet applied: margins collapse
         boolean pageUsed;
         boolean forceBreak;
-        final List<Background> backgrounds = new ArrayList<>();
+        List<Background> backgrounds = new ArrayList<>();
         List<String> pendingAnchors = new ArrayList<>();
         List<Heading> pendingHeadings = new ArrayList<>();
         Marker marker;
@@ -1294,8 +1378,60 @@ final class Html {
         Structure.Element element; // the structure element of the paragraph being drawn
         String linkHref; // the address and element of the link text drawn last, or null
         Structure.Element linkElement;
+        List<Beside> floats = new ArrayList<>();
+        // What floats draw, and the lowest edge of theirs. It waits until no background can be painted over it.
+        List<byte[]> over = new ArrayList<>();
+        double overBottom;
+        final double tallest;
+        int depth; // how many boxes the layout is in
+        int nested; // these, and the floats that are too high to be one
+        boolean fixed; // in a box, where pages do not end
+        String within; // the address of the link that the box is in
+        boolean sizing; // only looking for widths
+        // What is known of the elements in the box being laid out, and whether it is still needed after the box.
+        int hold;
+        final Map<Node, Style> styles;
+        final Map<Node, Widths> widths;
+        final Map<Node, Map<Double, Double>> heights;
+
+        /** A layout that draws in a document of its own, to see how high something in {@code of} is. */
+        Layout(Layout of) {
+            this.rules = of.rules;
+            this.doc = new Document();
+            this.pageWidth = of.pageWidth;
+            this.pageHeight = of.pageHeight;
+            this.top = of.top;
+            this.bottom = of.bottom;
+            this.left = of.left;
+            this.right = of.right;
+            this.base = of.base;
+            this.fonts = of.fonts;
+            this.fontCache = of.fontCache;
+            this.images = of.images;
+            this.defaultFamily = of.defaultFamily;
+            this.baseDir = of.baseDir;
+            this.bookmarks = false;
+            this.page = doc.addPage(pageWidth, pageHeight);
+            this.y = of.y;
+            this.tallest = of.tallest;
+            this.depth = of.depth;
+            this.nested = of.nested;
+            this.hold = 1;
+            this.styles = of.styles;
+            this.widths = of.widths;
+            this.heights = of.heights;
+            for (ListState list : of.lists) {
+                lists.add(new ListState(list.ordered, list.counter));
+            }
+        }
 
         Layout(Document doc, HtmlOptions o, Rules rules) {
+            this.fonts = new LinkedHashMap<>();
+            this.fontCache = new HashMap<>();
+            this.images = new HashMap<>();
+            this.styles = new java.util.IdentityHashMap<>();
+            this.widths = new java.util.IdentityHashMap<>();
+            this.heights = new java.util.IdentityHashMap<>();
             this.rules = rules;
             this.doc = doc;
             this.pageWidth = o.width;
@@ -1313,11 +1449,24 @@ final class Html {
             this.bookmarks = o.bookmarks;
             this.page = doc.addPage(pageWidth, pageHeight);
             this.y = top;
+            this.tallest = top - bottom;
         }
 
         // -- styles and fonts
 
         Style style(Node node, Style parent, String parentTag) {
+            if (depth == 0 && !sizing) {
+                return findStyle(node, parent, parentTag);
+            }
+            Style found = styles.get(node);
+            if (found == null) {
+                found = findStyle(node, parent, parentTag);
+                styles.put(node, found);
+            }
+            return found;
+        }
+
+        private Style findStyle(Node node, Style parent, String parentTag) {
             Style s = parent.child();
             List<Declaration> declarations = new ArrayList<>(UA_RULES.getOrDefault(node.tag, List.of()));
             if ((node.tag.equals("ul") || node.tag.equals("ol"))
@@ -1369,6 +1518,16 @@ final class Html {
                         declarations.add(new Declaration(key, a.get(key)));
                     }
                 }
+            }
+            if (node.tag.equals("img") || node.tag.equals("table")) {
+                String align = strip(a.getOrDefault("align", ""));
+                if (lower(align).equals("left") || lower(align).equals("right")) {
+                    declarations.add(new Declaration("float", align));
+                }
+            }
+            if (node.tag.equals("br") && a.containsKey("clear")) {
+                String clear = lower(strip(a.get("clear")));
+                declarations.add(new Declaration("clear", clear.equals("all") ? "both" : clear));
             }
             if (node.tag.equals("table") && a.containsKey("border")) {
                 String border = strip(a.get("border"));
@@ -1464,6 +1623,8 @@ final class Html {
         // -- pages
 
         void newPage() {
+            flush(page);
+            floats = new ArrayList<>();
             page = doc.addPage(pageWidth, pageHeight);
             y = top;
             pending = 0.0;
@@ -1475,18 +1636,34 @@ final class Html {
             if (dy <= 0) {
                 return;
             }
+            if (!over.isEmpty() && y <= overBottom + NEAR) {
+                flush(page);
+            }
             for (Background b : backgrounds) {
                 page.drawRect(b.left(), y - dy, b.right() - b.left(), dy, null, b.color(), 1);
             }
             y -= dy;
         }
 
-        /** Make room for {@code height} points, on a new page if this one is full, and apply the pending margin. */
-        void ensure(double height) {
-            if (pageUsed && (forceBreak || y - pending - height < bottom)) {
+        /** Draw what floats have left for later. */
+        void flush(Page on) {
+            for (byte[] data : over) {
+                on.getContent().raw(data);
+            }
+            over = new ArrayList<>();
+        }
+
+        /** Go on to a new page if this one does not have room for {@code height} points. */
+        void fit(double height) {
+            if (pageUsed && !fixed && (forceBreak || y - pending - height < bottom)) {
                 newPage();
             }
             forceBreak = false;
+        }
+
+        /** Make room for {@code height} points, on a new page if this one is full, and apply the pending margin. */
+        void ensure(double height) {
+            fit(height);
             advance(pending);
             pending = 0.0;
         }
@@ -1517,7 +1694,7 @@ final class Html {
             List<Item> items = new ArrayList<>();
             for (Object kid : node.kids) {
                 if (kid instanceof String text) {
-                    items.add(new Item(Item.TEXT, text, s, null, null));
+                    items.add(new Item(Item.TEXT, text, s, within, null));
                     continue;
                 }
                 Node k = (Node) kid;
@@ -1525,30 +1702,57 @@ final class Html {
                 if (ks.display.equals("none")) {
                     continue;
                 }
+                if (isFloat(k, ks)) {
+                    Box box = box(k, ks, within);
+                    if (box.height() <= tallest) {
+                        items.add(new Item(Item.FLOAT, box));
+                        continue;
+                    }
+                    paragraph(items, s, tag); // it needs pages of its own
+                    items = new ArrayList<>();
+                    tall(box);
+                    continue;
+                }
                 if (ks.display.equals("block") || ks.display.equals("list-item") || ks.display.equals("table")) {
                     paragraph(items, s, tag);
                     items = new ArrayList<>();
-                    block(k, ks);
+                    block(k, ks, false);
                 } else {
-                    inline(k, ks, null, items);
+                    inline(k, ks, within, items);
                 }
             }
             paragraph(items, s, tag);
         }
 
-        void block(Node node, Style s) {
+        void block(Node node, Style s, boolean boxed) {
             if (s.breakBefore) {
                 forceBreak = true;
             }
-            pending = Math.max(pending, s.margin[0] + s.padding[0]);
+            pending = Math.max(pending, s.margin[0] + (boxed ? 0.0 : s.padding[0]));
             double savedLeft = left;
             double savedRight = right;
             left += s.margin[3];
             right -= s.margin[1];
+            boolean cleared = clear(s.clear);
+            Page firstPage = page;
+            double startY = y;
+            double startPending = pending;
+            boolean alone = s.contain || s.display.equals("table") || node.tag.equals("table") || node.tag.equals("hr");
+            if (alone && beside()) {
+                makeWay(node, s);
+            }
+            List<Beside> outside = floats;
+            if (s.contain) {
+                floats = new ArrayList<>();
+            }
             Color background = s.background;
             if (background != null) {
                 ensure(0);
                 backgrounds.add(new Background(background, left, right));
+            }
+            if (boxed) {
+                ensure(0);
+                advance(s.padding[0]);
             }
             left += s.padding[3];
             right -= s.padding[1];
@@ -1590,7 +1794,7 @@ final class Html {
                 page.drawLine(left, lineTop - 0.5, right, lineTop - 0.5, 1, GRAY);
             } else if (tag.equals("img")) {
                 List<Item> items = new ArrayList<>();
-                inline(node, s, null, items);
+                inline(node, s, within, items);
                 paragraph(items, s, "P");
             } else {
                 flow(node, s, HEADINGS.contains(tag) ? "H" + tag.charAt(1) : "P");
@@ -1600,6 +1804,24 @@ final class Html {
             }
             left = savedLeft;
             right = savedRight;
+            if (cleared && page == firstPage && y == startY && pending == startPending) {
+                leave(); // an empty block, there to clear floats
+            }
+            if (s.contain) {
+                if (clear("both")) {
+                    leave();
+                }
+                floats = page == firstPage ? outside : new ArrayList<>();
+            }
+            if (boxed) {
+                advance(pending);
+                advance(s.padding[2]);
+                pending = s.margin[2];
+                if (background != null) {
+                    backgrounds.remove(backgrounds.size() - 1);
+                }
+                return;
+            }
             pending = Math.max(pending, s.margin[2] + s.padding[2]);
             if (background != null) {
                 if (y - pending >= bottom) {
@@ -1612,6 +1834,593 @@ final class Html {
                 forceBreak = true;
             }
         }
+
+        // -- floats
+
+        boolean isFloat(Node node, Style s) {
+            return !s.floats.equals("none") && !node.tag.equals("br") && nested < MAX_BOXES;
+        }
+
+        /** Whether there are floats next to what comes now; forgets those that end above. */
+        boolean beside() {
+            double at = y - pending;
+            floats.removeIf(f -> !(f.bottom() < at - NEAR));
+            return !floats.isEmpty();
+        }
+
+        /** The left and right edges of what floats leave free from {@code from} down. */
+        double[] band(double from, double height) {
+            double l = left;
+            double r = right;
+            double low = from - height;
+            for (Beside f : floats) {
+                if (f.bottom() < from - NEAR && (f.top() > low + NEAR || f.top() >= from - NEAR)) {
+                    if (f.left()) {
+                        l = Math.max(l, f.edge());
+                    } else {
+                        r = Math.min(r, f.edge());
+                    }
+                }
+            }
+            return new double[] {l, r};
+        }
+
+        /** The first bottom edge of a float below {@code from}. */
+        double belowNext(double from) {
+            double found = Double.NEGATIVE_INFINITY;
+            for (Beside f : floats) {
+                if (f.bottom() < from - NEAR) {
+                    found = Math.max(found, f.bottom());
+                }
+            }
+            return found == Double.NEGATIVE_INFINITY ? from : found;
+        }
+
+        /** {@code from}, or below the floats at {@code sides} if that is lower. */
+        double below(String sides, double from) {
+            for (Beside f : floats) {
+                if (sides.equals("both") || sides.equals(f.left() ? "left" : "right")) {
+                    from = Math.min(from, f.bottom());
+                }
+            }
+            return from;
+        }
+
+        /** What comes now goes below the floats at {@code sides}; whether that moves it. */
+        boolean clear(String sides) {
+            if (!sides.equals("none") && !floats.isEmpty()) {
+                double from = y - pending;
+                double low = below(sides, from);
+                if (low < from) {
+                    pending = y - low;
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        /** Take up the pending space: margins that follow come after it. */
+        void leave() {
+            advance(pending);
+            pending = 0.0;
+        }
+
+        /** Put a block that floats do not reach into beside them, or below if it is too wide. */
+        void makeWay(Node node, Style s) {
+            double inner = s.padding[1] + s.padding[3];
+            double need;
+            if (s.width != null) {
+                need = s.width + inner;
+            } else if (s.widthPct != null) {
+                need = (right - left - inner) * s.widthPct / 100 + inner;
+            } else {
+                need = natural(node, s).low() - s.margin[1] - s.margin[3];
+            }
+            need = Math.min(need, right - left);
+            double start = y - pending;
+            double from = start;
+            double[] free;
+            while (true) {
+                free = band(from, Double.POSITIVE_INFINITY);
+                if (need <= free[1] - free[0] + NEAR || (free[0] == left && free[1] == right)) {
+                    break;
+                }
+                double low = belowNext(from);
+                if (low >= from) {
+                    break;
+                }
+                from = low;
+            }
+            if (from < start) {
+                pending = y - from;
+            }
+            left = free[0];
+            right = free[1];
+        }
+
+        /** The narrowest and the widest that an element's content makes it, with its margins. */
+        Widths natural(Node node, Style s) {
+            Widths found = widths.get(node);
+            if (found != null) {
+                return found;
+            }
+            boolean before = sizing;
+            sizing = true;
+            double low = 0.0;
+            double high = 0.0;
+            List<Item> items = new ArrayList<>();
+            if (s.display.equals("table") || node.tag.equals("table")) {
+                Widths w = naturalTable(node, s);
+                low = w.low();
+                high = w.high();
+            } else if (node.tag.equals("img")) {
+                inline(node, s, null, items);
+                Widths w = naturalRun(items, s);
+                low = w.low();
+                high = w.high();
+            } else {
+                for (Object kid : node.kids) {
+                    if (kid instanceof String text) {
+                        items.add(new Item(Item.TEXT, text, s, null, null));
+                        continue;
+                    }
+                    Node k = (Node) kid;
+                    Style ks = style(k, s, node.tag);
+                    if (ks.display.equals("none")) {
+                        continue;
+                    }
+                    if (!ks.floats.equals("none") && !k.tag.equals("br")) {
+                        items.add(new Item(Item.FLOAT, new Box(k, ks, null, 0, 0, ks.clear)));
+                    } else if (ks.display.equals("block") || ks.display.equals("list-item")
+                            || ks.display.equals("table")) {
+                        Widths a = naturalRun(items, s);
+                        items = new ArrayList<>();
+                        Widths b = natural(k, ks);
+                        low = Math.max(low, Math.max(a.low(), b.low()));
+                        high = Math.max(high, Math.max(a.high(), b.high()));
+                    } else {
+                        inline(k, ks, null, items);
+                    }
+                }
+                Widths a = naturalRun(items, s);
+                low = Math.max(low, a.low());
+                high = Math.max(high, a.high());
+            }
+            sizing = before;
+            double inner = s.padding[1] + s.padding[3];
+            if (s.width != null && (!s.floats.equals("none") || node.tag.equals("table")) && !node.tag.equals("img")) {
+                low = s.borderBox ? Math.max(0.0, s.width - inner) : s.width;
+                high = low;
+            }
+            double outer = inner + s.margin[1] + s.margin[3];
+            found = new Widths(low + outer, high + outer);
+            widths.put(node, found);
+            return found;
+        }
+
+        /** As {@link #natural}, for a run of inline content. */
+        Widths naturalRun(List<Item> items, Style s) {
+            double low = 0.0;
+            double high = 0.0;
+            if (items.isEmpty()) {
+                return new Widths(low, high);
+            }
+            double line = 0.0;
+            double beside = 0.0;
+            for (Object object : atoms(items, s, new ArrayList<>())) {
+                if (object instanceof Style) {
+                    line = 0.0;
+                    continue;
+                }
+                Atom atom = (Atom) object;
+                for (Box box : atom.floats()) {
+                    Widths w = natural(box.node(), box.style());
+                    low = Math.max(low, w.low());
+                    beside += w.high() + SLACK;
+                }
+                if (atom.space() != null && line > 0) {
+                    line += partWidth(atom.space());
+                }
+                line += atom.width();
+                low = Math.max(low, atom.width());
+                high = Math.max(high, line);
+            }
+            return new Widths(low, high + beside);
+        }
+
+        /** A float with its width, and the height it will take. */
+        Box box(Node node, Style s, String link) {
+            if (sizing) {
+                return new Box(node, s, link, 0, 0, s.clear);
+            }
+            double room = right - left;
+            double inner = s.padding[1] + s.padding[3];
+            double margins = s.margin[1] + s.margin[3];
+            Double width = s.width;
+            if (width == null && s.widthPct != null && s.widthPct > 0) {
+                width = room * s.widthPct / 100;
+            }
+            String clear = s.clear;
+            s = s.copy();
+            s.breakBefore = false;
+            s.breakAfter = false;
+            s.clear = "none";
+            if (width != null && s.borderBox) {
+                width = Math.max(1.0, width - inner);
+            }
+            s.width = width;
+            s.widthPct = null;
+            if (node.tag.equals("img")) {
+                List<Item> items = new ArrayList<>();
+                double before = right;
+                right = left + Math.max(1.0, room - inner - margins);
+                image(node, s, link, items);
+                right = before;
+                if (!items.isEmpty() && items.get(0).kind() == Item.IMAGE) {
+                    width = items.get(0).part().width;
+                    s.lhAbs = 0.0; // nothing but the image
+                } else {
+                    width = null;
+                }
+            }
+            double w;
+            if (width == null) {
+                Widths natural = natural(node, s);
+                w = Math.min(Math.max(natural.low(), room), natural.high() + SLACK);
+            } else {
+                w = width + (inner + margins);
+            }
+            w = Math.max(1.0, Math.min(w, room));
+            Map<Double, Double> known = heights.computeIfAbsent(node, n -> new HashMap<>());
+            Double height = known.get(w);
+            if (height == null) {
+                Layout trial = new Layout(this);
+                height = trial.top - trial.drawBox(new Box(node, s, link, w, 0, clear), left, trial.top);
+                known.put(w, height);
+            }
+            return new Box(node, s, link, w, height, clear);
+        }
+
+        /** Draw a box with its top left corner at (x, from), margins included; returns its bottom. */
+        double drawBox(Box box, double x, double from) {
+            double savedLeft = left;
+            double savedRight = right;
+            double savedBottom = bottom;
+            double savedY = y;
+            double savedPending = pending;
+            boolean savedBreak = forceBreak;
+            List<Background> savedBackgrounds = backgrounds;
+            Marker savedMarker = marker;
+            Structure.Element savedElement = element;
+            String savedHref = linkHref;
+            Structure.Element savedLink = linkElement;
+            List<Beside> savedFloats = floats;
+            List<byte[]> savedOver = over;
+            double savedOverBottom = overBottom;
+            String savedWithin = within;
+            boolean savedFixed = fixed;
+            ContentBuilder content = page.replaceContent(new ContentBuilder());
+            left = x;
+            right = x + box.width();
+            bottom = -1e9;
+            y = from;
+            pending = 0.0;
+            forceBreak = false;
+            backgrounds = new ArrayList<>();
+            marker = null;
+            element = null;
+            linkHref = null;
+            linkElement = null;
+            floats = new ArrayList<>();
+            over = new ArrayList<>();
+            overBottom = from;
+            Node node = box.node();
+            within = node.tag.equals("a") && node.attrs.containsKey("href") ? strip(node.attrs.get("href")) : box.link();
+            fixed = true;
+            depth++;
+            nested++;
+            Style s = box.style();
+            boolean contain = s.contain;
+            s.contain = true;
+            block(node, s, true);
+            s.contain = contain;
+            advance(pending);
+            flush(page);
+            depth--;
+            nested--;
+            double end = y;
+            byte[] data = page.replaceContent(content).getData();
+            left = savedLeft;
+            right = savedRight;
+            bottom = savedBottom;
+            y = savedY;
+            pending = savedPending;
+            forceBreak = savedBreak;
+            backgrounds = savedBackgrounds;
+            marker = savedMarker;
+            element = savedElement;
+            linkHref = savedHref;
+            linkElement = savedLink;
+            floats = savedFloats;
+            over = savedOver;
+            overBottom = over.isEmpty() ? end : Math.min(savedOverBottom, end);
+            within = savedWithin;
+            fixed = savedFixed;
+            over.add(data);
+            pageUsed = true;
+            forget();
+            return end;
+        }
+
+        void forget() {
+            if (depth == 0 && hold == 0) {
+                styles.clear();
+                widths.clear();
+                heights.clear();
+            }
+        }
+
+        /** Lay out a float that is higher than a page: as a block of its width. */
+        void tall(Box box) {
+            clear(box.clear());
+            double savedLeft = left;
+            double savedRight = right;
+            if (box.style().floats.equals("left")) {
+                right = left + box.width();
+            } else {
+                left = right - box.width();
+            }
+            nested++;
+            hold++; // the floats in it have been measured with it
+            block(box.node(), box.style(), false);
+            hold--;
+            nested--;
+            forget();
+            left = savedLeft;
+            right = savedRight;
+        }
+
+        /** Draw a float at the first place that has room for it. */
+        void putFloat(Box box) {
+            beside();
+            if (forceBreak) {
+                fit(0);
+            }
+            double from = y - pending;
+            for (Beside f : floats) { // not above an earlier one
+                from = Math.min(from, f.top());
+            }
+            from = below(box.clear(), from);
+            if (floats.size() >= MAX_BESIDE) {
+                from = below("both", from);
+            }
+            double l;
+            double r;
+            while (true) {
+                double[] free = band(from, 0.0);
+                l = free[0];
+                r = free[1];
+                if (box.width() <= r - l + NEAR || (l == left && r == right)) {
+                    break;
+                }
+                from = belowNext(from);
+            }
+            if (!fixed && from - box.height() < bottom - NEAR) {
+                newPage();
+                from = y;
+                l = left;
+                r = right;
+            }
+            boolean atLeft = box.style().floats.equals("left");
+            double end = drawBox(box, atLeft ? l : r - box.width(), from);
+            if (from - end > NEAR) {
+                floats.add(new Beside(atLeft, atLeft ? l + box.width() : r - box.width(), from, end));
+            }
+        }
+
+        /** Lay out inline content line by line, beside floats and with floats in it. */
+        void wrapped(List<Object> atoms, Style s, String tag) {
+            int last = -1;
+            for (int i = 0; i < atoms.size(); i++) {
+                if (atoms.get(i) instanceof Atom atom && !atom.floats().isEmpty()) {
+                    last = i;
+                }
+            }
+            double[] metrics = metrics(s);
+            double least = metrics[0] + metrics[1];
+            double height = least;
+            int tries = 0;
+            int i = 0;
+            List<Box> later = new ArrayList<>(); // floats that go below the line
+            while (i < atoms.size()) {
+                if (i > last && !beside()) {
+                    for (Line line : lines(atoms.subList(i, atoms.size()), right - left)) {
+                        place(line, s, tag);
+                    }
+                    return;
+                }
+                fit(height);
+                double from = y - pending;
+                double[] free = band(from, height);
+                Line line = new Line();
+                Atom rest = null; // what is left of a word that is too long for the line
+                Style ended = null;
+                boolean stuck = false;
+                int j = i;
+                while (j < atoms.size()) {
+                    if (atoms.get(j) instanceof Style style) {
+                        ended = style;
+                        j++;
+                        break;
+                    }
+                    Atom atom = (Atom) atoms.get(j);
+                    List<Box> own = new ArrayList<>(atom.floats());
+                    atom.floats().clear();
+                    for (Box box : own) {
+                        if (!later.isEmpty()
+                                || (!line.parts.isEmpty() && line.width + box.width() > free[1] - free[0])) {
+                            later.add(box);
+                        } else {
+                            putFloat(box);
+                            from = y - pending;
+                            free = band(from, height);
+                        }
+                    }
+                    double room = free[1] - free[0];
+                    Part sp = null;
+                    if (atom.space() != null && !line.parts.isEmpty()) {
+                        sp = atom.space();
+                        sp.width = partWidth(sp);
+                    }
+                    if (!line.parts.isEmpty() && line.width + (sp != null ? sp.width : 0.0) + atom.width() > room) {
+                        line.full = true;
+                        break;
+                    }
+                    if (line.parts.isEmpty() && atom.width() > room) {
+                        if (free[0] > left || free[1] < right) {
+                            stuck = true;
+                            break;
+                        }
+                        line.parts = new ArrayList<>();
+                        List<Part> others = splitFirst(atom.parts(), room, line.parts);
+                        line.width = sum(line.parts);
+                        line.anchors.addAll(atom.anchors());
+                        if (!others.isEmpty()) {
+                            line.full = true;
+                            rest = new Atom(null, others, List.of(), sum(others), new ArrayList<>());
+                            break;
+                        }
+                        j++;
+                        continue;
+                    }
+                    line.anchors.addAll(atom.anchors());
+                    if (sp != null) {
+                        line.parts.add(sp);
+                        line.width += sp.width;
+                    }
+                    line.parts.addAll(atom.parts());
+                    line.width += atom.width();
+                    j++;
+                }
+                if (stuck) { // no room for the first word beside the floats
+                    pending = y - belowNext(from);
+                    height = least;
+                    continue;
+                }
+                if (!line.parts.isEmpty() || ended != null) {
+                    double[] extent = extent(line, s);
+                    double real = extent[0] + extent[1];
+                    if (real > height + NEAR && tries < 8) {
+                        boolean crowded = pageUsed && !fixed && from - real < bottom;
+                        double[] now = band(from, real);
+                        if (crowded || now[0] != free[0] || now[1] != free[1]) {
+                            height = real;
+                            tries++;
+                            continue;
+                        }
+                    }
+                    double savedLeft = left;
+                    double savedRight = right;
+                    if (marker != null) {
+                        marker = new Marker(marker.text(), marker.style(),
+                                marker.edge() + (marker.style().rtl ? free[1] - right : free[0] - left));
+                    }
+                    left = free[0];
+                    right = free[1];
+                    place(line, s, tag);
+                    left = savedLeft;
+                    right = savedRight;
+                } else {
+                    pendingAnchors.addAll(line.anchors);
+                }
+                i = j;
+                if (rest != null) {
+                    atoms.set(i, rest);
+                    if (i == last) { // its floats have been drawn
+                        last--;
+                    }
+                }
+                height = least;
+                tries = 0;
+                for (Box box : later) {
+                    putFloat(box);
+                }
+                later = new ArrayList<>();
+                if (ended != null && clear(ended.clear)) {
+                    leave();
+                }
+            }
+        }
+
+        /** Adds the first piece of {@link #splitWord} to {@code piece}, and returns what is left. */
+        List<Part> splitFirst(List<Part> parts, double available, List<Part> piece) {
+            double used = 0.0;
+            for (int n = 0; n < parts.size(); n++) {
+                Part part = parts.get(n);
+                if (part.image != null) {
+                    if (!piece.isEmpty() && used + part.width > available) {
+                        return parts.subList(n, parts.size());
+                    }
+                    piece.add(part);
+                    used += part.width;
+                    continue;
+                }
+                Part first;
+                Part second;
+                if (part.segment != null) {
+                    double size = part.style.size;
+                    Paragraph paragraph = part.segment.paragraph(font(part.style));
+                    double limit = (available - used) * 1000 / size;
+                    List<Integer> cuts = cuts(part, paragraph);
+                    Paragraph.Reach reached = paragraph.longest(part.start, cuts, 0, limit);
+                    if (reached.line().width > limit && !piece.isEmpty()) {
+                        return parts.subList(n, parts.size());
+                    }
+                    double width = reached.line().width * size / 1000;
+                    int cut = cuts.get(reached.index());
+                    if (cut == part.end) {
+                        piece.add(part);
+                        part.width = width;
+                        used += width;
+                        continue;
+                    }
+                    first = part.slice(part.start, cut);
+                    second = part.slice(cut, part.end);
+                    first.width = width;
+                    second.width = Math.max(0.0, part.width - width); // near enough: the line it starts measures it
+                } else {
+                    double taken = 0.0;
+                    int i = 0;
+                    while (i < part.text.length()) {
+                        String ch = chars(part.text.codePointAt(i));
+                        double w = width(part.style, ch);
+                        if ((!piece.isEmpty() || i > 0) && used + taken + w > available) {
+                            break;
+                        }
+                        taken += w;
+                        i += ch.length();
+                    }
+                    if (i == part.text.length()) {
+                        piece.add(part);
+                        used += taken;
+                        continue;
+                    }
+                    if (i == 0) {
+                        return parts.subList(n, parts.size());
+                    }
+                    first = new Part(part.style, part.link, part.text.substring(0, i), taken);
+                    second = new Part(part.style, part.link, part.text.substring(i), Math.max(0.0, part.width - taken));
+                }
+                piece.add(first);
+                List<Part> others = new ArrayList<>();
+                others.add(second);
+                others.addAll(parts.subList(n + 1, parts.size()));
+                return others;
+            }
+            return List.of();
+        }
+
+        // -- lists and tables
 
         void listItem(Node node, Style s) {
             String text = "";
@@ -1690,7 +2499,11 @@ final class Html {
         record BuiltRow(List<Cell> cells, Color background, boolean header, int known, int free) {
         }
 
-        void table(Node node, Style s) {
+        /** The rows of a table, laid out in {@code columns} columns, and its caption. */
+        record TableCells(Node caption, Style captionStyle, int columns, List<BuiltRow> built) {
+        }
+
+        private TableCells tableCells(Node node, Style s) {
             List<RowEntry> header = new ArrayList<>();
             List<RowEntry> body = new ArrayList<>();
             List<RowEntry> foot = new ArrayList<>();
@@ -1766,10 +2579,44 @@ final class Html {
                 }
                 built.add(new BuiltRow(cells, entry.style().background, r < header.size(), covers.size(), free));
             }
-            int columns = covers.size();
-            if (tableCaption != null) {
-                paragraph(new ArrayList<>(List.of(new Item(Item.TEXT, cellText(tableCaption), tableCaptionStyle, null,
-                        null))), tableCaptionStyle, "Caption");
+            return new TableCells(tableCaption, tableCaptionStyle, covers.size(), built);
+        }
+
+        private double tablePadding(Node node, Style s) {
+            Double padding = node.attrs.containsKey("cellpadding")
+                    ? length(node.attrs.get("cellpadding"), s.size, base) : null;
+            return padding == null || padding < 0 ? 3.0 : padding;
+        }
+
+        /** The narrowest and the widest that the text of its cells makes a table; its columns are equal. */
+        private Widths naturalTable(Node node, Style s) {
+            TableCells found = tableCells(node, s);
+            double low = 0.0;
+            double high = 0.0;
+            for (BuiltRow row : found.built()) {
+                for (Cell cell : row.cells()) {
+                    double a = 0.0;
+                    double b = 0.0;
+                    for (String text : cell.text.split("\n", -1)) {
+                        b = Math.max(b, cell.font.line(text).width * cell.size / 1000);
+                        for (String word : text.split(" ", -1)) {
+                            a = Math.max(a, cell.font.line(word).width * cell.size / 1000);
+                        }
+                    }
+                    low = Math.max(low, a / cell.colspan);
+                    high = Math.max(high, b / cell.colspan);
+                }
+            }
+            double extra = 2 * tablePadding(node, s) + SLACK;
+            return new Widths((low + extra) * found.columns(), (high + extra) * found.columns());
+        }
+
+        void table(Node node, Style s) {
+            TableCells found = tableCells(node, s);
+            int columns = found.columns();
+            if (found.caption() != null) {
+                paragraph(new ArrayList<>(List.of(new Item(Item.TEXT, cellText(found.caption()), found.captionStyle(),
+                        null, null))), found.captionStyle(), "Caption");
             }
             if (columns == 0) {
                 return;
@@ -1781,12 +2628,10 @@ final class Html {
             } else if (s.widthPct != null && s.widthPct > 0) {
                 width = Math.min(available * s.widthPct / 100, available);
             }
-            Double padding = node.attrs.containsKey("cellpadding")
-                    ? length(node.attrs.get("cellpadding"), s.size, base) : null;
             Table table = Table.columns(columns).font(font(s)).size(s.size).color(s.color != null ? s.color : BLACK)
-                    .padding(padding == null || padding < 0 ? 3.0 : padding)
+                    .padding(Math.min(tablePadding(node, s), width / columns / 4)) // in the narrowest columns
                     .border(s.border ? 0.75 : 0.0, BLACK).headerBackground(null).rtl(s.rtl);
-            for (BuiltRow row : built) {
+            for (BuiltRow row : found.built()) {
                 List<Object> cells = new ArrayList<>(row.cells());
                 for (int i = row.free() + columns - row.known(); i > 0; i--) {
                     cells.add(new Cell(""));
@@ -1800,6 +2645,10 @@ final class Html {
             ensure(0);
             placed(y);
             TableResult result = doc.addTable(table, s.rtl ? right - width : left, y, width, bottom, page, top);
+            if (result.page() != page) {
+                flush(page);
+                floats = new ArrayList<>();
+            }
             page = result.page();
             y = result.bottom();
             pageUsed = true;
@@ -1836,9 +2685,17 @@ final class Html {
                 } else {
                     Node k = (Node) kid;
                     Style ks = style(k, s, node.tag);
-                    if (!ks.display.equals("none")) {
-                        inline(k, ks, link, items);
+                    if (ks.display.equals("none")) {
+                        continue;
                     }
+                    if (isFloat(k, ks)) {
+                        Box box = box(k, ks, link);
+                        if (box.height() <= tallest) {
+                            items.add(new Item(Item.FLOAT, box));
+                            continue;
+                        }
+                    }
+                    inline(k, ks, link, items);
                 }
             }
             if (!controls[0].isEmpty()) {
@@ -1855,9 +2712,9 @@ final class Html {
                 }
                 return;
             }
-            double available = right - left;
+            double available = sizing ? Double.POSITIVE_INFINITY : right - left;
             Double width = s.width != null ? s.width
-                    : s.widthPct != null && s.widthPct > 0 ? Double.valueOf(available * s.widthPct / 100) : null;
+                    : s.widthPct != null && s.widthPct > 0 && !sizing ? Double.valueOf(available * s.widthPct / 100) : null;
             Double height = s.height;
             double w;
             double h;
@@ -1878,7 +2735,6 @@ final class Html {
                 h = h * available / w;
                 w = available;
             }
-            double tallest = top - bottom;
             if (h > tallest) {
                 w = w * tallest / h;
                 h = tallest;
@@ -1955,11 +2811,14 @@ final class Html {
             }
             List<String> leftover = new ArrayList<>();
             List<Object> atoms = atoms(items, s, leftover);
-            List<Line> lines = lines(atoms, right - left);
             element = null;
             linkElement = null;
-            for (Line line : lines) {
-                place(line, s, tag);
+            if (beside() || atoms.stream().anyMatch(a -> a instanceof Atom atom && !atom.floats().isEmpty())) {
+                wrapped(atoms, s, tag);
+            } else {
+                for (Line line : lines(atoms, right - left)) {
+                    place(line, s, tag);
+                }
             }
             element = null;
             linkElement = null;
@@ -1970,6 +2829,7 @@ final class Html {
         private List<Part> parts;
         private Part space;
         private List<String> atomAnchors;
+        private List<Box> atomFloats;
         private Segment segment;
         private int segmentStart; // the first atom of the segment
         private List<String> opened; // the controls open now
@@ -1982,10 +2842,19 @@ final class Html {
                         part.buffer = null;
                     }
                 }
-                atomList.add(new Atom(space, parts, atomAnchors, 0));
+                atomList.add(new Atom(space, parts, atomAnchors, 0, atomFloats));
                 parts = new ArrayList<>();
                 space = null;
                 atomAnchors = new ArrayList<>();
+                atomFloats = new ArrayList<>();
+            }
+        }
+
+        /** Floats with no word after them on the line. */
+        private void leaveFloats() {
+            if (!atomFloats.isEmpty()) {
+                atomList.add(new Atom(null, List.of(), List.of(), 0, atomFloats));
+                atomFloats = new ArrayList<>();
             }
         }
 
@@ -2016,12 +2885,13 @@ final class Html {
                     }
                     total += part.width;
                 }
-                atomList.set(i, new Atom(atom.space(), atom.parts(), atom.anchors(), total));
+                atomList.set(i, new Atom(atom.space(), atom.parts(), atom.anchors(), total, atom.floats()));
             }
         }
 
         private void lineBreak(Style s, Style block) {
             flush();
+            leaveFloats();
             endSegment();
             atomList.add(s);
             newSegment(block);
@@ -2078,6 +2948,7 @@ final class Html {
             parts = new ArrayList<>();
             space = null;
             atomAnchors = new ArrayList<>();
+            atomFloats = new ArrayList<>();
             opened = new ArrayList<>();
             if (block.bidi.equals("bidi-override") || block.bidi.equals("isolate-override")) {
                 opened.add(block.controls()[0]);
@@ -2137,10 +3008,12 @@ final class Html {
                         opened.remove(opened.size() - 1);
                         segment.add(item.text());
                     }
+                    case Item.FLOAT -> atomFloats.add(item.box());
                     default -> atomAnchors.add(item.text());
                 }
             }
             flush();
+            leaveFloats();
             endSegment();
             leftover.addAll(atomAnchors);
             List<Object> out = atomList;
@@ -2206,6 +3079,18 @@ final class Html {
             return total;
         }
 
+        /** Where a part of a word may be cut, and its end. */
+        private static List<Integer> cuts(Part part, Paragraph paragraph) {
+            List<Integer> cuts = new ArrayList<>();
+            for (int i = part.start + 1; i < part.end; i++) {
+                if (paragraph.canBreak(i)) {
+                    cuts.add(i);
+                }
+            }
+            cuts.add(part.end);
+            return cuts;
+        }
+
         /** A word too wide for a line, broken between characters. */
         List<List<Part>> splitWord(List<Part> parts, double available) {
             List<List<Part>> pieces = new ArrayList<>();
@@ -2225,13 +3110,7 @@ final class Html {
                 if (part.segment != null) {
                     double size = part.style.size;
                     Paragraph paragraph = part.segment.paragraph(font(part.style));
-                    List<Integer> cuts = new ArrayList<>();
-                    for (int i = part.start + 1; i < part.end; i++) {
-                        if (paragraph.canBreak(i)) {
-                            cuts.add(i);
-                        }
-                    }
-                    cuts.add(part.end);
+                    List<Integer> cuts = cuts(part, paragraph);
                     int start = part.start;
                     int low = 0;
                     while (low < cuts.size()) {
@@ -2282,7 +3161,8 @@ final class Html {
             return pieces;
         }
 
-        void place(Line line, Style s, String tag) {
+        /** The height of a line above and below its baseline. */
+        double[] extent(Line line, Style s) {
             double[] m = metrics(s); // every line holds the block's own text height
             double above = m[0];
             double below = m[1];
@@ -2300,6 +3180,13 @@ final class Html {
                 above = Math.max(above, a);
                 below = Math.max(below, b);
             }
+            return new double[] {above, below};
+        }
+
+        void place(Line line, Style s, String tag) {
+            double[] extent = extent(line, s);
+            double above = extent[0];
+            double below = extent[1];
             ensure(above + below);
             double lineTop = y;
             for (String name : line.anchors) {
@@ -2580,6 +3467,7 @@ final class Html {
         }
 
         void finish() {
+            flush(page);
             for (PendingLink link : links) {
                 double[] rect = Page.linkRect(link.x(), link.y(), link.width(), link.height());
                 String contents = link.element() != null ? strip(link.text()) : null;

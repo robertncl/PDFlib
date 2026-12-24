@@ -1,0 +1,43 @@
+<!DOCTYPE html>
+<html><head><title>Floats</title><style>
+.side { float: right; width: 110pt; background: #dfd; padding: 6pt; margin: 0 0 6pt 9pt }
+.shade { background-color: #eef }
+.columns { overflow: hidden; margin-bottom: 8pt }
+.column { float: left; width: 33.3333%; box-sizing: border-box; padding: 4pt }
+.item { float: left; list-style: none; margin-right: 10pt }
+</style></head><body>
+<ul style="padding: 0; overflow: hidden"><li class="item"><a href="#top">Home</a></li><li class="item">Products</li>
+<li class="item">About us</li></ul>
+<h2 id="top">Floats</h2>
+<p><img src="gray.jpg" alt="An image" width="80" height="70" style="float: left; margin-right: 8pt">A float goes to one side of
+the page, and the text that comes after it flows around it: beside it while there is room, and below it at the full
+width of the page again. It starts at the line it is in, <span style="float: right; color: #a00">like this one,</span> if
+that line has room for it.</p>
+<div class="shade"><div class="side"><b>A box</b><p>With its own paragraphs, a <a href="https://example.org/">link</a> and
+<i>styles</i>.</p></div>
+<p style="text-align: justify">The background of a block goes on under the floats in it. This paragraph is justified, so its
+lines end where the box begins, and further down at the edge of the page, once there is no box beside them any more, as
+in these last lines here.</p></div>
+<div class="columns"><div class="column" style="background: #fdd">Three columns of a third each.</div>
+<div class="column" style="background: #dfd">They float to the left, one next to the other, and the block around them holds
+them all.</div><div class="column" style="background: #ddf">The last one.</div></div>
+<ol><li>A list <img src="gray.jpg" align="right" width="40" height="40" alt="">beside a float keeps its markers.</li>
+<li>And its numbers.<br clear="all">This is below the image.</li></ol><hr>
+<div><img src="gray.jpg" align="left" width="50" height="50" alt=""><div style="overflow: hidden; padding-left: 6pt">A block
+that floats do not reach into has a column of its own beside them. Its text does not go back under the float, however
+many lines it has, and however low they reach on the page.</div></div>
+<table border="1" style="float: left; margin-right: 8pt"><tr><th>A table</th><th>1</th></tr><tr><td>can float</td><td>2</td>
+</tr></table><p>as wide as its text makes it. Averyveryveryveryveryveryveryveryveryveryverylongword goes below it.</p>
+<div style="float: left; width: 50%"><p>In a float, <span style="float: right; background: #ff8">another</span> float.</p>
+<ul><li>and</li><li>a list</li></ul></div><table border="1"><tr><td>This table</td><td>is beside it.</td></tr></table>
+<h3 style="clear: both">Next</h3>
+<div dir="rtl"><div style="float: inline-start; width: 60pt; background: #eee; font-family: Complex">الف</div><p>From right to left, the start is
+at the right.</p></div>
+<div style="float: right; width: 45%; background: #eef">A float that does not fit on the rest of the page starts the next
+one, with the line that it is in. It is never split. This one has enough text for that, with a few more words to make it
+higher than what is left of the page here.</div><p>So this text goes there with it.</p>
+<div style="float: left; width: 70%"><p>One that is higher than a page is a block of its width.</p><img src="gray.jpg"
+width="30" height="650" alt=""><p>It ends here.</p><div style="height: 1pt"><p>It has more lines than fit on this page.</p>
+<img src="gray.jpg" width="30" height="300" alt=""></div></div>
+<p>What follows comes after it.</p>
+</body></html>
