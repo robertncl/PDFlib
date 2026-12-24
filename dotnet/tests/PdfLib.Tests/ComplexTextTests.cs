@@ -43,7 +43,7 @@ public class ComplexTextTests
         Assert.Equal(ComplexSha256, Convert.ToHexString(SHA256.HashData(Sample())).ToLowerInvariant());
     }
 
-    private static string Described(TextLine line) => $"{line.Width} " + string.Join(" ", line.Parts.Select(part =>
+    internal static string Described(TextLine line) => $"{line.Width} " + string.Join(" ", line.Parts.Select(part =>
     {
         string said = part.Said.Length == 0 ? "" : "[" + string.Join(" ",
             part.Said[1..].EnumerateRunes().Select(r => r.Value.ToString("X4", CultureInfo.InvariantCulture))) + "]";

@@ -1288,7 +1288,8 @@ public final class TextExtractor {
                 String chunkText = item.chunk().text();
                 if (previousEnd != null && text.length() > 0 && text.charAt(text.length() - 1) != ' '
                         && !chunkText.startsWith(" ")) {
-                    if (item.start() - previousEnd > item.chunk().spaceWidth() * 0.5) {
+                    if (item.start() - previousEnd > item.chunk().spaceWidth() * 0.5
+                            && !UnicodeText.isSign(item.chunk().text().codePointAt(0))) {
                         text.append(' ');
                     }
                 }

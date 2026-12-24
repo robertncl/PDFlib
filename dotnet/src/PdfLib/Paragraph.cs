@@ -30,6 +30,7 @@ internal sealed class Paragraph
     private readonly string[] _forms;
     private readonly string[] _scripts;
     private int _split;
+    private HashSet<int>? _syllablesAt; // where syllables start, once needed
 
     /// <summary>A glyph, its place, and what the glyphs it is one of say.</summary>
     private readonly record struct Placed(int Glyph, long X, long Y, string Said);
@@ -81,10 +82,125 @@ internal sealed class Paragraph
     /// <summary>The characters.</summary>
     public int[] Chars => _chars;
 
-    /// <summary>Whether a word may be cut before character <c>i</c>: not between a letter and its marks.</summary>
+    /// <summary>Whether a word may be cut before character <c>i</c>: not between a letter and its marks, or inside a
+    /// syllable of a script written in them.</summary>
     public bool CanBreak(int i)
     {
-        return UnicodeText.CombiningClass(_chars[i]) == 0 && !UnicodeText.IsIgnorable(_chars[i]);
+        int c = _chars[i];
+        _syllablesAt ??= SyllableStarts();
+        return UnicodeText.CombiningClass(c) == 0 && !UnicodeText.IsIgnorable(c)
+            && UnicodeText.BidiClass(c) != UnicodeText.NSM
+            && (_syllablesAt.Contains(i) || UnicodeText.Syllabic(c) == 0 || !Syllables.IsSyllabic(_scripts[i]))
+            && !(Syllables.IsThai(_scripts[i]) && i > 0 && Syllables.IsJoined(_chars[i - 1], c));
+    }
+
+    private HashSet<int> SyllableStarts()
+    {
+        HashSet<int> output = new();
+        int start = 0;
+        for (int i = 1; i <= _chars.Length; i++)
+        {
+            if (i == _chars.Length || _scripts[i] != _scripts[start])
+            {
+                foreach (Syllables.Syllable s in Syllables.Of(_chars[start..i], _scripts[start]))
+                {
+                    output.Add(start + s.Start);
+                }
+                for (int k = start; k < i && Syllables.IsThai(_scripts[start]); k++)
+                {
+                    output.Add(k);
+                }
+                start = i;
+            }
+        }
+        return output;
+    }
+
+    /// <summary>The glyphs of characters as the font's character map has them; each character's text with the first of
+    /// them.</summary>
+    private List<Shaping.Glyph> Glyphs(List<Syllables.Made> made, List<string> saidBy, Shaping.Substitutions gsub)
+    {
+        List<Shaping.Glyph> output = new();
+        int told = 0; // characters whose text a glyph has
+        foreach (Syllables.Made m in made)
+        {
+            string text = m.Start >= told ? string.Concat(saidBy.GetRange(m.Start, m.End - m.Start)) : "";
+            told = Math.Max(told, m.End);
+            Shaping.Glyph g = new(_font.Glyph(m.C), text, Shaping.BaseGlyph, "", false, m.Start, m.End);
+            gsub.Classify(g, m.C);
+            g.Hidden = UnicodeText.IsIgnorable(m.C);
+            output.Add(g);
+        }
+        return output;
+    }
+
+    private static List<Syllables.Feature> Features(params string[] tags) =>
+        tags.Select(t => new Syllables.Feature(t, 0)).ToList();
+
+    /// <summary>The glyphs of a run in a script written in syllables, in the order they are drawn.</summary>
+    private List<Shaping.Glyph> InSyllables(int start, int end, string script, Shaping.Substitutions gsub,
+        List<string> saidBy)
+    {
+        int[] part = _chars[start..end];
+        saidBy.AddRange(part.Select(UnicodeText.ToText));
+        List<Syllables.Made> made = Syllables.Characters(part, script, _font);
+        List<Shaping.Glyph> run = Glyphs(made, saidBy, gsub);
+        try
+        {
+            if (gsub.Damaged)
+            {
+                run.RemoveAll(g => g.Hidden);
+                return run;
+            }
+            gsub.Use(script);
+            if (Syllables.IsThai(script))
+            {
+                gsub.Start(run);
+                gsub.Stage(Features("locl", "ccmp"), false, new());
+                gsub.Stage(_font.Ligatures ? Features("rlig", "calt", "rclt", "liga", "clig")
+                    : Features("rlig", "calt", "rclt"), false, new());
+                return gsub.End();
+            }
+            run = Syllables.Shape(run, made.Select(m => m.C).ToArray(), script, gsub, _font.Ligatures, at =>
+            {
+                int glyph = _font.Glyph(Syllables.Circle);
+                if (glyph == 0)
+                {
+                    return null;
+                }
+                Shaping.Glyph g = new(glyph, "", Shaping.BaseGlyph, "", false, at, at);
+                gsub.Classify(g, Syllables.Circle);
+                return g;
+            });
+        }
+        catch (FontFormatException)
+        {
+            gsub.Damaged = true;
+            run = Glyphs(made, saidBy, gsub);
+            run.RemoveAll(g => g.Hidden);
+            return run;
+        }
+        // A syllable whose glyphs are not in the order of its characters stands for them as a whole.
+        int first = 0;
+        for (int i = 1; i <= run.Count; i++)
+        {
+            if (i == run.Count || run[i].Syllable != run[first].Syllable)
+            {
+                List<Shaping.Glyph> group = run.GetRange(first, i - first);
+                if (group.Zip(group.Skip(1)).Any(p => p.First.Start > p.Second.Start))
+                {
+                    int low = group.Min(g => g.Start);
+                    int high = group.Max(g => g.End);
+                    foreach (Shaping.Glyph g in group)
+                    {
+                        g.Start = low;
+                        g.End = high;
+                    }
+                }
+                first = i;
+            }
+        }
+        return run;
     }
 
     public TextLine Line() => Line(0, _chars.Length);
@@ -178,9 +294,12 @@ internal sealed class Paragraph
         List<Placed> placed = new();
         List<Layout.Shaped> glyphs = new();
         long pen = 0;
-        foreach (int[] run in runs)
+        lock (_font.LayoutLock)
         {
-            pen = Shape(run[0], run[1], (run[2] & 1) != 0, pen, placed, glyphs);
+            foreach (int[] run in runs)
+            {
+                pen = Shape(run[0], run[1], (run[2] & 1) != 0, pen, placed, glyphs);
+            }
         }
         return Line(placed, glyphs, pen);
     }
@@ -194,7 +313,13 @@ internal sealed class Paragraph
         List<string> saidBy = new(); // the text of each character
         bool apart = false;
         bool cursive = false;
-        foreach (Formed formed in Ordered(start, end))
+        string script = _scripts[start];
+        bool syllabic = Syllables.IsSyllabic(script);
+        if (syllabic)
+        {
+            run = InSyllables(start, end, script, tables.GlyphSubstitutions, saidBy);
+        }
+        foreach (Formed formed in syllabic ? new() : Ordered(start, end))
         {
             int c = formed.Character;
             string text = formed.Text;
@@ -228,7 +353,6 @@ internal sealed class Paragraph
             apart = false;
             cursive |= formed.Form.Length > 0;
         }
-        string script = _scripts[start];
         List<Shaping.Glyph> original = new();
         foreach (Shaping.Glyph g in run)
         {
@@ -236,7 +360,7 @@ internal sealed class Paragraph
         }
         try
         {
-            if (!tables.GlyphSubstitutions.Damaged)
+            if (!tables.GlyphSubstitutions.Damaged && !syllabic)
             {
                 tables.GlyphSubstitutions.Apply(run, script, cursive, _font.Ligatures);
             }
@@ -274,10 +398,11 @@ internal sealed class Paragraph
         {
             Kern(run);
         }
+        bool narrow = !syllabic || script is "sinh" or "mymr" || Syllables.IsThai(script);
         // Marks take no room. One that no anchor places stays where its glyph draws it, over what is before.
         foreach (Shaping.Glyph g in run)
         {
-            if (g.Kind == Shaping.MarkGlyph)
+            if (g.Kind == Shaping.MarkGlyph && narrow)
             {
                 if (g.On is null && !rtl)
                 {
@@ -322,6 +447,17 @@ internal sealed class Paragraph
                     if (rtl)
                     {
                         cluster.Reverse();
+                    }
+                }
+                else if (syllabic && i > from && cluster[0].Text.Length > 0)
+                {
+                    Shaping.Glyph g = cluster[0];
+                    g.Text = string.Concat(saidBy.GetRange(g.Start, g.End - g.Start)
+                        .Where(t => !UnicodeText.IsIgnorable(char.ConvertToUtf32(t, 0))));
+                    if (g.Text.Length > 0 && _font.DrawnFor(g.Id, char.ConvertToUtf32(g.Text, 0)) != g.Text)
+                    {
+                        _split = 1 - _split; // it may stand for something else in another place
+                        g.Said = _split + g.Text;
                     }
                 }
                 order.AddRange(cluster);

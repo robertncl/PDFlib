@@ -30,8 +30,8 @@ public class FontFormatException : ArgumentException
 /// subsetting are embedded whole.
 /// </para>
 /// <para>
-/// Not done: shaping (ligatures, kerning, complex scripts, right to left text), vertical
-/// writing.
+/// Text is shaped with the font's layout tables, also text that is written right to left, joined or in
+/// syllables, or has combining marks. Not done: vertical writing.
 /// </para>
 /// <para>
 /// Every read is checked against the table it reads from, and composite glyphs are followed once
@@ -66,6 +66,10 @@ public sealed class TrueTypeFont : Font
     private Layout.Substitutions? _substitutions;
     private Layout.Kerning? _kerns;
     private Shaping? _shaping;
+
+    /// <summary>Held while the layout tables are used: they keep what they read, and the run being shaped.</summary>
+    internal object LayoutLock { get; } = new();
+
     private readonly Dictionary<long, int> _pairCache = new();
 
     /// <summary>Whether to use the font's ligatures (GSUB <c>liga</c>). Set it before drawing with the font.</summary>
@@ -76,6 +80,7 @@ public sealed class TrueTypeFont : Font
     private readonly long _cmapOffset;
     private readonly long _cmapLength;
     private readonly ConcurrentDictionary<int, int> _glyphCache = new();
+    private readonly ConcurrentDictionary<int, Dictionary<int, string>> _blocks = new(); // the first character of each glyph
 
     /// <summary>A bounds-checked big-endian reader over one table.</summary>
     private sealed class Table : Layout.IReader
@@ -544,6 +549,14 @@ public sealed class TrueTypeFont : Font
         {
             return glyphs;
         }
+        lock (LayoutLock)
+        {
+            return Ligate(glyphs);
+        }
+    }
+
+    private List<Layout.Shaped> Ligate(List<Layout.Shaped> glyphs)
+    {
         var (substitutions, _) = ReadLayout();
         if (substitutions.IsEmpty)
         {
@@ -602,7 +615,30 @@ public sealed class TrueTypeFont : Font
         UnicodeText.IsComplex(text) ? new Paragraph(this, text, true).Line() : base.Line(text);
 
     /// <summary>Whether complex text can have character <paramref name="c"/>.</summary>
-    internal bool Has(int c) => Glyph(c) != 0 || UnicodeText.IsIgnorable(c) || Paragraph.Parts(this, c).Count > 0;
+    internal bool Has(int c) => Glyph(c) != 0 || UnicodeText.IsIgnorable(c) || HasParts(c);
+
+    /// <summary>Whether the font has the letter and marks, or the vowel signs, that make up <paramref name="c"/>.</summary>
+    private bool HasParts(int c) => Paragraph.Parts(this, c).Count > 0
+        || Syllables.Signs(c) is int[] signs && signs.All(s => Glyph(s) != 0 || HasParts(s));
+
+    /// <summary>The first character with <paramref name="glyph"/> in the block of 256 that <paramref name="near"/> is
+    /// in; empty if none has it.</summary>
+    internal string DrawnFor(int glyph, int near)
+    {
+        Dictionary<int, string> block = _blocks.GetOrAdd(near >> 8, k =>
+        {
+            var found = new Dictionary<int, string>();
+            for (int c = k << 8; c <= (k << 8 | 0xFF); c++)
+            {
+                if (c is < 0xD800 or > 0xDFFF)
+                {
+                    found.TryAdd(Glyph(c), UnicodeText.ToText(c));
+                }
+            }
+            return found;
+        });
+        return glyph != 0 && block.TryGetValue(glyph, out string? text) ? text : "";
+    }
 
     internal ArgumentException NoGlyph(int c) => new($"{Name} has no glyph for '{new Rune(c)}' (U+{c:X4})");
 
@@ -650,12 +686,15 @@ public sealed class TrueTypeFont : Font
             return 0;
         }
         long key = (long)left << 16 | (long)right;
-        if (!_pairCache.TryGetValue(key, out int value))
+        lock (LayoutLock)
         {
-            var (_, kerns) = ReadLayout();
-            value = _pairCache[key] = kerns.IsEmpty ? 0 : Scale(kerns.Pair(left, right));
+            if (!_pairCache.TryGetValue(key, out int value))
+            {
+                var (_, kerns) = ReadLayout();
+                value = _pairCache[key] = kerns.IsEmpty ? 0 : Scale(kerns.Pair(left, right));
+            }
+            return value;
         }
-        return value;
     }
 
     /// <inheritdoc/>

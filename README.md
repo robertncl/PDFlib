@@ -42,6 +42,7 @@ same calls produce byte-identical files in every language.
 | OpenType CFF fonts (`.otf`, subset) and font collections (`.ttc`, `.otc`) | ✅ | ✅ | ✅ |
 | Ligatures (GSUB `liga`) and kerning (GPOS `kern`, `kern` table) for TrueType/OpenType fonts | ✅ | ✅ | ✅ |
 | Arabic, Hebrew and other right-to-left text: bidirectional order, joined letters, placed marks (GSUB, GPOS) | ✅ | ✅ | ✅ |
+| Scripts written in syllables: Devanagari and the other scripts of India, Sinhala, Khmer, Myanmar, Thai and Lao | ✅ | ✅ | ✅ |
 | Object streams and cross-reference streams on output | ✅ | ✅ | ✅ |
 | Image extraction (JPEG and JPEG 2000 as they are, others as PNG); CCITT fax, JPEG, JPEG 2000 and JBIG2 decoding | ✅ | ✅ | ✅ |
 | HTML and CSS to PDF (basic: blocks, inline styles, lists, tables, images, links) | ✅ | ✅ | ✅ |
@@ -504,6 +505,23 @@ page.draw_text_box(text, 72, 660, width=300, font=font, size=14, align="right")
   give words of a line in another order.
 - Text without such characters is drawn exactly as before.
 
+So do the scripts whose letters change places and join within a syllable: Devanagari, Bengali,
+Gurmukhi, Gujarati, Oriya, Tamil, Telugu, Kannada, Malayalam, Sinhala, Khmer and Myanmar, and the
+marks of Thai and Lao:
+
+```python
+font = TrueTypeFont.open("NotoSansDevanagari-Regular.ttf")
+page.draw_text("क्षेत्र में हिन्दी", 72, 700, font=font, size=16)
+```
+
+- The font's GSUB features make the conjuncts, half forms and rephs; fonts made for the older
+  script tags work too. Joiners (U+200C, U+200D) ask for other forms, as Unicode describes.
+- A sign without a letter is drawn on a dotted circle, if the font has one.
+- Lines are not broken inside a syllable. Thai, Lao, Khmer and Myanmar do not put spaces between
+  words, and the words are not looked up in a dictionary: a line breaks at spaces, and a longer
+  piece where it is full. Put a space where a line should rather break.
+- Copying and searching give the text in the order it was typed, again with `ActualText`.
+
 `draw_text`, text boxes, tables, form fields, annotations and HTML all use this. HTML takes the
 direction from its markup: see [HTML](#html).
 
@@ -513,10 +531,9 @@ read defensively: a damaged or hostile font raises `FontFormatError`
 (`FontFormatException` in Java and .NET), never reads out of bounds, and
 cannot loop through composite glyphs.
 
-Not yet: Indic and other scripts whose letters change places (Devanagari, Khmer,
-Myanmar), Arabic with fonts that have only the old presentation forms and no
-GSUB table, the extra final forms of Syriac alaph, kerning for the standard fonts,
-and vertical writing. CFF2 (variable `.otf`) fonts are refused.
+Not yet: other scripts written in syllables, such as Tibetan, Javanese and Tai Tham, Arabic
+with fonts that have only the old presentation forms and no GSUB table, the extra final forms
+of Syriac alaph, kerning for the standard fonts, and vertical writing. CFF2 (variable `.otf`) fonts are refused.
 
 ## HTML
 

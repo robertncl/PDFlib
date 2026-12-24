@@ -28,7 +28,7 @@ Each generated file says that it was derived from the AFM files.
 
 `tools/gen_unicode.py` reads files of the Unicode Character Database 16.0.0,
 which are not in this repository, and writes the character properties that
-right-to-left text and shaping need into generated source files:
+right-to-left text, shaping and syllables need into generated source files:
 
 - `python/src/pdflib/_unicode_tables.py`
 - `java/src/main/java/io/github/robertncl/pdflib/UnicodeTables.java`

@@ -49,6 +49,8 @@ _bidi = _Runs(_tables.BIDI)
 _joining = _Runs(_tables.JOINING)
 _combining = _Runs(_tables.COMBINING)
 _scripts = _Runs(_tables.SCRIPTS)
+_syllabic = _Runs(_tables.SYLLABIC)
+_places = _Runs(_tables.PLACES)
 _tags = _tables.SCRIPT_TAGS.split(",")
 _mirrors: dict[int, int] = {}
 _pairs = [int(n, 16) for n in _tables.MIRRORS.split(" ")]
@@ -59,10 +61,15 @@ _closing = {_mirrors[c] for c in _opening}
 _parts = [int(n, 16) for n in _tables.COMPOSITIONS.split(" ")]
 _composed = {(a, b): c for a, b, c in zip(_parts[::3], _parts[1::3], _parts[2::3])}
 _decomposed = {c: pair for pair, c in _composed.items()}
+_parts = [int(n, 16) for n in _tables.SPLITS.split(" ")]
+_splits = {c: (a, b) for c, a, b in zip(_parts[::3], _parts[1::3], _parts[2::3])}
 
 bidi_class = _bidi.of
 joining_type = _joining.of
 combining_class = _combining.of
+#: What a character is in a syllable, for scripts written in them, and the side a sign goes on; see _syllables.
+syllabic = _syllabic.of
+side = _places.of
 
 
 def script_tag(c: int) -> str:
@@ -86,6 +93,11 @@ def decompose(c: int) -> "tuple[int, int] | None":
     return _decomposed.get(c)
 
 
+def split(c: int) -> "tuple[int, int] | None":
+    """The two signs that make up a vowel sign, or the letter and nukta of a letter that is always written so."""
+    return _splits.get(c)
+
+
 def is_ignorable(c: int) -> bool:
     """Whether ``c`` only controls the layout, and is never seen itself."""
     return (0x200B <= c <= 0x200F or 0x202A <= c <= 0x202E or 0x2060 <= c <= 0x206F or c == 0x034F or c == 0x061C
@@ -94,12 +106,13 @@ def is_ignorable(c: int) -> bool:
 
 def is_complex(text: str) -> bool:
     """Whether drawing ``text`` takes more than one glyph after another, left to
-    right: it has letters written right to left or joined, or combining marks."""
+    right: it has letters written right to left, joined or in syllables, or combining marks."""
     for char in text:
         c = ord(char)
         if c < 0x300:
             continue
-        if _bidi.of(c) in (R, AL, AN, RLE, RLO, RLI) or RIGHT <= _joining.of(c) <= DUAL or _combining.of(c):
+        if _bidi.of(c) in (R, AL, AN, RLE, RLO, RLI) or RIGHT <= _joining.of(c) <= DUAL or _combining.of(c) \
+                or 0x900 <= c < 0x2000 and _syllabic.of(c):
             return True
     return False
 
@@ -412,8 +425,14 @@ def is_rtl(text: str) -> bool:
 
 
 def is_marks(text: str) -> bool:
-    """Whether ``text`` has only marks, which are drawn over a letter."""
-    return all(c >= "\u0300" and _bidi.of(ord(c)) == NSM for c in text)
+    """Whether ``text`` has only marks, which are drawn over a letter; those of scripts
+    written in syllables may take room of their own."""
+    return all(c >= "\u0300" and _bidi.of(ord(c)) == NSM and not _syllabic.of(ord(c)) for c in text)
+
+
+def is_sign(c: int) -> bool:
+    """Whether ``c`` follows a letter in a script written in syllables, so that no word starts with it."""
+    return 3 <= _syllabic.of(c) <= 8 and _places.of(c) != 1 or _syllabic.of(c) in (13, 14, 15, 17, 19)
 
 
 def to_visual(text: str) -> str:

@@ -19,8 +19,8 @@ forbids subsetting or cannot be subset. A font of a collection (.ttc, .otc) is c
 index and written out as a font file of its own.
 
 Text is shaped with the font's layout tables: see ``_layout`` for simple text
-and ``_shaping`` for text that is written right to left or joined, or has
-combining marks. Not done: the reordering of Indic scripts, vertical writing.
+and ``_shaping`` for text that is written right to left, joined or in
+syllables, or has combining marks. Not done: vertical writing.
 
 Untrusted fonts: every read is checked against the table it reads from, and
 composite glyphs are followed once each, so a damaged or hostile font raises
@@ -252,6 +252,7 @@ class TrueTypeFont:
         self.cap_height = self._scale(cap_height if cap_height is not None else ascender)
         self._cmap = self._find_cmap()
         self._glyph_cache: dict[int, int] = {}
+        self._blocks: dict[int, dict[int, str]] = {}  # the first character of each glyph, by 256 characters
         #: Whether to use the font's ligatures (GSUB ``liga``). Set it before drawing with the font.
         self.ligatures = True
         #: Whether to kern (GPOS ``kern``, else the ``kern`` table). Set it before drawing with the font.
@@ -442,6 +443,15 @@ class TrueTypeFont:
             _note(used, glyphs)
         for shaped in lines or ():
             _note(used, shaped.glyphs)
+
+    def _drawn_for(self, glyph: int, near: int) -> str:
+        """The first character with ``glyph`` in the block of 256 that ``near`` is in; empty if none has it."""
+        block = self._blocks.get(near >> 8)
+        if block is None:
+            block = self._blocks[near >> 8] = {}
+            for c in range(near & ~0xFF, (near | 0xFF) + 1):
+                block.setdefault(self.glyph(c), chr(c))
+        return block.get(glyph, "") if glyph else ""
 
     def _has(self, c: int) -> bool:
         """Whether complex text can have character ``c``."""

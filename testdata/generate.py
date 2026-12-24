@@ -1064,12 +1064,8 @@ COMPLEX_GLYPHS = [  # name, character, advance
 ]
 
 
-def complex_font():
-    g = {name: i for i, (name, _, _) in enumerate(COMPLEX_GLYPHS)}
-    widths = [w for _, _, w in COMPLEX_GLYPHS]
-    marks = ["dagesh", "qamats", "fatha", "kasra", "shadda", "acutecomb", "dotbelowcomb", "dotbelow", "shadda_fatha"]
-    ids = lambda names: sorted(g[n] for n in names.split())  # noqa: E731
-
+def substitution_makers(g):
+    """Functions that make substitution subtables from the names of glyphs, numbered by ``g``."""
     def subtable(kind, coverage, *values, tail=b""):
         """kind, offset to the coverage (put last), values, tail"""
         head = u16s(kind, 4 + 2 * len(values) + len(tail), *values) + tail
@@ -1096,6 +1092,17 @@ def complex_font():
             offsets.append(6 + 2 * len(first) + len(body))
             body += with_offsets(u16s(len(first[glyph])), first[glyph])
         return subtable(1, coverage1(sorted(first)), len(first), *offsets, tail=body)
+
+    return subtable, single, sequences, ligatures
+
+
+def complex_font():
+    g = {name: i for i, (name, _, _) in enumerate(COMPLEX_GLYPHS)}
+    widths = [w for _, _, w in COMPLEX_GLYPHS]
+    marks = ["dagesh", "qamats", "fatha", "kasra", "shadda", "acutecomb", "dotbelowcomb", "dotbelow", "shadda_fatha"]
+    ids = lambda names: sorted(g[n] for n in names.split())  # noqa: E731
+
+    subtable, single, sequences, ligatures = substitution_makers(g)
 
     def chain3(before, inside, after, actions):  # coverages by name
         lists = [[coverage1(ids(c)) for c in part] for part in (before, inside, after)]
@@ -1243,6 +1250,89 @@ def complex_font():
     font = basic_tables(widths, {c: i for i, (_, c, _) in enumerate(COMPLEX_GLYPHS) if c}, {g["space"]})
     font.update({b"GSUB": gsub, b"GPOS": gpos, b"GDEF": gdef})
     ps_name = "PdfLibComplex-Regular".encode("utf-16-be")
+    font[b"name"] = u16s(0, 1, 18) + u16s(3, 1, 0x409, 6, len(ps_name), 0) + ps_name
+    return sfnt(font, 0x00010000)
+
+
+# -- A font for the scripts written in syllables: a few letters of each, with the forms its features make.
+# Letters are named by the last two digits of their code after their script: d30 is Devanagari ra.
+
+SYLLABLE_CHARACTERS = {
+    "d": (0x900, "02 15 24 28 30 37 3C 3F 3E 40 41 47 4B 4D"), "b": (0x980, "15 2C 2F 30 3F 47 3E 41 4D 57 01"),
+    "k": (0xC80, "15 24 30 3F 41 46 56 4D"), "m": (0xD00, "15 2F 30 32 35 3E 40 46 47 4D 02"),
+    "t": (0xC00, "15 24 30 3F 41 46 56 4D"), "s": (0xD80, "1A 3B 49 4A 4F 52 59 02"),
+    "h": (0x1700, "80 8F 98 9A 9F B6 B7 BB BE C1 C4 C9 C6 D2"),
+    "y": (0x1000, "00 04 10 2D 2F 31 32 2C 36 37 38 39 3A 3B 3C 3D 3E"), "i": (0xE00, "01 19 32 34 40 48 49 4D"),
+}
+SYLLABLE_MARKS = ("d02 d3C d41 d47 d4D b01 b41 b4D k3F k56 k4D m4D t3F t46 t56 t4D s4A s52 hB7 hBB hC9 hC6 hD2 y2D y2F y32 "
+                  "y36 y37 y39 y3A y3D y3E i34 i48 i49 i4D d.reph d.rakar b.reph b.baphala t.ta s.reph h.ta h.mo y.kinzi y.ta "
+                  "d.anusvarareph").split()
+SYLLABLE_FORMS = (  # script tags, then feature, ligature and its parts; "=" for a single substitution
+    ("dev2", "nukt d.kanukta d15 d3C;akhn d.kssa d15 d4D d37;rphf d.reph d30 d4D;rkrf d.kra d15 d4D d30;blwf d.rakar d4D d30;"
+             "half d.kahalf d15 d4D;half d.tahalf d24 d4D;half d.kssahalf d.kssa d4D;cjct d.tna d.tahalf d28;"
+             "pres d.iwide = d3F;abvs d.anusvarareph d.reph d02"),
+    ("deva", "nukt d.kanukta d15 d3C;akhn d.kssa d15 d4D d37;rphf d.reph d30 d4D;blwf d.rakar d30 d4D;half d.kahalf d15 d4D;"
+             "half d.tahalf d24 d4D"),
+    ("bng2", "rphf b.reph b30 b4D;blwf b.baphala b4D b2C;pstf b.yaphala b4D b2F;init b.einit = b47"),
+    ("knda", "rphf k.reph k30 k4D;blwf k.ta k24 k4D;blwf k.ra k30 k4D"),  # the older tag only
+    ("mlm2", "pref m.ra m4D m30;pstf m.ya m4D m2F;pstf m.va m4D m35;half m.chillu m32 m4D;akhn m.kka m15 m4D m15"),
+    ("tel2", "rphf t.reph t30 t4D zwj;blwf t.ta t4D t24;blwf t.ra t4D t30;psts t.kai t15 t46 t56"),
+    ("sinh", "rphf s.reph s3B s4A zwj;vatu s.rakar s4A zwj s3B;akhn s.kassa s1A s4A zwj s1A"),
+    ("khmr", "pref h.ro hD2 h9A;blwf h.ta hD2 h8F;blwf h.mo hD2 h98;pstf h.sa hD2 h9F;abvs h.shifter hC9 hB7"),
+    ("mym2", "rphf y.kinzi y04 y3A y39;blwf y.ta y39 y10;pres y.rawide = y3C;psts y.dotlow = y37"),
+)
+
+
+def syllables_font():
+    glyphs = [(".notdef", None, 500), ("space", 0x20, 250), ("zwnj", 0x200C, 0), ("zwj", 0x200D, 0), ("circle", 0x25CC, 610)]
+    for name, (block, codes) in SYLLABLE_CHARACTERS.items():
+        for n, code in enumerate(codes.split()):
+            mark = name + code in SYLLABLE_MARKS
+            glyphs.append((name + code, block + int(code, 16), (0 if name in "dbhyi" else 150 + n) if mark else 400 + 10 * n))
+    rules = [(tag, [r.split() for r in text.split(";")]) for tag, text in SYLLABLE_FORMS]
+    for _, parts in rules:
+        for _, new, *_ in parts:
+            if new not in [name for name, _, _ in glyphs]:
+                glyphs.append((new, None, 0 if new in SYLLABLE_MARKS else 300 + 5 * len(glyphs)))
+    g = {name: i for i, (name, _, _) in enumerate(glyphs)}
+    _, single, _, ligatures = substitution_makers(g)
+    scripts, features, lookups = [], [], []
+    for tag, parts in sorted(rules):
+        first = len(features)
+        for feature in dict.fromkeys(p[0] for p in parts):
+            mine = [p[1:] for p in parts if p[0] == feature]
+            if mine[0][1] == "=":
+                made = lookup(1, [single([(old, new) for new, _, old in mine])])
+            else:
+                made = lookup(4, [ligatures(mine)])
+            features.append((feature.encode(), [len(lookups)]))
+            lookups.append(made)
+        scripts.append((tag.encode(), list(range(first, len(features)))))
+    # Marks over and under the letters: on the middle of each, and the reph at its right.
+    marks = [n for n in SYLLABLE_MARKS if n[0] in "dby"]
+    letters = [n for n, _, w in glyphs if n[0] in "dby" and n not in SYLLABLE_MARKS]
+    low = {"d3C", "d41", "d4D", "b41", "b4D", "y2F", "y37", "y39", "y3D", "y3E", "d.rakar", "b.baphala", "y.ta"}
+    anchor = lambda x, y: u16s(1, x, y)  # noqa: E731
+    marks.sort(key=g.get)
+    letters.sort(key=g.get)
+    mark_array = u16s(len(marks))
+    for k, n in enumerate(marks):
+        mark_array += u16s(1 if n in low else 0, 2 + 4 * len(marks) + 6 * k)
+    mark_array += b"".join(anchor(10, 0 if n in low else 700) for n in marks)
+    base_array = u16s(len(letters), *[2 + 4 * len(letters) + 6 * k for k in range(2 * len(letters))])
+    base_array += b"".join(anchor(glyphs[g[n]][2] // 2, y) for n in letters for y in (720, -20))
+    cover_marks, cover_letters = coverage1([g[n] for n in marks]), coverage1([g[n] for n in letters])
+    offsets = [12, 12 + len(cover_marks)]
+    offsets += [offsets[1] + len(cover_letters), offsets[1] + len(cover_letters) + len(mark_array)]
+    attach = u16s(1, offsets[0], offsets[1], 2, offsets[2], offsets[3]) + cover_marks + cover_letters + mark_array + base_array
+    tags = sorted(tag.encode() for tag, _ in rules)
+    gpos = layout_table([(tag, [0]) for tag in tags], [(b"abvm", [0])], [lookup(4, [attach])])
+    glyph_classes = classdef2([(i, i, 3 if n in SYLLABLE_MARKS else 1) for n, i in g.items() if i])
+    font = basic_tables([w for _, _, w in glyphs], {c: i for i, (_, c, _) in enumerate(glyphs) if c},
+                        {g["space"], g["zwj"], g["zwnj"]})
+    font.update({b"GSUB": layout_table(scripts, features, lookups), b"GPOS": gpos,
+                 b"GDEF": u16s(1, 0, 12, 0, 0, 0) + glyph_classes})
+    ps_name = "PdfLibSyllables-Regular".encode("utf-16-be")
     font[b"name"] = u16s(0, 1, 18) + u16s(3, 1, 0x409, 6, len(ps_name), 0) + ps_name
     return sfnt(font, 0x00010000)
 
@@ -1638,6 +1728,7 @@ def main():
         "font-shaping.ttf": shaping_font(layout=True),
         "font-kern.ttf": shaping_font(layout=False),
         "font-complex.ttf": complex_font(),
+        "font-syllables.ttf": syllables_font(),
         "images.pdf": images_pdf(),
         "lzw-zeros.bin": lzw_encode(bytes(2_000_000)),  # 2 MB from a few KB: for size limits
         **png_files(),

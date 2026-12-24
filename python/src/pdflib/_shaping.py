@@ -6,6 +6,8 @@ shaped as the Unicode Standard and the OpenType specification describe:
 - the bidirectional algorithm gives the order of the line (see ``_unicode``);
 - cursive letters, such as Arabic, get the form their neighbors call for (The
   Unicode Standard, 9.2: the ``isol``, ``fina``, ``medi`` and ``init`` features);
+- scripts written in syllables, such as Devanagari, are put in the order they are
+  drawn (see ``_syllables``);
 - all GSUB lookup types apply, for the features ``ccmp``, ``locl``, ``rlig``,
   ``calt``, ``rclt``, ``liga`` and ``clig``, with lookup flags and the GDEF table;
 - all GPOS lookup types apply, for ``kern``, ``mark``, ``mkmk``, ``curs``,
@@ -20,15 +22,20 @@ from __future__ import annotations
 
 import copy
 import struct
+import threading
 from typing import TYPE_CHECKING, Callable
 
 from . import _unicode as u
 from ._layout import _ClassDef, _Coverage
+from ._syllables import characters, is_syllabic, joined, new_tag, shape, syllables
 
 if TYPE_CHECKING:
     from .content import ContentBuilder
     from .fonts import StandardFont
     from .truetype import TrueTypeFont, _Reader
+
+#: Held while a run is shaped: a font's layout tables hold the run, and threads may share the font.
+_SHAPING = threading.Lock()
 
 _BASE_GLYPH, _LIGATURE_GLYPH, _MARK_GLYPH = 1, 2, 3
 _MAX_NESTING = 6
@@ -61,7 +68,8 @@ class _Glyph:
     """A glyph of a run of text, in logical order."""
 
     __slots__ = ("glyph", "text", "kind", "form", "split", "ligature", "component", "part", "sequence",
-                 "x", "y", "advance", "on", "chain", "chain_y", "followed", "start", "end")
+                 "x", "y", "advance", "on", "chain", "chain_y", "followed", "start", "end",
+                 "kind_of", "char", "syllable", "place", "mask", "ligated", "multiplied", "hidden")
 
     def __init__(self, glyph: int, text: str, kind: int, form: bytes, split: bool, start: int, end: int) -> None:
         self.glyph = glyph
@@ -79,6 +87,11 @@ class _Glyph:
         self.chain: _Glyph | None = None  # the glyph whose height a cursive connection follows, by chain_y
         self.chain_y = 0
         self.followed = False  # whether a chain leads here
+        # For scripts written in syllables, see _syllables: what its character is, that character, its
+        # syllable, its place there, the features it is for, whether a ligature or a multiple
+        # substitution made it, and whether it is only there to control the shaping.
+        self.kind_of = self.char = self.syllable = self.place = self.mask = 0
+        self.ligated = self.multiplied = self.hidden = False
 
 
 class _Lookup:
@@ -136,6 +149,9 @@ class _Table:
         self._run: list[_Glyph] = []
         self._work = 0
         self._form = b""
+        self._bit = 0  # only glyphs with it in their mask
+        self._inside = False  # only within a syllable
+        self._old: set[str] = set()  # newer script tags the font has only the older one of
         self._numbers = 0
 
     # -- reading ----------------------------------------------------------------
@@ -168,7 +184,10 @@ class _Table:
         scripts: dict[bytes, int] = {}
         for i in range(r.u16(script_list)):
             scripts.setdefault(r.bytes(script_list + 2 + 6 * i, 4), script_list + r.u16(script_list + 6 + 6 * i))
-        for tag in (script.encode("ascii"), b"DFLT", b"dflt", b"latn"):
+        new = new_tag(script)
+        if new != script and new.encode("ascii") not in scripts and script.encode("ascii") in scripts:
+            self._old.add(new)
+        for tag in (new.encode("ascii"), script.encode("ascii"), b"DFLT", b"dflt", b"latn"):
             if tag in scripts:
                 at = scripts[tag]
                 break
@@ -268,7 +287,8 @@ class _Table:
                 i = after if after >= 0 else i + 1
 
     def _takes(self, i: int) -> bool:
-        return not self._form or self._run[i].form == self._form
+        g = self._run[i]
+        return (not self._form or g.form == self._form) and (not self._bit or g.mask & self._bit != 0)
 
     def _skips(self, lookup: _Lookup, i: int) -> bool:
         """Whether the lookup's flags say to pass over glyph ``i``."""
@@ -292,18 +312,24 @@ class _Table:
         return False
 
     def _next(self, lookup: _Lookup, i: int) -> int:
+        syllable = self._run[i].syllable
         i += 1
         while i < len(self._run):
             self._step()
+            if self._inside and self._run[i].syllable != syllable:
+                return -1
             if not self._skips(lookup, i):
                 return i
             i += 1
         return -1
 
     def _previous(self, lookup: _Lookup, i: int) -> int:
+        syllable = self._run[i].syllable
         i -= 1
         while i >= 0:
             self._step()
+            if self._inside and self._run[i].syllable != syllable:
+                return -1
             if not self._skips(lookup, i):
                 return i
             i -= 1
@@ -348,9 +374,14 @@ class _Table:
     def _around(self, lookup: _Lookup, i: int, at: int, count: int, test: Callable[[int, int], bool],
                 step: Callable[[_Lookup, int], int]) -> bool:
         for k in range(count):
-            i = step(lookup, i)
-            if i < 0 or not test(self._r.u16(at + 2 * k), self._run[i].glyph):  # type: ignore[union-attr]
-                return False
+            while True:
+                i = step(lookup, i)
+                if i < 0:
+                    return False
+                if test(self._r.u16(at + 2 * k), self._run[i].glyph):  # type: ignore[union-attr]
+                    break
+                if not self._run[i].hidden:
+                    return False
         return True
 
     def _context(self, lookup: _Lookup, at: int, index: int, i: int, depth: int) -> int:
@@ -467,6 +498,12 @@ class Substitutions(_Table):
 
     extension, context, chained = 7, 5, 6
 
+    def __init__(self, r: "_Reader | None", classes: GlyphClasses, num_glyphs: int) -> None:
+        super().__init__(r, classes, num_glyphs)
+        self._now: dict[bytes, list[int]] = {}  # the features of the script being shaped
+        self._made: dict[tuple, bool] = {}
+        self._longest = 0
+
     def apply(self, run: list[_Glyph], script: str, cursive: bool, ligatures: bool) -> list[_Glyph]:
         """Replace glyphs of a run; the glyphs that draw it."""
         features = self.features(script)
@@ -480,6 +517,74 @@ class Substitutions(_Table):
                         chosen[index] = tag if tag in _FORMS else b""
             self._apply_lookups(chosen)
         return self._run
+
+    # For scripts written in syllables
+
+    def has_old_tag(self, tag: str) -> bool:
+        """Whether the font follows the older specification of the script with (newer) tag ``tag``."""
+        return tag in self._old
+
+    def begin(self, run: list[_Glyph]) -> None:
+        self._begin(run)
+        self._longest = 1024 + 32 * len(run)
+
+    def use(self, script: str) -> None:
+        self._now = self.features(script)
+
+    def stage(self, tags: list[tuple[bytes, int]], inside: bool, free: list[tuple[bytes, int]] | None = None) -> None:
+        """Apply features, each to the glyphs with a bit in their mask (0: to all), together: in the
+        order of their lookups. ``inside`` a syllable, but for those that are ``free``."""
+        chosen: dict[int, tuple[int, bool]] = {}
+        for features, within in ((tags, inside), (free or [], False)):
+            for tag, bit in features:
+                for index in self._now.get(tag, ()):
+                    old = chosen.get(index)
+                    chosen[index] = (bit, within) if old is None else (bit | old[0] if bit and old[0] else 0, within and old[1])
+        for index in sorted(chosen):
+            self._bit, self._inside = chosen[index]
+            self._apply_lookups({index: b""})
+        self._bit, self._inside = 0, False
+
+    def end(self) -> list[_Glyph]:
+        """The glyphs, without those that only controlled the shaping."""
+        out: list[_Glyph] = []
+        for g in self._run:
+            if g.hidden:
+                if out:
+                    out[-1].end = max(out[-1].end, g.end)
+            else:
+                out.append(g)
+        return out
+
+    def makes(self, tag: bytes, glyphs: list[int]) -> bool:
+        """Whether a feature replaces these glyphs, with nothing around them."""
+        lookups = self._now.get(tag)
+        if not lookups:
+            return False
+        key = (tag, *glyphs)
+        found = self._made.get(key)
+        if found is None:
+            run, self._run = self._run, []
+            found = False
+            for index in lookups:
+                lookup = self._lookup(index)
+                self._run = [_Glyph(g, "", _BASE_GLYPH, b"", False, 0, 0) for g in glyphs]
+                for g in self._run:
+                    self._set(g, g.glyph)
+                if lookup is not None and not self._skips(lookup, 0) \
+                        and self._apply(lookup, 0, 0) == len(self._run):
+                    found = True
+                    break
+            self._run = run
+            self._made[key] = found
+        return found
+
+    def _classify(self, g: _Glyph, c: int) -> None:
+        """The class of a glyph as the character map gives it."""
+        if self._gdef.classes is not None:
+            g.kind = self._gdef.classes.of(g.glyph)
+        else:
+            g.kind = _MARK_GLYPH if u.combining_class(c) or u.bidi_class(c) == u.NSM else _BASE_GLYPH
 
     def _set(self, g: _Glyph, glyph: int) -> None:
         g.glyph = glyph
@@ -541,8 +646,12 @@ class Substitutions(_Table):
                 self._set(part, new)
                 part.ligature, part.component = g.ligature, g.component
                 part.part, part.sequence = k + 1, self._numbers
+                part.kind_of, part.char, part.syllable = g.kind_of, g.char, g.syllable
+                part.place, part.mask = g.place, g.mask
+                part.ligated, part.multiplied, part.hidden = g.ligated, True, g.hidden
                 more.append(part)
             g.part, g.sequence = 0, self._numbers
+            g.multiplied = True
             run[i + 1:i + 1] = more
         return i + len(glyphs)
 
@@ -596,6 +705,7 @@ class Substitutions(_Table):
             for p in reversed(places[1:]):
                 del run[p]
             first.ligature, first.component = number, component
+            first.ligated, first.multiplied, first.hidden = True, False, False
             if self._gdef.classes is None and not marks:
                 first.kind = _LIGATURE_GLYPH
         self._set(first, new)
@@ -813,6 +923,8 @@ class Positions(_Table):
         while j > 0 and run[j].part > 0 and run[j - 1].sequence == run[j].sequence \
                 and run[j - 1].part == run[j].part - 1 and run[j - 1].kind != _MARK_GLYPH:
             self._step()
+            if self._coverage(at + r.u16(at + 4)).index(run[j].glyph) >= 0:
+                break  # but the font may place them on another
             j -= 1
         if j < 0:
             return -1
@@ -871,8 +983,9 @@ def _bits(value: int) -> int:
 
 
 def has_parts(font: "TrueTypeFont", c: int) -> bool:
-    """Whether the font has a letter and marks that make up ``c``."""
-    return bool(_parts(font, c))
+    """Whether the font has the letter and marks, or the vowel signs, that make up ``c``."""
+    signs = (c + 0x1A, c - 1) if c in (0x0E33, 0x0EB3) else u.split(c)
+    return bool(_parts(font, c)) or signs is not None and all(font.glyph(s) or has_parts(font, s) for s in signs)
 
 
 class TextLine:
@@ -941,6 +1054,74 @@ class Paragraph:
         self._forms = _joining_forms(self.chars)
         self._scripts = _scripts(self.chars)
         self._split = 0
+        self._syllables_at: set[int] | None = None  # where syllables start, once needed
+
+    def _syllable_starts(self) -> set[int]:
+        out = set()
+        start = 0
+        for i in range(1, len(self.chars) + 1):
+            if i == len(self.chars) or self._scripts[i] != self._scripts[start]:
+                found = syllables(self.chars[start:i], self._scripts[start])
+                out.update(start + a for a, _, _ in found)
+                if not found and is_syllabic(self._scripts[start]):  # Thai and Lao
+                    out.update(range(start, i))
+                start = i
+        return out
+
+    def _syllables(self, start: int, end: int, script: str, gsub: "Substitutions", said_by: list[str]) -> list[_Glyph]:
+        """The glyphs of a run in a script written in syllables, in the order they are drawn."""
+        from .truetype import FontFormatError, TrueTypeFont
+
+        font = self._font
+        assert isinstance(font, TrueTypeFont)
+        chars = self.chars[start:end]
+        said_by += map(chr, chars)
+        made = characters(chars, script, font)
+
+        def glyphs() -> list[_Glyph]:
+            out = []
+            told = 0  # characters whose text a glyph has
+            for c, a, b in made:
+                g = _Glyph(font.glyph(c), "".join(said_by[a:b]) if a >= told else "", _BASE_GLYPH, b"", False, a, b)
+                told = max(told, b)
+                gsub._classify(g, c)
+                g.hidden = u.is_ignorable(c)
+                out.append(g)
+            return out
+
+        def circle(at: int) -> _Glyph | None:
+            if not font.glyph(0x25CC):
+                return None
+            g = _Glyph(font.glyph(0x25CC), "", _BASE_GLYPH, b"", False, at, at)
+            gsub._classify(g, 0x25CC)
+            return g
+
+        run = glyphs()
+        if gsub.damaged:
+            return [g for g in run if not g.hidden]
+        try:
+            gsub.use(script)
+            if script in ("thai", "lao "):
+                gsub.begin(run)
+                gsub.stage([(t, 0) for t in (b"locl", b"ccmp")], False)
+                gsub.stage([(t, 0) for t in (b"rlig", b"calt", b"rclt", b"liga", b"clig")
+                            if font.ligatures or t not in (b"liga", b"clig")], False)
+                return gsub.end()
+            run = shape(run, [c for c, _, _ in made], script, gsub, font.ligatures, circle)
+        except FontFormatError:
+            gsub.damaged = True
+            return [g for g in glyphs() if not g.hidden]
+        # A syllable whose glyphs are not in the order of its characters stands for them as a whole.
+        first = 0
+        for i in range(1, len(run) + 1):
+            if i == len(run) or run[i].syllable != run[first].syllable:
+                group = run[first:i]
+                if any(a.start > b.start for a, b in zip(group, group[1:])):
+                    low, high = min(g.start for g in group), max(g.end for g in group)
+                    for g in group:
+                        g.start, g.end = low, high
+                first = i
+        return run
 
     def in_font(self, font: "StandardFont | TrueTypeFont") -> "Paragraph":
         """The same text in another font."""
@@ -949,9 +1130,14 @@ class Paragraph:
         return other
 
     def can_break(self, i: int) -> bool:
-        """Whether a word may be cut before character ``i``: not between a letter and its marks."""
+        """Whether a word may be cut before character ``i``: not between a letter and its marks,
+        or inside a syllable of a script written in them."""
         c = self.chars[i]
-        return not u.combining_class(c) and not u.is_ignorable(c)
+        if self._syllables_at is None:
+            self._syllables_at = self._syllable_starts()
+        return not u.combining_class(c) and not u.is_ignorable(c) and u.bidi_class(c) != u.NSM \
+            and (i in self._syllables_at or not u.syllabic(c) or not is_syllabic(self._scripts[i])) \
+            and not (self._scripts[i] in ("thai", "lao ") and i > 0 and joined(self.chars[i - 1], c))
 
     def longest(self, start: int, cuts: list[int], low: int, limit: float) -> tuple[int, TextLine]:
         """The last of ``cuts``, from ``low`` on, that a line from ``start`` can reach within
@@ -1000,8 +1186,9 @@ class Paragraph:
             return TextLine.simple(self._font, self._font.encode("".join(
                 chr(u.mirror(c) if level & 1 else c) for a, b, level in u.reorder(runs)
                 for c in (reversed(self.chars[a:b]) if level & 1 else self.chars[a:b]) if not u.is_ignorable(c))))
-        for a, b, level in u.reorder(runs):
-            pen = self._shape(a, b, level & 1 == 1, pen, placed, glyphs)
+        with _SHAPING:
+            for a, b, level in u.reorder(runs):
+                pen = self._shape(a, b, level & 1 == 1, pen, placed, glyphs)
         return self._line(placed, glyphs, pen)
 
     def _shape(self, start: int, end: int, rtl: bool, pen: int, placed: list[tuple[int, int, int, str]],
@@ -1015,7 +1202,11 @@ class Paragraph:
         said_by: list[str] = []  # the text of each character
         split = False
         cursive = False
-        for c, text, form in _ordered(self.chars[start:end], self._forms[start:end], font):
+        script = self._scripts[start]
+        syllabic = is_syllabic(script)
+        if syllabic:
+            run = self._syllables(start, end, script, gsub, said_by)
+        for c, text, form in () if syllabic else _ordered(self.chars[start:end], self._forms[start:end], font):
             if u.is_ignorable(c):
                 split = split or c == _ZWNJ
                 continue
@@ -1035,10 +1226,9 @@ class Paragraph:
             run.append(_Glyph(glyph, text, kind, form, split, start_of, start_of + 1))
             split = False
             cursive = cursive or bool(form)
-        script = self._scripts[start]
         original = [(g.glyph, g.text, g.kind, g.start) for g in run]
         try:
-            if not gsub.damaged:
+            if not gsub.damaged and not syllabic:
                 run = gsub.apply(run, script, cursive, font.ligatures)
         except FontFormatError:  # the glyphs as they were
             gsub.damaged = True
@@ -1058,7 +1248,7 @@ class Paragraph:
             self._kern(run)
         # Marks take no room. One that no anchor places stays where its glyph draws it, over what is before.
         for g in run:
-            if g.kind == _MARK_GLYPH:
+            if g.kind == _MARK_GLYPH and (not syllabic or script in ("sinh", "mymr", "thai", "lao ")):
                 if g.on is None and not rtl:
                     g.x -= g.advance
                 g.advance = 0
@@ -1092,6 +1282,12 @@ class Paragraph:
                     order += reversed(run[start:i]) if rtl else run[start:i]
                 else:
                     order += run[start:i]
+                    if syllabic and i > start and run[start].text:
+                        g = run[start]
+                        g.text = "".join(t for t in said_by[g.start:g.end] if not u.is_ignorable(ord(t)))
+                        if g.text and font._drawn_for(g.glyph, ord(g.text[0])) != g.text:
+                            self._split = 1 - self._split  # it may stand for something else in another place
+                            said[id(g)] = str(self._split) + g.text
                 start = i
             if i < len(run):
                 reach = max(reach, run[i].end)

@@ -36,8 +36,9 @@ import java.util.function.Function;
  * become empty. Fonts whose OS/2 table forbids embedding are refused; fonts that forbid
  * subsetting are embedded whole.
  *
- * <p>Not done: shaping (ligatures, kerning, complex scripts, right to left text), vertical
- * writing.
+ * <p>Text is shaped with the font's layout tables: see {@link Layout} for simple text and
+ * {@link Shaping} for text that is written right to left, joined or in syllables, or has combining
+ * marks. Not done: vertical writing.
  *
  * <p>Every read is checked against the table it reads from, and composite glyphs are followed
  * once each, so a damaged or hostile font throws {@link FontFormatException} instead of reading
@@ -79,6 +80,8 @@ public final class TrueTypeFont extends Font {
     private final long cmapOffset;
     private final long cmapLength;
     private final Map<Integer, Integer> glyphCache = new java.util.concurrent.ConcurrentHashMap<>();
+    /** The first character of each glyph, by 256 characters. */
+    private final Map<Integer, Map<Integer, String>> blocks = new java.util.concurrent.ConcurrentHashMap<>();
 
     /** A bounds-checked big-endian reader over one table. */
     private final class Table implements Layout.Reader {
@@ -496,7 +499,7 @@ public final class TrueTypeFont extends Font {
     }
 
     /** The font's ligatures and kerning, read at first use. A damaged layout table is left out. */
-    private void layout() {
+    private synchronized void layout() {
         if (substitutions != null && kerns != null) {
             return;
         }
@@ -520,7 +523,7 @@ public final class TrueTypeFont extends Font {
      * The glyphs that draw {@code text}, each with the text it stands for. With {@code strict}, a
      * character the font has no glyph for throws. Ligatures form within runs of text between spaces.
      */
-    private List<Layout.Shaped> shape(String text, boolean strict) {
+    private synchronized List<Layout.Shaped> shape(String text, boolean strict) {
         List<Layout.Shaped> glyphs = new ArrayList<>();
         text.codePoints().forEach(cp -> {
             int glyph = glyph(cp);
@@ -551,7 +554,7 @@ public final class TrueTypeFont extends Font {
     }
 
     /** The tables for complex text, read at first use. A damaged one is left out. */
-    Shaping shaping() {
+    synchronized Shaping shaping() {
         if (shaping == null) {
             shaping = new Shaping(this::optional, numGlyphs);
         }
@@ -595,7 +598,26 @@ public final class TrueTypeFont extends Font {
 
     /** Whether complex text can have character {@code c}. */
     boolean has(int c) {
-        return glyph(c) != 0 || UnicodeText.isIgnorable(c) || !Paragraph.parts(this, c).isEmpty();
+        return glyph(c) != 0 || UnicodeText.isIgnorable(c) || hasParts(c);
+    }
+
+    /** Whether the font has the letter and marks, or the vowel signs, that make up {@code c}. */
+    private boolean hasParts(int c) {
+        int[] signs = Syllables.signs(c);
+        return !Paragraph.parts(this, c).isEmpty() || signs != null
+                && java.util.Arrays.stream(signs).allMatch(s -> glyph(s) != 0 || hasParts(s));
+    }
+
+    /** The first character with {@code glyph} in the block of 256 that {@code near} is in; empty if none has it. */
+    String drawnFor(int glyph, int near) {
+        Map<Integer, String> block = blocks.computeIfAbsent(near >> 8, k -> {
+            Map<Integer, String> found = new HashMap<>();
+            for (int c = near & ~0xFF; c <= (near | 0xFF); c++) {
+                found.putIfAbsent(glyph(c), Character.toString(c));
+            }
+            return found;
+        });
+        return glyph != 0 ? block.getOrDefault(glyph, "") : "";
     }
 
     IllegalArgumentException noGlyph(int c) {
@@ -636,7 +658,7 @@ public final class TrueTypeFont extends Font {
     }
 
     /** The kerning between two glyphs, in thousandths of the font size. */
-    private int pair(int left, int right) {
+    private synchronized int pair(int left, int right) {
         if (!kerning) {
             return 0;
         }
