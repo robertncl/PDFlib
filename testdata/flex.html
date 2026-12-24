@@ -1,0 +1,165 @@
+<!DOCTYPE html>
+<html><head><title>Flex</title><style>
+.row { display: flex; background: #eee; padding-bottom: 5pt }
+.menu { display: flex; list-style: none; padding: 0; gap: 15pt }
+.page { display: flex; gap: 12pt; background-color: #eef }
+.side { flex: 0 0 90pt; background: #dfd; padding: 5pt; box-sizing: border-box }
+.main { flex: 1; min-width: 0 }
+</style></head><body>
+<ul class="menu"><li><a href="#top">Home</a></li><li>Products</li><li style="margin-left: auto">Log in</li></ul>
+<h2 id="top" style="display: flex; justify-content: space-between">Flex <span style="font-size: 10pt">a heading</span></h2>
+<div class="row" style="">
+<div style="background: #fdd; ">one</div>
+<div style="background: #dfd; ">two words</div>
+<div style="background: #ddf; ">three</div>
+</div>
+<div class="row" style="gap: 10pt">
+<div style="background: #fdd; flex: 1">one</div>
+<div style="background: #dfd; flex: 2">two two</div>
+<div style="background: #ddf; flex: 1 1 100pt">three</div>
+</div>
+<div class="row" style="justify-content: space-between">
+<div style="background: #fdd; ">one</div>
+<div style="background: #dfd; ">two words</div>
+<div style="background: #ddf; ">three</div>
+</div>
+<div class="row" style="justify-content: center; gap: 4pt">
+<div style="background: #fdd; ">one</div>
+<div style="background: #dfd; ">two words</div>
+<div style="background: #ddf; ">three</div>
+</div>
+<div class="row" style="justify-content: space-around">
+<div style="background: #fdd; ">one</div>
+<div style="background: #dfd; ">two words</div>
+<div style="background: #ddf; ">three</div>
+</div>
+<div class="row" style="justify-content: space-evenly">
+<div style="background: #fdd; ">one</div>
+<div style="background: #dfd; ">two words</div>
+<div style="background: #ddf; ">three</div>
+</div>
+<div class="row" style="justify-content: flex-end">
+<div style="background: #fdd; ">one</div>
+<div style="background: #dfd; ">two words</div>
+<div style="background: #ddf; ">three</div>
+</div>
+<div class="row" style="flex-direction: row-reverse">
+<div style="background: #fdd; ">one</div>
+<div style="background: #dfd; ">two words</div>
+<div style="background: #ddf; ">three</div>
+</div>
+<div class="row" style="flex-direction: row-reverse; justify-content: start">
+<div style="background: #fdd; ">one</div>
+<div style="background: #dfd; ">two words</div>
+<div style="background: #ddf; ">three</div>
+</div>
+<div class="row" style="direction: rtl; gap: 5pt">
+<div style="background: #fdd; ">one</div>
+<div style="background: #dfd; ">two words</div>
+<div style="background: #ddf; ">three</div>
+</div>
+<div class="row" style="direction: rtl; justify-content: left">
+<div style="background: #fdd; ">one</div>
+<div style="background: #dfd; ">two words</div>
+<div style="background: #ddf; ">three</div>
+</div>
+<div class="row" style="align-items: center">
+<div style="background: #fdd; padding: 9pt">high</div>
+<div style="background: #dfd; ">center</div>
+<div style="background: #ddf; align-self: flex-end">end</div>
+<div style="background: #ffd; align-self: stretch">stretch</div>
+<div style="background: #dff; margin-left: auto">auto</div>
+<div style="background: #fdd; order: -1">first</div>
+</div>
+<div class="row" style="gap: 8pt">
+<div style="background: #fdd; width: 30%; box-sizing: border-box; padding: 6pt">Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do eiusmod tem</div>
+<div style="background: #dfd; ">Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do eiusmod tempor incididunt ut labore et dolore magna aliqua.</div>
+</div>
+<div class="row" style="flex-wrap: wrap; gap: 5pt 8pt">
+<div style="background: #fdd; width: 110pt">A</div>
+<div style="background: #dfd; width: 110pt">B<br>b</div>
+<div style="background: #ddf; width: 110pt">C</div>
+<div style="background: #ffd; flex: 0 0 60%">D</div>
+<div style="background: #dff; flex: 1">E</div>
+</div>
+<div class="row" style="flex-flow: row wrap-reverse; column-gap: 8pt">
+<div style="background: #fdd; width: 110pt">A</div>
+<div style="background: #dfd; width: 110pt">B<br>b</div>
+<div style="background: #ddf; width: 110pt">C</div>
+<div style="background: #ffd; flex: 0 0 60%">D</div>
+<div style="background: #dff; flex: 1">E</div>
+</div>
+<div class="row" style="">
+<div style="background: #fdd; flex-shrink: 0; width: 200pt">no shrink</div>
+<div style="background: #dfd; width: 300pt">shrinks</div>
+<div style="background: #ddf; max-width: 40pt; flex: 1">max width</div>
+<div style="background: #ffd; min-width: 60pt">min</div>
+</div>
+<div class="row" style="">
+<div style="background: #fdd; flex: none; width: 250pt">What cannot shrink</div>
+<div style="background: #dfd; flex: none; width: 200pt">goes to the next line.</div>
+</div>
+<div class="row" style="">
+<div style="background: #fdd; flex: 0.2">a fifth</div>
+<div style="background: #dfd; flex: 0.3 0">less than all</div>
+</div>
+<div class="row" style="flex-direction: column; row-gap: 4pt">
+<div style="background: #fdd; ">one</div>
+<div style="background: #dfd; ">two words</div>
+<div style="background: #ddf; ">three</div>
+</div>
+<div class="row" style="flex-direction: column-reverse; align-items: center">
+<div style="background: #fdd; ">one</div>
+<div style="background: #dfd; ">two words</div>
+<div style="background: #ddf; ">three</div>
+<div style="background: #ffd; width: 50%">half</div>
+<div style="background: #dff; align-self: flex-end">end</div>
+<div style="background: #fdd; margin-left: auto; margin-right: auto">auto</div>
+</div>
+<div class="row" style="">
+<div style="background: #fdd; flex: 1; display: flex; gap: 3pt"><span style="flex: 1; background: #fff">n0</span><span style="flex: 1; background: #fff">n1</span><span style="flex: 1; background: #fff">n2</span></div>
+<div style="background: #dfd; flex: 1">A flex container in another.</div>
+</div>
+<ol><li><div style="display: flex; gap: 6pt"><div>In a list,</div><div>the marker is beside the first one.</div></div></li></ol>
+<div style="display: flex; gap: 9pt; align-items: center">Text <b>bold</b> and an image <img src="gray.jpg" width="30" height="30" alt="">
+<a href="https://example.org/">a link</a> <table border="1"><tr><td>a</td><td>table</td></tr></table></div>
+<div><div style="float: right; width: 80pt; background: #ffd">A float beside a flex container.</div><div class="row" style="gap: 5pt">
+<div style="flex: 1; background: #fdd">It is as wide</div><div style="flex: 1; background: #dfd">as the room that the float leaves.</div></div></div>
+<p>Columns that are higher than a page go on side by side on the next ones.</p>
+<div class="page"><div class="side"><h3>Menu</h3><ul style="padding: 0 0 0 12pt"><li>One</li><li>Two</li></ul>
+<p>Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do eiusmod tempor incididunt ut labore et dolore magna aliqua. Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do eiusmod tempor incididunt ut labore et dolore magna aliqua. Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do eiusmod tempor incididunt ut labore et dolore magna aliqua. Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do eiusmod tempor incididunt ut labore et dolore magna aliqua.</p></div>
+<div class="main"><h3>Main</h3><p><img src="gray.jpg" align="left" width="80" height="60" alt=""> Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do eiusmod tempor incididunt ut labore et dolore magna aliqua.</p>
+<p>1. Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do eiusmod tempor incididunt ut labore et dolore magna aliqua.</p>
+<p>2. Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do eiusmod tempor incididunt ut labore et dolore magna aliqua.</p>
+<p>3. Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do eiusmod tempor incididunt ut labore et dolore magna aliqua.</p>
+<p>4. Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do eiusmod tempor incididunt ut labore et dolore magna aliqua.</p>
+<p>5. Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do eiusmod tempor incididunt ut labore et dolore magna aliqua.</p>
+<p>6. Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do eiusmod tempor incididunt ut labore et dolore magna aliqua.</p>
+<p>7. Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do eiusmod tempor incididunt ut labore et dolore magna aliqua.</p><div style="display: flex"><div style="flex: 1; background: #ffd">Nested</div><div style="flex: 1">columns</div></div>
+<table border="1"><tr><td>row 0</td><td>0</td></tr>
+<tr><td>row 1</td><td>1</td></tr>
+<tr><td>row 2</td><td>4</td></tr>
+<tr><td>row 3</td><td>9</td></tr>
+<tr><td>row 4</td><td>16</td></tr>
+<tr><td>row 5</td><td>25</td></tr>
+<tr><td>row 6</td><td>36</td></tr>
+<tr><td>row 7</td><td>49</td></tr>
+<tr><td>row 8</td><td>64</td></tr>
+<tr><td>row 9</td><td>81</td></tr>
+<tr><td>row 10</td><td>100</td></tr>
+<tr><td>row 11</td><td>121</td></tr>
+<tr><td>row 12</td><td>144</td></tr>
+<tr><td>row 13</td><td>169</td></tr>
+<tr><td>row 14</td><td>196</td></tr>
+<tr><td>row 15</td><td>225</td></tr>
+<tr><td>row 16</td><td>256</td></tr>
+<tr><td>row 17</td><td>289</td></tr>
+<tr><td>row 18</td><td>324</td></tr>
+<tr><td>row 19</td><td>361</td></tr>
+<tr><td>row 20</td><td>400</td></tr>
+<tr><td>row 21</td><td>441</td></tr>
+<tr><td>row 22</td><td>484</td></tr>
+<tr><td>row 23</td><td>529</td></tr></table>
+<p>Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do eiusmod tempor incididunt ut labore et dolore magna aliqua.</p></div></div>
+<p>What follows comes after the longest one.</p>
+</body></html>

@@ -230,12 +230,12 @@ def grid(html: str) -> list[list[tuple[str, int, int]]]:
     from pdflib import document
 
     found = []
-    original = document.Document.add_table
+    original = document.Document._add_table
     try:
-        document.Document.add_table = lambda self, table, *a, **k: (found.append(table), original(self, table, *a, **k))[1]
+        document.Document._add_table = lambda self, table, *a, **k: (found.append(table), original(self, table, *a, **k))[1]
         Document().add_html(html)
     finally:
-        document.Document.add_table = original
+        document.Document._add_table = original
     return [[(c.text, c.colspan, c.rowspan) for c in row.cells] for row in found[0]._headers + found[0]._body]
 
 

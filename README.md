@@ -45,7 +45,7 @@ same calls produce byte-identical files in every language.
 | Scripts written in syllables: Devanagari and the other scripts of India, Sinhala, Khmer, Myanmar, Thai and Lao | ✅ | ✅ | ✅ |
 | Object streams and cross-reference streams on output | ✅ | ✅ | ✅ |
 | Image extraction (JPEG and JPEG 2000 as they are, others as PNG); CCITT fax, JPEG, JPEG 2000 and JBIG2 decoding | ✅ | ✅ | ✅ |
-| HTML and CSS to PDF (basic: blocks, inline styles, lists, tables, images, links, floats) | ✅ | ✅ | ✅ |
+| HTML and CSS to PDF (basic: blocks, inline styles, lists, tables, images, links, floats, flex) | ✅ | ✅ | ✅ |
 | Page labels, page boxes and rotation, page layout and mode, viewer preferences | ✅ | ✅ | ✅ |
 | File attachments (embedded files; PDF/A-3 associated files) | ✅ | ✅ | ✅ |
 | Vector graphics: paths, circles, ellipses, polygons, rounded rectangles, dashes, caps, joins; gray, RGB and CMYK; opacity, blend modes and soft masks; transforms; clipping; linear and radial gradients; tiling and gradient patterns | ✅ | ✅ | ✅ |
@@ -573,6 +573,12 @@ returns the last one. The three languages write the same bytes. What it does:
   blocks with `overflow: hidden` go beside it. `clear`, `width`, `box-sizing` and columns made of
   floats work as in browsers. A float that does not fit on the rest of the page starts the next
   page, with its line; one taller than a page is laid out as a block of its width.
+- **Flex.** `display: flex` puts what is in an element next to each other, or in a column, with
+  `gap`, growing and shrinking, wrapping, `order`, automatic margins and alignment as in browsers. A
+  row that does not fit on the rest of the page starts the next page; in one taller than a page, each
+  item goes on on the next pages, beside the others. A column can break between pages anywhere. Items
+  that cannot shrink enough for a line go to the next one, even without `flex-wrap`, so that nothing
+  is off the page.
 - **Links.** `<a href>` makes a link to a web address, or to an element's `id` in the document.
 - **Images.** `img` loads JPEG, PNG, GIF or BMP from `data:` URIs, and from files under `base_dir` (never
   outside it); `alt` text stands in for an image that cannot be loaded. Nothing is fetched over a
@@ -581,13 +587,16 @@ returns the last one. The three languages write the same bytes. What it does:
   title. In a tagged document, the text is tagged as P, H1–H6, L, LI, Lbl, LBody, BlockQuote,
   Figure (with `alt`) and Table.
 
-CSS properties: `display` (none, block, inline, list-item), `color`, `background-color`,
+CSS properties: `display` (none, block, inline, list-item, flex), `color`, `background-color`,
 `font-family`, `font-size`, `font-weight`, `font-style`, `text-align` (left, center, right, start,
 end, and justify, but not in table cells), `direction`, `unicode-bidi`,
 `text-decoration`, `line-height`, `white-space` (pre or not), `margin`, `padding` (added to the
 margin; also `-inline-start` and `-inline-end`), `vertical-align` (sub, super), `list-style-type`, `width` and `height` (images and
-tables; `width` also on floats), `float`, `clear`, `overflow`, `box-sizing` (on floats)
-and `border` (on tables: borders drawn or not).
+tables; `width` also on floats and in flex containers), `float`, `clear`, `overflow`, `box-sizing` (on floats and
+in flex containers), `border` (on tables: borders drawn or not), and for flex containers and what is in
+them `flex-direction`, `flex-wrap`, `flex-flow`, `justify-content`, `align-items`, `align-self` (`baseline`
+is as `start`), `gap`, `row-gap`, `column-gap`, `flex`, `flex-grow`, `flex-shrink`, `flex-basis`, `order`,
+`min-width` and `max-width` (lengths, not percentages).
 
 Font families are `Helvetica`, `Times` and `Courier` (with `sans-serif`, `serif`, `monospace`,
 `Arial`, `Georgia` and other common names mapped to them), or TrueType families you give. The
@@ -597,7 +606,7 @@ Style sheets are bounded too: a document whose rules would take more than 50 mil
 (each element, times the rules that may select it and their declarations) is refused before
 anything is drawn.
 
-Not supported: positioning, flex and grid layout, borders and padding drawn as boxes,
+Not supported: positioning, grid layout, `inline-flex`, `align-content`, borders and padding drawn as boxes,
 rich text inside table cells (each cell is plain text in one style),
 backgrounds behind tables, scripts, forms, and CSS selectors beyond the simple ones above. A table
 row taller than a page is split between pages, as `add_table` does.

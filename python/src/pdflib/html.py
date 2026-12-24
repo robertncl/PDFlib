@@ -19,7 +19,7 @@ document out on pages:
 CSS selectors are simple: a type, classes and an id (``p``, ``.note``,
 ``#top``, ``td.total``), in comma-separated lists; rules with other selectors
 are skipped. Supported properties: ``display`` (none, block, inline,
-list-item), ``color``, ``background-color``, ``font-family``, ``font-size``,
+list-item, flex), ``color``, ``background-color``, ``font-family``, ``font-size``,
 ``font-weight``, ``font-style``, ``text-align`` (left, center, right; and
 justify, but not in table cells), ``text-decoration``, ``line-height``, ``white-space`` (pre or not),
 ``margin``, ``padding`` (added to the margin), ``page-break-before`` and
@@ -27,14 +27,17 @@ justify, but not in table cells), ``text-decoration``, ``line-height``, ``white-
 super), ``list-style-type``, ``width`` and ``height`` (images, tables) and
 ``border`` (tables: drawn or not), ``direction``, ``unicode-bidi`` and the
 ``-inline-start`` and ``-inline-end`` margins and paddings,
-``float``, ``clear``, ``overflow`` and ``box-sizing`` (floats).
+``float``, ``clear``, ``overflow`` and ``box-sizing`` (floats), and for flex
+containers ``flex-direction``, ``flex-wrap``, ``flex-flow``,
+``justify-content``, ``align-items``, ``align-self``, ``gap``, ``row-gap``,
+``column-gap``, ``flex``, ``flex-grow``, ``flex-shrink``, ``flex-basis``,
+``order``, ``min-width`` and ``max-width``.
 
 Text is ordered as in browsers: from left to right unless the ``dir``
 attribute or ``direction`` says otherwise; ``bdi`` and ``bdo`` work too.
 
-Not supported: floats, positioning, flex and grid layout, borders and
-padding as boxes, justified text, ``rowspan``, rich text inside table cells
-(each cell is plain text in one style), and fetching anything over a network.
+Not supported: positioning, grid layout, borders and padding as boxes, rich
+text inside table cells (each cell is plain text in one style), and fetching anything over a network.
 """
 
 from __future__ import annotations
@@ -67,7 +70,7 @@ _LOWER = {c: c + 32 for c in range(65, 91)}
 _MAX_DEPTH = 200  # deeper elements are folded into their parent
 #: The most work the style sheets may take: for each element, the rules that may apply to it and their declarations.
 MAX_STYLE_WORK = 50_000_000
-_MAX_BOXES = 8  # floats deeper in each other are laid out as if they did not float
+_MAX_BOXES = 16  # floats and flex containers deeper in each other are laid out as ordinary blocks
 _MAX_BESIDE = 200  # floats next to each other; more go below them
 _SLACK = 0.001  # added to the width of text, for it not to wrap
 _NEAR = 1e-6  # lengths closer than this are the same
@@ -630,7 +633,9 @@ class _Style:
     __slots__ = ("family", "bold", "italic", "size", "color", "underline", "strike", "align", "line_height",
                  "lh_abs", "pre", "list_style", "rise", "display", "background", "margin", "padding",
                  "break_before", "break_after", "width", "width_pct", "height", "border", "rtl", "bidi",
-                 "float", "clear", "contain", "border_box")
+                 "float", "clear", "contain", "border_box", "flex", "direction", "wrap", "justify", "align_items",
+                 "align_self", "row_gap", "column_gap", "grow", "shrink", "basis", "basis_pct", "order", "min_width",
+                 "max_width", "auto")
 
     def __init__(self) -> None:
         self.family: list[str] = []
@@ -662,6 +667,22 @@ class _Style:
         self.clear = "none"  # left, right, both or none
         self.contain = False  # floats inside do not reach out of the block, nor do those outside reach in
         self.border_box = False  # the width includes the padding
+        self.flex = False  # a flex container; the next ones are for it
+        self.direction = "row"  # or column, row-reverse, column-reverse
+        self.wrap = "nowrap"  # or wrap, wrap-reverse
+        self.justify = "normal"
+        self.align_items = "stretch"  # or start, end, center
+        self.row_gap = 0.0
+        self.column_gap = 0.0
+        self.align_self = "auto"  # for what is in a flex container, as the next ones
+        self.grow = 0.0
+        self.shrink = 1.0
+        self.basis: float | None = None  # both None: the width
+        self.basis_pct: float | None = None
+        self.order = 0
+        self.min_width: float | None = None
+        self.max_width: float | None = None
+        self.auto = (False, False)  # whether the left and right margins are auto
 
     def child(self) -> "_Style":
         """A new style with this one's inherited properties."""
@@ -743,7 +764,64 @@ def _box(values: list[str], em: float, base: float) -> list[float] | None:
     return sides
 
 
+def _basis(s: _Style, v: str, base: float) -> bool:
+    """Set ``flex-basis``; returns whether ``v`` is one."""
+    m = _NUMBER.fullmatch(v)
+    if v in ("auto", "content"):
+        s.basis = s.basis_pct = None
+    elif m is not None and m.group(2) == "%" and float(m.group(1)) >= 0:
+        s.basis, s.basis_pct = None, float(m.group(1))
+    else:
+        length = _length(v, s.size, base)
+        if length is None or length < 0:
+            return False
+        s.basis, s.basis_pct = length, None
+    return True
+
+
+def _factor(v: str) -> float | None:
+    """A number of at least 0, or None."""
+    m = _NUMBER.fullmatch(v)
+    if m is None or m.group(2) != "" or not 0 <= float(m.group(1)) <= 1e6:
+        return None
+    return float(m.group(1))
+
+
+def _flex(s: _Style, v: str, base: float) -> None:
+    """The ``flex`` shorthand."""
+    if v in ("none", "auto", "initial"):
+        s.grow, s.shrink = float(v == "auto"), float(v != "none")
+        s.basis = s.basis_pct = None
+        return
+    factors: list[float] = []
+    basis: str | None = None
+    for word in _split(v):
+        factor = _factor(word)
+        if factor is not None and len(factors) < 2:
+            factors.append(factor)
+        elif basis is None:
+            basis = word
+        else:
+            return
+    if not factors and basis is None:
+        return
+    if _basis(s, "0" if basis is None else basis, base):
+        s.grow = factors[0] if factors else 1.0
+        s.shrink = factors[1] if len(factors) > 1 else 1.0
+
+
+_ALIGN = {"stretch": "stretch", "normal": "stretch", "flex-start": "start", "start": "start", "self-start": "start",
+          "baseline": "start", "flex-end": "end", "end": "end", "self-end": "end", "center": "center"}
+_JUSTIFY = {"normal", "stretch", "flex-start", "start", "left", "center", "flex-end", "end", "right", "space-between",
+            "space-around", "space-evenly"}
+
 _SIDES = {"top": 0, "right": 1, "bottom": 2, "left": 3}
+
+
+def _set_auto(s: _Style, name: str, side: int, v: str) -> None:
+    if name[0] == "m":
+        left, right = s.auto
+        s.auto = (v == "auto" if side == 3 else left, v == "auto" if side == 1 else right)
 
 
 def _apply(s: _Style, name: str, value: str, parent: _Style, base: float) -> None:
@@ -751,11 +829,54 @@ def _apply(s: _Style, name: str, value: str, parent: _Style, base: float) -> Non
     if name == "display":
         if v in ("none", "block", "inline", "list-item", "table"):
             s.display = v
+            s.flex = False
         elif v in ("inline-block", "inline-flex", "inline-grid"):
             s.display = "inline"
+            s.flex = False
         elif v in ("flex", "grid", "flow-root"):
             s.display = "block"
             s.contain = True
+            s.flex = v == "flex"
+    elif name in ("flex-direction", "flex-wrap", "flex-flow"):
+        for word in _split(v):
+            if word in ("row", "row-reverse", "column", "column-reverse") and name != "flex-wrap":
+                s.direction = word
+            elif word in ("nowrap", "wrap", "wrap-reverse") and name != "flex-direction":
+                s.wrap = word
+    elif name == "justify-content":
+        if v in _JUSTIFY:
+            s.justify = v
+    elif name == "align-items":
+        s.align_items = _ALIGN.get(v, s.align_items)
+    elif name == "align-self":
+        s.align_self = "auto" if v == "auto" else _ALIGN.get(v, s.align_self)
+    elif name in ("gap", "grid-gap", "row-gap", "column-gap"):
+        gaps = [0.0 if word == "normal" else _length(word, s.size, base) for word in _split(v)[:2]]
+        if gaps and all(gap is not None and gap >= 0 for gap in gaps):
+            if name != "column-gap":
+                s.row_gap = gaps[0]  # type: ignore[assignment]
+            if name != "row-gap":
+                s.column_gap = gaps[-1]  # type: ignore[assignment]
+    elif name == "flex":
+        _flex(s, v, base)
+    elif name == "flex-basis":
+        _basis(s, v, base)
+    elif name in ("flex-grow", "flex-shrink"):
+        factor = _factor(v)
+        if factor is not None:
+            if name == "flex-grow":
+                s.grow = factor
+            else:
+                s.shrink = factor
+    elif name == "order":
+        s.order = _int(v, s.order)
+    elif name in ("min-width", "max-width"):
+        length = _length(v, s.size, base)
+        if v in ("auto", "none") or (length is not None and length >= 0):
+            if name == "min-width":
+                s.min_width = length
+            else:
+                s.max_width = length
     elif name in ("float", "clear"):
         if v in ("inline-start", "inline-end"):
             v = "right" if parent.rtl == (v == "inline-start") else "left"
@@ -833,16 +954,22 @@ def _apply(s: _Style, name: str, value: str, parent: _Style, base: float) -> Non
         if sides is not None:
             if name == "margin":
                 s.margin = sides
+                words = (_split(v) * 4)[:4] if len(_split(v)) != 3 else [*_split(v), _split(v)[1]]
+                s.auto = (words[3] == "auto", words[1] == "auto")
             else:
                 s.padding = sides
     elif (name.startswith("margin-") or name.startswith("padding-")) and name[name.index("-") + 1:] in _SIDES:
         sides = _box([value], s.size, base)
         if sides is not None:
-            (s.margin if name[0] == "m" else s.padding)[_SIDES[name[name.index("-") + 1:]]] = sides[0]
+            side = _SIDES[name[name.index("-") + 1:]]
+            (s.margin if name[0] == "m" else s.padding)[side] = sides[0]
+            _set_auto(s, name, side, v)
     elif name in ("margin-inline-start", "margin-inline-end", "padding-inline-start", "padding-inline-end"):
         sides = _box([value], s.size, base)
         if sides is not None:
-            (s.margin if name[0] == "m" else s.padding)[1 if s.rtl == name.endswith("start") else 3] = sides[0]
+            side = 1 if s.rtl == name.endswith("start") else 3
+            (s.margin if name[0] == "m" else s.padding)[side] = sides[0]
+            _set_auto(s, name, side, v)
     elif name in ("page-break-before", "break-before"):
         s.break_before = v in ("always", "page", "left", "right")
     elif name in ("page-break-after", "break-after"):
@@ -999,6 +1126,26 @@ class _Box:
         self.clear = style.clear
 
 
+class _Item:
+    """What is in a flex container, with its widths; they include its margins."""
+
+    __slots__ = ("node", "style", "auto", "align", "grow", "shrink", "inner", "base", "least", "most", "width", "frozen")
+
+    def __init__(self, node: _Node, style: _Style) -> None:
+        self.node = node
+        self.style = style
+        self.auto = style.auto
+        self.align = style.align_self
+        self.grow = style.grow
+        self.shrink = style.shrink
+        self.inner = 0.0  # its padding and margins
+        self.base = 0.0  # its width before it grows or shrinks
+        self.least = 0.0
+        self.most = math.inf
+        self.width = 0.0
+        self.frozen = False
+
+
 class _Beside:
     """A float drawn on this page: what comes after it keeps clear of it."""
 
@@ -1071,6 +1218,13 @@ class _Layout:
         self.styles: dict[int, _Style] = {}
         self.widths: dict[int, tuple[float, float]] = {}
         self.heights: dict[tuple[int, float], float] = {}
+        self.items: dict[int, list[tuple[_Node, _Style]]] = {}
+        # The pages, and which one this is. Columns next to each other go on on the same ones.
+        self.pages = [self.page]
+        self.at = 0
+        # For each row of columns, what was drawn before on the pages that it is on.
+        self.captures: list[dict[int, ContentBuilder]] = []
+        self.fill = 0.0  # how high the next box is at least
 
     # -- styles and fonts
 
@@ -1181,10 +1335,26 @@ class _Layout:
 
     # -- pages
 
+    def next_page(self) -> Page:
+        """The page after this one: a new one, or one that a column before this one has made."""
+        self.at += 1
+        if self.at == len(self.pages):
+            self.pages.append(self.doc.add_page(self.page_width, self.page_height))
+        page = self.pages[self.at]
+        self.capture(page)
+        return page
+
+    def capture(self, page: Page) -> None:
+        """Keep what is drawn on ``page`` from now on apart, for the rows of columns it is in."""
+        for captured in self.captures:
+            if self.at not in captured:
+                captured[self.at] = page.content
+                page.content = ContentBuilder()
+
     def new_page(self) -> None:
         self.flush(self.page)
         self.floats = []
-        self.page = self.doc.add_page(self.page_width, self.page_height)
+        self.page = self.next_page()
         self.y = self.top
         self.pending = 0.0
         self.page_used = False
@@ -1195,9 +1365,22 @@ class _Layout:
             return
         if self.over and self.y <= self.over_bottom + _NEAR:
             self.flush(self.page)
-        for color, left, right in self.backgrounds:
-            self.page.draw_rect(left, self.y - dy, right - left, dy, stroke=None, fill=color)
+        self.paint(self.page, self.y, dy)
         self.y -= dy
+
+    def paint(self, page: Page, top: float, dy: float) -> None:
+        for color, left, right in self.backgrounds:
+            page.draw_rect(left, top - dy, right - left, dy, stroke=None, fill=color)
+
+    def down(self, dy: float) -> None:
+        """As :meth:`advance`, but not past the end of the page."""
+        if self.y - dy >= self.bottom:
+            self.advance(dy)
+
+    def settle(self) -> None:
+        """Take up the pending space if there is room; if not, what comes next starts a page."""
+        if self.y - self.pending >= self.bottom:
+            self.leave()
 
     def flush(self, page: Page) -> None:
         """Draw what floats have left for later."""
@@ -1264,6 +1447,8 @@ class _Layout:
         self.paragraph(items, s, tag)
 
     def block(self, node: _Node, s: _Style, parent_tag: str, boxed: bool = False) -> None:
+        fill, self.fill = self.fill, 0.0
+        begin_y = self.y
         if s.break_before:
             self.force_break = True
         self.pending = max(self.pending, s.margin[0] + (0.0 if boxed else s.padding[0]))
@@ -1285,7 +1470,7 @@ class _Layout:
             self.backgrounds.append((background, self.left, self.right))
         if boxed:
             self.ensure(0)
-            self.advance(s.padding[0])
+            self.down(s.padding[0])
         self.left += s.padding[3]
         self.right -= s.padding[1]
         if self.right - self.left < 1:
@@ -1302,11 +1487,15 @@ class _Layout:
         if structure is not None and self.doc.tagged:
             group = self.doc.group(structure)
             group.__enter__()
+        flex = s.flex and self.nested < _MAX_BOXES
         if tag in ("ul", "ol"):
             ordered = tag == "ol"
             start = _int(node.attrs.get("start", ""), 1) if ordered else 1
             self.lists.append([ordered, s.list_style, start])
-            self.flow(node, s, "P")
+            if flex:
+                self.flex(node, s)
+            else:
+                self.flow(node, s, "P")
             self.lists.pop()
         elif s.display == "list-item":
             self.list_item(node, s)
@@ -1322,8 +1511,10 @@ class _Layout:
             items: list[tuple[Any, ...]] = []
             self.inline(node, s, self.within, items)
             self.paragraph(items, s, "P")
+        elif flex:
+            self.flex(node, s)
         else:
-            paragraph = "H" + tag[1] if tag in _HEADINGS else "P"
+            paragraph = "H" + tag[-1] if tag.lstrip("#") in _HEADINGS else "P"  # "#" is for text in it
             self.flow(node, s, paragraph)
         if group is not None:
             group.__exit__(None, None, None)
@@ -1335,11 +1526,16 @@ class _Layout:
                 self.leave()
             self.floats = outside if self.page is first_page else []
         if boxed:
-            self.advance(self.pending)
-            self.advance(s.padding[2])
+            self.down(self.pending)
+            low = begin_y - fill + s.margin[2] + s.padding[2]
+            if fill > 0 and self.y > low:
+                self.advance(self.y - low)
+            self.down(s.padding[2])
             self.pending = s.margin[2]
             if background is not None:
                 self.backgrounds.pop()
+            if s.break_after:
+                self.force_break = True
             return
         self.pending = max(self.pending, s.margin[2] + s.padding[2])
         if background is not None:
@@ -1436,6 +1632,8 @@ class _Layout:
         self.sizing = True
         if s.display == "table" or node.tag == "table":
             low, high = self.natural_table(node, s)
+        elif s.flex and node.tag not in ("img", "hr"):
+            low, high = self.natural_flex(node, s)
         elif node.tag == "img":
             items: list[tuple[Any, ...]] = []
             self.inline(node, s, None, items)
@@ -1494,12 +1692,23 @@ class _Layout:
         if self.sizing:
             return _Box(node, s, link, 0.0, 0.0)
         room = self.right - self.left
+        clear = s.clear
+        s, given = self.sized(node, s, link, room)
+        if given is None:
+            low, high = self.natural(node, s)
+            given = min(max(low, room), high + _SLACK)
+        width = max(1.0, min(given, room))
+        made = _Box(node, s, link, width, self.height_of(node, s, link, width))
+        made.clear = clear
+        return made
+
+    def sized(self, node: _Node, s: _Style, link: str | None, room: float) -> tuple[_Style, float | None]:
+        """A style for a box in ``room``, and the width the element says it has, with its margins."""
         inner = s.padding[1] + s.padding[3]
         margins = s.margin[1] + s.margin[3]
         width = s.width
         if width is None and s.width_pct is not None and s.width_pct > 0:
             width = room * s.width_pct / 100
-        clear = s.clear
         s = copy.copy(s)
         s.break_before = s.break_after = False
         s.clear = "none"
@@ -1517,21 +1726,17 @@ class _Layout:
                 s.lh_abs = 0.0  # nothing but the image
             else:
                 width = None
-        if width is None:
-            low, high = self.natural(node, s)
-            width = min(max(low, room), high + _SLACK)
-        else:
-            width += inner + margins
-        width = max(1.0, min(width, room))
+        return s, None if width is None else width + (inner + margins)
+
+    def height_of(self, node: _Node, s: _Style, link: str | None, width: float) -> float:
+        """How high an element is as a box of a width."""
         key = (id(node), width)
         height = self.heights.get(key)
         if height is None:
             trial = self.trial()
             height = trial.top - trial.draw_box(_Box(node, s, link, width, 0.0), self.left, trial.top)
             self.heights[key] = height
-        made = _Box(node, s, link, width, height)
-        made.clear = clear
-        return made
+        return height
 
     def trial(self) -> "_Layout":
         """A layout that draws in a document of its own, to see how high something is."""
@@ -1540,6 +1745,7 @@ class _Layout:
         made = copy.copy(self)
         made.doc = Document()
         made.page = made.doc.add_page(self.page_width, self.page_height)
+        made.pages, made.at, made.captures = [made.page], 0, []
         made.bookmarks = False
         made.hold = 1
         made.lists = [list(entry) for entry in self.lists]
@@ -1551,8 +1757,13 @@ class _Layout:
         made.pending_headings = []
         return made
 
-    def draw_box(self, box: _Box, x: float, top: float) -> float:
-        """Draw a box with its top left corner at (x, top), margins included; returns its bottom."""
+    def link_of(self, node: _Node, link: str | None) -> str | None:
+        """The address that the content of ``node`` links to, if the element itself is in ``link``."""
+        return node.attrs["href"].strip(_WS) if node.tag == "a" and "href" in node.attrs else link
+
+    def draw_box(self, box: _Box, x: float, top: float, fill: float = 0.0, marked: bool = False) -> float:
+        """Draw a box with its top left corner at (x, top), margins included; returns its bottom. It is at
+        least ``fill`` high. With ``marked``, the marker of the list item it is in goes with its first line."""
         saved = (self.left, self.right, self.bottom, self.y, self.pending, self.force_break, self.backgrounds,
                  self.marker, self.element, self.link, self.floats, self.over, self.over_bottom, self.within,
                  self.fixed)
@@ -1561,10 +1772,13 @@ class _Layout:
         page.content = ContentBuilder()
         self.left, self.right, self.bottom = x, x + box.width, -1e9
         self.y, self.pending, self.force_break = top, 0.0, False
-        self.backgrounds, self.marker, self.element, self.link = [], None, None, None
+        self.backgrounds, self.element, self.link = [], None, None
+        if not marked:
+            self.marker = None
         self.floats, self.over, self.over_bottom = [], [], top
         node = box.node
-        self.within = node.attrs["href"].strip(_WS) if node.tag == "a" and "href" in node.attrs else box.link
+        self.within = self.link_of(node, box.link)
+        self.fill = fill
         self.fixed = True
         self.depth += 1
         self.nested += 1
@@ -1584,6 +1798,8 @@ class _Layout:
          self.fixed) = saved
         self.over_bottom = min(self.over_bottom, bottom) if self.over else bottom
         self.over.append(data)
+        if marked:
+            self.marker = None
         self.page_used = True
         self.forget()
         return bottom
@@ -1593,6 +1809,7 @@ class _Layout:
             self.styles.clear()
             self.widths.clear()
             self.heights.clear()
+            self.items.clear()
 
     def tall(self, box: _Box, parent_tag: str) -> None:
         """Lay out a float that is higher than a page: as a block of its width."""
@@ -1774,6 +1991,306 @@ class _Layout:
             used += taken
         return piece, []
 
+    # -- flex containers
+
+    def flex_items(self, node: _Node, s: _Style) -> list[tuple[_Node, _Style]]:
+        """What a flex container lays out: its elements, and the text between them, in their order."""
+        found = self.items.get(id(node))
+        if found is not None:
+            return found
+        found = []
+        text: list[str] = []
+
+        def end_text() -> None:
+            if "".join(text).strip(_WS):
+                made = _Node("#" + node.tag.lstrip("#"), {})
+                made.kids += text
+                style = s.child()
+                style.display = "block"
+                found.append((made, style))
+            text.clear()
+
+        for kid in node.kids:
+            if isinstance(kid, str):
+                text.append(kid)
+                continue
+            ks = self.style(kid, s, node.tag)
+            if ks.display == "none" or kid.tag == "br":
+                continue
+            end_text()
+            if ks.float != "none" or ks.clear != "none":
+                ks = copy.copy(ks)
+                ks.float = ks.clear = "none"
+            found.append((kid, ks))
+        end_text()
+        found.sort(key=lambda item: item[1].order)
+        self.items[id(node)] = found
+        return found
+
+    def natural_flex(self, node: _Node, s: _Style) -> tuple[float, float]:
+        low = high = 0.0
+        row = s.direction.startswith("row")
+        for i, (kid, ks) in enumerate(self.flex_items(node, s)):
+            a, b = self.natural(kid, ks)
+            if ks.width is not None and kid.tag not in ("img", "table"):
+                b = self.outer(ks, ks.width)
+                a = min(a, b)
+            a, b = a + _SLACK, b + _SLACK
+            if not row:
+                low, high = max(low, a), max(high, b)
+                continue
+            gap = s.column_gap if i else 0.0
+            high += b + gap
+            low = low + a + gap if s.wrap == "nowrap" else max(low, a)
+        return low, high
+
+    @staticmethod
+    def outer(s: _Style, width: float) -> float:
+        """The width with its margins of an element that has ``width`` in its style."""
+        inner = s.padding[1] + s.padding[3]
+        return (max(width, inner) if s.border_box else width + inner) + (s.margin[1] + s.margin[3])
+
+    def flex(self, node: _Node, s: _Style) -> None:
+        """Lay out the children of a flex container."""
+        self.hold += 1
+        found = self.flex_items(node, s)
+        room = self.right - self.left
+        if s.direction.startswith("column"):
+            for i, (kid, ks) in enumerate(reversed(found) if s.direction == "column-reverse" else found):
+                if i:
+                    self.settle()
+                    self.pending = max(self.pending, s.row_gap)
+                self.flex_block(kid, ks, s, room)
+        else:
+            lines: list[list[_Item]] = []
+            used = 0.0
+            for kid, ks in found:
+                item = self.flex_item(kid, ks, room)
+                # What cannot shrink enough goes to the next line, even if the container does not wrap: it
+                # would be off the page.
+                size = item.least if s.wrap == "nowrap" and item.shrink > 0 else item.width
+                if not lines or used + s.column_gap + size > room + _NEAR:
+                    lines.append([item])
+                    used = size
+                else:
+                    lines[-1].append(item)
+                    used += s.column_gap + size
+            for i, line in enumerate(reversed(lines) if s.wrap == "wrap-reverse" else lines):
+                if i:
+                    self.settle()
+                    self.pending = max(self.pending, s.row_gap)
+                self.flex_line(line, s, room)
+        self.hold -= 1
+        self.forget()
+
+    def flex_item(self, node: _Node, ks: _Style, room: float) -> _Item:
+        item = _Item(node, ks)
+        item.style, given = self.sized(node, ks, self.within, room)
+        low, high = self.natural(node, ks)
+        if node.tag == "img" and given is not None:
+            low = given
+        item.inner = ks.padding[1] + ks.padding[3] + ks.margin[1] + ks.margin[3]
+        item.base = high + _SLACK if given is None else given
+        if ks.basis is not None:
+            item.base = self.outer(ks, ks.basis)
+        elif ks.basis_pct is not None:
+            item.base = self.outer(ks, room * ks.basis_pct / 100)
+        item.least = low + _SLACK if given is None else min(low + _SLACK, given)
+        self.limit(item, ks, room)
+        item.width = min(max(item.base, item.least), item.most)
+        return item
+
+    def limit(self, item: _Item, ks: _Style, room: float) -> None:
+        """Apply ``min-width`` and ``max-width``. Nothing is wider than the container."""
+        if ks.min_width is not None:
+            item.least = self.outer(ks, ks.min_width)
+        item.least = max(1.0, min(item.least, room))
+        item.most = room if ks.max_width is None else max(item.least, min(self.outer(ks, ks.max_width), room))
+        if item.node.tag != "img":
+            item.style.width = None  # it is as wide as its box
+
+    @staticmethod
+    def share(line: list[_Item], space: float) -> None:
+        """Let the items of a line grow or shrink into ``space`` (9.7 of CSS Flexible Box Layout)."""
+        total = 0.0
+        for item in line:
+            total += item.width
+        growing = total < space
+        for item in line:
+            factor = item.grow if growing else item.shrink
+            item.frozen = factor == 0 or (item.base > item.width if growing else item.base < item.width)
+        first: float | None = None
+        for _ in range(50):
+            free = space
+            factors = weights = 0.0
+            for item in line:
+                free -= item.width if item.frozen else item.base
+                if not item.frozen:
+                    factors += item.grow if growing else item.shrink
+                    weights += item.grow if growing else item.shrink * max(0.0, item.base - item.inner)
+            if first is None:
+                first = free
+            if factors == 0:
+                break
+            if growing and factors < 1 and first * factors < free:
+                free = first * factors
+            change = 0.0
+            wanted: list[float] = []
+            for item in line:
+                width = item.width
+                if not item.frozen:
+                    weight = item.grow if growing else item.shrink * max(0.0, item.base - item.inner)
+                    width = item.base + (free * weight / weights if weights > 0 else 0.0)
+                    item.width = min(max(width, item.least), item.most)
+                    change += item.width - width
+                wanted.append(width)
+            for item, width in zip(line, wanted):
+                if change == 0 or (item.width > width if change > 0 else item.width < width):
+                    item.frozen = True
+            if change == 0:
+                break
+
+    def flex_line(self, line: list[_Item], s: _Style, room: float) -> None:
+        """Lay out a row of a flex container."""
+        gaps = s.column_gap * (len(line) - 1)
+        self.share(line, room - gaps)
+        free = room - gaps
+        autos = 0
+        for item in line:
+            free -= item.width
+            autos += item.auto[0] + item.auto[1]
+        free = max(0.0, free)
+        backwards = s.direction == "row-reverse"
+        flipped = s.rtl != backwards  # the first one is at the right
+        start = between = 0.0
+        justify = s.justify
+        if autos:
+            pass  # they take what is left
+        elif justify == "center":
+            start = free / 2
+        elif justify == "space-between":
+            between = free / (len(line) - 1) if len(line) > 1 else 0.0
+        elif justify == "space-around":
+            between = free / len(line)
+            start = between / 2
+        elif justify == "space-evenly":
+            between = free / (len(line) + 1)
+            start = between
+        elif justify == "flex-end" or (justify == "start" and backwards) or (justify == "end" and not backwards) \
+                or (justify == "left" and flipped) or (justify == "right" and not flipped):
+            start = free
+        height = 0.0
+        boxes: list[_Box] = []
+        xs: list[float] = []
+        for item in line:
+            box = _Box(item.node, item.style, self.within, item.width, 0.0)
+            box.height = self.height_of(item.node, item.style, self.within, item.width)
+            height = max(height, box.height)
+            before, after = item.auto[::-1] if flipped else item.auto
+            if autos and before:
+                start += free / autos
+            xs.append(self.right - start - item.width if flipped else self.left + start)
+            start += item.width + s.column_gap + between
+            if autos and after:
+                start += free / autos
+            boxes.append(box)
+        if height <= self.tallest:
+            self.fit(height)
+        if not self.fixed and (height > self.tallest or self.y - self.pending - height < self.bottom - _NEAR):
+            self.columns(boxes, xs)
+            return
+        self.ensure(height)
+        top = self.y
+        over, over_bottom, self.over = self.over, self.over_bottom, []
+        for i, (item, box) in enumerate(zip(line, boxes)):
+            align = s.align_items if item.align == "auto" else item.align
+            low = {"end": height - box.height, "center": (height - box.height) / 2}.get(align, 0.0)
+            stretched = align == "stretch" and item.node.tag != "img"
+            self.draw_box(box, xs[i], top - low, height if stretched else 0.0, i == 0)
+        drawn, self.over = self.over, []
+        self.advance(height)
+        self.over = drawn
+        self.flush(self.page)
+        self.over, self.over_bottom = over, over_bottom
+
+    def columns(self, boxes: list[_Box], xs: list[float]) -> None:
+        """Lay out boxes next to each other that are too high for a page: each goes on on the next pages."""
+        self.ensure(0)
+        page, at, top, used = self.page, self.at, self.y, self.page_used
+        captured: dict[int, ContentBuilder] = {}
+        self.captures.append(captured)
+        self.capture(page)
+        saved = (self.left, self.right, self.backgrounds, self.element, self.link, self.floats, self.over,
+                 self.over_bottom, self.within)
+        last, low = at, top
+        for i, (box, x) in enumerate(zip(boxes, xs)):
+            self.page, self.at, self.y, self.page_used = page, at, top, used
+            self.pending, self.force_break = 0.0, False
+            self.left, self.right = x, x + box.width
+            self.backgrounds, self.element, self.link, self.floats, self.over = [], None, None, [], []
+            self.within = self.link_of(box.node, box.link)
+            if i:
+                self.marker = None
+            contain, box.style.contain = box.style.contain, True
+            self.nested += 1
+            self.block(box.node, box.style, "div", boxed=True)
+            self.nested -= 1
+            box.style.contain = contain
+            self.down(self.pending)
+            self.flush(self.page)
+            if self.at > last or (self.at == last and self.y < low):
+                last, low = self.at, self.y
+        (self.left, self.right, self.backgrounds, self.element, self.link, self.floats, self.over,
+         self.over_bottom, self.within) = saved
+        self.marker = None
+        self.captures.pop()
+        for i in range(at, last + 1):
+            on = self.pages[i]
+            drawn = on.content.data
+            on.content = captured[i]
+            upper = top if i == at else self.top
+            lower = low if i == last else self.bottom
+            if upper > lower:
+                self.paint(on, upper, upper - lower)
+            if drawn:
+                on.content.raw(drawn)
+        if last != at:
+            self.flush(page)
+            self.floats = []
+        self.page, self.at, self.y = self.pages[last], last, low
+        self.pending, self.force_break, self.page_used = 0.0, False, True
+
+    def flex_block(self, node: _Node, ks: _Style, s: _Style, room: float) -> None:
+        """Lay out what is in a flex container that is a column."""
+        item = _Item(node, ks)
+        item.style, given = self.sized(node, ks, self.within, room)
+        item.style.break_before, item.style.break_after = ks.break_before, ks.break_after
+        align = s.align_items if item.align == "auto" else item.align
+        self.limit(item, ks, room)
+        if given is None:
+            given = room
+            if align != "stretch" or item.auto != (False, False):
+                low, high = self.natural(node, ks)
+                given = min(max(low, room), high + _SLACK)
+        width = max(1.0, min(given, item.most, room))
+        if ks.min_width is not None:
+            width = max(width, item.least)
+        free = room - width
+        start = {"end": free, "center": free / 2}.get(align, 0.0)
+        if s.rtl:
+            start = free - start
+        if item.auto != (False, False):
+            start = 0.0 if not item.auto[0] else free if not item.auto[1] else free / 2
+        saved = (self.left, self.right, self.within)
+        self.left += start
+        self.right = self.left + width
+        self.within = self.link_of(node, self.within)
+        item.style.contain = True
+        self.nested += 1
+        self.block(node, item.style, "div", boxed=True)
+        self.nested -= 1
+        self.left, self.right, self.within = saved
+
     # -- lists and tables
 
     def list_item(self, node: _Node, s: _Style) -> None:
@@ -1914,8 +2431,8 @@ class _Layout:
         self.ensure(0)
         self.placed(self.y)
         page = self.page
-        result = self.doc.add_table(table, self.right - width if s.rtl else self.left, self.y, width,
-                                    bottom=self.bottom, page=self.page, next_top=self.top)
+        result = self.doc._add_table(table, self.right - width if s.rtl else self.left, self.y, width,
+                                     self.bottom, self.page, self.top, False, self.next_page)
         if result.page is not page:
             self.flush(page)
             self.floats = []

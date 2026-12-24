@@ -421,7 +421,7 @@ final class Html {
 
     /** The most work the style sheets may take: for each element, the rules that may apply to it and their declarations. */
     static final long MAX_STYLE_WORK = 50_000_000;
-    private static final int MAX_BOXES = 8; // floats deeper in each other are laid out as if they did not float
+    private static final int MAX_BOXES = 16; // floats and flex containers deeper in each other are ordinary blocks
     private static final int MAX_BESIDE = 200; // floats next to each other; more go below them
     private static final double SLACK = 0.001; // added to the width of text, for it not to wrap
     private static final double NEAR = 1e-6; // lengths closer than this are the same
@@ -830,6 +830,23 @@ final class Html {
         String clear = "none"; // left, right, both or none
         boolean contain; // floats inside do not reach out of the block, nor do those outside reach in
         boolean borderBox; // the width includes the padding
+        boolean flex; // a flex container; the next ones are for it
+        String direction = "row"; // or column, row-reverse, column-reverse
+        String wrap = "nowrap"; // or wrap, wrap-reverse
+        String justify = "normal";
+        String alignItems = "stretch"; // or start, end, center
+        double rowGap;
+        double columnGap;
+        String alignSelf = "auto"; // for what is in a flex container, as the next ones
+        double grow;
+        double shrink = 1.0;
+        Double basis; // both null: the width
+        Double basisPct;
+        int order;
+        Double minWidth;
+        Double maxWidth;
+        boolean autoLeft; // whether the margins are auto
+        boolean autoRight;
 
         /** A new style with this one's inherited properties. */
         Style child() {
@@ -869,6 +886,23 @@ final class Html {
             s.clear = clear;
             s.contain = contain;
             s.borderBox = borderBox;
+            s.flex = flex;
+            s.direction = direction;
+            s.wrap = wrap;
+            s.justify = justify;
+            s.alignItems = alignItems;
+            s.rowGap = rowGap;
+            s.columnGap = columnGap;
+            s.alignSelf = alignSelf;
+            s.grow = grow;
+            s.shrink = shrink;
+            s.basis = basis;
+            s.basisPct = basisPct;
+            s.order = order;
+            s.minWidth = minWidth;
+            s.maxWidth = maxWidth;
+            s.autoLeft = autoLeft;
+            s.autoRight = autoRight;
             return s;
         }
 
@@ -935,6 +969,78 @@ final class Html {
         };
     }
 
+    /** Sets {@code flex-basis}; returns whether {@code v} is one. */
+    private static boolean basis(Style s, String v, double base) {
+        Matcher m = NUMBER.matcher(v);
+        if (v.equals("auto") || v.equals("content")) {
+            s.basis = null;
+            s.basisPct = null;
+        } else if (m.matches() && m.group(2).equals("%") && Double.parseDouble(m.group(1)) >= 0) {
+            s.basis = null;
+            s.basisPct = Double.parseDouble(m.group(1));
+        } else {
+            Double length = length(v, s.size, base);
+            if (length == null || length < 0) {
+                return false;
+            }
+            s.basis = length;
+            s.basisPct = null;
+        }
+        return true;
+    }
+
+    /** A number of at least 0, or null. */
+    private static Double factor(String v) {
+        Matcher m = NUMBER.matcher(v);
+        if (!m.matches() || !m.group(2).isEmpty()) {
+            return null;
+        }
+        double number = Double.parseDouble(m.group(1));
+        return number >= 0 && number <= 1e6 ? number : null;
+    }
+
+    /** The {@code flex} shorthand. */
+    private static void flex(Style s, String v, double base) {
+        if (v.equals("none") || v.equals("auto") || v.equals("initial")) {
+            s.grow = v.equals("auto") ? 1.0 : 0.0;
+            s.shrink = v.equals("none") ? 0.0 : 1.0;
+            s.basis = null;
+            s.basisPct = null;
+            return;
+        }
+        List<Double> factors = new ArrayList<>();
+        String basis = null;
+        for (String word : split(v)) {
+            Double factor = factor(word);
+            if (factor != null && factors.size() < 2) {
+                factors.add(factor);
+            } else if (basis == null) {
+                basis = word;
+            } else {
+                return;
+            }
+        }
+        if ((!factors.isEmpty() || basis != null) && basis(s, basis == null ? "0" : basis, base)) {
+            s.grow = factors.isEmpty() ? 1.0 : factors.get(0);
+            s.shrink = factors.size() > 1 ? factors.get(1) : 1.0;
+        }
+    }
+
+    private static final Map<String, String> ALIGN = Map.ofEntries(Map.entry("stretch", "stretch"),
+            Map.entry("normal", "stretch"), Map.entry("flex-start", "start"), Map.entry("start", "start"),
+            Map.entry("self-start", "start"), Map.entry("baseline", "start"), Map.entry("flex-end", "end"),
+            Map.entry("end", "end"), Map.entry("self-end", "end"), Map.entry("center", "center"));
+    private static final Set<String> JUSTIFY = Set.of("normal", "stretch", "flex-start", "start", "left", "center",
+            "flex-end", "end", "right", "space-between", "space-around", "space-evenly");
+
+    private static void setAuto(Style s, String name, int side, String v) {
+        if (name.charAt(0) == 'm' && side == 3) {
+            s.autoLeft = v.equals("auto");
+        } else if (name.charAt(0) == 'm' && side == 1) {
+            s.autoRight = v.equals("auto");
+        }
+    }
+
     private static final Map<String, Integer> SIDES = Map.of("top", 0, "right", 1, "bottom", 2, "left", 3);
 
     private static Color toColor(double[] c) {
@@ -958,13 +1064,74 @@ final class Html {
         switch (name) {
             case "display" -> {
                 switch (v) {
-                    case "none", "block", "inline", "list-item", "table" -> s.display = v;
-                    case "inline-block", "inline-flex", "inline-grid" -> s.display = "inline";
+                    case "none", "block", "inline", "list-item", "table" -> {
+                        s.display = v;
+                        s.flex = false;
+                    }
+                    case "inline-block", "inline-flex", "inline-grid" -> {
+                        s.display = "inline";
+                        s.flex = false;
+                    }
                     case "flex", "grid", "flow-root" -> {
                         s.display = "block";
                         s.contain = true;
+                        s.flex = v.equals("flex");
                     }
                     default -> {
+                    }
+                }
+            }
+            case "flex-direction", "flex-wrap", "flex-flow" -> {
+                for (String word : split(v)) {
+                    switch (word) {
+                        case "row", "row-reverse", "column", "column-reverse" ->
+                            s.direction = name.equals("flex-wrap") ? s.direction : word;
+                        case "nowrap", "wrap", "wrap-reverse" ->
+                            s.wrap = name.equals("flex-direction") ? s.wrap : word;
+                        default -> {
+                        }
+                    }
+                }
+            }
+            case "justify-content" -> s.justify = JUSTIFY.contains(v) ? v : s.justify;
+            case "align-items" -> s.alignItems = ALIGN.getOrDefault(v, s.alignItems);
+            case "align-self" -> s.alignSelf = v.equals("auto") ? v : ALIGN.getOrDefault(v, s.alignSelf);
+            case "gap", "grid-gap", "row-gap", "column-gap" -> {
+                List<Double> gaps = new ArrayList<>();
+                for (String word : split(v)) {
+                    if (gaps.size() < 2) {
+                        gaps.add(word.equals("normal") ? Double.valueOf(0.0) : length(word, s.size, base));
+                    }
+                }
+                if (!gaps.isEmpty() && gaps.stream().allMatch(gap -> gap != null && gap >= 0)) {
+                    if (!name.equals("column-gap")) {
+                        s.rowGap = gaps.get(0);
+                    }
+                    if (!name.equals("row-gap")) {
+                        s.columnGap = gaps.get(gaps.size() - 1);
+                    }
+                }
+            }
+            case "flex" -> flex(s, v, base);
+            case "flex-basis" -> basis(s, v, base);
+            case "flex-grow", "flex-shrink" -> {
+                Double factor = factor(v);
+                if (factor != null) {
+                    if (name.equals("flex-grow")) {
+                        s.grow = factor;
+                    } else {
+                        s.shrink = factor;
+                    }
+                }
+            }
+            case "order" -> s.order = integer(v, s.order);
+            case "min-width", "max-width" -> {
+                Double length = length(v, s.size, base);
+                if (v.equals("auto") || v.equals("none") || (length != null && length >= 0)) {
+                    if (name.equals("min-width")) {
+                        s.minWidth = length;
+                    } else {
+                        s.maxWidth = length;
                     }
                 }
             }
@@ -1084,6 +1251,10 @@ final class Html {
                 if (sides != null) {
                     if (name.equals("margin")) {
                         s.margin = sides;
+                        List<String> words = split(v);
+                        int count = Math.min(words.size(), 4); // the left one is the last, the second, or the only one
+                        s.autoLeft = words.get(count == 4 ? 3 : count == 1 ? 0 : 1).equals("auto");
+                        s.autoRight = words.get(count == 1 ? 0 : 1).equals("auto");
                     } else {
                         s.padding = sides;
                     }
@@ -1097,7 +1268,9 @@ final class Html {
             case "margin-inline-start", "margin-inline-end", "padding-inline-start", "padding-inline-end" -> {
                 double[] sides = box(List.of(value), s.size, base);
                 if (sides != null) {
-                    (name.charAt(0) == 'm' ? s.margin : s.padding)[s.rtl == name.endsWith("start") ? 1 : 3] = sides[0];
+                    int side = s.rtl == name.endsWith("start") ? 1 : 3;
+                    (name.charAt(0) == 'm' ? s.margin : s.padding)[side] = sides[0];
+                    setAuto(s, name, side, v);
                 }
             }
             case "page-break-before", "break-before" ->
@@ -1153,7 +1326,9 @@ final class Html {
                         && SIDES.containsKey(name.substring(dash + 1))) {
                     double[] sides = box(List.of(value), s.size, base);
                     if (sides != null) {
-                        (name.charAt(0) == 'm' ? s.margin : s.padding)[SIDES.get(name.substring(dash + 1))] = sides[0];
+                        int side = SIDES.get(name.substring(dash + 1));
+                        (name.charAt(0) == 'm' ? s.margin : s.padding)[side] = sides[0];
+                        setAuto(s, name, side, v);
                     }
                 }
             }
@@ -1281,6 +1456,46 @@ final class Html {
     record Box(Node node, Style style, String link, double width, double height, String clear) {
     }
 
+    /** An element in a flex container, or text, with its style. */
+    record Child(Node node, Style style) {
+    }
+
+    /** A style for a box, and the width the element says it has, with its margins, or null. */
+    record Sized(Style style, Double width) {
+    }
+
+    /** What is in a flex container, with its widths; they include its margins. */
+    static final class FlexItem {
+        final Node node;
+        Style style;
+        final boolean autoLeft;
+        final boolean autoRight;
+        final String align;
+        final double grow;
+        final double shrink;
+        double inner; // its padding and margins
+        double base; // its width before it grows or shrinks
+        double least;
+        double most = Double.POSITIVE_INFINITY;
+        double width;
+        double wanted;
+        boolean frozen;
+
+        FlexItem(Child child) {
+            this.node = child.node();
+            this.style = child.style();
+            this.autoLeft = style.autoLeft;
+            this.autoRight = style.autoRight;
+            this.align = style.alignSelf;
+            this.grow = style.grow;
+            this.shrink = style.shrink;
+        }
+
+        double weight(boolean growing) {
+            return growing ? grow : shrink * Math.max(0.0, base - inner);
+        }
+    }
+
     /** A float drawn on this page, at the left or not, with the side of it that faces the text. */
     record Beside(boolean left, double edge, double top, double bottom) {
     }
@@ -1393,6 +1608,13 @@ final class Html {
         final Map<Node, Style> styles;
         final Map<Node, Widths> widths;
         final Map<Node, Map<Double, Double>> heights;
+        final Map<Node, List<Child>> items;
+        // The pages, and which one this is. Columns next to each other go on on the same ones.
+        final List<Page> pages = new ArrayList<>();
+        int at;
+        // For each row of columns, what was drawn before on the pages that it is on.
+        final List<Map<Integer, ContentBuilder>> captures = new ArrayList<>();
+        double fill; // how high the next box is at least
 
         /** A layout that draws in a document of its own, to see how high something in {@code of} is. */
         Layout(Layout of) {
@@ -1420,6 +1642,8 @@ final class Html {
             this.styles = of.styles;
             this.widths = of.widths;
             this.heights = of.heights;
+            this.items = of.items;
+            this.pages.add(page);
             for (ListState list : of.lists) {
                 lists.add(new ListState(list.ordered, list.counter));
             }
@@ -1432,6 +1656,7 @@ final class Html {
             this.styles = new java.util.IdentityHashMap<>();
             this.widths = new java.util.IdentityHashMap<>();
             this.heights = new java.util.IdentityHashMap<>();
+            this.items = new java.util.IdentityHashMap<>();
             this.rules = rules;
             this.doc = doc;
             this.pageWidth = o.width;
@@ -1450,6 +1675,7 @@ final class Html {
             this.page = doc.addPage(pageWidth, pageHeight);
             this.y = top;
             this.tallest = top - bottom;
+            this.pages.add(page);
         }
 
         // -- styles and fonts
@@ -1622,10 +1848,30 @@ final class Html {
 
         // -- pages
 
+        /** The page after this one: a new one, or one that a column before this one has made. */
+        Page nextPage() {
+            at++;
+            if (at == pages.size()) {
+                pages.add(doc.addPage(pageWidth, pageHeight));
+            }
+            Page next = pages.get(at);
+            capture(next);
+            return next;
+        }
+
+        /** Keep what is drawn on a page from now on apart, for the rows of columns it is in. */
+        void capture(Page on) {
+            for (Map<Integer, ContentBuilder> captured : captures) {
+                if (!captured.containsKey(at)) {
+                    captured.put(at, on.replaceContent(new ContentBuilder()));
+                }
+            }
+        }
+
         void newPage() {
             flush(page);
             floats = new ArrayList<>();
-            page = doc.addPage(pageWidth, pageHeight);
+            page = nextPage();
             y = top;
             pending = 0.0;
             pageUsed = false;
@@ -1639,10 +1885,28 @@ final class Html {
             if (!over.isEmpty() && y <= overBottom + NEAR) {
                 flush(page);
             }
-            for (Background b : backgrounds) {
-                page.drawRect(b.left(), y - dy, b.right() - b.left(), dy, null, b.color(), 1);
-            }
+            paint(page, y, dy);
             y -= dy;
+        }
+
+        void paint(Page on, double from, double dy) {
+            for (Background b : backgrounds) {
+                on.drawRect(b.left(), from - dy, b.right() - b.left(), dy, null, b.color(), 1);
+            }
+        }
+
+        /** As {@link #advance}, but not past the end of the page. */
+        void down(double dy) {
+            if (y - dy >= bottom) {
+                advance(dy);
+            }
+        }
+
+        /** Take up the pending space if there is room; if not, what comes next starts a page. */
+        void settle() {
+            if (y - pending >= bottom) {
+                leave();
+            }
         }
 
         /** Draw what floats have left for later. */
@@ -1725,6 +1989,9 @@ final class Html {
         }
 
         void block(Node node, Style s, boolean boxed) {
+            double least = fill;
+            fill = 0.0;
+            double beginY = y;
             if (s.breakBefore) {
                 forceBreak = true;
             }
@@ -1752,7 +2019,7 @@ final class Html {
             }
             if (boxed) {
                 ensure(0);
-                advance(s.padding[0]);
+                down(s.padding[0]);
             }
             left += s.padding[3];
             right -= s.padding[1];
@@ -1776,11 +2043,16 @@ final class Html {
                 default -> null;
             };
             StructureGroup group = structure != null && doc.isTagged() ? doc.group(structure) : null;
+            boolean flex = s.flex && nested < MAX_BOXES;
             if (tag.equals("ul") || tag.equals("ol")) {
                 boolean ordered = tag.equals("ol");
                 int start = ordered ? integer(node.attrs.getOrDefault("start", ""), 1) : 1;
                 lists.add(new ListState(ordered, start));
-                flow(node, s, "P");
+                if (flex) {
+                    flex(node, s);
+                } else {
+                    flow(node, s, "P");
+                }
                 lists.remove(lists.size() - 1);
             } else if (s.display.equals("list-item")) {
                 listItem(node, s);
@@ -1796,8 +2068,11 @@ final class Html {
                 List<Item> items = new ArrayList<>();
                 inline(node, s, within, items);
                 paragraph(items, s, "P");
-            } else {
-                flow(node, s, HEADINGS.contains(tag) ? "H" + tag.charAt(1) : "P");
+            } else if (flex) {
+                flex(node, s);
+            } else { // "#" is for text in it
+                boolean heading = HEADINGS.contains(tag.startsWith("#") ? tag.substring(1) : tag);
+                flow(node, s, heading ? "H" + tag.charAt(tag.length() - 1) : "P");
             }
             if (group != null) {
                 group.close();
@@ -1814,11 +2089,18 @@ final class Html {
                 floats = page == firstPage ? outside : new ArrayList<>();
             }
             if (boxed) {
-                advance(pending);
-                advance(s.padding[2]);
+                down(pending);
+                double low = beginY - least + s.margin[2] + s.padding[2];
+                if (least > 0 && y > low) {
+                    advance(y - low);
+                }
+                down(s.padding[2]);
                 pending = s.margin[2];
                 if (background != null) {
                     backgrounds.remove(backgrounds.size() - 1);
+                }
+                if (s.breakAfter) {
+                    forceBreak = true;
                 }
                 return;
             }
@@ -1953,6 +2235,10 @@ final class Html {
                 Widths w = naturalTable(node, s);
                 low = w.low();
                 high = w.high();
+            } else if (s.flex && !node.tag.equals("img") && !node.tag.equals("hr")) {
+                Widths w = naturalFlex(node, s);
+                low = w.low();
+                high = w.high();
             } else if (node.tag.equals("img")) {
                 inline(node, s, null, items);
                 Widths w = naturalRun(items, s);
@@ -2034,14 +2320,27 @@ final class Html {
                 return new Box(node, s, link, 0, 0, s.clear);
             }
             double room = right - left;
-            double inner = s.padding[1] + s.padding[3];
-            double margins = s.margin[1] + s.margin[3];
-            Double width = s.width;
-            if (width == null && s.widthPct != null && s.widthPct > 0) {
-                width = room * s.widthPct / 100;
+            Sized sized = sized(node, s, link, room);
+            double w;
+            if (sized.width() == null) {
+                Widths natural = natural(node, sized.style());
+                w = Math.min(Math.max(natural.low(), room), natural.high() + SLACK);
+            } else {
+                w = sized.width();
             }
-            String clear = s.clear;
-            s = s.copy();
+            w = Math.max(1.0, Math.min(w, room));
+            return new Box(node, sized.style(), link, w, heightOf(node, sized.style(), link, w), s.clear);
+        }
+
+        /** A style for a box in {@code room}, and the width the element says it has. */
+        Sized sized(Node node, Style of, String link, double room) {
+            double inner = of.padding[1] + of.padding[3];
+            double margins = of.margin[1] + of.margin[3];
+            Double width = of.width;
+            if (width == null && of.widthPct != null && of.widthPct > 0) {
+                width = room * of.widthPct / 100;
+            }
+            Style s = of.copy();
             s.breakBefore = false;
             s.breakAfter = false;
             s.clear = "none";
@@ -2051,38 +2350,45 @@ final class Html {
             s.width = width;
             s.widthPct = null;
             if (node.tag.equals("img")) {
-                List<Item> items = new ArrayList<>();
+                List<Item> image = new ArrayList<>();
                 double before = right;
                 right = left + Math.max(1.0, room - inner - margins);
-                image(node, s, link, items);
+                image(node, s, link, image);
                 right = before;
-                if (!items.isEmpty() && items.get(0).kind() == Item.IMAGE) {
-                    width = items.get(0).part().width;
+                if (!image.isEmpty() && image.get(0).kind() == Item.IMAGE) {
+                    width = image.get(0).part().width;
                     s.lhAbs = 0.0; // nothing but the image
                 } else {
                     width = null;
                 }
             }
-            double w;
-            if (width == null) {
-                Widths natural = natural(node, s);
-                w = Math.min(Math.max(natural.low(), room), natural.high() + SLACK);
-            } else {
-                w = width + (inner + margins);
-            }
-            w = Math.max(1.0, Math.min(w, room));
-            Map<Double, Double> known = heights.computeIfAbsent(node, n -> new HashMap<>());
-            Double height = known.get(w);
-            if (height == null) {
-                Layout trial = new Layout(this);
-                height = trial.top - trial.drawBox(new Box(node, s, link, w, 0, clear), left, trial.top);
-                known.put(w, height);
-            }
-            return new Box(node, s, link, w, height, clear);
+            return new Sized(s, width == null ? null : Double.valueOf(width + (inner + margins)));
         }
 
-        /** Draw a box with its top left corner at (x, from), margins included; returns its bottom. */
-        double drawBox(Box box, double x, double from) {
+        /** How high an element is as a box of a width. */
+        double heightOf(Node node, Style s, String link, double width) {
+            Map<Double, Double> known = heights.computeIfAbsent(node, n -> new HashMap<>());
+            Double height = known.get(width);
+            if (height == null) {
+                Layout trial = new Layout(this);
+                height = trial.top
+                        - trial.drawBox(new Box(node, s, link, width, 0, "none"), left, trial.top, 0.0, false);
+                known.put(width, height);
+            }
+            return height;
+        }
+
+        /** The address that the content of {@code node} links to, if the element itself is in {@code link}. */
+        static String linkOf(Node node, String link) {
+            return node.tag.equals("a") && node.attrs.containsKey("href") ? strip(node.attrs.get("href")) : link;
+        }
+
+        /**
+         * Draw a box with its top left corner at (x, from), margins included; returns its bottom. It is at
+         * least {@code height} high. With {@code marked}, the marker of the list item it is in goes with its
+         * first line.
+         */
+        double drawBox(Box box, double x, double from, double height, boolean marked) {
             double savedLeft = left;
             double savedRight = right;
             double savedBottom = bottom;
@@ -2107,7 +2413,7 @@ final class Html {
             pending = 0.0;
             forceBreak = false;
             backgrounds = new ArrayList<>();
-            marker = null;
+            marker = marked ? marker : null;
             element = null;
             linkHref = null;
             linkElement = null;
@@ -2115,7 +2421,8 @@ final class Html {
             over = new ArrayList<>();
             overBottom = from;
             Node node = box.node();
-            within = node.tag.equals("a") && node.attrs.containsKey("href") ? strip(node.attrs.get("href")) : box.link();
+            within = linkOf(node, box.link());
+            fill = height;
             fixed = true;
             depth++;
             nested++;
@@ -2137,7 +2444,7 @@ final class Html {
             pending = savedPending;
             forceBreak = savedBreak;
             backgrounds = savedBackgrounds;
-            marker = savedMarker;
+            marker = marked ? null : savedMarker;
             element = savedElement;
             linkHref = savedHref;
             linkElement = savedLink;
@@ -2157,6 +2464,7 @@ final class Html {
                 styles.clear();
                 widths.clear();
                 heights.clear();
+                items.clear();
             }
         }
 
@@ -2212,7 +2520,7 @@ final class Html {
                 r = right;
             }
             boolean atLeft = box.style().floats.equals("left");
-            double end = drawBox(box, atLeft ? l : r - box.width(), from);
+            double end = drawBox(box, atLeft ? l : r - box.width(), from, 0.0, false);
             if (from - end > NEAR) {
                 floats.add(new Beside(atLeft, atLeft ? l + box.width() : r - box.width(), from, end));
             }
@@ -2418,6 +2726,435 @@ final class Html {
                 return others;
             }
             return List.of();
+        }
+
+        // -- flex containers
+
+        /** What a flex container lays out: its elements, and the text between them, in their order. */
+        List<Child> flexItems(Node node, Style s) {
+            List<Child> found = items.get(node);
+            if (found != null) {
+                return found;
+            }
+            found = new ArrayList<>();
+            List<String> text = new ArrayList<>();
+            for (Object kid : node.kids) {
+                if (kid instanceof String words) {
+                    text.add(words);
+                    continue;
+                }
+                Node k = (Node) kid;
+                Style ks = style(k, s, node.tag);
+                if (ks.display.equals("none") || k.tag.equals("br")) {
+                    continue;
+                }
+                endText(node, s, text, found);
+                if (!ks.floats.equals("none") || !ks.clear.equals("none")) {
+                    ks = ks.copy();
+                    ks.floats = "none";
+                    ks.clear = "none";
+                }
+                found.add(new Child(k, ks));
+            }
+            endText(node, s, text, found);
+            found.sort(java.util.Comparator.comparingInt(c -> c.style().order));
+            items.put(node, found);
+            return found;
+        }
+
+        /** Makes an item of the text collected, if there is any. */
+        private void endText(Node node, Style s, List<String> text, List<Child> found) {
+            if (!strip(String.join("", text)).isEmpty()) {
+                Node made = new Node(node.tag.startsWith("#") ? node.tag : "#" + node.tag, Map.of());
+                made.kids.addAll(text);
+                Style style = s.child();
+                style.display = "block";
+                found.add(new Child(made, style));
+            }
+            text.clear();
+        }
+
+        Widths naturalFlex(Node node, Style s) {
+            double low = 0.0;
+            double high = 0.0;
+            boolean row = s.direction.startsWith("row");
+            boolean first = true;
+            for (Child child : flexItems(node, s)) {
+                Widths w = natural(child.node(), child.style());
+                double a = w.low();
+                double b = w.high();
+                if (child.style().width != null && !child.node().tag.equals("img") && !child.node().tag.equals("table")) {
+                    b = outer(child.style(), child.style().width);
+                    a = Math.min(a, b);
+                }
+                a += SLACK;
+                b += SLACK;
+                if (!row) {
+                    low = Math.max(low, a);
+                    high = Math.max(high, b);
+                    continue;
+                }
+                double gap = first ? 0.0 : s.columnGap;
+                first = false;
+                high += b + gap;
+                low = s.wrap.equals("nowrap") ? low + a + gap : Math.max(low, a);
+            }
+            return new Widths(low, high);
+        }
+
+        /** The width with its margins of an element that has {@code width} in its style. */
+        static double outer(Style s, double width) {
+            double inner = s.padding[1] + s.padding[3];
+            return (s.borderBox ? Math.max(width, inner) : width + inner) + (s.margin[1] + s.margin[3]);
+        }
+
+        /** Lay out the children of a flex container. */
+        void flex(Node node, Style s) {
+            hold++;
+            List<Child> found = flexItems(node, s);
+            double room = right - left;
+            if (s.direction.startsWith("column")) {
+                boolean backwards = s.direction.equals("column-reverse");
+                for (int i = 0; i < found.size(); i++) {
+                    if (i > 0) {
+                        settle();
+                        pending = Math.max(pending, s.rowGap);
+                    }
+                    flexBlock(found.get(backwards ? found.size() - 1 - i : i), s, room);
+                }
+            } else {
+                List<List<FlexItem>> rows = new ArrayList<>();
+                double used = 0.0;
+                for (Child child : found) {
+                    FlexItem item = flexItem(child, room);
+                    // What cannot shrink enough goes to the next line, even if the container does not wrap: it
+                    // would be off the page.
+                    double size = s.wrap.equals("nowrap") && item.shrink > 0 ? item.least : item.width;
+                    if (rows.isEmpty() || used + s.columnGap + size > room + NEAR) {
+                        rows.add(new ArrayList<>());
+                        used = size;
+                    } else {
+                        used += s.columnGap + size;
+                    }
+                    rows.get(rows.size() - 1).add(item);
+                }
+                boolean backwards = s.wrap.equals("wrap-reverse");
+                for (int i = 0; i < rows.size(); i++) {
+                    if (i > 0) {
+                        settle();
+                        pending = Math.max(pending, s.rowGap);
+                    }
+                    flexLine(rows.get(backwards ? rows.size() - 1 - i : i), s, room);
+                }
+            }
+            hold--;
+            forget();
+        }
+
+        FlexItem flexItem(Child child, double room) {
+            Style ks = child.style();
+            FlexItem item = new FlexItem(child);
+            Sized sized = sized(child.node(), ks, within, room);
+            item.style = sized.style();
+            Double given = sized.width();
+            Widths natural = natural(child.node(), ks);
+            double low = child.node().tag.equals("img") && given != null ? given : natural.low();
+            item.inner = ks.padding[1] + ks.padding[3] + ks.margin[1] + ks.margin[3];
+            item.base = given == null ? natural.high() + SLACK : given;
+            if (ks.basis != null) {
+                item.base = outer(ks, ks.basis);
+            } else if (ks.basisPct != null) {
+                item.base = outer(ks, room * ks.basisPct / 100);
+            }
+            item.least = given == null ? low + SLACK : Math.min(low + SLACK, given);
+            limit(item, ks, room);
+            item.width = Math.min(Math.max(item.base, item.least), item.most);
+            return item;
+        }
+
+        /** Apply {@code min-width} and {@code max-width}. Nothing is wider than the container. */
+        void limit(FlexItem item, Style ks, double room) {
+            if (ks.minWidth != null) {
+                item.least = outer(ks, ks.minWidth);
+            }
+            item.least = Math.max(1.0, Math.min(item.least, room));
+            item.most = ks.maxWidth == null ? room : Math.max(item.least, Math.min(outer(ks, ks.maxWidth), room));
+            if (!item.node.tag.equals("img")) {
+                item.style.width = null; // it is as wide as its box
+            }
+        }
+
+        /** Let the items of a line grow or shrink into {@code space} (9.7 of CSS Flexible Box Layout). */
+        static void share(List<FlexItem> line, double space) {
+            double total = 0.0;
+            for (FlexItem item : line) {
+                total += item.width;
+            }
+            boolean growing = total < space;
+            for (FlexItem item : line) {
+                double factor = growing ? item.grow : item.shrink;
+                item.frozen = factor == 0 || (growing ? item.base > item.width : item.base < item.width);
+            }
+            double first = 0.0;
+            for (int round = 0; round < 50; round++) {
+                double free = space;
+                double factors = 0.0;
+                double weights = 0.0;
+                for (FlexItem item : line) {
+                    free -= item.frozen ? item.width : item.base;
+                    if (!item.frozen) {
+                        factors += growing ? item.grow : item.shrink;
+                        weights += item.weight(growing);
+                    }
+                }
+                if (round == 0) {
+                    first = free;
+                }
+                if (factors == 0) {
+                    break;
+                }
+                if (growing && factors < 1 && first * factors < free) {
+                    free = first * factors;
+                }
+                double change = 0.0;
+                for (FlexItem item : line) {
+                    item.wanted = item.width;
+                    if (!item.frozen) {
+                        item.wanted = item.base + (weights > 0 ? free * item.weight(growing) / weights : 0.0);
+                        item.width = Math.min(Math.max(item.wanted, item.least), item.most);
+                        change += item.width - item.wanted;
+                    }
+                }
+                if (change == 0) {
+                    break;
+                }
+                for (FlexItem item : line) {
+                    if (change > 0 ? item.width > item.wanted : item.width < item.wanted) {
+                        item.frozen = true;
+                    }
+                }
+            }
+        }
+
+        /** Lay out a row of a flex container. */
+        void flexLine(List<FlexItem> line, Style s, double room) {
+            int count = line.size();
+            double gaps = s.columnGap * (count - 1);
+            share(line, room - gaps);
+            double free = room - gaps;
+            int autos = 0;
+            for (FlexItem item : line) {
+                free -= item.width;
+                autos += (item.autoLeft ? 1 : 0) + (item.autoRight ? 1 : 0);
+            }
+            free = Math.max(0.0, free);
+            boolean backwards = s.direction.equals("row-reverse");
+            boolean flipped = s.rtl != backwards; // the first one is at the right
+            double start = 0.0;
+            double between = 0.0;
+            if (autos == 0) { // if not, they take what is left
+                switch (s.justify) {
+                    case "center" -> start = free / 2;
+                    case "space-between" -> between = count > 1 ? free / (count - 1) : 0.0;
+                    case "space-around" -> {
+                        between = free / count;
+                        start = between / 2;
+                    }
+                    case "space-evenly" -> {
+                        between = free / (count + 1);
+                        start = between;
+                    }
+                    case "flex-end" -> start = free;
+                    case "start" -> start = backwards ? free : 0.0;
+                    case "end" -> start = backwards ? 0.0 : free;
+                    case "left" -> start = flipped ? free : 0.0;
+                    case "right" -> start = flipped ? 0.0 : free;
+                    default -> {
+                    }
+                }
+            }
+            double height = 0.0;
+            List<Box> boxes = new ArrayList<>();
+            double[] xs = new double[count];
+            for (int i = 0; i < count; i++) {
+                FlexItem item = line.get(i);
+                double itemHeight = heightOf(item.node, item.style, within, item.width);
+                height = Math.max(height, itemHeight);
+                boxes.add(new Box(item.node, item.style, within, item.width, itemHeight, "none"));
+                if (flipped ? item.autoRight : item.autoLeft) {
+                    start += free / autos;
+                }
+                xs[i] = flipped ? right - start - item.width : left + start;
+                start += item.width + s.columnGap + between;
+                if (flipped ? item.autoLeft : item.autoRight) {
+                    start += free / autos;
+                }
+            }
+            if (height <= tallest) {
+                fit(height);
+            }
+            if (!fixed && (height > tallest || y - pending - height < bottom - NEAR)) {
+                columns(boxes, xs);
+                return;
+            }
+            ensure(height);
+            double from = y;
+            List<byte[]> savedOver = over;
+            double savedOverBottom = overBottom;
+            over = new ArrayList<>();
+            for (int i = 0; i < count; i++) {
+                FlexItem item = line.get(i);
+                Box box = boxes.get(i);
+                String align = item.align.equals("auto") ? s.alignItems : item.align;
+                double low = align.equals("end") ? height - box.height()
+                        : align.equals("center") ? (height - box.height()) / 2 : 0.0;
+                boolean stretched = align.equals("stretch") && !item.node.tag.equals("img");
+                drawBox(box, xs[i], from - low, stretched ? height : 0.0, i == 0);
+            }
+            List<byte[]> drawn = over;
+            over = new ArrayList<>();
+            advance(height);
+            over = drawn;
+            flush(page);
+            over = savedOver;
+            overBottom = savedOverBottom;
+        }
+
+        /** Lay out boxes next to each other that are too high for a page: each goes on on the next pages. */
+        void columns(List<Box> boxes, double[] xs) {
+            ensure(0);
+            Page firstPage = page;
+            int first = at;
+            double from = y;
+            boolean used = pageUsed;
+            Map<Integer, ContentBuilder> captured = new HashMap<>();
+            captures.add(captured);
+            capture(page);
+            double savedLeft = left;
+            double savedRight = right;
+            List<Background> savedBackgrounds = backgrounds;
+            Structure.Element savedElement = element;
+            String savedHref = linkHref;
+            Structure.Element savedLink = linkElement;
+            List<Beside> savedFloats = floats;
+            List<byte[]> savedOver = over;
+            double savedOverBottom = overBottom;
+            String savedWithin = within;
+            int last = at;
+            double low = from;
+            for (int i = 0; i < boxes.size(); i++) {
+                Box box = boxes.get(i);
+                page = firstPage;
+                at = first;
+                y = from;
+                pageUsed = used;
+                pending = 0.0;
+                forceBreak = false;
+                left = xs[i];
+                right = xs[i] + box.width();
+                backgrounds = new ArrayList<>();
+                element = null;
+                linkHref = null;
+                linkElement = null;
+                floats = new ArrayList<>();
+                over = new ArrayList<>();
+                within = linkOf(box.node(), box.link());
+                if (i > 0) {
+                    marker = null;
+                }
+                boolean contain = box.style().contain;
+                box.style().contain = true;
+                nested++;
+                block(box.node(), box.style(), true);
+                nested--;
+                box.style().contain = contain;
+                down(pending);
+                flush(page);
+                if (at > last || (at == last && y < low)) {
+                    last = at;
+                    low = y;
+                }
+            }
+            left = savedLeft;
+            right = savedRight;
+            backgrounds = savedBackgrounds;
+            element = savedElement;
+            linkHref = savedHref;
+            linkElement = savedLink;
+            floats = savedFloats;
+            over = savedOver;
+            overBottom = savedOverBottom;
+            within = savedWithin;
+            marker = null;
+            captures.remove(captures.size() - 1);
+            for (int i = first; i <= last; i++) {
+                Page on = pages.get(i);
+                byte[] drawn = on.replaceContent(captured.get(i)).getData();
+                double upper = i == first ? from : top;
+                double lower = i == last ? low : bottom;
+                if (upper > lower) {
+                    paint(on, upper, upper - lower);
+                }
+                if (drawn.length > 0) {
+                    on.getContent().raw(drawn);
+                }
+            }
+            if (last != first) {
+                flush(firstPage);
+                floats = new ArrayList<>();
+            }
+            page = pages.get(last);
+            at = last;
+            y = low;
+            pending = 0.0;
+            forceBreak = false;
+            pageUsed = true;
+        }
+
+        /** Lay out what is in a flex container that is a column. */
+        void flexBlock(Child child, Style s, double room) {
+            Style ks = child.style();
+            Node node = child.node();
+            FlexItem item = new FlexItem(child);
+            Sized sized = sized(node, ks, within, room);
+            item.style = sized.style();
+            item.style.breakBefore = ks.breakBefore;
+            item.style.breakAfter = ks.breakAfter;
+            String align = item.align.equals("auto") ? s.alignItems : item.align;
+            limit(item, ks, room);
+            boolean autos = item.autoLeft || item.autoRight;
+            double width = room;
+            if (sized.width() != null) {
+                width = sized.width();
+            } else if (!align.equals("stretch") || autos) {
+                Widths natural = natural(node, ks);
+                width = Math.min(Math.max(natural.low(), room), natural.high() + SLACK);
+            }
+            width = Math.max(1.0, Math.min(Math.min(width, item.most), room));
+            if (ks.minWidth != null) {
+                width = Math.max(width, item.least);
+            }
+            double free = room - width;
+            double start = align.equals("end") ? free : align.equals("center") ? free / 2 : 0.0;
+            if (s.rtl) {
+                start = free - start;
+            }
+            if (autos) {
+                start = !item.autoLeft ? 0.0 : !item.autoRight ? free : free / 2;
+            }
+            double savedLeft = left;
+            double savedRight = right;
+            String savedWithin = within;
+            left += start;
+            right = left + width;
+            within = linkOf(node, within);
+            item.style.contain = true;
+            nested++;
+            block(node, item.style, true);
+            nested--;
+            left = savedLeft;
+            right = savedRight;
+            within = savedWithin;
         }
 
         // -- lists and tables
@@ -2644,7 +3381,8 @@ final class Html {
             }
             ensure(0);
             placed(y);
-            TableResult result = doc.addTable(table, s.rtl ? right - width : left, y, width, bottom, page, top);
+            TableResult result = doc.addTable(table, s.rtl ? right - width : left, y, width, bottom, page, top,
+                    false, this::nextPage);
             if (result.page() != page) {
                 flush(page);
                 floats = new ArrayList<>();
