@@ -66,6 +66,7 @@ class Cell:
         self.background = _color(background, "background")
         self.align = align
         self.valign = valign
+        self._base = -1  # the direction of its text, as for _shaping.Paragraph
 
 
 def _check_font(font: str | StandardFont | TrueTypeFont) -> StandardFont | TrueTypeFont:
@@ -109,14 +110,15 @@ class Table:
     arguments are the style of every cell, unless a row or cell says
     otherwise: header rows use ``header_font`` and ``header_background``.
     ``leading`` (the distance between baselines) defaults to 1.2 times the
-    size; ``border_width`` 0 draws no borders.
+    size; ``border_width`` 0 draws no borders. With ``rtl``, the first column is
+    the rightmost one.
     """
 
     def __init__(self, columns: int | Sequence[float], *, font: str | TrueTypeFont = "Helvetica",
                  size: float = 10, color: Color = (0, 0, 0), padding: float = 4, leading: float | None = None,
                  border_width: float = 0.5, border_color: Color = (0, 0, 0),
                  header_font: str | TrueTypeFont = "Helvetica-Bold", header_background: Color | None = (0.9, 0.9, 0.9),
-                 align: str = "left", valign: str = "top") -> None:
+                 align: str = "left", valign: str = "top", rtl: bool = False) -> None:
         if isinstance(columns, int):
             if columns < 1:
                 raise ValueError("a table needs at least one column")
@@ -141,6 +143,7 @@ class Table:
         self.header_background = _color(header_background, "header_background")
         self.align = align
         self.valign = valign
+        self.rtl = bool(rtl)
         self._rows: list[_Row] = []
         self._element: tuple[object, _Element] | None = None  # (document, Table element) when tagged
         # A row split between pages, when tagged: (document, body row index, TR element, cell elements).
@@ -245,7 +248,7 @@ def _layout(table: Table, row: _Row, x: float, widths: list[float]) -> tuple[lis
     column = 0
     for cell in row.cells:
         left = x
-        for w in widths[:column]:
+        for w in widths[column + cell.colspan:] if table.rtl else widths[:column]:
             left += w
         width = 0.0
         for w in widths[column:column + cell.colspan]:
@@ -257,7 +260,7 @@ def _layout(table: Table, row: _Row, x: float, widths: list[float]) -> tuple[lis
         font = cell.font or (table.header_font if row.header else table.font)
         size = cell.size or table.size
         leading = table.leading if table.leading is not None else size * 1.2
-        lines = wrap_lines(font, cell.text, size, inner)
+        lines = wrap_lines(font, cell.text, size, inner, cell._base)
         content = _content_height(font, size, leading, len(lines))
         placed.append(_Placed(cell, left, width, font, size, leading, lines, content))
         height = max(height, content + 2 * table.padding)

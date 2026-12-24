@@ -790,9 +790,9 @@ internal static class Html
         h5 { font-size: 0.83em; margin-top: 1.67em; margin-bottom: 1.67em }
         h6 { font-size: 0.67em; margin-top: 2.33em; margin-bottom: 2.33em }
         h1, h2, h3, h4, h5, h6, b, strong, th { font-weight: bold }
-        ul, ol { padding-left: 30pt }
+        ul, ol { padding-inline-start: 30pt }
         blockquote, figure { margin-left: 30pt; margin-right: 30pt }
-        dd { margin-left: 30pt }
+        dd { margin-inline-start: 30pt }
         pre, code, kbd, samp, tt { font-family: monospace }
         pre { white-space: pre }
         hr { margin-top: 0.5em; margin-bottom: 0.5em }
@@ -952,7 +952,7 @@ internal static class Html
         internal Color? Color;
         internal bool Underline;
         internal bool Strike;
-        internal string Align = "left";
+        internal string Align = "start"; // left, center, right, start or end
         internal double LineHeight = 1.2;
         internal double? LhAbs;
         internal bool Pre;
@@ -968,13 +968,29 @@ internal static class Html
         internal double? WidthPct;
         internal double? Height;
         internal bool Border;
+        internal bool Rtl;
+        internal string Bidi = "normal"; // the unicode-bidi property
 
         /// <summary>A new style with this one's inherited properties.</summary>
         internal Style Child() => new()
         {
             Family = Family, Bold = Bold, Italic = Italic, Size = Size, Color = Color, Underline = Underline,
             Strike = Strike, Align = Align, LineHeight = LineHeight, LhAbs = LhAbs, Pre = Pre, ListStyle = ListStyle,
-            Rise = Rise,
+            Rise = Rise, Rtl = Rtl,
+        };
+
+        /// <summary>Where lines are aligned to: left, center or right.</summary>
+        internal string Side() => Align is "start" or "end" ? Rtl == (Align == "start") ? "right" : "left" : Align;
+
+        /// <summary>The characters that open and close what <c>unicode-bidi</c> asks for (UAX #9).</summary>
+        internal (string Open, string Close) Controls() => Bidi switch
+        {
+            "embed" => (Rtl ? "\u202b" : "\u202a", "\u202c"),
+            "bidi-override" => (Rtl ? "\u202e" : "\u202d", "\u202c"),
+            "isolate" => (Rtl ? "\u2067" : "\u2066", "\u2069"),
+            "isolate-override" => (Rtl ? "\u2067\u202e" : "\u2066\u202d", "\u202c\u2069"),
+            "plaintext" => ("\u2068", "\u2069"),
+            _ => ("", ""),
         };
     }
 
@@ -1107,14 +1123,11 @@ internal static class Html
             case "text-align":
                 switch (v)
                 {
-                    case "left" or "start" or "justify":
-                        s.Align = "left";
+                    case "left" or "right" or "center" or "start" or "end":
+                        s.Align = v;
                         break;
-                    case "right" or "end":
-                        s.Align = "right";
-                        break;
-                    case "center":
-                        s.Align = "center";
+                    case "justify":
+                        s.Align = "start";
                         break;
                 }
                 break;
@@ -1182,6 +1195,20 @@ internal static class Html
                     {
                         s.Padding = sides;
                     }
+                }
+                break;
+            }
+            case "unicode-bidi":
+                if (v is "normal" or "embed" or "isolate" or "bidi-override" or "isolate-override" or "plaintext")
+                {
+                    s.Bidi = v;
+                }
+                break;
+            case "margin-inline-start" or "margin-inline-end" or "padding-inline-start" or "padding-inline-end":
+            {
+                if (Box(new List<string> { value }, s.Size, @base) is { } sides)
+                {
+                    (name[0] == 'm' ? s.Margin : s.Padding)[s.Rtl == name.EndsWith("start", StringComparison.Ordinal) ? 1 : 3] = sides[0];
                 }
                 break;
             }
@@ -1312,6 +1339,65 @@ internal static class Html
         internal StringBuilder? Buffer { get; set; } // while the text is being collected
 
         internal bool Decorative { get; init; } // an image with alt="": not read out
+
+        internal Segment? Segment { get; set; } // where it is in complex text
+
+        internal int Start { get; set; }
+
+        internal int End { get; set; }
+
+        /// <summary>The characters from <paramref name="start"/> to <paramref name="end"/> of its segment, in its
+        /// style.</summary>
+        internal Part Slice(int start, int end) =>
+            new(Style, Link, Image is null ? Segment!.Text(start, end) : Text, Image is null ? 0 : Width, Image, Height, Alt)
+            {
+                Decorative = Decorative, Segment = Segment, Start = start, End = end,
+            };
+    }
+
+    /// <summary>
+    /// The text of a paragraph up to a line break: what the bidirectional algorithm works on. An image
+    /// is one character in it. The controls that elements ask for are only here.
+    /// </summary>
+    internal sealed class Segment
+    {
+        private readonly bool _rtl;
+        private readonly bool _plain; // the direction is that of the first letter
+        private readonly Dictionary<Font, Paragraph> _inFonts = new(ReferenceEqualityComparer.Instance);
+        private Paragraph? _paragraph;
+
+        internal Segment(bool rtl, bool plain)
+        {
+            _rtl = rtl;
+            _plain = plain;
+        }
+
+        internal List<int> Chars { get; } = new();
+
+        internal List<Part> Parts { get; } = new();
+
+        internal string Text(int start, int end)
+        {
+            var output = new StringBuilder();
+            for (int i = start; i < end; i++)
+            {
+                output.Append(UnicodeText.ToText(Chars[i]));
+            }
+            return output.ToString();
+        }
+
+        internal bool IsComplex() => _rtl || Chars.Any(c => UnicodeText.IsIgnorable(c) && c is not (>= 0x202A and <= 0x2069))
+            || UnicodeText.IsComplex(Text(0, Chars.Count));
+
+        internal Paragraph In(Font font)
+        {
+            _paragraph ??= new Paragraph(font, Text(0, Chars.Count), false, _plain ? -1 : _rtl ? 1 : 0);
+            if (!_inFonts.TryGetValue(font, out Paragraph? found))
+            {
+                _inFonts[font] = found = _paragraph.InFont(font);
+            }
+            return found;
+        }
     }
 
     /// <summary>What lines break between: a word (perhaps in several styles, with images).</summary>
@@ -1324,9 +1410,9 @@ internal static class Html
         internal double Width;
     }
 
-    private enum ItemKind { Text, Break, Image, Anchor }
+    private enum ItemKind { Text, Break, Image, Anchor, Open, Close }
 
-    /// <summary>Inline content: text, a line break, an image, or an anchor.</summary>
+    /// <summary>Inline content: text, a line break, an image, an anchor, or the controls around an element.</summary>
     private sealed record Item(ItemKind Kind, string? Text, Style? Style, string? Link, Part? Part);
 
     private sealed class ListState
@@ -1350,7 +1436,8 @@ internal static class Html
     private sealed record PendingLink(Page Page, double X, double Y, double Width, double Height, string Href,
         Structure.Element? Element, string Text);
 
-    private sealed record Marker(string Text, Style Style, double Right);
+    /// <summary>The marker of a list item, and its edge next to the item.</summary>
+    private sealed record Marker(string Text, Style Style, double Edge);
 
     private sealed record RowEntry(Node Row, Style Style);
 
@@ -1430,6 +1517,17 @@ internal static class Html
                 declarations.Add(new("color", "#0000ee"));
                 declarations.Add(new("text-decoration", "underline"));
             }
+            string direction = Lower(Strip(a.GetValueOrDefault("dir", "")));
+            if (direction is not ("ltr" or "rtl" or "auto") && node.Tag == "bdi")
+            {
+                direction = "auto";
+            }
+            if (direction is "ltr" or "rtl" or "auto")
+            {
+                bool rtl = direction == "auto" ? FirstDirection(node) == 1 : direction == "rtl";
+                declarations.Add(new("direction", rtl ? "rtl" : "ltr"));
+                declarations.Add(new("unicode-bidi", node.Tag == "bdo" ? "isolate-override" : "isolate"));
+            }
             if (a.ContainsKey("hidden"))
             {
                 declarations.Add(new("display", "none"));
@@ -1486,11 +1584,15 @@ internal static class Html
             {
                 declarations.AddRange(Declarations(style));
             }
-            foreach (Declaration d in declarations) // font sizes first: em lengths depend on them
+            foreach (Declaration d in declarations) // first what other declarations depend on
             {
                 if (d.Name == "font-size")
                 {
                     SetFontSize(s, d.Value, parent, _base);
+                }
+                else if (d.Name == "direction" && Lower(d.Value) is "ltr" or "rtl")
+                {
+                    s.Rtl = Lower(d.Value) == "rtl";
                 }
             }
             foreach (Declaration d in declarations)
@@ -1780,7 +1882,8 @@ internal static class Html
             {
                 text = MarkerText(s.ListStyle, 1, FontOf(s));
             }
-            _marker = text.Length == 0 ? null : new Marker(text, s, _left - s.Size / 2);
+            _marker = text.Length == 0 ? null : new Marker(text, s,
+                s.Rtl ? _right + s.Size / 2 : _left - s.Size / 2);
             Flow(node, s, "LBody");
             _marker = null;
         }
@@ -1866,7 +1969,8 @@ internal static class Html
                     cells.Add(new Cell(Clean(font, CellText(k)))
                     {
                         Colspan = span, Font = font, Size = cs.Size, Color = cs.Color ?? Color.Black,
-                        Background = cs.Background, Align = AlignOf(cs.Align),
+                        Background = cs.Background, Align = AlignOf(cs.Side()),
+                        BaseLevel = cs.Bidi == "plaintext" ? -1 : cs.Rtl ? 1 : 0,
                     });
                     spans += span;
                 }
@@ -1901,6 +2005,7 @@ internal static class Html
             table.BorderWidth = s.Border ? 0.75 : 0.0;
             table.BorderColor = Color.Black;
             table.HeaderBackground = null;
+            table.Rtl = s.Rtl;
             foreach (BuiltRow row in built)
             {
                 var cells = new List<object>(row.Cells);
@@ -1920,7 +2025,7 @@ internal static class Html
             }
             Ensure(0);
             Placed(_y);
-            TableResult result = _doc.AddTable(table, _left, _y, width, _bottom, Page, _top);
+            TableResult result = _doc.AddTable(table, s.Rtl ? _right - width : _left, _y, width, _bottom, Page, _top);
             Page = result.Page;
             _y = result.Bottom;
             _pageUsed = true;
@@ -1953,6 +2058,11 @@ internal static class Html
             {
                 link = Strip(href);
             }
+            var (open, close) = s.Controls();
+            if (open.Length > 0)
+            {
+                items.Add(new Item(ItemKind.Open, open, null, null, null));
+            }
             foreach (object kid in node.Kids)
             {
                 if (kid is string text)
@@ -1968,6 +2078,10 @@ internal static class Html
                         Inline(k, ks, link, items);
                     }
                 }
+            }
+            if (open.Length > 0)
+            {
+                items.Add(new Item(ItemKind.Close, close, null, null, null));
             }
         }
 
@@ -2143,7 +2257,7 @@ internal static class Html
                 return;
             }
             var leftover = new List<string>();
-            List<object> atoms = Atoms(items, leftover);
+            List<object> atoms = Atoms(items, s, leftover);
             List<Line> lines = Lines(atoms, _right - _left);
             _element = null;
             _link = null;
@@ -2157,30 +2271,92 @@ internal static class Html
         }
 
         /// <summary>Break inline content into words; a style stands for a line break in that style.</summary>
-        private List<object> Atoms(List<Item> items, List<string> leftover)
+        private List<object> Atoms(List<Item> items, Style block, List<string> leftover)
         {
             var atoms = new List<object>();
             var parts = new List<Part>();
             Part? space = null;
             var anchors = new List<string>();
             int column = 0;
+            var opened = new List<string>(); // the controls open now
+            if (block.Bidi is "bidi-override" or "isolate-override")
+            {
+                opened.Add(block.Controls().Open);
+            }
+            Segment segment = NewSegment();
+            int segmentStart = 0; // the first atom of the segment
+
+            Segment NewSegment()
+            {
+                var made = new Segment(block.Rtl, block.Bidi == "plaintext");
+                made.Chars.AddRange(opened.SelectMany(UnicodeText.CodePoints));
+                return made;
+            }
+
+            // Measures the words of the segment, now that it is whole.
+            void EndSegment()
+            {
+                if (segment.IsComplex())
+                {
+                    foreach (Part part in segment.Parts)
+                    {
+                        part.Segment = segment;
+                        if (part.Image is null)
+                        {
+                            CleanPart(part);
+                        }
+                    }
+                }
+                for (int i = segmentStart; i < atoms.Count; i++)
+                {
+                    var atom = (Atom)atoms[i];
+                    double total = 0;
+                    foreach (Part part in atom.Parts)
+                    {
+                        if (part.Image is null)
+                        {
+                            part.Width = PartWidth(part);
+                        }
+                        total += part.Width;
+                    }
+                    atoms[i] = atom with { Width = total };
+                }
+            }
+
+            void LineBreak(Style s)
+            {
+                Flush();
+                EndSegment();
+                atoms.Add(s);
+                segment = NewSegment();
+                segmentStart = atoms.Count;
+                space = null;
+                column = 0;
+            }
+
+            // Puts a part, which starts with a character, in the segment.
+            Part Begin(Part part, int c)
+            {
+                part.Start = segment.Chars.Count;
+                part.End = part.Start + 1;
+                segment.Chars.Add(c);
+                segment.Parts.Add(part);
+                return part;
+            }
 
             void Flush()
             {
                 if (parts.Count > 0)
                 {
-                    double total = 0;
                     foreach (Part part in parts)
                     {
                         if (part.Image is null)
                         {
                             part.Text = part.Buffer!.ToString();
                             part.Buffer = null;
-                            part.Width = WidthOf(part.Style, part.Text);
                         }
-                        total += part.Width;
                     }
-                    atoms.Add(new Atom(space, parts, anchors, total));
+                    atoms.Add(new Atom(space, parts, anchors, 0));
                     parts = new List<Part>();
                     space = null;
                     anchors = new List<string>();
@@ -2190,13 +2366,17 @@ internal static class Html
             void Add(string ch, Style s, string? link)
             {
                 Part? last = parts.Count > 0 ? parts[^1] : null;
-                if (last is not null && last.Image is null && ReferenceEquals(last.Style, s) && last.Link == link)
+                int c = char.ConvertToUtf32(ch, 0);
+                if (last is not null && last.Image is null && ReferenceEquals(last.Style, s) && last.Link == link
+                    && last.End == segment.Chars.Count)
                 {
                     last.Buffer!.Append(ch);
+                    segment.Chars.Add(c);
+                    last.End++;
                 }
                 else
                 {
-                    parts.Add(new Part(s, link, "", 0) { Buffer = new StringBuilder(ch) });
+                    parts.Add(Begin(new Part(s, link, "", 0) { Buffer = new StringBuilder(ch) }, c));
                 }
             }
 
@@ -2217,10 +2397,7 @@ internal static class Html
                             {
                                 if (cp == '\n')
                                 {
-                                    Flush();
-                                    atoms.Add(s);
-                                    space = null;
-                                    column = 0;
+                                    LineBreak(s);
                                 }
                                 else if (cp == '\t')
                                 {
@@ -2240,7 +2417,7 @@ internal static class Html
                             else if (Ws(cp))
                             {
                                 Flush();
-                                space ??= new Part(s, item.Link, " ", 0);
+                                space ??= Begin(new Part(s, item.Link, " ", 0), ' ');
                             }
                             else
                             {
@@ -2250,13 +2427,18 @@ internal static class Html
                         break;
                     }
                     case ItemKind.Break:
-                        Flush();
-                        atoms.Add(item.Style!);
-                        space = null;
-                        column = 0;
+                        LineBreak(item.Style!);
                         break;
                     case ItemKind.Image:
-                        parts.Add(item.Part!);
+                        parts.Add(Begin(item.Part!, 0xFFFC));
+                        break;
+                    case ItemKind.Open:
+                        opened.Add(item.Text!);
+                        segment.Chars.AddRange(UnicodeText.CodePoints(item.Text!));
+                        break;
+                    case ItemKind.Close:
+                        opened.RemoveAt(opened.Count - 1);
+                        segment.Chars.AddRange(UnicodeText.CodePoints(item.Text!));
                         break;
                     default:
                         anchors.Add(item.Text!);
@@ -2264,9 +2446,29 @@ internal static class Html
                 }
             }
             Flush();
+            EndSegment();
             leftover.AddRange(anchors);
             return atoms;
         }
+
+        /// <summary>As <see cref="Clean"/>, for a part of a segment.</summary>
+        private void CleanPart(Part part)
+        {
+            Font font = FontOf(part.Style);
+            int question = font.CanEncode("?") ? '?' : 0x200B; // which is not drawn
+            List<int> chars = part.Segment!.Chars;
+            for (int i = part.Start; i < part.End; i++)
+            {
+                if (!PdfLib.Paragraph.Has(font, chars[i]))
+                {
+                    chars[i] = question;
+                }
+            }
+            part.Text = part.Segment.Text(part.Start, part.End);
+        }
+
+        private double PartWidth(Part part) => part.Segment is null ? WidthOf(part.Style, part.Text)
+            : part.Segment.In(FontOf(part.Style)).Line(part.Start, part.End).Width * part.Style.Size / 1000;
 
         private List<Line> Lines(List<object> atoms, double available)
         {
@@ -2285,7 +2487,7 @@ internal static class Html
                 if (atom.Space is not null && line.Parts.Count > 0)
                 {
                     sp = atom.Space;
-                    sp.Width = WidthOf(sp.Style, " ");
+                    sp.Width = PartWidth(sp);
                 }
                 if (line.Parts.Count > 0 && line.Width + (sp?.Width ?? 0.0) + atom.Width > available)
                 {
@@ -2357,6 +2559,34 @@ internal static class Html
                     used += part.Width;
                     continue;
                 }
+                if (part.Segment is not null)
+                {
+                    double size = part.Style.Size;
+                    Paragraph paragraph = part.Segment.In(FontOf(part.Style));
+                    List<int> cuts = Enumerable.Range(part.Start + 1, part.End - part.Start - 1)
+                        .Where(paragraph.CanBreak).Append(part.End).ToList();
+                    int start = part.Start;
+                    int low = 0;
+                    while (low < cuts.Count)
+                    {
+                        double limit = (available - used) * 1000 / size;
+                        var (reached, text) = paragraph.Longest(start, cuts, low, limit);
+                        if (text.Width > limit && piece.Count > 0)
+                        {
+                            pieces.Add(piece);
+                            piece = new List<Part>();
+                            used = 0.0;
+                            continue;
+                        }
+                        Part some = part.Slice(start, cuts[reached]);
+                        some.Width = text.Width * size / 1000;
+                        piece.Add(some);
+                        used += some.Width;
+                        start = cuts[reached];
+                        low = reached + 1;
+                    }
+                    continue;
+                }
                 var chunk = new StringBuilder();
                 double chunkWidth = 0.0;
                 foreach (var (_, ch) in CodePoints(part.Text))
@@ -2423,9 +2653,14 @@ internal static class Html
             {
                 Part? last = runs.Count > 0 ? runs[^1] : null;
                 if (part.Image is null && last is not null && last.Image is null && ReferenceEquals(last.Style, part.Style)
-                    && last.Link == part.Link)
+                    && last.Link == part.Link && (part.Segment is null || last.End == part.Start))
                 {
                     last.Text += part.Text;
+                    last.End = part.End;
+                }
+                else if (part.Segment is not null)
+                {
+                    runs.Add(part.Slice(part.Start, part.End));
                 }
                 else
                 {
@@ -2435,14 +2670,29 @@ internal static class Html
                     });
                 }
             }
+            List<int> levels = new();
+            List<int> order = Enumerable.Range(0, runs.Count).ToList();
+            bool complex = runs.Count > 0 && runs[0].Segment is not null;
+            if (complex)
+            {
+                (runs, levels, order) = LevelRuns(runs);
+            }
             var shaped = new List<TextLine?>();
             foreach (Part run in runs)
             {
                 if (run.Image is null)
                 {
                     Font font = FontOf(run.Style);
-                    run.Text = Clean(font, run.Text);
-                    TextLine text = font.Line(run.Text);
+                    TextLine text;
+                    if (complex)
+                    {
+                        text = run.Segment!.In(font).Run(run.Start, run.End, levels[shaped.Count]);
+                    }
+                    else
+                    {
+                        run.Text = Clean(font, run.Text);
+                        text = font.Line(run.Text);
+                    }
                     shaped.Add(text);
                     run.Width = text.Width * run.Style.Size / 1000;
                 }
@@ -2460,17 +2710,21 @@ internal static class Html
             double x = _left;
             if (total < available)
             {
-                if (s.Align == "center")
+                if (s.Side() == "center")
                 {
                     x += (available - total) / 2;
                 }
-                else if (s.Align == "right")
+                else if (s.Side() == "right")
                 {
                     x += available - total;
                 }
             }
+            else if (s.Rtl)
+            {
+                x += available - total;
+            }
             var xs = new double[runs.Count];
-            for (int i = 0; i < runs.Count; i++)
+            foreach (int i in order)
             {
                 xs[i] = x;
                 x += runs[i].Width;
@@ -2491,10 +2745,10 @@ internal static class Html
                 _marker = null;
                 Font font = FontOf(mk.Style);
                 string text = Clean(font, mk.Text);
-                TextLine label = font.Line(text);
-                double mx = mk.Right - label.Width * mk.Style.Size / 1000;
+                TextLine label = mk.Style.Rtl ? new Paragraph(font, text, true, 1).Line() : font.Line(text);
+                double mx = mk.Style.Rtl ? mk.Edge : mk.Edge - label.Width * mk.Style.Size / 1000;
                 bool opened = Structure.Begin(pg, "Lbl");
-                string resource = pg.FontResource(font, text);
+                string resource = pg.FontResource(font, text, new[] { label });
                 c.SaveState();
                 if (mk.Style.Color is { } mc)
                 {
@@ -2541,7 +2795,7 @@ internal static class Html
                 {
                     Part run = runs[i];
                     Font font = FontOf(run.Style);
-                    string resource = pg.FontResource(font, run.Text);
+                    string resource = pg.FontResource(font, run.Text, new[] { shaped[i]! });
                     if (resource != currentResource || currentSize != run.Style.Size)
                     {
                         c.SetFont(resource, run.Style.Size);
@@ -2630,9 +2884,53 @@ internal static class Html
                         _links[^1] = last with { Width = last.Width + run.Width, Text = last.Text + text };
                         continue;
                     }
+                    if (complex && ReferenceEquals(last.Page, pg) && last.Href == run.Link
+                        && ReferenceEquals(last.Element, elements[i]) && last.Y == y0 && last.Height == h
+                        && Math.Abs(xs[i] + run.Width - last.X) < 1e-6) // it goes on to the left
+                    {
+                        _links[^1] = last with { X = xs[i], Width = last.Width + run.Width, Text = last.Text + text };
+                        continue;
+                    }
                 }
                 _links.Add(new PendingLink(pg, xs[i], y0, run.Width, h, run.Link, elements[i], text));
             }
+        }
+
+        /// <summary>
+        /// The runs of a line of complex text, cut where the direction changes; the level of each;
+        /// and their indexes from left to right.
+        /// </summary>
+        private (List<Part> Runs, List<int> Levels, List<int> Order) LevelRuns(List<Part> runs)
+        {
+            Paragraph paragraph = runs[0].Segment!.In(FontOf(runs[0].Style));
+            int start = runs[0].Start;
+            int[] found = paragraph.LineLevels(start, runs[^1].End);
+            var output = new List<Part>();
+            var levels = new List<int>();
+            // Index, or -1 for a control, which keeps what is around it apart; not used; level.
+            var order = new List<int[]>();
+            int at = start;
+            foreach (Part run in runs)
+            {
+                for (int i = at; i < run.Start; i++)
+                {
+                    order.Add(new[] { -1, 0, found[i - start] });
+                }
+                int first = run.Start;
+                for (int i = first + 1; i <= run.End; i++)
+                {
+                    if (i == run.End || found[i - start] != found[first - start])
+                    {
+                        order.Add(new[] { output.Count, 0, found[first - start] });
+                        levels.Add(found[first - start]);
+                        output.Add(run.Slice(first, i));
+                        first = i;
+                    }
+                }
+                at = run.End;
+            }
+            UnicodeText.Reorder(order);
+            return (output, levels, order.Where(o => o[0] >= 0).Select(o => o[0]).ToList());
         }
 
         /// <summary>
@@ -2760,6 +3058,29 @@ internal static class Html
             }
         }
         return output.ToString();
+    }
+
+    /// <summary>The direction of the first letter in <paramref name="node"/>, as for <c>dir="auto"</c>; see
+    /// <see cref="UnicodeText.Direction"/>.</summary>
+    private static int FirstDirection(Node node)
+    {
+        foreach (object kid in node.Kids)
+        {
+            int found = -1;
+            if (kid is string text)
+            {
+                found = UnicodeText.Direction(text);
+            }
+            else if (kid is Node k && k.Tag is not ("script" or "style" or "bdi") && !k.Attrs.ContainsKey("dir"))
+            {
+                found = FirstDirection(k);
+            }
+            if (found >= 0)
+            {
+                return found;
+            }
+        }
+        return -1;
     }
 
     private static readonly HashSet<string> CellBlocks = new()

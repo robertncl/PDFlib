@@ -35,6 +35,7 @@ public final class Table {
     private Color headerBackground = new Color(0.9, 0.9, 0.9);
     private Page.Align align = Page.Align.LEFT;
     private Page.VAlign valign = Page.VAlign.TOP;
+    private boolean rtl;
     private final List<Row> rows = new ArrayList<>();
     private PageOwner elementDocument; // with element: the Table element, when drawn in a tagged document
     private Structure.Element element;
@@ -140,6 +141,12 @@ public final class Table {
 
     public Table valign(Page.VAlign valign) {
         this.valign = java.util.Objects.requireNonNull(valign, "valign");
+        return this;
+    }
+
+    /** Whether the first column is the rightmost one (default no). */
+    public Table rtl(boolean rtl) {
+        this.rtl = rtl;
         return this;
     }
 
@@ -262,7 +269,8 @@ public final class Table {
         int column = 0;
         for (Cell cell : row.cells()) {
             double left = x;
-            for (int i = 0; i < column; i++) {
+            int before = rtl ? column + cell.colspan : 0;
+            for (int i = before; i < (rtl ? widths.length : column); i++) {
                 left += widths[i];
             }
             double width = 0.0;
@@ -277,7 +285,7 @@ public final class Table {
             Font f = cell.font != null ? cell.font : row.header() ? headerFont : font;
             double s = cell.size != null ? cell.size : size;
             double lead = leading != null ? leading : s * 1.2;
-            List<TextLine> lines = f.wrapLines(cell.text, s, inner);
+            List<TextLine> lines = f.wrapLines(cell.text, s, inner, cell.base);
             double content = contentHeight(f, s, lead, lines.size());
             placed.add(new Placed(cell, left, width, f, s, lead, lines, content, false));
             height = Math.max(height, content + 2 * padding);

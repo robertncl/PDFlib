@@ -109,12 +109,17 @@ public abstract sealed class Font permits StandardFont, TrueTypeFont {
 
     /** As {@link #wrap}, with the lines ready to draw. */
     List<TextLine> wrapLines(String text, double size, double width) {
+        return wrapLines(text, size, width, -1);
+    }
+
+    /** As above, with {@code base} as for {@link Paragraph}. */
+    List<TextLine> wrapLines(String text, double size, double width, int base) {
         double limit = width * 1000 / size; // in font units, to compare with integer widths
         byte[] space = encode(" ");
         List<TextLine> lines = new ArrayList<>();
         for (String paragraph : text.split("\n", -1)) {
-            if (this instanceof TrueTypeFont font && UnicodeText.isComplex(paragraph)) {
-                lines.addAll(wrapComplex(new Paragraph(font, paragraph, true), limit, codeWidth(space)));
+            if (base == 1 || this instanceof TrueTypeFont && UnicodeText.isComplex(paragraph)) {
+                lines.addAll(wrapComplex(new Paragraph(this, paragraph, true, base), limit, codeWidth(space)));
             } else {
                 for (byte[] codes : wrapSimple(paragraph, limit, space)) {
                     lines.add(TextLine.simple(this, codes));
@@ -233,28 +238,9 @@ public abstract sealed class Font permits StandardFont, TrueTypeFont {
                 cuts.add(end);
                 int low = 0;
                 while (true) {
-                    line = paragraph.line(start, cuts.get(low));
-                    int reach = 1;
-                    while (low + reach < cuts.size()) { // look twice as far each time, then between
-                        TextLine longer = paragraph.line(start, cuts.get(low + reach));
-                        if (longer.width > limit) {
-                            break;
-                        }
-                        low += reach;
-                        line = longer;
-                        reach *= 2;
-                    }
-                    int high = Math.min(low + reach, cuts.size()) - 1;
-                    while (low < high) {
-                        int middle = (low + high + 1) / 2;
-                        TextLine longer = paragraph.line(start, cuts.get(middle));
-                        if (longer.width <= limit) {
-                            low = middle;
-                            line = longer;
-                        } else {
-                            high = middle - 1;
-                        }
-                    }
+                    Paragraph.Reach reached = paragraph.longest(start, cuts, low, limit);
+                    low = reached.index();
+                    line = reached.line();
                     if (low == cuts.size() - 1) {
                         break;
                     }

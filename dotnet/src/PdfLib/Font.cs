@@ -75,17 +75,18 @@ public abstract class Font
     public List<byte[]> Wrap(string text, double size, double width) =>
         WrapLines(text, size, width).Select(line => line.Codes).ToList();
 
-    /// <summary>As <see cref="Wrap"/>, with the lines ready to draw.</summary>
-    internal List<TextLine> WrapLines(string text, double size, double width)
+    /// <summary>As <see cref="Wrap"/>, with the lines ready to draw; <paramref name="baseLevel"/> as for
+    /// <see cref="Paragraph"/>.</summary>
+    internal List<TextLine> WrapLines(string text, double size, double width, int baseLevel = -1)
     {
         double limit = width * 1000 / size; // in font units, to compare with integer widths
         byte[] space = Encode(" ");
         var lines = new List<TextLine>();
         foreach (string paragraph in text.Split('\n'))
         {
-            if (this is TrueTypeFont font && UnicodeText.IsComplex(paragraph))
+            if (baseLevel == 1 || this is TrueTypeFont && UnicodeText.IsComplex(paragraph))
             {
-                lines.AddRange(WrapComplex(new Paragraph(font, paragraph, true), limit, CodeWidth(space)));
+                lines.AddRange(WrapComplex(new Paragraph(this, paragraph, true, baseLevel), limit, CodeWidth(space)));
             }
             else
             {
@@ -220,34 +221,7 @@ public abstract class Font
                 int low = 0;
                 while (true)
                 {
-                    line = paragraph.Line(start, cuts[low]);
-                    int reach = 1;
-                    while (low + reach < cuts.Count) // look twice as far each time, then between
-                    {
-                        TextLine longer = paragraph.Line(start, cuts[low + reach]);
-                        if (longer.Width > limit)
-                        {
-                            break;
-                        }
-                        low += reach;
-                        line = longer;
-                        reach *= 2;
-                    }
-                    int high = Math.Min(low + reach, cuts.Count) - 1;
-                    while (low < high)
-                    {
-                        int middle = (low + high + 1) / 2;
-                        TextLine longer = paragraph.Line(start, cuts[middle]);
-                        if (longer.Width <= limit)
-                        {
-                            low = middle;
-                            line = longer;
-                        }
-                        else
-                        {
-                            high = middle - 1;
-                        }
-                    }
+                    (low, line) = paragraph.Longest(start, cuts, low, limit);
                     if (low == cuts.Count - 1)
                     {
                         break;

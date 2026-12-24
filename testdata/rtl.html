@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<html dir="rtl">
+<head><title>Right to left</title>
+<style>
+body { font-family: Complex; font-size: 14pt }
+.red { color: #c00000; background-color: #ffffcc }
+.right { text-align: right }
+.end { text-align: end }
+.embed { direction: rtl; unicode-bidi: embed }
+.override { direction: rtl; unicode-bidi: bidi-override }
+.plain { unicode-bidi: plaintext }
+.latin { font-family: Helvetica }
+</style></head>
+<body>
+<h1>لام <i>بلم</i> (12)</h1>
+<p>رم <b>لا</b> بلم <span class="red">ملم 12</span> مهر <a href="https://example.com/">لام <b>رم</b> بلا</a> ae 1 <u>لَام</u>.</p>
+<p>لم<span class="red">ل</span>م بلا <bdi>ae (1)</bdi> <span dir="ltr">a 1.</span><bdo dir="rtl">ae1</bdo> <s>e</s></p>
+<ul><li>رم لا<li>بلم<ol start="9"><li>لام<li>ae.</ol></ul>
+<dl><dt>لا<dd>بلا رم</dl>
+<table border="1" width="60%"><tr><th>لا<th>رم<th>a<tr><td>1<td colspan="2">بلا (2)<tr><td class="end">ae.<td align="left">e<td>لام رم مهر بلم ملم لا بلا مهر</table>
+<p align="center">لا</p><p align="left">لا رم</p><p class="end">لا</p>
+<p dir="auto">(ae) لا.</p><p dir="auto">(لا) ae.</p>
+<div dir="ltr"><p>ae <b>لا</b> رم 1. <span class="embed">a رم (1)</span> <span class="override">ae1</span></p>
+<p class="right">ae لا<br>1 لا <bdi>لا</bdi> 1 <span dir="auto">a رم</span></p>
+<ol><li>لا</ol><p class="plain">لا ae.</p></div>
+<p class="latin">Hello, <b>world</b> (12). &rlm;1 <img src="gray.jpg" width="20"> 2</p>
+<p>ململململململململململململململململململململململململململململململململململململململململململململململململململململململمَلململململململم<b>لململململململململململململململململ</b></p>
+<pre>لا رم
+  ae   لا.</pre>
+</body></html>

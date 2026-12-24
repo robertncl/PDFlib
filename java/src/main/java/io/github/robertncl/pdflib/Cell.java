@@ -15,6 +15,7 @@ public final class Cell {
     Color background;
     Page.Align align;
     Page.VAlign valign;
+    int base = -1; // the direction of its text, as for Paragraph
 
     public Cell(String text) {
         this.text = java.util.Objects.requireNonNull(text, "text");

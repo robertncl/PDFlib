@@ -25,7 +25,11 @@ list-item), ``color``, ``background-color``, ``font-family``, ``font-size``,
 ``margin``, ``padding`` (added to the margin), ``page-break-before`` and
 ``-after`` (and ``break-before``, ``break-after``), ``vertical-align`` (sub,
 super), ``list-style-type``, ``width`` and ``height`` (images, tables) and
-``border`` (tables: drawn or not).
+``border`` (tables: drawn or not), ``direction``, ``unicode-bidi`` and the
+``-inline-start`` and ``-inline-end`` margins and paddings.
+
+Text is ordered as in browsers: from left to right unless the ``dir``
+attribute or ``direction`` says otherwise; ``bdi`` and ``bdo`` work too.
 
 Not supported: floats, positioning, flex and grid layout, borders and
 padding as boxes, justified text, ``rowspan``, rich text inside table cells
@@ -40,9 +44,10 @@ import os
 import re
 from typing import TYPE_CHECKING, Any, Mapping, Sequence
 
+from . import _unicode
 from .errors import PdfError
 from .fonts import StandardFont, standard_font
-from ._shaping import TextLine
+from ._shaping import Paragraph, TextLine, has
 from .images import Image
 from .structure import _Element, begin, begin_part, end, tagging
 from .tables import Cell, Table
@@ -500,9 +505,9 @@ h4 { margin-top: 1.33em; margin-bottom: 1.33em }
 h5 { font-size: 0.83em; margin-top: 1.67em; margin-bottom: 1.67em }
 h6 { font-size: 0.67em; margin-top: 2.33em; margin-bottom: 2.33em }
 h1, h2, h3, h4, h5, h6, b, strong, th { font-weight: bold }
-ul, ol { padding-left: 30pt }
+ul, ol { padding-inline-start: 30pt }
 blockquote, figure { margin-left: 30pt; margin-right: 30pt }
-dd { margin-left: 30pt }
+dd { margin-inline-start: 30pt }
 pre, code, kbd, samp, tt { font-family: monospace }
 pre { white-space: pre }
 hr { margin-top: 0.5em; margin-bottom: 0.5em }
@@ -616,7 +621,7 @@ _TYPE_ATTR = {"1": "decimal", "a": "lower-alpha", "A": "upper-alpha", "i": "lowe
 class _Style:
     __slots__ = ("family", "bold", "italic", "size", "color", "underline", "strike", "align", "line_height",
                  "lh_abs", "pre", "list_style", "rise", "display", "background", "margin", "padding",
-                 "break_before", "break_after", "width", "width_pct", "height", "border")
+                 "break_before", "break_after", "width", "width_pct", "height", "border", "rtl", "bidi")
 
     def __init__(self) -> None:
         self.family: list[str] = []
@@ -626,7 +631,7 @@ class _Style:
         self.color: tuple[float, float, float] | None = None
         self.underline = False
         self.strike = False
-        self.align = "left"
+        self.align = "start"  # left, center, right, start or end
         self.line_height = 1.2
         self.lh_abs: float | None = None
         self.pre = False
@@ -642,6 +647,8 @@ class _Style:
         self.width_pct: float | None = None
         self.height: float | None = None
         self.border = False
+        self.rtl = False
+        self.bidi = "normal"  # the unicode-bidi property
 
     def child(self) -> "_Style":
         """A new style with this one's inherited properties."""
@@ -659,7 +666,29 @@ class _Style:
         s.pre = self.pre
         s.list_style = self.list_style
         s.rise = self.rise
+        s.rtl = self.rtl
         return s
+
+    def side(self) -> str:
+        """Where lines are aligned to: left, center or right."""
+        if self.align in ("start", "end"):
+            return "right" if self.rtl == (self.align == "start") else "left"
+        return self.align
+
+    def controls(self) -> tuple[str, str]:
+        """The characters that open and close what ``unicode-bidi`` asks for (UAX #9)."""
+        rtl = self.rtl
+        if self.bidi == "embed":
+            return "\u202b" if rtl else "\u202a", "\u202c"
+        if self.bidi == "bidi-override":
+            return "\u202e" if rtl else "\u202d", "\u202c"
+        if self.bidi == "isolate":
+            return "\u2067" if rtl else "\u2066", "\u2069"
+        if self.bidi == "isolate-override":
+            return "\u2067\u202e" if rtl else "\u2066\u202d", "\u202c\u2069"
+        if self.bidi == "plaintext":
+            return "\u2068", "\u2069"
+        return "", ""
 
 
 def _set_font_size(s: _Style, value: str, parent: _Style, base: float) -> None:
@@ -737,12 +766,13 @@ def _apply(s: _Style, name: str, value: str, parent: _Style, base: float) -> Non
         elif v == "normal":
             s.italic = False
     elif name == "text-align":
-        if v in ("left", "start", "justify"):
-            s.align = "left"
-        elif v in ("right", "end"):
-            s.align = "right"
-        elif v == "center":
-            s.align = "center"
+        if v in ("left", "right", "center", "start", "end"):
+            s.align = v
+        elif v == "justify":
+            s.align = "start"
+    elif name == "unicode-bidi":
+        if v in ("normal", "embed", "isolate", "bidi-override", "isolate-override", "plaintext"):
+            s.bidi = v
     elif name in ("text-decoration", "text-decoration-line"):
         words = _split(v)
         if "none" in words:
@@ -779,6 +809,10 @@ def _apply(s: _Style, name: str, value: str, parent: _Style, base: float) -> Non
         sides = _box([value], s.size, base)
         if sides is not None:
             (s.margin if name[0] == "m" else s.padding)[_SIDES[name[name.index("-") + 1:]]] = sides[0]
+    elif name in ("margin-inline-start", "margin-inline-end", "padding-inline-start", "padding-inline-end"):
+        sides = _box([value], s.size, base)
+        if sides is not None:
+            (s.margin if name[0] == "m" else s.padding)[1 if s.rtl == name.endswith("start") else 3] = sides[0]
     elif name in ("page-break-before", "break-before"):
         s.break_before = v in ("always", "page", "left", "right")
     elif name in ("page-break-after", "break-after"):
@@ -835,7 +869,7 @@ Font = StandardFont | TrueTypeFont
 class _Part:
     """Text in one style (a word, part of one, or a space), or an image."""
 
-    __slots__ = ("style", "link", "text", "width", "image", "height", "alt", "decorative")
+    __slots__ = ("style", "link", "text", "width", "image", "height", "alt", "decorative", "segment", "start", "end")
 
     def __init__(self, style: _Style, link: str | None, text: str = "", width: float = 0.0,
                  image: Image | None = None, height: float = 0.0, alt: str = "") -> None:
@@ -847,6 +881,46 @@ class _Part:
         self.height = height
         self.alt = alt
         self.decorative = False  # an image with alt="": not read out
+        self.segment: _Segment | None = None  # where it is in complex text
+        self.start = self.end = 0
+
+    def slice(self, start: int, end: int) -> "_Part":
+        """The characters from ``start`` to ``end`` of its segment, in its style."""
+        assert self.segment is not None
+        part = _Part(self.style, self.link, self.text)
+        if self.image is None:
+            part.text = "".join(map(chr, self.segment.chars[start:end]))
+        else:
+            part.width, part.image, part.height, part.alt = self.width, self.image, self.height, self.alt
+            part.decorative = self.decorative
+        part.segment, part.start, part.end = self.segment, start, end
+        return part
+
+
+class _Segment:
+    """The text of a paragraph up to a line break: what the bidirectional algorithm works on.
+    An image is one character in it. The controls that elements ask for are only here."""
+
+    def __init__(self, rtl: bool) -> None:
+        self.chars: list[int] = []
+        self.parts: list[_Part] = []
+        self.rtl = rtl
+        self.plain = False  # the direction is that of the first letter
+        self._paragraph: Paragraph | None = None
+        self._in_fonts: dict[int, Paragraph] = {}
+
+    def is_complex(self) -> bool:
+        return self.rtl or any(_unicode.is_ignorable(c) and not 0x202A <= c <= 0x2069 for c in self.chars) \
+            or _unicode.is_complex("".join(map(chr, self.chars)))
+
+    def paragraph(self, font: "Font") -> Paragraph:
+        if self._paragraph is None:
+            self._paragraph = Paragraph(font, "".join(map(chr, self.chars)), False,
+                                        -1 if self.plain else int(self.rtl))
+        found = self._in_fonts.get(id(font))
+        if found is None:
+            found = self._in_fonts[id(font)] = self._paragraph.in_font(font)
+        return found
 
 
 class _Atom:
@@ -897,7 +971,7 @@ class _Layout:
         self.backgrounds: list[tuple[tuple[float, float, float], float, float]] = []
         self.pending_anchors: list[str] = []
         self.pending_headings: list[tuple[int, str]] = []
-        self.marker: tuple[str, _Style, float] | None = None
+        self.marker: tuple[str, _Style, float] | None = None  # its text and style, and its edge next to the item
         self.anchors: dict[str, tuple[Page, float]] = {}
         # The links drawn: their page, rectangle, address, and in a tagged document their element and text.
         self.links: list[tuple[Page, float, float, float, float, str, _Element | None, str]] = []
@@ -916,6 +990,13 @@ class _Layout:
         if node.tag == "a" and "href" in node.attrs:
             declarations += [("color", "#0000ee"), ("text-decoration", "underline")]
         a = node.attrs
+        direction = _lower(a.get("dir", "").strip(_WS))
+        if direction not in ("ltr", "rtl", "auto") and node.tag == "bdi":
+            direction = "auto"
+        if direction in ("ltr", "rtl", "auto"):
+            rtl = _first_direction(node) == 1 if direction == "auto" else direction == "rtl"
+            declarations.append(("direction", "rtl" if rtl else "ltr"))
+            declarations.append(("unicode-bidi", "isolate-override" if node.tag == "bdo" else "isolate"))
         if "hidden" in a:
             declarations.append(("display", "none"))
         if "align" in a and node.tag in ("p", "div", "h1", "h2", "h3", "h4", "h5", "h6", "td", "th", "tr",
@@ -942,9 +1023,11 @@ class _Layout:
             declarations += rule.declarations
         if "style" in a:
             declarations += _declarations(a["style"])
-        for name, value in declarations:  # font sizes first: em lengths depend on them
+        for name, value in declarations:  # first what other declarations depend on
             if name == "font-size":
                 _set_font_size(s, value, parent, self.base)
+            elif name == "direction" and _lower(value) in ("ltr", "rtl"):
+                s.rtl = _lower(value) == "rtl"
         for name, value in declarations:
             if name != "font-size":
                 _apply(s, name, value, parent, self.base)
@@ -1126,7 +1209,8 @@ class _Layout:
             entry[2] += 1
         elif s.list_style not in (None, "none"):
             marker = _marker(s.list_style, 1, self.font(s))  # type: ignore[arg-type]
-        self.marker = (marker, s, self.left - s.size / 2) if marker else None
+        edge = self.right + s.size / 2 if s.rtl else self.left - s.size / 2
+        self.marker = (marker, s, edge) if marker else None
         self.flow(node, s, "LBody")
         self.marker = None
 
@@ -1172,7 +1256,8 @@ class _Layout:
                 font = self.font(cs)
                 span = min(max(_int(kid.attrs.get("colspan", ""), 1), 1), 1000)
                 cells.append(Cell(self.clean(font, _cell_text(kid)), colspan=span, font=font, size=cs.size,
-                                  color=cs.color or (0, 0, 0), background=cs.background, align=cs.align))
+                                  color=cs.color or (0, 0, 0), background=cs.background, align=cs.side()))
+                cells[-1]._base = -1 if cs.bidi == "plaintext" else int(cs.rtl)
                 spans += span
             columns = max(columns, spans)
             built.append((cells, rs.background, is_header))
@@ -1189,7 +1274,7 @@ class _Layout:
         padding = _length(node.attrs["cellpadding"], s.size, self.base) if "cellpadding" in node.attrs else None
         table = Table(columns, font=self.font(s), size=s.size, color=s.color or (0, 0, 0),
                       padding=3.0 if padding is None or padding < 0 else padding,
-                      border_width=0.75 if s.border else 0.0, header_background=None)
+                      border_width=0.75 if s.border else 0.0, header_background=None, rtl=s.rtl)
         for cells, background, is_header in built:
             spans = sum(c.colspan for c in cells)
             cells = cells + [Cell("") for _ in range(columns - spans)]
@@ -1199,8 +1284,8 @@ class _Layout:
                 table.add_row(cells, background=background)
         self.ensure(0)
         self.placed(self.y)
-        result = self.doc.add_table(table, self.left, self.y, width, bottom=self.bottom, page=self.page,
-                                    next_top=self.top)
+        result = self.doc.add_table(table, self.right - width if s.rtl else self.left, self.y, width,
+                                    bottom=self.bottom, page=self.page, next_top=self.top)
         self.page = result.page
         self.y = result.bottom
         self.page_used = True
@@ -1221,6 +1306,9 @@ class _Layout:
             return
         if node.tag == "a" and "href" in node.attrs:
             link = node.attrs["href"].strip(_WS)
+        opening, closing = s.controls()
+        if opening:
+            items.append(("open", opening))
         for kid in node.kids:
             if isinstance(kid, str):
                 items.append(("text", kid, s, link))
@@ -1228,6 +1316,8 @@ class _Layout:
                 ks = self.style(kid, s, node.tag)
                 if ks.display != "none":
                     self.inline(kid, ks, link, items)
+        if opening:
+            items.append(("close", closing))
 
     def image(self, node: _Node, s: _Style, link: str | None, items: list[tuple[Any, ...]]) -> None:
         image = self.load(node.attrs.get("src", "").strip(_WS))
@@ -1302,7 +1392,7 @@ class _Layout:
         """Lay out a run of inline content as lines."""
         if not items:
             return
-        atoms, anchors = self.atoms(items)
+        atoms, anchors = self.atoms(items, s)
         lines = self.lines(atoms, self.right - self.left)
         self.element = self.link = None
         for line in lines:
@@ -1310,13 +1400,23 @@ class _Layout:
         self.element = self.link = None
         self.pending_anchors += anchors
 
-    def atoms(self, items: list[tuple[Any, ...]]) -> tuple[list[_Atom | _Style], list[str]]:
+    def atoms(self, items: list[tuple[Any, ...]], block: _Style) -> tuple[list[_Atom | _Style], list[str]]:
         """Break inline content into words; a style stands for a line break in that style."""
         atoms: list[_Atom | _Style] = []
         parts: list[_Part] = []
         space: _Part | None = None
         anchors: list[str] = []
         column = 0
+        opened = [block.controls()[0]] if block.bidi in ("bidi-override", "isolate-override") else []
+
+        def new_segment() -> _Segment:
+            made = _Segment(block.rtl)
+            made.plain = block.bidi == "plaintext"
+            made.chars = [ord(c) for controls in opened for c in controls]
+            return made
+
+        segment = new_segment()
+        first = 0  # the first atom of the segment
 
         def flush() -> None:
             nonlocal parts, space, anchors
@@ -1324,21 +1424,54 @@ class _Layout:
                 for part in parts:
                     if part.image is None:
                         part.text = "".join(buffers.pop(id(part)))
-                        part.width = self.width(part.style, part.text)
-                atoms.append(_Atom(space, parts, anchors, sum(p.width for p in parts)))
+                atoms.append(_Atom(space, parts, anchors, 0.0))
                 parts = []
                 space = None
                 anchors = []
 
+        def end_segment() -> None:
+            """Measure the words of the segment, now that it is whole."""
+            nonlocal segment, first
+            if segment.is_complex():
+                for part in segment.parts:
+                    part.segment = segment
+                    if part.image is None:
+                        self.clean_part(part)
+            for atom in atoms[first:]:
+                assert isinstance(atom, _Atom)
+                for part in atom.parts:
+                    if part.image is None:
+                        part.width = self.part_width(part)
+                atom.width = sum(p.width for p in atom.parts)
+            segment = new_segment()
+
         buffers: dict[int, list[str]] = {}  # the characters of each text part, joined at the end
 
+        def begin(part: _Part, c: int) -> None:
+            part.start, part.end = len(segment.chars), len(segment.chars) + 1
+            segment.chars.append(c)
+            segment.parts.append(part)
+
         def add(ch: str, s: _Style, link: str | None) -> None:
-            if parts and parts[-1].image is None and parts[-1].style is s and parts[-1].link == link:
+            if parts and parts[-1].image is None and parts[-1].style is s and parts[-1].link == link \
+                    and parts[-1].end == len(segment.chars):
                 buffers[id(parts[-1])].append(ch)
+                segment.chars.append(ord(ch))
+                parts[-1].end += 1
             else:
                 part = _Part(s, link)
                 buffers[id(part)] = [ch]
+                begin(part, ord(ch))
                 parts.append(part)
+
+        def line_break(s: _Style) -> None:
+            nonlocal space, column, first
+            flush()
+            end_segment()
+            atoms.append(s)
+            first = len(atoms)
+            space = None
+            column = 0
 
         for item in items:
             kind = item[0]
@@ -1349,10 +1482,7 @@ class _Layout:
                         continue
                     if s.pre:
                         if ch == "\n":
-                            flush()
-                            atoms.append(s)
-                            space = None
-                            column = 0
+                            line_break(s)
                         elif ch == "\t":
                             count = 8 - column % 8
                             for _ in range(count):
@@ -1365,19 +1495,41 @@ class _Layout:
                         flush()
                         if space is None:
                             space = _Part(s, link, " ")
+                            begin(space, 0x20)
                     else:
                         add(" " if ch == " " else ch, s, link)
             elif kind == "br":
-                flush()
-                atoms.append(item[1])
-                space = None
-                column = 0
+                line_break(item[1])
             elif kind == "img":
                 parts.append(item[1])
+                begin(item[1], 0xFFFC)
+            elif kind == "open":
+                opened.append(item[1])
+                segment.chars += map(ord, item[1])
+            elif kind == "close":
+                opened.pop()
+                segment.chars += map(ord, item[1])
             else:
                 anchors.append(item[1])
         flush()
+        end_segment()
         return atoms, anchors
+
+    def clean_part(self, part: _Part) -> None:
+        """As :meth:`clean`, for a part of a segment."""
+        segment, font = part.segment, self.font(part.style)
+        assert segment is not None
+        question = ord("?") if font.can_encode("?") else 0x200B  # which is not drawn
+        for i in range(part.start, part.end):
+            if not has(font, segment.chars[i]):
+                segment.chars[i] = question
+        part.text = "".join(map(chr, segment.chars[part.start:part.end]))
+
+    def part_width(self, part: _Part) -> float:
+        if part.segment is None:
+            return self.width(part.style, part.text)
+        line = part.segment.paragraph(self.font(part.style)).line(part.start, part.end)
+        return line.width * part.style.size / 1000
 
     def lines(self, atoms: list[_Atom | _Style], available: float) -> list[_Line]:
         lines: list[_Line] = []
@@ -1390,7 +1542,7 @@ class _Layout:
             space = None
             if atom.space is not None and line.parts:
                 space = atom.space
-                space.width = self.width(space.style, " ")
+                space.width = self.part_width(space)
             if line.parts and line.width + (space.width if space else 0.0) + atom.width > available:
                 lines.append(line)
                 line = _Line()
@@ -1430,6 +1582,24 @@ class _Layout:
                     used = 0.0
                 piece.append(part)
                 used += part.width
+                continue
+            if part.segment is not None:
+                paragraph, size = part.segment.paragraph(self.font(part.style)), part.style.size
+                cuts = [*(i for i in range(part.start + 1, part.end) if paragraph.can_break(i)), part.end]
+                start, low = part.start, 0
+                while low < len(cuts):
+                    limit = (available - used) * 1000 / size
+                    reached, text = paragraph.longest(start, cuts, low, limit)
+                    if text.width > limit and piece:
+                        pieces.append(piece)
+                        piece = []
+                        used = 0.0
+                        continue
+                    piece.append(part.slice(start, cuts[reached]))
+                    piece[-1].width = text.width * size / 1000
+                    used += piece[-1].width
+                    start = cuts[reached]
+                    low = reached + 1
                 continue
             chunk = ""
             chunk_width = 0.0
@@ -1474,17 +1644,27 @@ class _Layout:
         for part in line.parts:
             last = runs[-1] if runs else None
             if part.image is None and last is not None and last.image is None and last.style is part.style \
-                    and last.link == part.link:
+                    and last.link == part.link and (part.segment is None or last.end == part.start):
                 last.text += part.text
+                last.end = part.end
+            elif part.segment is not None:
+                runs.append(part.slice(part.start, part.end))
             else:
                 runs.append(_Part(part.style, part.link, part.text, part.width, part.image, part.height, part.alt))
                 runs[-1].decorative = part.decorative
+        levels: list[int] = []
+        order = list(range(len(runs)))
+        if runs and runs[0].segment is not None:
+            runs, levels, order = self.level_runs(runs)
         shaped: list[TextLine | None] = []
-        for run in runs:
+        for i, run in enumerate(runs):
             if run.image is None:
                 font = self.font(run.style)
-                run.text = self.clean(font, run.text)
-                line = font.line(run.text)
+                if run.segment is not None:
+                    line = run.segment.paragraph(font).run(run.start, run.end, levels[i])
+                else:
+                    run.text = self.clean(font, run.text)
+                    line = font.line(run.text)
                 shaped.append(line)
                 run.width = line.width * run.style.size / 1000
             else:
@@ -1492,15 +1672,18 @@ class _Layout:
         total = sum(r.width for r in runs)
         available = self.right - self.left
         x = self.left
+        side = s.side()
         if total < available:
-            if s.align == "center":
+            if side == "center":
                 x += (available - total) / 2
-            elif s.align == "right":
+            elif side == "right":
                 x += available - total
-        xs = []
-        for run in runs:
-            xs.append(x)
-            x += run.width
+        elif s.rtl:
+            x += available - total
+        xs = [0.0] * len(runs)
+        for i in order:
+            xs[i] = x
+            x += runs[i].width
 
         for run, rx in zip(runs, xs):  # backgrounds of inline elements
             if run.image is None and run.style.background is not None and run.width > 0:
@@ -1508,14 +1691,14 @@ class _Layout:
                 page.draw_rect(rx, baseline - b, run.width, a + b, stroke=None, fill=run.style.background)
 
         if self.marker is not None:
-            text, ms, right = self.marker
+            text, ms, edge = self.marker
             self.marker = None
             font = self.font(ms)
             text = self.clean(font, text)
-            line = font.line(text)
-            mx = right - line.width * ms.size / 1000
+            line = Paragraph(font, text, base=1).line(0, len(text)) if ms.rtl else font.line(text)
+            mx = edge if ms.rtl else edge - line.width * ms.size / 1000
             opened = begin(page, "Lbl")
-            resource = page._use_font(font, text)
+            resource = page._use_font(font, text, [line])
             c.save_state()
             if ms.color is not None:
                 c.set_fill_rgb(*ms.color)
@@ -1548,7 +1731,7 @@ class _Layout:
             for i in part:
                 run, rx, line = runs[i], xs[i], shaped[i]
                 font = self.font(run.style)
-                resource = page._use_font(font, run.text)
+                resource = page._use_font(font, run.text, [line])  # type: ignore[list-item]
                 if current_font != (resource, run.style.size):
                     c.set_font(resource, run.style.size)
                     current_font = (resource, run.style.size)
@@ -1599,7 +1782,34 @@ class _Layout:
                 if lp is page and href == run.link and held is element and ly == y0 and lh == h and abs(lx + lw - rx) < 1e-6:
                     self.links[-1] = (lp, lx, ly, lw + run.width, lh, href, held, before + text)
                     continue
+                if levels and lp is page and href == run.link and held is element and ly == y0 and lh == h \
+                        and abs(rx + run.width - lx) < 1e-6:  # it goes on to the left
+                    self.links[-1] = (lp, rx, ly, lw + run.width, lh, href, held, before + text)
+                    continue
             self.links.append((page, rx, y0, run.width, h, run.link, element, text))
+
+    def level_runs(self, runs: list[_Part]) -> tuple[list[_Part], list[int], list[int]]:
+        """The runs of a line of complex text, cut where the direction changes; the level of
+        each; and their indexes from left to right."""
+        segment = runs[0].segment
+        assert segment is not None
+        paragraph = segment.paragraph(self.font(runs[0].style))
+        start = runs[0].start
+        found = paragraph.line_levels(start, runs[-1].end)
+        out: list[_Part] = []
+        order: list[tuple[int, int]] = []  # index, or -1 for a control, which keeps what is around it apart; level
+        at = start
+        for run in runs:
+            order += [(-1, level) for level in found[at - start:run.start - start]]
+            first = run.start
+            for i in range(first + 1, run.end + 1):
+                if i == run.end or found[i - start] != found[first - start]:
+                    order.append((len(out), found[first - start]))
+                    out.append(run.slice(first, i))
+                    first = i
+            at = run.end
+        levels = [level for i, level in order if i >= 0]
+        return out, levels, [i for i, _ in _unicode.reorder(order) if i >= 0]
 
     def link_element(self, href: str | None) -> _Element | None:
         """The structure element of the link to ``href`` in the paragraph being
@@ -1670,6 +1880,20 @@ def _plain(node: _Node) -> str:
         elif kid.tag not in ("script", "style"):
             out.append(_plain(kid))
     return "".join(out)
+
+
+def _first_direction(node: _Node) -> int:
+    """The direction of the first letter in ``node``, as for ``dir="auto"``; see _unicode.direction."""
+    for kid in node.kids:
+        if isinstance(kid, str):
+            found = _unicode.direction(kid)
+        elif kid.tag in ("script", "style", "bdi") or "dir" in kid.attrs:
+            continue
+        else:
+            found = _first_direction(kid)
+        if found >= 0:
+            return found
+    return -1
 
 
 def _cell_text(node: _Node) -> str:

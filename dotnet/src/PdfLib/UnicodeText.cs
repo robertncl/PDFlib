@@ -766,6 +766,21 @@ internal static class UnicodeText
         return output.ToString();
     }
 
+    /// <summary>1 if the first letter of <paramref name="text"/> is written right to left, 0 if left to right, -1
+    /// without letters.</summary>
+    internal static int Direction(string text)
+    {
+        foreach (System.Text.Rune rune in text.EnumerateRunes())
+        {
+            int t = BidiClass(rune.Value);
+            if (t is Ltr or Rtl or AL)
+            {
+                return t == Ltr ? 0 : 1;
+            }
+        }
+        return -1;
+    }
+
     /// <summary>Reorders runs, {start, end, level}, from logical to visual order (rule L2).</summary>
     internal static void Reorder(List<int[]> runs)
     {

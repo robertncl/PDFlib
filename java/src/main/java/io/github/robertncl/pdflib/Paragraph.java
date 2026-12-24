@@ -25,9 +25,10 @@ final class Paragraph {
      */
     private static final Map<Integer, Integer> HEBREW_ORDER = Map.of(24, 1, 25, 2, 21, 3, 23, 4, 19, 5, 17, 6, 18, 7);
 
-    private final TrueTypeFont font;
+    private final Font given;
+    private final TrueTypeFont font; // the same, or null for a standard font: its text is only put in order
     final int[] chars;
-    private final int[] levels;
+    final int[] levels;
     private final int base;
     private final String[] forms;
     private final String[] scripts;
@@ -42,20 +43,48 @@ final class Paragraph {
     }
 
     Paragraph(TrueTypeFont font, String text, boolean strict) {
-        this.font = font;
+        this(font, text, strict, -1);
+    }
+
+    /** {@code base} is the level of the text: 0 from left to right, 1 from right to left, -1 as its first letter. */
+    Paragraph(Font font, String text, boolean strict, int base) {
+        this.given = font;
+        this.font = font instanceof TrueTypeFont tt ? tt : null;
         this.chars = text.codePoints().toArray();
         if (strict) {
             for (int c : chars) {
-                if (!font.has(c)) {
-                    throw font.noGlyph(c);
+                if (!has(font, c)) {
+                    throw this.font != null ? this.font.noGlyph(c)
+                            : new IllegalArgumentException("the font has no character " + Character.toString(c));
                 }
             }
         }
-        UnicodeText.Levels found = UnicodeText.levels(chars, -1);
+        UnicodeText.Levels found = UnicodeText.levels(chars, base);
         this.levels = found.levels();
         this.base = found.base();
         this.forms = joiningForms(chars);
         this.scripts = scripts(chars);
+    }
+
+    private Paragraph(Paragraph other, Font font) {
+        this.given = font;
+        this.font = font instanceof TrueTypeFont tt ? tt : null;
+        this.chars = other.chars;
+        this.levels = other.levels;
+        this.base = other.base;
+        this.forms = other.forms;
+        this.scripts = other.scripts;
+    }
+
+    /** The same text in another font. */
+    Paragraph inFont(Font other) {
+        return new Paragraph(this, other);
+    }
+
+    /** Whether a paragraph in {@code font} can have character {@code c}. */
+    static boolean has(Font font, int c) {
+        return font instanceof TrueTypeFont tt ? tt.has(c)
+                : UnicodeText.isIgnorable(c) || font.canEncode(Character.toString(c));
     }
 
     /** Whether a word may be cut before character {@code i}: not between a letter and its marks. */
@@ -69,17 +98,79 @@ final class Paragraph {
 
     /** The characters from {@code start} to {@code end} as a line. */
     TextLine line(int start, int end) {
-        int[] part = Arrays.copyOfRange(chars, start, end);
-        int[] found = UnicodeText.lineLevels(part, Arrays.copyOfRange(levels, start, end), base);
+        return runs(start, lineLevels(start, end));
+    }
+
+    /** The characters from {@code start} to {@code end}, which have one level, as part of a line. */
+    TextLine run(int start, int end, int level) {
+        int[] found = new int[end - start];
+        Arrays.fill(found, level);
+        return runs(start, found);
+    }
+
+    /** The levels of the characters from {@code start} to {@code end} as a line. */
+    int[] lineLevels(int start, int end) {
+        return UnicodeText.lineLevels(Arrays.copyOfRange(chars, start, end), Arrays.copyOfRange(levels, start, end),
+                base);
+    }
+
+    /** What {@link #longest} found: an index among the cuts, and the line up to there. */
+    record Reach(int index, TextLine line) {
+    }
+
+    /**
+     * The last of {@code cuts}, from {@code low} on, that a line from {@code start} can reach within
+     * {@code limit}, and that line; {@code low} itself, if none does.
+     */
+    Reach longest(int start, List<Integer> cuts, int low, double limit) {
+        TextLine line = line(start, cuts.get(low));
+        int reach = 1;
+        while (low + reach < cuts.size()) { // look twice as far each time, then between
+            TextLine longer = line(start, cuts.get(low + reach));
+            if (longer.width > limit) {
+                break;
+            }
+            low += reach;
+            line = longer;
+            reach *= 2;
+        }
+        int high = Math.min(low + reach, cuts.size()) - 1;
+        while (low < high) {
+            int middle = (low + high + 1) / 2;
+            TextLine longer = line(start, cuts.get(middle));
+            if (longer.width <= limit) {
+                low = middle;
+                line = longer;
+            } else {
+                high = middle - 1;
+            }
+        }
+        return new Reach(low, line);
+    }
+
+    private TextLine runs(int start, int[] found) {
         List<int[]> runs = new ArrayList<>();
         int first = 0;
-        for (int i = 1; i <= part.length; i++) {
-            if (i == part.length || found[i] != found[first] || !scripts[start + i].equals(scripts[start + first])) {
+        for (int i = 1; i <= found.length; i++) {
+            if (i == found.length || found[i] != found[first] || !scripts[start + i].equals(scripts[start + first])) {
                 runs.add(new int[] {start + first, start + i, found[first]});
                 first = i;
             }
         }
         UnicodeText.reorder(runs);
+        if (font == null) {
+            StringBuilder text = new StringBuilder();
+            for (int[] run : runs) {
+                boolean rtl = (run[2] & 1) != 0;
+                for (int i = 0; i < run[1] - run[0]; i++) {
+                    int c = chars[rtl ? run[1] - 1 - i : run[0] + i];
+                    if (!UnicodeText.isIgnorable(c)) {
+                        text.appendCodePoint(rtl ? UnicodeText.mirror(c) : c);
+                    }
+                }
+            }
+            return TextLine.simple(given, given.encode(text.toString()));
+        }
         List<Placed> placed = new ArrayList<>();
         List<Layout.Shaped> glyphs = new ArrayList<>();
         long pen = 0;
