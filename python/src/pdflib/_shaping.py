@@ -223,6 +223,7 @@ class _Table:
         if found is None:
             r = self._r
             found = []
+            self._step(len(lookup.subtables))
             for at in lookup.subtables:
                 offset = at + 2
                 if lookup.kind in (self.context, self.chained) and r.u16(at) == 3:  # type: ignore[union-attr]
@@ -243,8 +244,8 @@ class _Table:
         self._work = 65536 + 4096 * len(run)
         self._form = b""
 
-    def _step(self) -> None:
-        self._work -= 1
+    def _step(self, count: int = 1) -> None:
+        self._work -= count
         if self._work < 0:
             raise _error("the font's layout tables take too much work")
 
@@ -258,6 +259,7 @@ class _Table:
             run = self._run
             if lookup.kind == 8 and self.extension == 7:  # reverse chaining: from the end
                 for i in range(len(run) - 1, -1, -1):
+                    self._step()
                     if self._takes(i) and not self._skips(lookup, i):
                         self._apply(lookup, i, 0)
                 continue
@@ -506,12 +508,15 @@ class Substitutions(_Table):
             if form != 1 or index >= r.u16(at + 4):
                 return -1
             sequence = at + r.u16(at + 6 + 2 * index)
-            glyphs = [r.u16(sequence + 2 + 2 * k) for k in range(r.u16(sequence))]
+            count = r.u16(sequence)
             if kind == 3:
-                glyphs = glyphs[:1]  # the first alternate
-                if not glyphs:
+                if not count:
                     return -1
-            return self._multiple(i, glyphs)
+                count = 1  # the first alternate
+            if len(run) + count > self._longest:  # before they are read: subtables can share a long sequence
+                return -1
+            self._step(count)
+            return self._multiple(i, [r.u16(sequence + 2 + 2 * k) for k in range(count)])
         if kind == 4:
             return self._ligature(lookup, at, index, i) if form == 1 else -1
         if kind == 8:
@@ -521,7 +526,7 @@ class Substitutions(_Table):
     def _multiple(self, i: int, glyphs: list[int]) -> int:
         run = self._run
         g = run[i]
-        if any(new >= self._num_glyphs for new in glyphs) or len(run) + len(glyphs) > self._longest:
+        if any(new >= self._num_glyphs for new in glyphs):
             return -1
         if not glyphs:
             if i + 1 < len(run):

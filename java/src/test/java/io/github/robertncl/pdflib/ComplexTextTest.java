@@ -8,6 +8,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTimeout;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.io.ByteArrayOutputStream;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -309,5 +310,69 @@ class ComplexTextTest {
         ByteBuffer.wrap(data).putInt(record + 8, original.length).putInt(record + 12, table.capacity());
         TrueTypeFont f = new TrueTypeFont(data);
         assertTimeout(Duration.ofSeconds(5), () -> f.encode("fi"));
+    }
+
+    private static void put(ByteArrayOutputStream out, int... values) {
+        for (int value : values) {
+            out.write(value >> 8);
+            out.write(value);
+        }
+    }
+
+    private static int[] same(int count, int value) {
+        int[] values = new int[count];
+        Arrays.fill(values, value);
+        return values;
+    }
+
+    /** A font whose {@code ccmp} feature has the same lookup many times. */
+    private static TrueTypeFont substitutions(int lookups, ByteArrayOutputStream lookup) throws Exception {
+        ByteArrayOutputStream table = new ByteArrayOutputStream();
+        put(table, 1, 0, 10, 30, 42 + 2 * lookups, 1);
+        table.writeBytes("DFLT".getBytes(StandardCharsets.US_ASCII));
+        put(table, 8, 4, 0, 0, 0xFFFF, 1, 0, 1);
+        table.writeBytes("ccmp".getBytes(StandardCharsets.US_ASCII));
+        put(table, 8, 0, lookups);
+        for (int i = 0; i < lookups; i++) {
+            put(table, i);
+        }
+        put(table, lookups);
+        put(table, same(lookups, 2 + 2 * lookups));
+        table.writeBytes(lookup.toByteArray());
+        byte[] original = Files.readAllBytes(TESTDATA.resolve("font-complex.ttf"));
+        byte[] data = Arrays.copyOf(original, original.length + table.size());
+        System.arraycopy(table.toByteArray(), 0, data, original.length, table.size());
+        int record = 12;
+        while (!new String(data, record, 4, StandardCharsets.ISO_8859_1).equals("GSUB")) {
+            record += 16;
+        }
+        ByteBuffer.wrap(data).putInt(record + 8, original.length).putInt(record + 12, table.size());
+        return new TrueTypeFont(data);
+    }
+
+    /** Each table asks for much more work than a run of text may take, from few bytes. */
+    @Test
+    void workIsLimited() throws Exception {
+        // Subtables that all replace a glyph with the same 65535 glyphs.
+        ByteArrayOutputStream sequences = new ByteArrayOutputStream();
+        put(sequences, 2, 0, 30000);
+        put(sequences, same(30000, 60006));
+        put(sequences, 1, 1030, 512);
+        put(sequences, same(512, 1040));
+        put(sequences, 2, 1, 0, 0xFFFF, 0, 0xFFFF);
+        put(sequences, new int[0xFFFF]);
+        // Subtables that cover none of the glyphs.
+        ByteArrayOutputStream subtables = new ByteArrayOutputStream();
+        put(subtables, 1, 0, 30000);
+        put(subtables, same(30000, 60006));
+        put(subtables, 1, 6, 0, 1, 1, 0xFFFF);
+        // Reverse chaining that covers none of the glyphs.
+        ByteArrayOutputStream reverse = new ByteArrayOutputStream();
+        put(reverse, 8, 0, 1, 8, 1, 6, 0, 1, 1, 0xFFFF);
+        for (TrueTypeFont f : List.of(substitutions(1, sequences), substitutions(15, subtables),
+                substitutions(30000, reverse))) {
+            assertTimeout(Duration.ofSeconds(5), () -> new Document().addPage().drawText("لا بلم مهر", 72, 700, f, 12));
+            assertTrue(f.shaping().substitutions.damaged);
+        }
     }
 }

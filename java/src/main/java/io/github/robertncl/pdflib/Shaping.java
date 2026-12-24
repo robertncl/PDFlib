@@ -317,6 +317,7 @@ final class Shaping {
             List<long[]> found = lookup.candidates().get(glyph);
             if (found == null) {
                 found = new ArrayList<>();
+                step(lookup.subtables().length);
                 for (long at : lookup.subtables()) {
                     long offset = at + 2;
                     if ((lookup.kind() == context || lookup.kind() == chained) && r.u16(at) == 3) {
@@ -341,7 +342,12 @@ final class Shaping {
         }
 
         final void step() {
-            if (--work < 0) {
+            step(1);
+        }
+
+        final void step(int count) {
+            work -= count;
+            if (work < 0) {
                 throw new FontFormatException("the font's layout tables take too much work");
             }
         }
@@ -356,6 +362,7 @@ final class Shaping {
                 form = entry.getValue();
                 if (lookup.kind() == 8 && extension == 7) { // reverse chaining: from the end
                     for (int i = run.size() - 1; i >= 0; i--) {
+                        step();
                         if (takes(i) && !skips(lookup, i)) {
                             apply(lookup, i, 0);
                         }
@@ -681,15 +688,20 @@ final class Shaping {
                     return -1;
                 }
                 long sequence = at + r.u16(at + 6 + 2L * index);
-                int[] glyphs = new int[r.u16(sequence)];
-                for (int k = 0; k < glyphs.length; k++) {
-                    glyphs[k] = r.u16(sequence + 2 + 2L * k);
-                }
-                if (kind == 3) { // the first alternate
-                    if (glyphs.length == 0) {
+                int count = r.u16(sequence);
+                if (kind == 3) {
+                    if (count == 0) {
                         return -1;
                     }
-                    glyphs = new int[] {glyphs[0]};
+                    count = 1; // the first alternate
+                }
+                if (run.size() + count > longest) { // before they are read: subtables can share a long sequence
+                    return -1;
+                }
+                step(count);
+                int[] glyphs = new int[count];
+                for (int k = 0; k < count; k++) {
+                    glyphs[k] = r.u16(sequence + 2 + 2L * k);
                 }
                 return multiple(i, glyphs);
             }
@@ -708,9 +720,6 @@ final class Shaping {
                 if (glyph >= numGlyphs) {
                     return -1;
                 }
-            }
-            if (run.size() + glyphs.length > longest) {
-                return -1;
             }
             if (glyphs.length == 0) {
                 if (i + 1 < run.size()) {
