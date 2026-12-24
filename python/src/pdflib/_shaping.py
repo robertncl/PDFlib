@@ -18,6 +18,7 @@ damaged, or asks for more, is left out, and the text drawn without it.
 
 from __future__ import annotations
 
+import copy
 import struct
 from typing import TYPE_CHECKING, Callable
 
@@ -918,39 +919,87 @@ class TextLine:
             c.set_text_rise(0)
 
 
-class Paragraph:
-    """Complex text without line breaks: its characters, their order and their forms."""
+def has(font: "StandardFont | TrueTypeFont", c: int) -> bool:
+    """Whether a paragraph in ``font`` can have character ``c``."""
+    from .truetype import TrueTypeFont
 
-    def __init__(self, font: "TrueTypeFont", text: str, strict: bool = True) -> None:
-        self._font = font
+    return font._has(c) if isinstance(font, TrueTypeFont) else u.is_ignorable(c) or font.can_encode(chr(c))
+
+
+class Paragraph:
+    """Complex text without line breaks: its characters, their order and their forms.
+    ``base`` is its level: 0 from left to right, 1 from right to left, -1 as its first letter."""
+
+    def __init__(self, font: "StandardFont | TrueTypeFont", text: str, strict: bool = True, base: int = -1) -> None:
         self.chars = [ord(c) for c in text]
         if strict:
             for c in self.chars:
-                if not font._has(c):
+                if not has(font, c):
                     raise ValueError(f"{font.name} has no glyph for {chr(c)!r} (U+{c:04X})")
-        self._levels, self._base = u.levels(self.chars)
+        self._font = font
+        self.levels, self._base = u.levels(self.chars, base)
         self._forms = _joining_forms(self.chars)
         self._scripts = _scripts(self.chars)
         self._split = 0
+
+    def in_font(self, font: "StandardFont | TrueTypeFont") -> "Paragraph":
+        """The same text in another font."""
+        other = copy.copy(self)
+        other._font = font
+        return other
 
     def can_break(self, i: int) -> bool:
         """Whether a word may be cut before character ``i``: not between a letter and its marks."""
         c = self.chars[i]
         return not u.combining_class(c) and not u.is_ignorable(c)
 
+    def longest(self, start: int, cuts: list[int], low: int, limit: float) -> tuple[int, TextLine]:
+        """The last of ``cuts``, from ``low`` on, that a line from ``start`` can reach within
+        ``limit``, and that line; ``low`` itself, if none does."""
+        line, reach = self.line(start, cuts[low]), 1
+        while low + reach < len(cuts):  # look twice as far each time, then between
+            longer = self.line(start, cuts[low + reach])
+            if longer.width > limit:
+                break
+            low, line, reach = low + reach, longer, 2 * reach
+        high = min(low + reach, len(cuts)) - 1
+        while low < high:
+            middle = (low + high + 1) // 2
+            longer = self.line(start, cuts[middle])
+            if longer.width <= limit:
+                low, line = middle, longer
+            else:
+                high = middle - 1
+        return low, line
+
     def line(self, start: int, end: int) -> TextLine:
         """The characters from ``start`` to ``end`` as a line."""
-        chars = self.chars[start:end]
-        levels = u.line_levels(chars, self._levels[start:end], self._base)
+        return self._runs(start, self.line_levels(start, end))
+
+    def run(self, start: int, end: int, level: int) -> TextLine:
+        """The characters from ``start`` to ``end``, which have one level, as part of a line."""
+        return self._runs(start, [level] * (end - start))
+
+    def line_levels(self, start: int, end: int) -> list[int]:
+        """The levels of the characters from ``start`` to ``end`` as a line."""
+        return u.line_levels(self.chars[start:end], self.levels[start:end], self._base)
+
+    def _runs(self, start: int, levels: list[int]) -> TextLine:
         runs: list[tuple[int, int, int]] = []
         first = 0
-        for i in range(1, len(chars) + 1):
-            if i == len(chars) or levels[i] != levels[first] or self._scripts[start + i] != self._scripts[start + first]:
+        for i in range(1, len(levels) + 1):
+            if i == len(levels) or levels[i] != levels[first] or self._scripts[start + i] != self._scripts[start + first]:
                 runs.append((start + first, start + i, levels[first]))
                 first = i
+        from .truetype import TrueTypeFont
+
         placed: list[tuple[int, int, int, str]] = []  # glyph, x, y, and what the glyphs it is one of say
         glyphs: list[tuple[int, str]] = []
         pen = 0
+        if not isinstance(self._font, TrueTypeFont):
+            return TextLine.simple(self._font, self._font.encode("".join(
+                chr(u.mirror(c) if level & 1 else c) for a, b, level in u.reorder(runs)
+                for c in (reversed(self.chars[a:b]) if level & 1 else self.chars[a:b]) if not u.is_ignorable(c))))
         for a, b, level in u.reorder(runs):
             pen = self._shape(a, b, level & 1 == 1, pen, placed, glyphs)
         return self._line(placed, glyphs, pen)
@@ -959,7 +1008,8 @@ class Paragraph:
                glyphs: list[tuple[int, str]]) -> int:
         """Shape a run of one direction and script; the pen's position after it."""
         font = self._font
-        from .truetype import FontFormatError
+        from .truetype import FontFormatError, TrueTypeFont
+        assert isinstance(font, TrueTypeFont)
         gdef, gsub, gpos = font._tables_for_shaping()
         run: list[_Glyph] = []
         said_by: list[str] = []  # the text of each character

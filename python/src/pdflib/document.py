@@ -946,16 +946,17 @@ def wrap_text(font: StandardFont | TrueTypeFont, text: str, size: float, width: 
     return [line.codes for line in wrap_lines(font, text, size, width)]
 
 
-def wrap_lines(font: StandardFont | TrueTypeFont, text: str, size: float, width: float) -> list[TextLine]:
-    """Break ``text`` into lines no wider than ``width`` points."""
+def wrap_lines(font: StandardFont | TrueTypeFont, text: str, size: float, width: float,
+               base: int = -1) -> list[TextLine]:
+    """Break ``text`` into lines no wider than ``width`` points; ``base`` as in :class:`Paragraph`."""
     step = font.code_size
     limit = width * 1000 / size  # in font units, to compare with integer widths
     space = font.encode(" ")
     space_width = font.code_width(space)
     out: list[TextLine] = []
     for paragraph in text.split("\n"):
-        if isinstance(font, TrueTypeFont) and is_complex(paragraph):
-            out += _wrap_complex(Paragraph(font, paragraph), limit, space_width)
+        if base == 1 or isinstance(font, TrueTypeFont) and is_complex(paragraph):
+            out += _wrap_complex(Paragraph(font, paragraph, base=base), limit, space_width)
             continue
         lines: list[bytes] = []
         line = bytearray()
@@ -1030,20 +1031,7 @@ def _wrap_complex(paragraph: Paragraph, limit: float, space_width: int) -> list[
             cuts = [*(i for i in range(first + 1, end) if paragraph.can_break(i)), end]
             low = 0
             while True:
-                line, reach = paragraph.line(start, cuts[low]), 1
-                while low + reach < len(cuts):  # look twice as far each time, then between
-                    longer = paragraph.line(start, cuts[low + reach])
-                    if longer.width > limit:
-                        break
-                    low, line, reach = low + reach, longer, 2 * reach
-                high = min(low + reach, len(cuts)) - 1
-                while low < high:
-                    middle = (low + high + 1) // 2
-                    longer = paragraph.line(start, cuts[middle])
-                    if longer.width <= limit:
-                        low, line = middle, longer
-                    else:
-                        high = middle - 1
+                low, line = paragraph.longest(start, cuts, low, limit)
                 if low == len(cuts) - 1:
                     break
                 lines.append(line)

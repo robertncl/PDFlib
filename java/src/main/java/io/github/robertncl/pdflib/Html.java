@@ -669,9 +669,9 @@ final class Html {
             h5 { font-size: 0.83em; margin-top: 1.67em; margin-bottom: 1.67em }
             h6 { font-size: 0.67em; margin-top: 2.33em; margin-bottom: 2.33em }
             h1, h2, h3, h4, h5, h6, b, strong, th { font-weight: bold }
-            ul, ol { padding-left: 30pt }
+            ul, ol { padding-inline-start: 30pt }
             blockquote, figure { margin-left: 30pt; margin-right: 30pt }
-            dd { margin-left: 30pt }
+            dd { margin-inline-start: 30pt }
             pre, code, kbd, samp, tt { font-family: monospace }
             pre { white-space: pre }
             hr { margin-top: 0.5em; margin-bottom: 0.5em }
@@ -804,7 +804,7 @@ final class Html {
         Color color;
         boolean underline;
         boolean strike;
-        String align = "left";
+        String align = "start"; // left, center, right, start or end
         double lineHeight = 1.2;
         Double lhAbs;
         boolean pre;
@@ -820,6 +820,8 @@ final class Html {
         Double widthPct;
         Double height;
         boolean border;
+        boolean rtl;
+        String bidi = "normal"; // the unicode-bidi property
 
         /** A new style with this one's inherited properties. */
         Style child() {
@@ -837,7 +839,28 @@ final class Html {
             s.pre = pre;
             s.listStyle = listStyle;
             s.rise = rise;
+            s.rtl = rtl;
             return s;
+        }
+
+        /** Where lines are aligned to: left, center or right. */
+        String side() {
+            if (align.equals("start") || align.equals("end")) {
+                return rtl == align.equals("start") ? "right" : "left";
+            }
+            return align;
+        }
+
+        /** The characters that open and close what {@code unicode-bidi} asks for (UAX #9). */
+        String[] controls() {
+            return switch (bidi) {
+                case "embed" -> new String[] {rtl ? "\u202b" : "\u202a", "\u202c"};
+                case "bidi-override" -> new String[] {rtl ? "\u202e" : "\u202d", "\u202c"};
+                case "isolate" -> new String[] {rtl ? "\u2067" : "\u2066", "\u2069"};
+                case "isolate-override" -> new String[] {rtl ? "\u2067\u202e" : "\u2066\u202d", "\u202c\u2069"};
+                case "plaintext" -> new String[] {"\u2068", "\u2069"};
+                default -> new String[] {"", ""};
+            };
         }
     }
 
@@ -953,9 +976,8 @@ final class Html {
             }
             case "text-align" -> {
                 switch (v) {
-                    case "left", "start", "justify" -> s.align = "left";
-                    case "right", "end" -> s.align = "right";
-                    case "center" -> s.align = "center";
+                    case "left", "right", "center", "start", "end" -> s.align = v;
+                    case "justify" -> s.align = "start";
                     default -> {
                     }
                 }
@@ -1006,6 +1028,17 @@ final class Html {
                     } else {
                         s.padding = sides;
                     }
+                }
+            }
+            case "unicode-bidi" -> {
+                if (Set.of("normal", "embed", "isolate", "bidi-override", "isolate-override", "plaintext").contains(v)) {
+                    s.bidi = v;
+                }
+            }
+            case "margin-inline-start", "margin-inline-end", "padding-inline-start", "padding-inline-end" -> {
+                double[] sides = box(List.of(value), s.size, base);
+                if (sides != null) {
+                    (name.charAt(0) == 'm' ? s.margin : s.padding)[s.rtl == name.endsWith("start") ? 1 : 3] = sides[0];
                 }
             }
             case "page-break-before", "break-before" ->
@@ -1096,6 +1129,9 @@ final class Html {
         final String alt;
         StringBuilder buffer; // while the text is being collected
         boolean decorative; // an image with alt="": not read out
+        Segment segment; // where it is in complex text
+        int start;
+        int end;
 
         Part(Style style, String link, String text, double width, Image image, double height, String alt) {
             this.style = style;
@@ -1110,6 +1146,66 @@ final class Html {
         Part(Style style, String link, String text, double width) {
             this(style, link, text, width, null, 0, "");
         }
+
+        /** The characters from {@code start} to {@code end} of its segment, in its style. */
+        Part slice(int start, int end) {
+            Part part = image != null ? new Part(style, link, text, width, image, height, alt)
+                    : new Part(style, link, segment.text(start, end), 0);
+            part.decorative = decorative;
+            part.segment = segment;
+            part.start = start;
+            part.end = end;
+            return part;
+        }
+    }
+
+    /**
+     * The text of a paragraph up to a line break: what the bidirectional algorithm works on. An image
+     * is one character in it. The controls that elements ask for are only here.
+     */
+    static final class Segment {
+        final List<Integer> chars = new ArrayList<>();
+        final List<Part> parts = new ArrayList<>();
+        final boolean rtl;
+        final boolean plain; // the direction is that of the first letter
+        private Paragraph paragraph;
+        private final Map<Font, Paragraph> inFonts = new java.util.IdentityHashMap<>();
+
+        Segment(boolean rtl, boolean plain) {
+            this.rtl = rtl;
+            this.plain = plain;
+        }
+
+        void add(String text) {
+            text.codePoints().forEach(chars::add);
+        }
+
+        String text(int start, int end) {
+            StringBuilder out = new StringBuilder();
+            for (int c : chars.subList(start, end)) {
+                out.appendCodePoint(c);
+            }
+            return out.toString();
+        }
+
+        boolean isComplex() {
+            if (rtl) {
+                return true;
+            }
+            for (int c : chars) {
+                if (UnicodeText.isIgnorable(c) && !(0x202A <= c && c <= 0x2069)) {
+                    return true;
+                }
+            }
+            return UnicodeText.isComplex(text(0, chars.size()));
+        }
+
+        Paragraph paragraph(Font font) {
+            if (paragraph == null) {
+                paragraph = new Paragraph(font, text(0, chars.size()), false, plain ? -1 : rtl ? 1 : 0);
+            }
+            return inFonts.computeIfAbsent(font, paragraph::inFont);
+        }
     }
 
     /** What lines break between: a word (perhaps in several styles, with images). */
@@ -1122,12 +1218,14 @@ final class Html {
         double width;
     }
 
-    /** Inline content: text, a line break, an image, or an anchor. */
+    /** Inline content: text, a line break, an image, an anchor, or the controls around an element. */
     record Item(int kind, String text, Style style, String link, Part part) {
         static final int TEXT = 0;
         static final int BREAK = 1;
         static final int IMAGE = 2;
         static final int ANCHOR = 3;
+        static final int OPEN = 4;
+        static final int CLOSE = 5;
     }
 
     static final class ListState {
@@ -1151,7 +1249,8 @@ final class Html {
             Structure.Element element, String text) {
     }
 
-    record Marker(String text, Style style, double right) {
+    /** The marker of a list item, and its edge next to the item. */
+    record Marker(String text, Style style, double edge) {
     }
 
     record Heading(int level, String title) {
@@ -1228,6 +1327,17 @@ final class Html {
                 declarations.add(new Declaration("color", "#0000ee"));
                 declarations.add(new Declaration("text-decoration", "underline"));
             }
+            String direction = lower(strip(a.getOrDefault("dir", "")));
+            Set<String> directions = Set.of("ltr", "rtl", "auto");
+            if (!directions.contains(direction) && node.tag.equals("bdi")) {
+                direction = "auto";
+            }
+            if (directions.contains(direction)) {
+                boolean rtl = direction.equals("auto") ? firstDirection(node) == 1 : direction.equals("rtl");
+                declarations.add(new Declaration("direction", rtl ? "rtl" : "ltr"));
+                declarations.add(new Declaration("unicode-bidi", node.tag.equals("bdo") ? "isolate-override"
+                        : "isolate"));
+            }
             if (a.containsKey("hidden")) {
                 declarations.add(new Declaration("display", "none"));
             }
@@ -1271,9 +1381,12 @@ final class Html {
             if (a.containsKey("style")) {
                 declarations.addAll(declarations(a.get("style")));
             }
-            for (Declaration d : declarations) { // font sizes first: em lengths depend on them
+            for (Declaration d : declarations) { // first what other declarations depend on
                 if (d.name().equals("font-size")) {
                     setFontSize(s, d.value(), parent, base);
+                } else if (d.name().equals("direction")
+                        && (lower(d.value()).equals("ltr") || lower(d.value()).equals("rtl"))) {
+                    s.rtl = lower(d.value()).equals("rtl");
                 }
             }
             for (Declaration d : declarations) {
@@ -1515,7 +1628,8 @@ final class Html {
             } else if (s.listStyle != null && !s.listStyle.equals("none")) {
                 text = marker(s.listStyle, 1, font(s));
             }
-            marker = text.isEmpty() ? null : new Marker(text, s, left - s.size / 2);
+            marker = text.isEmpty() ? null : new Marker(text, s,
+                    s.rtl ? right + s.size / 2 : left - s.size / 2);
             flow(node, s, "LBody");
             marker = null;
         }
@@ -1595,7 +1709,8 @@ final class Html {
                     int span = Math.min(Math.max(integer(k.attrs.getOrDefault("colspan", ""), 1), 1), 1000);
                     cells.add(new Cell(clean(font, cellText(k))).colspan(span).font(font).size(cs.size)
                             .color(cs.color != null ? cs.color : BLACK).background(cs.background)
-                            .align(align(cs.align)));
+                            .align(align(cs.side())));
+                    cells.get(cells.size() - 1).base = cs.bidi.equals("plaintext") ? -1 : cs.rtl ? 1 : 0;
                     spans += span;
                 }
                 columns = Math.max(columns, spans);
@@ -1619,7 +1734,7 @@ final class Html {
                     ? length(node.attrs.get("cellpadding"), s.size, base) : null;
             Table table = Table.columns(columns).font(font(s)).size(s.size).color(s.color != null ? s.color : BLACK)
                     .padding(padding == null || padding < 0 ? 3.0 : padding)
-                    .border(s.border ? 0.75 : 0.0, BLACK).headerBackground(null);
+                    .border(s.border ? 0.75 : 0.0, BLACK).headerBackground(null).rtl(s.rtl);
             for (BuiltRow row : built) {
                 List<Object> cells = new ArrayList<>(row.cells());
                 int spans = 0;
@@ -1637,7 +1752,7 @@ final class Html {
             }
             ensure(0);
             placed(y);
-            TableResult result = doc.addTable(table, left, y, width, bottom, page, top);
+            TableResult result = doc.addTable(table, s.rtl ? right - width : left, y, width, bottom, page, top);
             page = result.page();
             y = result.bottom();
             pageUsed = true;
@@ -1664,6 +1779,10 @@ final class Html {
             if (node.tag.equals("a") && node.attrs.containsKey("href")) {
                 link = strip(node.attrs.get("href"));
             }
+            String[] controls = s.controls();
+            if (!controls[0].isEmpty()) {
+                items.add(new Item(Item.OPEN, controls[0], null, null, null));
+            }
             for (Object kid : node.kids) {
                 if (kid instanceof String text) {
                     items.add(new Item(Item.TEXT, text, s, link, null));
@@ -1674,6 +1793,9 @@ final class Html {
                         inline(k, ks, link, items);
                     }
                 }
+            }
+            if (!controls[0].isEmpty()) {
+                items.add(new Item(Item.CLOSE, controls[1], null, null, null));
             }
         }
 
@@ -1785,7 +1907,7 @@ final class Html {
                 return;
             }
             List<String> leftover = new ArrayList<>();
-            List<Object> atoms = atoms(items, leftover);
+            List<Object> atoms = atoms(items, s, leftover);
             List<Line> lines = lines(atoms, right - left);
             element = null;
             linkElement = null;
@@ -1801,42 +1923,119 @@ final class Html {
         private List<Part> parts;
         private Part space;
         private List<String> atomAnchors;
+        private Segment segment;
+        private int segmentStart; // the first atom of the segment
+        private List<String> opened; // the controls open now
 
         private void flush() {
             if (!parts.isEmpty()) {
-                double total = 0;
                 for (Part part : parts) {
                     if (part.image == null) {
                         part.text = part.buffer.toString();
                         part.buffer = null;
-                        part.width = width(part.style, part.text);
                     }
-                    total += part.width;
                 }
-                atomList.add(new Atom(space, parts, atomAnchors, total));
+                atomList.add(new Atom(space, parts, atomAnchors, 0));
                 parts = new ArrayList<>();
                 space = null;
                 atomAnchors = new ArrayList<>();
             }
         }
 
+        private void newSegment(Style block) {
+            segment = new Segment(block.rtl, block.bidi.equals("plaintext"));
+            for (String controls : opened) {
+                segment.add(controls);
+            }
+            segmentStart = atomList.size();
+        }
+
+        /** Measures the words of the segment, now that it is whole. */
+        private void endSegment() {
+            if (segment.isComplex()) {
+                for (Part part : segment.parts) {
+                    part.segment = segment;
+                    if (part.image == null) {
+                        cleanPart(part);
+                    }
+                }
+            }
+            for (int i = segmentStart; i < atomList.size(); i++) {
+                Atom atom = (Atom) atomList.get(i);
+                double total = 0;
+                for (Part part : atom.parts()) {
+                    if (part.image == null) {
+                        part.width = partWidth(part);
+                    }
+                    total += part.width;
+                }
+                atomList.set(i, new Atom(atom.space(), atom.parts(), atom.anchors(), total));
+            }
+        }
+
+        private void lineBreak(Style s, Style block) {
+            flush();
+            endSegment();
+            atomList.add(s);
+            newSegment(block);
+            space = null;
+        }
+
+        /** As {@link #clean}, for a part of a segment. */
+        private void cleanPart(Part part) {
+            Font font = font(part.style);
+            int question = font.canEncode("?") ? '?' : 0x200B; // which is not drawn
+            List<Integer> chars = part.segment.chars;
+            for (int i = part.start; i < part.end; i++) {
+                if (!Paragraph.has(font, chars.get(i))) {
+                    chars.set(i, question);
+                }
+            }
+            part.text = part.segment.text(part.start, part.end);
+        }
+
+        private double partWidth(Part part) {
+            if (part.segment == null) {
+                return width(part.style, part.text);
+            }
+            TextLine line = part.segment.paragraph(font(part.style)).line(part.start, part.end);
+            return line.width * part.style.size / 1000;
+        }
+
+        /** Puts a part, which starts with {@code c}, in the segment. */
+        private void begin(Part part, int c) {
+            part.start = segment.chars.size();
+            part.end = part.start + 1;
+            segment.chars.add(c);
+            segment.parts.add(part);
+        }
+
         private void add(String ch, Style s, String link) {
             Part last = parts.isEmpty() ? null : parts.get(parts.size() - 1);
-            if (last != null && last.image == null && last.style == s && java.util.Objects.equals(last.link, link)) {
+            if (last != null && last.image == null && last.style == s && java.util.Objects.equals(last.link, link)
+                    && last.end == segment.chars.size()) {
                 last.buffer.append(ch);
+                segment.chars.add(ch.codePointAt(0));
+                last.end++;
             } else {
                 Part part = new Part(s, link, "", 0);
                 part.buffer = new StringBuilder(ch);
+                begin(part, ch.codePointAt(0));
                 parts.add(part);
             }
         }
 
         /** Break inline content into words; a style stands for a line break in that style. */
-        List<Object> atoms(List<Item> items, List<String> leftover) {
+        List<Object> atoms(List<Item> items, Style block, List<String> leftover) {
             atomList = new ArrayList<>();
             parts = new ArrayList<>();
             space = null;
             atomAnchors = new ArrayList<>();
+            opened = new ArrayList<>();
+            if (block.bidi.equals("bidi-override") || block.bidi.equals("isolate-override")) {
+                opened.add(block.controls()[0]);
+            }
+            newSegment(block);
             int column = 0;
             for (Item item : items) {
                 switch (item.kind()) {
@@ -1852,9 +2051,7 @@ final class Html {
                             }
                             if (s.pre) {
                                 if (cp == '\n') {
-                                    flush();
-                                    atomList.add(s);
-                                    space = null;
+                                    lineBreak(s, block);
                                     column = 0;
                                 } else if (cp == '\t') {
                                     int count = 8 - column % 8;
@@ -1870,6 +2067,7 @@ final class Html {
                                 flush();
                                 if (space == null) {
                                     space = new Part(s, link, " ", 0);
+                                    begin(space, ' ');
                                 }
                             } else {
                                 add(cp == 0xA0 ? " " : chars(cp), s, link);
@@ -1877,16 +2075,26 @@ final class Html {
                         }
                     }
                     case Item.BREAK -> {
-                        flush();
-                        atomList.add(item.style());
-                        space = null;
+                        lineBreak(item.style(), block);
                         column = 0;
                     }
-                    case Item.IMAGE -> parts.add(item.part());
+                    case Item.IMAGE -> {
+                        parts.add(item.part());
+                        begin(item.part(), 0xFFFC);
+                    }
+                    case Item.OPEN -> {
+                        opened.add(item.text());
+                        segment.add(item.text());
+                    }
+                    case Item.CLOSE -> {
+                        opened.remove(opened.size() - 1);
+                        segment.add(item.text());
+                    }
                     default -> atomAnchors.add(item.text());
                 }
             }
             flush();
+            endSegment();
             leftover.addAll(atomAnchors);
             List<Object> out = atomList;
             atomList = null;
@@ -1906,7 +2114,7 @@ final class Html {
                 Part sp = null;
                 if (atom.space() != null && !line.parts.isEmpty()) {
                     sp = atom.space();
-                    sp.width = width(sp.style, " ");
+                    sp.width = partWidth(sp);
                 }
                 if (!line.parts.isEmpty() && line.width + (sp != null ? sp.width : 0.0) + atom.width() > available) {
                     lines.add(line);
@@ -1963,6 +2171,36 @@ final class Html {
                     }
                     piece.add(part);
                     used += part.width;
+                    continue;
+                }
+                if (part.segment != null) {
+                    double size = part.style.size;
+                    Paragraph paragraph = part.segment.paragraph(font(part.style));
+                    List<Integer> cuts = new ArrayList<>();
+                    for (int i = part.start + 1; i < part.end; i++) {
+                        if (paragraph.canBreak(i)) {
+                            cuts.add(i);
+                        }
+                    }
+                    cuts.add(part.end);
+                    int start = part.start;
+                    int low = 0;
+                    while (low < cuts.size()) {
+                        double limit = (available - used) * 1000 / size;
+                        Paragraph.Reach reached = paragraph.longest(start, cuts, low, limit);
+                        if (reached.line().width > limit && !piece.isEmpty()) {
+                            pieces.add(piece);
+                            piece = new ArrayList<>();
+                            used = 0.0;
+                            continue;
+                        }
+                        Part some = part.slice(start, cuts.get(reached.index()));
+                        some.width = reached.line().width * size / 1000;
+                        piece.add(some);
+                        used += some.width;
+                        start = cuts.get(reached.index());
+                        low = reached.index() + 1;
+                    }
                     continue;
                 }
                 StringBuilder chunk = new StringBuilder();
@@ -2028,21 +2266,35 @@ final class Html {
             for (Part part : line.parts) {
                 Part last = runs.isEmpty() ? null : runs.get(runs.size() - 1);
                 if (part.image == null && last != null && last.image == null && last.style == part.style
-                        && java.util.Objects.equals(last.link, part.link)) {
+                        && java.util.Objects.equals(last.link, part.link)
+                        && (part.segment == null || last.end == part.start)) {
                     last.text += part.text;
+                    last.end = part.end;
+                } else if (part.segment != null) {
+                    runs.add(part.slice(part.start, part.end));
                 } else {
                     runs.add(new Part(part.style, part.link, part.text, part.width, part.image, part.height,
                             part.alt));
                     runs.get(runs.size() - 1).decorative = part.decorative;
                 }
             }
+            LevelRuns turned = null; // for complex text
+            if (!runs.isEmpty() && runs.get(0).segment != null) {
+                turned = levelRuns(runs);
+                runs = turned.runs();
+            }
             List<TextLine> shaped = new ArrayList<>();
             double total = 0;
             for (Part run : runs) {
                 if (run.image == null) {
                     Font font = font(run.style);
-                    run.text = clean(font, run.text);
-                    TextLine text = font.line(run.text);
+                    TextLine text;
+                    if (turned != null) {
+                        text = run.segment.paragraph(font).run(run.start, run.end, turned.levels().get(shaped.size()));
+                    } else {
+                        run.text = clean(font, run.text);
+                        text = font.line(run.text);
+                    }
                     shaped.add(text);
                     run.width = text.width * run.style.size / 1000;
                 } else {
@@ -2055,14 +2307,17 @@ final class Html {
             double available = right - left;
             double x = left;
             if (total < available) {
-                if (s.align.equals("center")) {
+                if (s.side().equals("center")) {
                     x += (available - total) / 2;
-                } else if (s.align.equals("right")) {
+                } else if (s.side().equals("right")) {
                     x += available - total;
                 }
+            } else if (s.rtl) {
+                x += available - total;
             }
             double[] xs = new double[runs.size()];
-            for (int i = 0; i < runs.size(); i++) {
+            for (int k = 0; k < runs.size(); k++) {
+                int i = turned != null ? turned.order().get(k) : k;
                 xs[i] = x;
                 x += runs.get(i).width;
             }
@@ -2080,10 +2335,10 @@ final class Html {
                 marker = null;
                 Font font = font(mk.style());
                 String text = clean(font, mk.text());
-                TextLine label = font.line(text);
-                double mx = mk.right() - label.width * mk.style().size / 1000;
+                TextLine label = mk.style().rtl ? new Paragraph(font, text, true, 1).line() : font.line(text);
+                double mx = mk.style().rtl ? mk.edge() : mk.edge() - label.width * mk.style().size / 1000;
                 boolean opened = Structure.begin(pg, "Lbl");
-                String resource = pg.fontResource(font, text);
+                String resource = pg.fontResource(font, text, List.of(label));
                 c.saveState();
                 if (mk.style().color != null) {
                     Color mc = mk.style().color;
@@ -2126,7 +2381,7 @@ final class Html {
                 for (int i : part) {
                     Part run = runs.get(i);
                     Font font = font(run.style);
-                    String resource = pg.fontResource(font, run.text);
+                    String resource = pg.fontResource(font, run.text, List.of(shaped.get(i)));
                     if (!resource.equals(currentResource) || currentSize != run.style.size) {
                         c.setFont(resource, run.style.size);
                         currentResource = resource;
@@ -2199,9 +2454,55 @@ final class Html {
                                 last.width() + run.width, last.height(), last.href(), last.element(), last.text() + text));
                         continue;
                     }
+                    if (turned != null && last.page() == pg && last.href().equals(run.link)
+                            && last.element() == elements[i] && last.y() == y0 && last.height() == h
+                            && Math.abs(xs[i] + run.width - last.x()) < 1e-6) { // it goes on to the left
+                        links.set(links.size() - 1, new PendingLink(pg, xs[i], last.y(),
+                                last.width() + run.width, last.height(), last.href(), last.element(), last.text() + text));
+                        continue;
+                    }
                 }
                 links.add(new PendingLink(pg, xs[i], y0, run.width, h, run.link, elements[i], text));
             }
+        }
+
+        /** The runs of a line, the level of each, and their indexes from left to right. */
+        private record LevelRuns(List<Part> runs, List<Integer> levels, List<Integer> order) {
+        }
+
+        /** The runs of a line of complex text, cut where the direction changes. */
+        private LevelRuns levelRuns(List<Part> runs) {
+            Paragraph paragraph = runs.get(0).segment.paragraph(font(runs.get(0).style));
+            int start = runs.get(0).start;
+            int[] found = paragraph.lineLevels(start, runs.get(runs.size() - 1).end);
+            List<Part> out = new ArrayList<>();
+            List<Integer> levels = new ArrayList<>();
+            // Index, or -1 for a control, which keeps what is around it apart; not used; level.
+            List<int[]> order = new ArrayList<>();
+            int at = start;
+            for (Part run : runs) {
+                for (int i = at; i < run.start; i++) {
+                    order.add(new int[] {-1, 0, found[i - start]});
+                }
+                int first = run.start;
+                for (int i = first + 1; i <= run.end; i++) {
+                    if (i == run.end || found[i - start] != found[first - start]) {
+                        order.add(new int[] {out.size(), 0, found[first - start]});
+                        levels.add(found[first - start]);
+                        out.add(run.slice(first, i));
+                        first = i;
+                    }
+                }
+                at = run.end;
+            }
+            UnicodeText.reorder(order);
+            List<Integer> indexes = new ArrayList<>();
+            for (int[] o : order) {
+                if (o[0] >= 0) {
+                    indexes.add(o[0]);
+                }
+            }
+            return new LevelRuns(out, levels, indexes);
         }
 
         /**
@@ -2309,6 +2610,23 @@ final class Html {
             }
         }
         return out.toString();
+    }
+
+    /** The direction of the first letter in {@code node}, as for {@code dir="auto"}; see UnicodeText.direction. */
+    private static int firstDirection(Node node) {
+        for (Object kid : node.kids) {
+            int found = -1;
+            if (kid instanceof String text) {
+                found = UnicodeText.direction(text);
+            } else if (kid instanceof Node k && !Set.of("script", "style", "bdi").contains(k.tag)
+                    && !k.attrs.containsKey("dir")) {
+                found = firstDirection(k);
+            }
+            if (found >= 0) {
+                return found;
+            }
+        }
+        return -1;
     }
 
     private static final Set<String> CELL_BLOCKS = Set.of("p", "div", "li", "h1", "h2", "h3", "h4", "h5", "h6",

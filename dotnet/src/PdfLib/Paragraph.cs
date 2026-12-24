@@ -22,7 +22,8 @@ internal sealed class Paragraph
         [24] = 1, [25] = 2, [21] = 3, [23] = 4, [19] = 5, [17] = 6, [18] = 7,
     };
 
-    private readonly TrueTypeFont _font;
+    private readonly Font _given;
+    private readonly TrueTypeFont _font; // the same, or null for a standard font: its text is only put in order
     private readonly int[] _chars;
     private readonly int[] _levels;
     private readonly int _baseLevel;
@@ -36,24 +37,46 @@ internal sealed class Paragraph
     /// <summary>A character with the text it stands for and its form.</summary>
     private readonly record struct Formed(int Character, string Text, string Form);
 
-    public Paragraph(TrueTypeFont font, string text, bool strict)
+    /// <summary><paramref name="baseLevel"/> is the level of the text: 0 from left to right, 1 from right to left,
+    /// -1 as its first letter.</summary>
+    public Paragraph(Font font, string text, bool strict, int baseLevel = -1)
     {
-        _font = font;
+        _given = font;
+        _font = (font as TrueTypeFont)!;
         _chars = UnicodeText.CodePoints(text);
         if (strict)
         {
             foreach (int c in _chars)
             {
-                if (!font.Has(c))
+                if (!Has(font, c))
                 {
-                    throw font.NoGlyph(c);
+                    throw _font is not null ? _font.NoGlyph(c)
+                        : new ArgumentException($"the font has no character '{UnicodeText.ToText(c)}'");
                 }
             }
         }
-        (_levels, _baseLevel) = UnicodeText.Levels(_chars, -1);
+        (_levels, _baseLevel) = UnicodeText.Levels(_chars, baseLevel);
         _forms = JoiningForms(_chars);
         _scripts = Scripts(_chars);
     }
+
+    private Paragraph(Paragraph other, Font font)
+    {
+        _given = font;
+        _font = (font as TrueTypeFont)!;
+        _chars = other._chars;
+        _levels = other._levels;
+        _baseLevel = other._baseLevel;
+        _forms = other._forms;
+        _scripts = other._scripts;
+    }
+
+    /// <summary>The same text in another font.</summary>
+    public Paragraph InFont(Font other) => new(this, other);
+
+    /// <summary>Whether a paragraph in <paramref name="font"/> can have character <paramref name="c"/>.</summary>
+    public static bool Has(Font font, int c) => font is TrueTypeFont tt ? tt.Has(c)
+        : UnicodeText.IsIgnorable(c) || font.CanEncode(UnicodeText.ToText(c));
 
     /// <summary>The characters.</summary>
     public int[] Chars => _chars;
@@ -69,19 +92,89 @@ internal sealed class Paragraph
     /// <summary>The characters from <c>start</c> to <c>end</c> as a line.</summary>
     public TextLine Line(int start, int end)
     {
-        int[] part = _chars[start..end];
-        int[] found = UnicodeText.LineLevels(part, _levels[start..end], _baseLevel);
+        return Runs(start, LineLevels(start, end));
+    }
+
+    /// <summary>The characters from <paramref name="start"/> to <paramref name="end"/>, which have one level, as part
+    /// of a line.</summary>
+    public TextLine Run(int start, int end, int level)
+    {
+        var found = new int[end - start];
+        Array.Fill(found, level);
+        return Runs(start, found);
+    }
+
+    /// <summary>The levels of the characters from <paramref name="start"/> to <paramref name="end"/> as a line.</summary>
+    public int[] LineLevels(int start, int end) =>
+        UnicodeText.LineLevels(_chars[start..end], _levels[start..end], _baseLevel);
+
+    /// <summary>
+    /// The last of <paramref name="cuts"/>, from <paramref name="low"/> on, that a line from <paramref name="start"/>
+    /// can reach within <paramref name="limit"/>, and that line; <paramref name="low"/> itself, if none does.
+    /// </summary>
+    public (int Index, TextLine Line) Longest(int start, List<int> cuts, int low, double limit)
+    {
+        TextLine line = Line(start, cuts[low]);
+        int reach = 1;
+        while (low + reach < cuts.Count) // look twice as far each time, then between
+        {
+            TextLine longer = Line(start, cuts[low + reach]);
+            if (longer.Width > limit)
+            {
+                break;
+            }
+            low += reach;
+            line = longer;
+            reach *= 2;
+        }
+        int high = Math.Min(low + reach, cuts.Count) - 1;
+        while (low < high)
+        {
+            int middle = (low + high + 1) / 2;
+            TextLine longer = Line(start, cuts[middle]);
+            if (longer.Width <= limit)
+            {
+                low = middle;
+                line = longer;
+            }
+            else
+            {
+                high = middle - 1;
+            }
+        }
+        return (low, line);
+    }
+
+    private TextLine Runs(int start, int[] found)
+    {
         List<int[]> runs = new();
         int first = 0;
-        for (int i = 1; i <= part.Length; i++)
+        for (int i = 1; i <= found.Length; i++)
         {
-            if (i == part.Length || found[i] != found[first] || _scripts[start + i] != _scripts[start + first])
+            if (i == found.Length || found[i] != found[first] || _scripts[start + i] != _scripts[start + first])
             {
                 runs.Add(new[] { start + first, start + i, found[first] });
                 first = i;
             }
         }
         UnicodeText.Reorder(runs);
+        if (_font is null)
+        {
+            var text = new System.Text.StringBuilder();
+            foreach (int[] run in runs)
+            {
+                bool rtl = (run[2] & 1) != 0;
+                for (int i = 0; i < run[1] - run[0]; i++)
+                {
+                    int c = _chars[rtl ? run[1] - 1 - i : run[0] + i];
+                    if (!UnicodeText.IsIgnorable(c))
+                    {
+                        text.Append(UnicodeText.ToText(rtl ? UnicodeText.Mirror(c) : c));
+                    }
+                }
+            }
+            return TextLine.Simple(_given, _given.Encode(text.ToString()));
+        }
         List<Placed> placed = new();
         List<Layout.Shaped> glyphs = new();
         long pen = 0;

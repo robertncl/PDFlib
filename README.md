@@ -504,9 +504,8 @@ page.draw_text_box(text, 72, 660, width=300, font=font, size=14, align="right")
   give words of a line in another order.
 - Text without such characters is drawn exactly as before.
 
-`draw_text`, text boxes, tables, form fields, annotations and HTML all use this. In HTML, each run
-of one style is ordered by itself: there is no `dir` attribute yet, so a right-to-left line of
-several styles comes out in the wrong order.
+`draw_text`, text boxes, tables, form fields, annotations and HTML all use this. HTML takes the
+direction from its markup: see [HTML](#html).
 
 The font's embedding permissions are honored (OS/2 `fsType`): a restricted
 font is refused, and a font that may not be subset is embedded whole. Fonts are
@@ -546,6 +545,10 @@ returns the last one. The three languages write the same bytes. What it does:
   `page-break-before`/`-after` (or `break-before`/`-after`) start new pages.
 - **Inline text.** Fonts, sizes, bold, italic, colors, underline, line-through, background colors,
   `sub`, `sup` and `br`. Lines break at spaces; a word longer than a line breaks between letters.
+- **Right to left.** As in browsers, text goes from left to right unless the markup says otherwise:
+  put `dir="rtl"` (or `auto`) on `html` or any element, or use `direction` in CSS. It turns lines,
+  alignment, list markers and indents, and the columns of tables. `bdi`, `bdo` and `unicode-bidi`
+  work too, and letters stay joined where the style changes inside a word.
 - **Links.** `<a href>` makes a link to a web address, or to an element's `id` in the document.
 - **Images.** `img` loads JPEG, PNG, GIF or BMP from `data:` URIs, and from files under `base_dir` (never
   outside it); `alt` text stands in for an image that cannot be loaded. Nothing is fetched over a
@@ -555,9 +558,10 @@ returns the last one. The three languages write the same bytes. What it does:
   Figure (with `alt`) and Table.
 
 CSS properties: `display` (none, block, inline, list-item), `color`, `background-color`,
-`font-family`, `font-size`, `font-weight`, `font-style`, `text-align` (left, center, right),
+`font-family`, `font-size`, `font-weight`, `font-style`, `text-align` (left, center, right, start,
+end), `direction`, `unicode-bidi`,
 `text-decoration`, `line-height`, `white-space` (pre or not), `margin`, `padding` (added to the
-margin), `vertical-align` (sub, super), `list-style-type`, `width` and `height` (images and tables)
+margin; also `-inline-start` and `-inline-end`), `vertical-align` (sub, super), `list-style-type`, `width` and `height` (images and tables)
 and `border` (on tables: borders drawn or not).
 
 Font families are `Helvetica`, `Times` and `Courier` (with `sans-serif`, `serif`, `monospace`,
@@ -676,6 +680,9 @@ Each part of a split row shows the lines of each cell that fit, aligned to the t
 keeps the cells' backgrounds and borders. In a tagged document the row stays one `TR`
 element, and each cell one `TD`, across the pages. Not yet: row spans, splitting a single line
 taller than a page, and fixed row heights.
+
+`rtl` on a table puts its first column at the right: `Table(3, rtl=True)`, `new Table(…).rtl(true)`,
+`new Table(…) { Rtl = true }`.
 
 ## Barcodes
 

@@ -120,6 +120,15 @@ def _paragraph_level(types: list[int], start: int, end: int, stop_at_pdi: bool =
     return -1
 
 
+def direction(text: str) -> int:
+    """1 if the first letter of ``text`` is written right to left, 0 if left to right, -1 without letters."""
+    for char in text:
+        t = _bidi.of(ord(char))
+        if t in (L, R, AL):
+            return 0 if t == L else 1
+    return -1
+
+
 def levels(chars: list[int], base: int = -1) -> tuple[list[int], int]:
     """The embedding level of each character of a paragraph, and the paragraph's
     level: ``base``, or from its first strong character when that is -1."""

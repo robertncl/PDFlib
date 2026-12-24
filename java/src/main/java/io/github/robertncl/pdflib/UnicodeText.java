@@ -637,6 +637,17 @@ final class UnicodeText {
         return out.toString();
     }
 
+    /** 1 if the first letter of {@code text} is written right to left, 0 if left to right, -1 without letters. */
+    static int direction(String text) {
+        for (int i = 0; i < text.length(); i += Character.charCount(text.codePointAt(i))) {
+            int t = bidiClass(text.codePointAt(i));
+            if (t == L || t == R || t == AL) {
+                return t == L ? 0 : 1;
+            }
+        }
+        return -1;
+    }
+
     /** Reorders runs, {start, end, level}, from logical to visual order (rule L2). */
     static void reorder(List<int[]> runs) {
         int top = -1;

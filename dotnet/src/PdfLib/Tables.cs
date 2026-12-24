@@ -56,6 +56,9 @@ public sealed class Cell
 
     /// <summary>The vertical alignment.</summary>
     public VAlign? VAlign { get; init; }
+
+    /// <summary>The direction of its text, as for <see cref="Paragraph"/>.</summary>
+    internal int BaseLevel { get; init; } = -1;
 }
 
 /// <summary>
@@ -170,6 +173,9 @@ public sealed class Table
 
     /// <summary>The vertical alignment of the text.</summary>
     public VAlign VAlign { get; set; } = VAlign.Top;
+
+    /// <summary>Whether the first column is the rightmost one (default no).</summary>
+    public bool Rtl { get; set; }
 
     /// <summary>How many header rows the table has.</summary>
     public int HeaderRows => _rows.Count(r => r.Header);
@@ -291,7 +297,7 @@ public sealed class Table
         foreach (Cell cell in row.Cells)
         {
             double left = x;
-            for (int i = 0; i < column; i++)
+            for (int i = Rtl ? column + cell.Colspan : 0; i < (Rtl ? widths.Length : column); i++)
             {
                 left += widths[i];
             }
@@ -309,7 +315,7 @@ public sealed class Table
             Font f = cell.Font ?? (row.Header ? HeaderFont : Font);
             double s = cell.Size ?? _size;
             double lead = _leading ?? s * 1.2;
-            List<TextLine> lines = f.WrapLines(cell.Text, s, inner);
+            List<TextLine> lines = f.WrapLines(cell.Text, s, inner, cell.BaseLevel);
             double content = ContentHeight(f, s, lead, lines.Count);
             placed.Add(new Placed(cell, left, width, f, s, lead, lines, content));
             height = Math.Max(height, content + 2 * _padding);
