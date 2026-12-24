@@ -193,7 +193,7 @@ public final class Table {
 
     /** A cell laid out: where it is, its style and its lines. */
     private record Placed(Cell cell, double x, double width, Font font, double size, double leading,
-            List<byte[]> lines, double contentHeight, boolean split) {
+            List<TextLine> lines, double contentHeight, boolean split) {
     }
 
     /** Laid-out cells of a row, or of part of one: {@code number} is the body row index (-1 for a
@@ -223,7 +223,7 @@ public final class Table {
         List<Placed> cells = new ArrayList<>();
         for (int i = 0; i < full.cells().size(); i++) {
             Placed p = full.cells().get(i);
-            List<byte[]> lines = p.lines().subList(starts[i], starts[i] + counts[i]);
+            List<TextLine> lines = p.lines().subList(starts[i], starts[i] + counts[i]);
             double content = contentHeight(p.font(), p.size(), p.leading(), lines.size());
             cells.add(new Placed(p.cell(), p.x(), p.width(), p.font(), p.size(), p.leading(), lines, content, true));
         }
@@ -277,7 +277,7 @@ public final class Table {
             Font f = cell.font != null ? cell.font : row.header() ? headerFont : font;
             double s = cell.size != null ? cell.size : size;
             double lead = leading != null ? leading : s * 1.2;
-            List<byte[]> lines = f.wrap(cell.text, s, inner);
+            List<TextLine> lines = f.wrapLines(cell.text, s, inner);
             double content = contentHeight(f, s, lead, lines.size());
             placed.add(new Placed(cell, left, width, f, s, lead, lines, content, false));
             height = Math.max(height, content + 2 * padding);
@@ -377,7 +377,7 @@ public final class Table {
         for (Laid laid : all) {
             for (Placed p : laid.cells()) {
                 if (!p.cell().text.isEmpty()) {
-                    resources.put(p, page.fontResource(p.font(), p.cell().text));
+                    resources.put(p, page.fontResource(p.font(), p.cell().text, p.lines()));
                 }
             }
         }
@@ -495,15 +495,15 @@ public final class Table {
             c.setFillRgb(fill.red(), fill.green(), fill.blue());
             c.beginText().setFont(resources.get(p), p.size());
             double baseline = textTop - p.font().getAscent() * p.size() / 1000;
-            for (byte[] codes : p.lines()) {
-                double lineWidth = p.font().codeWidth(codes) * p.size() / 1000;
+            for (TextLine line : p.lines()) {
+                double lineWidth = line.width * p.size() / 1000;
                 double left = switch (a) {
                     case LEFT -> p.x() + padding;
                     case CENTER -> p.x() + (p.width() - lineWidth) / 2;
                     case RIGHT -> p.x() + p.width() - padding - lineWidth;
                 };
-                if (codes.length > 0) {
-                    c.setTextMatrix(1, 0, 0, 1, left, baseline).showKerned(p.font().kerned(codes));
+                if (line.codes.length > 0) {
+                    line.show(c.setTextMatrix(1, 0, 0, 1, left, baseline), p.size());
                 }
                 baseline -= p.leading();
             }

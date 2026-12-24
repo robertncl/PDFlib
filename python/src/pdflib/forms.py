@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING, Callable, Sequence
 from .annotations import _box, _finite
 from .content import ContentBuilder, _num
 from .fonts import STANDARD_FONTS, StandardFont, standard_font
+from ._shaping import TextLine
 from .objects import (
     PdfArray, PdfDictionary, PdfInteger, PdfName, PdfObject, PdfReal, PdfReference, PdfStream, PdfString,
 )
@@ -348,24 +349,32 @@ def _circle(c: ContentBuilder, cx: float, cy: float, r: float) -> None:
     c.close_path()
 
 
-def _auto_size(look: _Look, codes: bytes) -> float:
+def _auto_size(look: _Look, line: TextLine) -> float:
     """The font size for a single line of text that fits the field: as tall as the
     field allows, at most 12 points, and narrow enough for the text."""
     font = look.font
     pad = look.inset + 2
     size = (look.height - 2 * pad) * 1000 / (font.ascent - font.descent)
     size = min(size, 12.0)
-    text_width = font.code_width(codes)
-    if text_width > 0:
-        size = min(size, (look.width - 2 * pad) * 1000 / text_width)
+    if line.width > 0:
+        size = min(size, (look.width - 2 * pad) * 1000 / line.width)
     return max(size, 1.0)
+
+
+def _text_lines(look: _Look, text: str, multiline: bool) -> tuple[list[TextLine], float]:
+    """The lines a text field shows, and their size."""
+    from .document import wrap_lines
+
+    if multiline:
+        size = look.size or 12.0
+        return wrap_lines(look.font, text, size, max(look.width - 2 * (look.inset + 2), 1.0)), size
+    line = look.font.line(text)
+    return [line], look.size or _auto_size(look, line)
 
 
 def _text_appearance(look: _Look, text: str, multiline: bool) -> bytes:
     """Variable text in a field (12.7.3.3): the frame, then the text clipped to the
     field inside a marked-content sequence tagged Tx."""
-    from .document import wrap_text
-
     c = ContentBuilder()
     look.frame(c)
     c.raw(b"/Tx BMC")
@@ -374,32 +383,27 @@ def _text_appearance(look: _Look, text: str, multiline: bool) -> bytes:
     font = look.font
     c.save_state().rectangle(inset, inset, look.width - 2 * inset, look.height - 2 * inset).raw(b"W n")
     if text:
+        lines, size = _text_lines(look, text, multiline)
         if multiline:
-            size = look.size or 12.0
-            lines = wrap_text(font, text, size, max(look.width - 2 * pad, 1.0))
             baseline = look.height - pad - font.ascent * size / 1000
         else:
-            codes = font.encode(text)
-            size = look.size or _auto_size(look, codes)
-            lines = [codes]
             baseline = (look.height - (font.ascent - font.descent) * size / 1000) / 2 - font.descent * size / 1000
         c.begin_text().set_font(look.font_name, size).raw(_color_op(look.color, False))
-        for codes in lines:
-            x = _aligned(look, codes, size)
+        for line in lines:
+            x = _aligned(look, line, size)
             c.set_text_matrix(1, 0, 0, 1, x, baseline)
-            if codes:
-                c.show_kerned(font.kerned(codes))
+            line.show(c, size)
             baseline -= size * 1.2
         c.end_text()
     c.restore_state().raw(b"EMC")
     return c.data
 
 
-def _aligned(look: _Look, codes: bytes, size: float) -> float:
+def _aligned(look: _Look, line: TextLine, size: float) -> float:
     pad = look.inset + 2
     if look.align == 0:
         return pad
-    width = look.font.code_width(codes) * size / 1000
+    width = line.width * size / 1000
     return (look.width - width) / 2 if look.align == 1 else look.width - pad - width
 
 
@@ -419,12 +423,11 @@ def _list_appearance(look: _Look, shown: Sequence[str], selected: set[int]) -> b
     if shown:
         c.begin_text().set_font(look.font_name, size).raw(_color_op(look.color, False))
         for i, text in enumerate(shown):
-            codes = font.encode(text)
+            line = font.line(text)
             baseline = top - i * leading - (leading - (font.ascent - font.descent) * size / 1000) / 2 \
                 - font.ascent * size / 1000
-            c.set_text_matrix(1, 0, 0, 1, _aligned(look, codes, size), baseline)
-            if codes:
-                c.show_kerned(font.kerned(codes))
+            c.set_text_matrix(1, 0, 0, 1, _aligned(look, line, size), baseline)
+            line.show(c, size)
         c.end_text()
     c.restore_state().raw(b"EMC")
     return c.data
@@ -494,11 +497,15 @@ def _check_name(name: str) -> str:
 _TYPED = [chr(c) for c in (*range(0x20, 0x7F), *range(0xA0, 0x100))]
 
 
-def record_text(use: Callable[[TrueTypeFont, str], object], font: StandardFont | TrueTypeFont | None,
-                texts: Sequence[str], typed: bool) -> None:
+def record_text(use: Callable[..., object], font: StandardFont | TrueTypeFont | None,
+                texts: Sequence[str], typed: bool, lines: list[TextLine] | None = None) -> None:
     """Notes with ``use`` what an embedded font draws in a field: ``texts``,
-    and if a person may type in it (``typed``) the characters of ``_TYPED``."""
+    and if a person may type in it (``typed``) the characters of ``_TYPED``.
+    ``lines`` are those the first text is broken into, if it is."""
     if isinstance(font, TrueTypeFont):
+        if lines is not None:
+            use(font, texts[0], lines)
+            texts = texts[1:]
         for text in [*texts, *(c for c in _TYPED if typed and font.can_encode(c))]:
             use(font, text)
 
@@ -557,6 +564,10 @@ class _NewField:
     def texts(self) -> list[str]:
         """What the field shows in its font."""
         return []
+
+    def lines(self) -> list[TextLine] | None:
+        """The lines the first of the texts is broken into, if it is."""
+        return None
 
     def typed(self) -> bool:
         """Whether a person may type in the field."""
@@ -632,6 +643,12 @@ class _TextField(_NewField):
 
     def texts(self) -> list[str]:
         return ["*" if self.flags & PASSWORD else self.value, " "]
+
+    def lines(self) -> list[TextLine] | None:
+        if not self.flags & MULTILINE or self.flags & PASSWORD:
+            return None
+        look = self.look(self.rect[2] - self.rect[0], self.rect[3] - self.rect[1])
+        return _text_lines(look, self.value, True)[0]
 
     def typed(self) -> bool:
         return not self.flags & READ_ONLY
@@ -905,7 +922,7 @@ class _Fill:
     def __init__(self, node: _Node, value: PdfObject, widget_states: list[PdfName | None],
                  appearances: list[tuple[bytes, _Look, list[float] | None]] | None,
                  font: StandardFont | TrueTypeFont | None, font_name: str | None, index: int | None,
-                 texts: Sequence[str] = (), typed: bool = False) -> None:
+                 texts: Sequence[str] = (), typed: bool = False, lines: list[TextLine] | None = None) -> None:
         self.node = node
         self.value = value
         self.widget_states = widget_states  # for buttons: each widget's new AS
@@ -915,6 +932,7 @@ class _Fill:
         self.index = index  # a list box's chosen option
         self.texts = texts  # what it shows
         self.typed = typed  # whether a person may type in the field
+        self.lines = lines  # those the first of the texts is broken into, for every widget
 
 
 def plan_fill(reader: "PdfReader", node: _Node, value: str | bool, embedded: TrueTypeFont | None = None) -> _Fill:
@@ -978,16 +996,19 @@ def plan_fill(reader: "PdfReader", node: _Node, value: str | bool, embedded: Tru
     if embedded is not None and multiline:
         font.encode(" ")  # to wrap lines with
     appearances = []
+    lines: list[TextLine] | None = [] if multiline else None
     for _, widget in node.widgets:
         look, matrix = _widget_look(reader, widget, font, font_name, size, color, align)
         if kind == "list":
             data = _list_appearance(look, [s for _, s in options], {index} if index is not None else set())
         else:
             data = _text_appearance(look, shown, multiline)
+        if lines is not None:
+            lines += _text_lines(look, shown, True)[0]
         appearances.append((data, look, matrix))
     texts = [s for _, s in options] if kind == "list" else [shown, " "] if multiline else [shown]
     typed = not flags & READ_ONLY and (kind == "text" or kind == "combo" and bool(flags & EDIT))
-    return _Fill(node, PdfString.text(value), [], appearances, font, font_name, index, texts, typed)
+    return _Fill(node, PdfString.text(value), [], appearances, font, font_name, index, texts, typed, lines)
 
 
 def apply_fills(reader: "PdfReader", fills: Sequence[_Fill], add: Callable[[object], PdfReference],

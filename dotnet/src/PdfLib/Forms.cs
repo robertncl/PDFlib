@@ -382,20 +382,23 @@ internal static class Forms
         c.ClosePath();
     }
 
+    /// <summary>The lines a text field of several lines shows.</summary>
+    private static List<TextLine> TextLines(Look look, string text) => look.Font.WrapLines(text,
+        look.Size != 0 ? look.Size : 12.0, Math.Max(look.Width - 2 * (look.Inset + 2), 1.0));
+
     /// <summary>
     /// The font size for a single line of text that fits the field: as tall as the field allows,
     /// at most 12 points, and narrow enough for the text.
     /// </summary>
-    private static double AutoSize(Look look, byte[] codes)
+    private static double AutoSize(Look look, TextLine line)
     {
         Font font = look.Font;
         double pad = look.Inset + 2;
         double size = (look.Height - 2 * pad) * 1000 / (font.Ascent - font.Descent);
         size = Math.Min(size, 12.0);
-        int textWidth = font.CodeWidth(codes);
-        if (textWidth > 0)
+        if (line.Width > 0)
         {
-            size = Math.Min(size, (look.Width - 2 * pad) * 1000 / textWidth);
+            size = Math.Min(size, (look.Width - 2 * pad) * 1000 / line.Width);
         }
         return Math.Max(size, 1.0);
     }
@@ -420,30 +423,27 @@ internal static class Forms
         if (text.Length > 0)
         {
             double size;
-            List<byte[]> lines;
+            List<TextLine> lines;
             double baseline;
             if (multiline)
             {
                 size = look.Size != 0 ? look.Size : 12.0;
-                lines = font.Wrap(text, size, Math.Max(look.Width - 2 * pad, 1.0));
+                lines = TextLines(look, text);
                 baseline = look.Height - pad - font.Ascent * size / 1000;
             }
             else
             {
-                byte[] codes = font.Encode(text);
-                size = look.Size != 0 ? look.Size : AutoSize(look, codes);
-                lines = new List<byte[]> { codes };
+                TextLine line = font.Line(text);
+                size = look.Size != 0 ? look.Size : AutoSize(look, line);
+                lines = new List<TextLine> { line };
                 baseline = (look.Height - (font.Ascent - font.Descent) * size / 1000) / 2 - font.Descent * size / 1000;
             }
             c.BeginText().SetFont(look.FontName, size).Raw(ColorOp(look.Color, false));
-            foreach (byte[] codes in lines)
+            foreach (TextLine line in lines)
             {
-                double x = Aligned(look, codes, size);
+                double x = Aligned(look, line, size);
                 c.SetTextMatrix(1, 0, 0, 1, x, baseline);
-                if (codes.Length > 0)
-                {
-                    c.ShowKerned(font.Kerned(codes));
-                }
+                line.Show(c, size);
                 baseline -= size * 1.2;
             }
             c.EndText();
@@ -452,14 +452,14 @@ internal static class Forms
         return c.Data;
     }
 
-    private static double Aligned(Look look, byte[] codes, double size)
+    private static double Aligned(Look look, TextLine line, double size)
     {
         double pad = look.Inset + 2;
         if (look.Align == 0)
         {
             return pad;
         }
-        double width = look.Font.CodeWidth(codes) * size / 1000;
+        double width = line.Width * size / 1000;
         return look.Align == 1 ? (look.Width - width) / 2 : look.Width - pad - width;
     }
 
@@ -485,14 +485,11 @@ internal static class Forms
             c.BeginText().SetFont(look.FontName, size).Raw(ColorOp(look.Color, false));
             for (int i = 0; i < shown.Count; i++)
             {
-                byte[] codes = font.Encode(shown[i]);
+                TextLine line = font.Line(shown[i]);
                 double baseline = top - i * leading - (leading - (font.Ascent - font.Descent) * size / 1000) / 2
                     - font.Ascent * size / 1000;
-                c.SetTextMatrix(1, 0, 0, 1, Aligned(look, codes, size), baseline);
-                if (codes.Length > 0)
-                {
-                    c.ShowKerned(font.Kerned(codes));
-                }
+                c.SetTextMatrix(1, 0, 0, 1, Aligned(look, line, size), baseline);
+                line.Show(c, size);
             }
             c.EndText();
         }
@@ -613,9 +610,11 @@ internal static class Forms
     /// <summary>
     /// Notes in <paramref name="owner"/> what an embedded font draws in a field:
     /// <paramref name="texts"/>, and if a person may type in it (<paramref name="typed"/>) the
-    /// characters of Basic Latin and Latin-1 the font has.
+    /// characters of Basic Latin and Latin-1 the font has. <paramref name="lines"/> are those the first
+    /// text is broken into, if it is.
     /// </summary>
-    internal static void RecordText(IPageOwner owner, Font? font, IEnumerable<string> texts, bool typed)
+    internal static void RecordText(IPageOwner owner, Font? font, IEnumerable<string> texts, bool typed,
+        List<TextLine>? lines)
     {
         if (font is not TrueTypeFont)
         {
@@ -623,7 +622,8 @@ internal static class Forms
         }
         foreach (string text in texts)
         {
-            owner.FontResource(font, text);
+            owner.FontResource(font, text, lines);
+            lines = null;
         }
         for (int c = 0x20; typed && c < 0x100; c++)
         {
@@ -684,6 +684,9 @@ internal static class Forms
 
         /// <summary>Whether a person may type in the field.</summary>
         internal virtual bool Typed => false;
+
+        /// <summary>The lines the first of the texts is broken into, if it is.</summary>
+        internal virtual List<TextLine>? Lines() => null;
 
         /// <summary><paramref name="d"/> with the field's name and its description (TU).</summary>
         protected PdfDictionary Named(PdfDictionary d)
@@ -777,6 +780,9 @@ internal static class Forms
         }
 
         internal override IEnumerable<string> Texts => new[] { (FieldFlags & Password) != 0 ? "*" : _value, " " };
+
+        internal override List<TextLine>? Lines() => (FieldFlags & Multiline) == 0 || (FieldFlags & Password) != 0 ? null
+            : TextLines(MakeLook(_rect[2] - _rect[0], _rect[3] - _rect[1], "", _align), _value);
 
         internal override bool Typed => (FieldFlags & ReadOnly) == 0;
 
@@ -1140,6 +1146,9 @@ internal static class Forms
 
         /// <summary>Whether a person may type in the field.</summary>
         internal bool Typed { get; init; }
+
+        /// <summary>Those the first of the texts is broken into, for every widget.</summary>
+        internal List<TextLine>? Lines { get; init; }
     }
 
     /// <summary>Checks a value (a string or a bool) for a field and works out what changes.</summary>
@@ -1233,15 +1242,21 @@ internal static class Forms
         }
         var shownOptions = options.Select(o => o.Shown).ToList();
         var appearances = new List<(byte[], Look, double[]?)>();
+        List<TextLine>? lines = multiline ? new() : null;
         foreach (Widget w in node.Widgets)
         {
             var (look, matrix) = WidgetLook(reader, w.Dictionary, font, fontName, daSize, daColor, align);
             byte[] data = kind == "list" ? ListAppearance(look, shownOptions, index) : TextAppearance(look, shown, multiline);
+            if (kind != "list")
+            {
+                lines?.AddRange(TextLines(look, shown));
+            }
             appearances.Add((data, look, matrix));
         }
         return new Fill(node, PdfString.Text(text), new List<PdfName>(), appearances, font, fontName, index)
         {
             Texts = kind == "list" ? shownOptions : multiline ? new List<string> { shown, " " } : new List<string> { shown },
+            Lines = lines,
             Typed = (flags & ReadOnly) == 0 && (kind == "text" || (kind == "combo" && (flags & Edit) != 0)),
         };
     }

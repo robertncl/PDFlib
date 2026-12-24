@@ -74,6 +74,7 @@ public final class TrueTypeFont extends Font {
     private boolean kerning = true;
     private Layout.Substitutions substitutions;
     private Layout.Kerning kerns;
+    private Shaping shaping;
     private final Map<Long, Integer> pairCache = new HashMap<>();
     private final long cmapOffset;
     private final long cmapLength;
@@ -84,6 +85,7 @@ public final class TrueTypeFont extends Font {
         final long start;
         final long end;
         final String tag;
+        private int entries;
 
         Table(String tag) {
             long[] entry = tables.get(tag);
@@ -114,6 +116,15 @@ public final class TrueTypeFont extends Font {
             if (offset < 0 || size < 0 || start + offset + size > end) {
                 throw new FontFormatException("the " + tag + " table is too short");
             }
+        }
+
+        @Override
+        public int take(int count) {
+            entries += count;
+            if (entries > MAX_ENTRIES) {
+                throw new FontFormatException("the " + tag + " table is too large");
+            }
+            return count;
         }
 
         @Override
@@ -299,6 +310,10 @@ public final class TrueTypeFont extends Font {
     }
 
     /** Font units to thousandths of an em, rounded to the nearest (halves up). */
+    long scale(long value) {
+        return Math.floorDiv(value * 1000 + unitsPerEm / 2, unitsPerEm);
+    }
+
     private int scale(int value) {
         return Math.floorDiv(value * 1000 + unitsPerEm / 2, unitsPerEm);
     }
@@ -510,8 +525,7 @@ public final class TrueTypeFont extends Font {
         text.codePoints().forEach(cp -> {
             int glyph = glyph(cp);
             if (glyph == 0 && strict) {
-                throw new IllegalArgumentException(String.format(
-                        "%s has no glyph for '%s' (U+%04X)", name, new String(Character.toChars(cp)), cp));
+                throw noGlyph(cp);
             }
             glyphs.add(new Layout.Shaped(glyph, new String(Character.toChars(cp))));
         });
@@ -536,17 +550,35 @@ public final class TrueTypeFont extends Font {
         return out;
     }
 
+    /** The tables for complex text, read at first use. A damaged one is left out. */
+    Shaping shaping() {
+        if (shaping == null) {
+            shaping = new Shaping(this::optional, numGlyphs);
+        }
+        return shaping;
+    }
+
+    /** The font's legacy kern table, if that is what it has to kern with; or null. */
+    Layout.Kerning legacyKerning() {
+        layout();
+        return kerns.isLegacy() ? kerns : null;
+    }
+
     private int[] glyphs(String text) {
         return shape(text, true).stream().mapToInt(Layout.Shaped::glyph).toArray();
     }
 
     /**
-     * Returns the character codes for {@code text}: glyph indexes, two bytes each.
+     * Returns the character codes for {@code text}: glyph indexes, two bytes each, after ligatures
+     * are formed; from left to right, so those of right-to-left text start with its end.
      *
      * @throws IllegalArgumentException for a character the font has no glyph for
      */
     @Override
     public byte[] encode(String text) {
+        if (UnicodeText.isComplex(text)) {
+            return new Paragraph(this, text, true).line().codes;
+        }
         int[] glyphs = glyphs(text);
         byte[] out = new byte[glyphs.length * 2];
         for (int i = 0; i < glyphs.length; i++) {
@@ -557,11 +589,33 @@ public final class TrueTypeFont extends Font {
     }
 
     @Override
+    TextLine line(String text) {
+        return UnicodeText.isComplex(text) ? new Paragraph(this, text, true).line() : super.line(text);
+    }
+
+    /** Whether complex text can have character {@code c}. */
+    boolean has(int c) {
+        return glyph(c) != 0 || UnicodeText.isIgnorable(c) || !Paragraph.parts(this, c).isEmpty();
+    }
+
+    IllegalArgumentException noGlyph(int c) {
+        return new IllegalArgumentException(String.format("%s has no glyph for '%s' (U+%04X)", name,
+                new String(Character.toChars(c)), c));
+    }
+
+    @Override
     public boolean canEncode(String text) {
+        if (UnicodeText.isComplex(text)) {
+            return text.codePoints().allMatch(this::has);
+        }
         return text.codePoints().allMatch(cp -> glyph(cp) != 0);
     }
 
-    private int width(int glyph) {
+    int advance(int glyph) {
+        return advances[glyph];
+    }
+
+    int width(int glyph) {
         return scale(advances[glyph]);
     }
 
@@ -627,7 +681,7 @@ public final class TrueTypeFont extends Font {
 
     @Override
     public double width(String text, double size) {
-        return codeWidth(encode(text)) * size / 1000;
+        return line(text).width * size / 1000;
     }
 
     @Override
@@ -637,11 +691,32 @@ public final class TrueTypeFont extends Font {
 
     // -- embedding ------------------------------------------------------------------------------
 
-    /** Notes the glyphs {@code text} draws, each with the first character it stood for. */
-    void record(Map<Integer, String> used, String text) {
+    /**
+     * Notes the glyphs {@code text} draws, each with the first text it stood for. {@code lines} are
+     * those it was broken into, or null if it was not.
+     */
+    void record(Map<Integer, String> used, String text, List<TextLine> lines) {
         for (String line : text.split("\n", -1)) {
-            for (Layout.Shaped shaped : shape(line, false)) {
-                used.putIfAbsent(shaped.glyph(), shaped.text());
+            if (!UnicodeText.isComplex(line)) {
+                note(used, shape(line, false));
+            } else if (lines == null) {
+                note(used, new Paragraph(this, line, false).line().glyphs);
+            }
+        }
+        if (lines != null) {
+            for (TextLine line : lines) {
+                note(used, line.glyphs);
+            }
+        }
+    }
+
+    /** Notes the first text of each glyph, or the first that it draws alone: see {@link Paragraph#PART}. */
+    private static void note(Map<Integer, String> used, List<Layout.Shaped> glyphs) {
+        for (Layout.Shaped shaped : glyphs) {
+            String old = used.get(shaped.glyph());
+            if (old == null || old.isEmpty() || old.startsWith(Paragraph.PART) && !shaped.text().isEmpty()
+                    && !shaped.text().startsWith(Paragraph.PART)) {
+                used.put(shaped.glyph(), shaped.text());
             }
         }
     }
@@ -705,7 +780,7 @@ public final class TrueTypeFont extends Font {
      */
     public byte[] subset(String text) {
         Map<Integer, String> used = new HashMap<>();
-        record(used, text);
+        record(used, text, null);
         List<Integer> kept = keptGlyphs(used);
         byte[] outlines = cffSubset(kept);
         return outlines != null ? outlines : program(new HashSet<>(kept));
@@ -859,7 +934,14 @@ public final class TrueTypeFont extends Font {
             out.append(block.size()).append(" beginbfchar\n");
             for (Map.Entry<Integer, String> entry : block) {
                 out.append(String.format("<%04X> <", entry.getKey()));
-                for (byte b : entry.getValue().getBytes(StandardCharsets.UTF_16BE)) {
+                String text = entry.getValue();
+                if (text.startsWith(Paragraph.PART)) {
+                    text = text.substring(1);
+                }
+                if (text.isEmpty()) { // a part of a letter that another glyph stands for
+                    text = "\u200B";
+                }
+                for (byte b : text.getBytes(StandardCharsets.UTF_16BE)) {
                     out.append(String.format("%02X", b & 0xFF));
                 }
                 out.append(">\n");

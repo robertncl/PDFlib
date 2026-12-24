@@ -1558,7 +1558,7 @@ internal static class Html
         private double WidthOf(Style s, string text)
         {
             Font font = FontOf(s);
-            return font.CodeWidth(font.Encode(Clean(font, text))) * s.Size / 1000;
+            return font.Line(Clean(font, text)).Width * s.Size / 1000;
         }
 
         /// <summary>Height above and below the baseline of a line box for <paramref name="s"/>, half-leading included.</summary>
@@ -2435,20 +2435,20 @@ internal static class Html
                     });
                 }
             }
-            var codes = new List<byte[]>();
+            var shaped = new List<TextLine?>();
             foreach (Part run in runs)
             {
                 if (run.Image is null)
                 {
                     Font font = FontOf(run.Style);
                     run.Text = Clean(font, run.Text);
-                    byte[] encoded = font.Encode(run.Text);
-                    codes.Add(encoded);
-                    run.Width = font.CodeWidth(encoded) * run.Style.Size / 1000;
+                    TextLine text = font.Line(run.Text);
+                    shaped.Add(text);
+                    run.Width = text.Width * run.Style.Size / 1000;
                 }
                 else
                 {
-                    codes.Add(Array.Empty<byte>());
+                    shaped.Add(null);
                 }
             }
             double total = 0;
@@ -2491,8 +2491,8 @@ internal static class Html
                 _marker = null;
                 Font font = FontOf(mk.Style);
                 string text = Clean(font, mk.Text);
-                byte[] encoded = font.Encode(text);
-                double mx = mk.Right - font.CodeWidth(encoded) * mk.Style.Size / 1000;
+                TextLine label = font.Line(text);
+                double mx = mk.Right - label.Width * mk.Style.Size / 1000;
                 bool opened = Structure.Begin(pg, "Lbl");
                 string resource = pg.FontResource(font, text);
                 c.SaveState();
@@ -2501,7 +2501,8 @@ internal static class Html
                     c.SetFillRgb(mc.Red, mc.Green, mc.Blue);
                 }
                 c.BeginText().SetFont(resource, mk.Style.Size).SetTextMatrix(1, 0, 0, 1, mx, baseline);
-                c.ShowKerned(font.Kerned(encoded)).EndText().RestoreState();
+                label.Show(c, mk.Style.Size);
+                c.EndText().RestoreState();
                 Structure.End(pg, opened);
             }
 
@@ -2554,7 +2555,7 @@ internal static class Html
                         color = runColor;
                     }
                     c.SetTextMatrix(1, 0, 0, 1, xs[i], baseline + run.Style.Rise);
-                    c.ShowKerned(font.Kerned(codes[i]));
+                    shaped[i]!.Show(c, run.Style.Size);
                 }
                 c.EndText().RestoreState();
                 Structure.End(pg, opened);

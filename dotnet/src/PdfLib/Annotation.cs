@@ -540,6 +540,15 @@ public sealed record Annotation(string Subtype, double[]? Rect, string? Contents
         /// <summary>The embedded font, while the annotation is written.</summary>
         internal PdfReference? FontReference { get; set; }
 
+        private double Pad => Subtype == "Stamp" ? 4.0 : 2.0;
+
+        /// <summary>The text as it is drawn, wrapped to the box.</summary>
+        internal List<TextLine> Lines()
+        {
+            double width = Rect[2] - Rect[0] - 2 * Pad;
+            return width > 0 ? _font.WrapLines(_text, _size, width) : new List<TextLine>();
+        }
+
         // For FreeText, C would be the background (12.5.6.6).
         protected override bool WritesColor => Subtype == "Stamp";
 
@@ -573,13 +582,13 @@ public sealed record Annotation(string Subtype, double[]? Rect, string? Contents
                 double inset = stamp ? 1 : 0.5;
                 c.Rectangle(x1 + inset, y1 + inset, x2 - x1 - 2 * inset, y2 - y1 - 2 * inset).Stroke();
             }
-            double pad = stamp ? 4.0 : 2.0;
+            double pad = Pad;
             double width = x2 - x1 - 2 * pad;
             if (width <= 0)
             {
                 return;
             }
-            List<byte[]> lines = _font.Wrap(_text, _size, width);
+            List<TextLine> lines = Lines();
             double leading = _size * 1.2;
             double baseline;
             if (stamp) // centered both ways
@@ -593,9 +602,9 @@ public sealed record Annotation(string Subtype, double[]? Rect, string? Contents
             }
             c.SaveState().Rectangle(x1, y1, x2 - x1, y2 - y1).Raw(Encoding.ASCII.GetBytes("W n"));
             c.SetFillRgb(color.Red, color.Green, color.Blue).BeginText().SetFont("F1", _size);
-            foreach (byte[] codes in lines)
+            foreach (TextLine line in lines)
             {
-                double lineWidth = _font.CodeWidth(codes) * _size / 1000;
+                double lineWidth = line.Width * _size / 1000;
                 double offset = _align switch
                 {
                     Align.Center => (width - lineWidth) / 2,
@@ -603,10 +612,7 @@ public sealed record Annotation(string Subtype, double[]? Rect, string? Contents
                     _ => 0.0,
                 };
                 c.SetTextMatrix(1, 0, 0, 1, x1 + pad + offset, baseline);
-                if (codes.Length > 0)
-                {
-                    c.ShowKerned(_font.Kerned(codes));
-                }
+                line.Show(c, _size);
                 baseline -= leading;
             }
             c.EndText().RestoreState();

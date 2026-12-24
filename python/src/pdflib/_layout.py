@@ -40,7 +40,7 @@ class _Coverage:
 
     def __init__(self, r: "_Reader", at: int) -> None:
         self.format = r.u16(at)
-        count = r.u16(at + 2)
+        count = r.take(r.u16(at + 2))
         if self.format == 1:
             glyphs = [r.u16(at + 4 + 2 * i) for i in range(count)]
             if any(a >= b for a, b in zip(glyphs, glyphs[1:])):
@@ -72,9 +72,9 @@ class _ClassDef:
         self.format = r.u16(at)
         if self.format == 1:
             self._start = r.u16(at + 2)
-            self._classes = [r.u16(at + 6 + 2 * i) for i in range(r.u16(at + 4))]
+            self._classes = [r.u16(at + 6 + 2 * i) for i in range(r.take(r.u16(at + 4)))]
         elif self.format == 2:
-            count = r.u16(at + 2)
+            count = r.take(r.u16(at + 2))
             self._ranges = [(r.u16(at + 4 + 6 * i), r.u16(at + 6 + 6 * i), r.u16(at + 8 + 6 * i))
                             for i in range(count)]
             _check_ranges(self._ranges)
@@ -108,20 +108,23 @@ def _lookups(r: "_Reader", features: set[bytes], extension: int) -> list[list[tu
     script_list, feature_list, lookup_list = r.u16(4), r.u16(6), r.u16(8)
     feature_count = r.u16(feature_list)
     chosen: set[int] = set()
-    for i in range(r.u16(script_list)):
-        script = script_list + r.u16(script_list + 2 + 6 * i + 4)
+    seen: set[int] = set()  # features: each is read once, as each script table is
+    for script in sorted({script_list + r.u16(script_list + 2 + 6 * i + 4) for i in range(r.u16(script_list))}):
         default = r.u16(script)
         if default == 0:
             continue
         lang_sys = script + default
-        indexes = [r.u16(lang_sys + 6 + 2 * k) for k in range(r.u16(lang_sys + 4))]
+        indexes = [r.u16(lang_sys + 6 + 2 * k) for k in range(r.take(r.u16(lang_sys + 4)))]
         required = r.u16(lang_sys + 2)
         if required != 0xFFFF:
             indexes.append(required)
         for f in indexes:
+            if f in seen:
+                continue
+            seen.add(f)
             if f < feature_count and r.bytes(feature_list + 2 + 6 * f, 4) in features:
                 feature = feature_list + r.u16(feature_list + 2 + 6 * f + 4)
-                chosen.update(r.u16(feature + 4 + 2 * k) for k in range(r.u16(feature + 2)))
+                chosen.update(r.u16(feature + 4 + 2 * k) for k in range(r.take(r.u16(feature + 2))))
     lookup_count = r.u16(lookup_list)
     out = []
     for index in sorted(chosen):
@@ -130,7 +133,7 @@ def _lookups(r: "_Reader", features: set[bytes], extension: int) -> list[list[tu
         at = lookup_list + r.u16(lookup_list + 2 + 2 * index)
         kind = r.u16(at)
         subtables = []
-        for k in range(r.u16(at + 4)):
+        for k in range(r.take(r.u16(at + 4))):
             sub = at + r.u16(at + 6 + 2 * k)
             sub_kind = kind
             if kind == extension:
@@ -163,15 +166,15 @@ class Substitutions:
                     parsed.append(("delta", _Coverage(r, at + r.u16(at + 2)), r.i16(at + 4)))
                 elif kind == 1 and fmt == 2:
                     parsed.append(("array", _Coverage(r, at + r.u16(at + 2)),
-                                   [r.u16(at + 6 + 2 * i) for i in range(r.u16(at + 4))]))
+                                   [r.u16(at + 6 + 2 * i) for i in range(r.take(r.u16(at + 4)))]))
                 elif kind == 4 and fmt == 1:
                     sets = []
-                    for i in range(r.u16(at + 4)):
+                    for i in range(r.take(r.u16(at + 4))):
                         lig_set = at + r.u16(at + 6 + 2 * i)
                         ligatures = []
-                        for k in range(r.u16(lig_set)):
+                        for k in range(r.take(r.u16(lig_set))):
                             lig = lig_set + r.u16(lig_set + 2 + 2 * k)
-                            components = r.u16(lig + 2)
+                            components = r.take(r.u16(lig + 2))
                             ligatures.append((r.u16(lig), tuple(r.u16(lig + 4 + 2 * c)
                                                                 for c in range(components - 1))))
                         sets.append(ligatures)
@@ -241,7 +244,7 @@ class Kerning:
                     x_advance = 2 * bin(format1 & 0x3).count("1") if format1 & 0x4 else -1
                     coverage = _Coverage(r, at + r.u16(at + 2))
                     if fmt == 1:
-                        sets = [at + r.u16(at + 10 + 2 * i) for i in range(r.u16(at + 8))]
+                        sets = [at + r.u16(at + 10 + 2 * i) for i in range(r.take(r.u16(at + 8)))]
                         parsed.append(("pairs", coverage, (x_advance, 2 + size1 + size2), sets, {}))
                     elif fmt == 2:
                         class1, class2 = _ClassDef(r, at + r.u16(at + 8)), _ClassDef(r, at + r.u16(at + 10))
@@ -266,7 +269,7 @@ class Kerning:
             length, coverage = r.u16(at + 2), r.u16(at + 4)
             if coverage >> 8 == 0 and coverage & 0x7 == 0x1:  # format 0, horizontal, not minimum or cross-stream
                 pairs: dict[tuple[int, int], int] = {}
-                count = r.u16(at + 6)
+                count = r.take(r.u16(at + 6))
                 for k in range(count):
                     p = at + 14 + 6 * k
                     pairs.setdefault((r.u16(p), r.u16(p + 2)), r.i16(p + 4))
@@ -285,7 +288,7 @@ class Kerning:
         assert r is not None
         values: dict[int, int] = {}
         try:
-            for k in range(r.u16(at)):
+            for k in range(r.take(r.u16(at))):
                 record = at + 2 + size * k
                 values.setdefault(r.u16(record), r.i16(record + 2 + x_advance) if x_advance >= 0 else 0)
         except FontFormatError:

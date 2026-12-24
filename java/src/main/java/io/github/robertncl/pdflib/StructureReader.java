@@ -195,10 +195,9 @@ final class StructureReader {
                 }
                 TextExtractor.Extractor extractor = TextExtractor.extract(reader, reader.page(content.page()));
                 page = new HashMap<>();
-                for (int i = 0; i < extractor.chunks.size(); i++) {
-                    TextExtractor.Mark mark = extractor.marks.get(i);
-                    if (mark != null && !extractor.chunks.get(i).text().isEmpty()) {
-                        page.computeIfAbsent(mark, m -> new ArrayList<>()).add(extractor.chunks.get(i));
+                for (TextExtractor.Piece piece : extractor.pieces()) {
+                    if (piece.mark() != null) {
+                        page.computeIfAbsent(piece.mark(), m -> new ArrayList<>()).add(piece.chunk());
                     }
                 }
                 if (kept.size() >= PAGES_KEPT) {

@@ -962,21 +962,17 @@ SHAPING_GLYPHS = [  # name, character, advance (1000 units per em)
 ]
 
 
-def shaping_font(layout):
-    """A TrueType font for shaping: with ``layout``, a GSUB (the ligatures fi, fl
-    and ffi; e as e.alt) and a GPOS that kerns; without, a legacy kern table."""
-    g = {name: i for i, (name, _, _) in enumerate(SHAPING_GLYPHS)}
-    widths = [w for _, _, w in SHAPING_GLYPHS]
-    mapping = {ord(c): i for i, (_, c, _) in enumerate(SHAPING_GLYPHS) if c}
+def basic_tables(widths, mapping, empty):
+    """The tables of a TrueType font of boxes, but for its name and layout; the glyphs ``empty`` have no outline."""
     glyf, loca = b"", []
     for i, w in enumerate(widths):
         loca.append(len(glyf))
-        if i != g["space"]:
+        if i not in empty:
             box = ttf_box(w, 700)
             glyf += box + b"\0" * (-len(box) % 4)
     loca.append(len(glyf))
     count = len(widths)
-    tables = {
+    return {
         b"head": struct.pack(">IIIIHHqqhhhhHHhhh", 0x00010000, 0x00010000, 0, 0x5F0F3CF5, 0x0003, 1000,
                              0, 0, 0, -200, 900, 800, 0, 8, 2, 1, 0),
         b"hhea": struct.pack(">IhhhHhhhhhhhhhhhH", 0x00010000, 800, -200, 0, max(widths), 0, -200, 900,
@@ -991,6 +987,15 @@ def shaping_font(layout):
         b"cmap": ttf_cmap(mapping),
         b"post": struct.pack(">IihhIIIII", 0x00030000, 0, -100, 50, 0, 0, 0, 0, 0),
     }
+
+
+def shaping_font(layout):
+    """A TrueType font for shaping: with ``layout``, a GSUB (the ligatures fi, fl
+    and ffi; e as e.alt) and a GPOS that kerns; without, a legacy kern table."""
+    g = {name: i for i, (name, _, _) in enumerate(SHAPING_GLYPHS)}
+    widths = [w for _, _, w in SHAPING_GLYPHS]
+    mapping = {ord(c): i for i, (_, c, _) in enumerate(SHAPING_GLYPHS) if c}
+    tables = basic_tables(widths, mapping, {g["space"]})
     if layout:
         # Ligatures, longest first: f f i, then f i and f l.
         ligature = lambda glyph, *components: u16s(glyph, len(components) + 1, *components)  # noqa: E731
@@ -1038,6 +1043,208 @@ def shaping_font(layout):
     ps_name = name.encode("utf-16-be")
     tables[b"name"] = u16s(0, 1, 18) + u16s(3, 1, 0x409, 6, len(ps_name), 0) + ps_name
     return sfnt(tables, 0x00010000)
+
+
+# -- A font for complex text: every GSUB and GPOS lookup type, with lookup flags and a GDEF table.
+
+COMPLEX_GLYPHS = [  # name, character, advance
+    (".notdef", None, 500), ("space", 0x20, 250), ("parenleft", 0x28, 300), ("parenright", 0x29, 310),
+    ("period", 0x2E, 240), ("one", 0x31, 510), ("two", 0x32, 520), ("a", 0x61, 480), ("e", 0x65, 470),
+    ("aacute", 0xE1, 480), ("alef", 0x627, 250), ("beh", 0x628, 800), ("lam", 0x644, 560), ("meem", 0x645, 600),
+    ("heh", 0x647, 570), ("tatweel", 0x640, 200), ("reh", 0x631, 400), ("hebrewalef", 0x5D0, 610),
+    ("hebrewbet", 0x5D1, 580), ("dagesh", 0x5BC, 90), ("qamats", 0x5B8, 0), ("fatha", 0x64E, 0),
+    ("kasra", 0x650, 0), ("shadda", 0x651, 120), ("acutecomb", 0x301, 0), ("dotbelowcomb", 0x323, 0),
+    # Forms and parts, which no character maps to
+    ("beh.init", None, 350), ("beh.medi", None, 360), ("beh.fina", None, 790), ("lam.init", None, 300),
+    ("lam.medi", None, 310), ("lam.fina", None, 550), ("meem.init", None, 420), ("meem.medi", None, 430),
+    ("meem.fina", None, 590), ("heh.init", None, 440), ("heh.medi", None, 450), ("heh.fina", None, 480),
+    ("alef.fina", None, 260), ("reh.fina", None, 410), ("lam_alef", None, 540), ("lam_alef.fina", None, 530),
+    ("dotbelow", None, 0), ("shadda_fatha", None, 0), ("a.alt", None, 490), ("e.alt", None, 475),
+    ("meem.wide", None, 700), ("reh.end", None, 405), ("one.alt", None, 515),
+]
+
+
+def complex_font():
+    g = {name: i for i, (name, _, _) in enumerate(COMPLEX_GLYPHS)}
+    widths = [w for _, _, w in COMPLEX_GLYPHS]
+    marks = ["dagesh", "qamats", "fatha", "kasra", "shadda", "acutecomb", "dotbelowcomb", "dotbelow", "shadda_fatha"]
+    ids = lambda names: sorted(g[n] for n in names.split())  # noqa: E731
+
+    def subtable(kind, coverage, *values, tail=b""):
+        """kind, offset to the coverage (put last), values, tail"""
+        head = u16s(kind, 4 + 2 * len(values) + len(tail), *values) + tail
+        return head + coverage
+
+    def single(pairs):  # format 2
+        pairs = sorted((g[a], g[b]) for a, b in pairs)
+        return subtable(2, coverage1([a for a, _ in pairs]), len(pairs), *[b for _, b in pairs])
+
+    def sequences(items):  # multiple and alternate substitution
+        items = sorted((g[a], [g[b] for b in bs]) for a, bs in items)
+        body, offsets = b"", []
+        for _, bs in items:
+            offsets.append(6 + 2 * len(items) + len(body))
+            body += u16s(len(bs), *bs)
+        return subtable(1, coverage1([a for a, _ in items]), len(items), *offsets, tail=body)
+
+    def ligatures(items):
+        first = {}
+        for new, *parts in items:
+            first.setdefault(g[parts[0]], []).append(u16s(g[new], len(parts), *[g[p] for p in parts[1:]]))
+        body, offsets = b"", []
+        for glyph in sorted(first):
+            offsets.append(6 + 2 * len(first) + len(body))
+            body += with_offsets(u16s(len(first[glyph])), first[glyph])
+        return subtable(1, coverage1(sorted(first)), len(first), *offsets, tail=body)
+
+    def chain3(before, inside, after, actions):  # coverages by name
+        lists = [[coverage1(ids(c)) for c in part] for part in (before, inside, after)]
+        size = 2 + sum(2 + 2 * len(part) for part in lists) + 2 + 4 * len(actions)
+        head, body = u16s(3), b""
+        for part in lists:
+            head += u16s(len(part))
+            for cover in part:
+                head += u16s(size + len(body))
+                body += cover
+        return head + u16s(len(actions)) + b"".join(u16s(*a) for a in actions) + body
+
+    def rule_sets(form, coverage, sets, classes=()):
+        """A context (one class table) or chained context (three) of format 1 or 2; sets are lists of rules."""
+        head_size = 4 + 2 * len(classes) + 2 + 2 * len(sets)
+        body, class_offsets, set_offsets = b"", [], []
+        for table in classes:
+            class_offsets.append(head_size + len(body))
+            body += table
+        for rules in sets:
+            set_offsets.append(head_size + len(body) if rules else 0)
+            if rules:
+                body += with_offsets(u16s(len(rules)), rules)
+        return u16s(form, head_size + len(body), *class_offsets, len(sets), *set_offsets) + body + coverage
+
+    def reverse(coverage, after, new):
+        ahead = coverage1(ids(after))
+        head_size = 10 + 2 + 2 * len(new)
+        return u16s(1, head_size, 0, 1, head_size + len(coverage), len(new), *new) + coverage + ahead
+
+    forms = [("beh", "init medi fina"), ("lam", "init medi fina"), ("meem", "init medi fina"),
+             ("heh", "init medi fina"), ("alef", "fina"), ("reh", "fina")]
+    form = lambda tag: single([(n, f"{n}.{tag}") for n, tags in forms if tag in tags.split()])  # noqa: E731
+    gsub = layout_table(
+        [(b"DFLT", [0, 9]), (b"arab", [0, 1, 2, 3, 4, 5, 6]), (b"latn", [7, 8])],
+        [(b"ccmp", [0]), (b"init", [1]), (b"medi", [2]), (b"fina", [3]), (b"rlig", [4, 5]), (b"calt", [6, 8, 9]),
+         (b"salt", [11]), (b"ccmp", [12]), (b"calt", [13]), (b"calt", [14])],
+        [
+            lookup(6, [chain3([], ["beh"], [], [(0, 7)])]),  # beh in two parts, through a chained context
+            lookup(1, [form("init")]), lookup(1, [form("medi")]), lookup(7, [extension(1, form("fina"))]),
+            lookup(4, [ligatures([("lam_alef", "lam.init", "alef.fina"), ("lam_alef.fina", "lam.medi", "alef.fina")])],
+                   0x0008),  # over marks
+            lookup(4, [ligatures([("shadda_fatha", "shadda", "fatha")])]),
+            # A context of glyphs (format 1): meem.init before heh.medi is wide
+            lookup(5, [rule_sets(1, coverage1(ids("meem.init")), [[u16s(2, 1, g["heh.medi"], 0, 10)]])], 0x0008),
+            lookup(2, [sequences([("beh", ["beh", "dotbelow"])])]),
+            # A chained context of classes (format 2): the last reh.fina after a meem or lam
+            lookup(6, [rule_sets(2, coverage1(ids("reh.fina")), [[], [u16s(1, 1, 1, 0, 1, 0, 11)]],
+                                 [classdef2([(g["lam.init"], g["meem.medi"], 1)]), classdef1(g["reh.fina"], [1]),
+                                  classdef1(0, [0])])], 0x0008),
+            lookup(8, [reverse(coverage1(ids("alef")), "alef.fina reh", [g["alef.fina"]])]),
+            lookup(1, [single([("meem.init", "meem.wide")])]),
+            lookup(3, [sequences([("reh.fina", ["reh.end", "reh.fina"])])]),
+            lookup(1, [single([("a", "a.alt")])]),
+            # A chained context of glyphs (format 1): e between a and one or two
+            lookup(6, [rule_sets(1, coverage1(ids("e")), [[u16s(1, g["a.alt"], 1, 1, g["one"], 1, 0, 15),
+                                                          u16s(1, g["a.alt"], 1, 1, g["two"], 1, 0, 15)]])], 0x0008),
+            # A context of coverages (format 3), which replaces one glyph by none
+            lookup(5, [u16s(3, 2, 1, 14, 20, 1, 16) + coverage1(ids("period")) + coverage1(ids("period"))]),
+            lookup(1, [single([("e", "e.alt")])]),
+            lookup(2, [sequences([("period", [])])]),
+        ])
+
+    anchor = lambda x, y: u16s(1, x, y)  # noqa: E731
+
+    def mark_array(items):  # (glyph, class, x, y)
+        items = sorted((g[n], c, x, y) for n, c, x, y in items)
+        size = 2 + 4 * len(items)
+        return coverage1([i[0] for i in items]), u16s(len(items)) + b"".join(
+            u16s(c, size + 6 * k) for k, (_, c, _, _) in enumerate(items)) + b"".join(
+            anchor(x, y) for _, _, x, y in items)
+
+    def anchors(rows):  # a matrix of anchors, some None
+        size = 2 + 2 * sum(len(row) for row in rows)
+        head, body = u16s(len(rows)), b""
+        for row in rows:
+            for place in row:
+                head += u16s(size + len(body) if place else 0)
+                body += anchor(*place) if place else b""
+        return head + body
+
+    def attach(mark_items, bases, classes, ligature=False):
+        """bases: name -> its row of anchors, or for a ligature a row for each component"""
+        cover, array = mark_array(mark_items)
+        names = sorted(bases, key=lambda n: g[n])
+        base_cover = coverage1([g[n] for n in names])
+        if ligature:
+            base = with_offsets(u16s(len(names)), [anchors(bases[n]) for n in names])
+        else:
+            base = anchors([bases[n] for n in names])
+        parts, offsets, at = [cover, base_cover, array, base], [], 12
+        for part in parts:
+            offsets.append(at)
+            at += len(part)
+        return u16s(1, offsets[0], offsets[1], classes, offsets[2], offsets[3]) + b"".join(parts)
+
+    letters = [n for n in g if n.split(".")[0] in ("alef", "beh", "lam", "meem", "heh", "reh", "tatweel")]
+    arabic_marks = [("fatha", 0, 40, 500), ("shadda", 0, 60, 510), ("shadda_fatha", 0, 70, 505), ("kasra", 1, 45, -60),
+                    ("dotbelow", 1, 30, -50)]
+    to_base = attach(arabic_marks, {n: [(widths[g[n]] // 2, 600 + g[n]), (widths[g[n]] // 2 - 7, -g[n])]
+                                    for n in letters}, 2)
+    to_ligature = attach(arabic_marks, {"lam_alef": [[(400, 700), (390, -20)], [(130, 720), None]],
+                                        "lam_alef.fina": [[(405, 705), (395, -25)], [(135, 725), (125, -30)]]}, 2, True)
+    to_mark = attach([("fatha", 0, 40, 500), ("kasra", 1, 45, -60)],
+                     {"shadda": [(65, 740), None], "dotbelow": [None, (33, -150)]}, 2)
+    others = attach([("dagesh", 0, 45, 300), ("qamats", 1, 80, -10), ("acutecomb", 2, 100, 520),
+                     ("dotbelowcomb", 1, 90, -15)],
+                    {"hebrewalef": [None, (300, 0), None], "hebrewbet": [(280, 310), (290, 0), None],
+                     "e": [None, (230, 0), (240, 530)], "e.alt": [None, (235, 0), (245, 535)],
+                     "a.alt": [None, (236, 0), (246, 536)]}, 3)
+    stacked = attach([("acutecomb", 0, 100, 520)], {"acutecomb": [(110, 760)]}, 1)
+
+    cursive_rows = [("meem.wide", None, (0, 40)), ("heh.medi", (450, 0), (0, 30)), ("heh.fina", (480, 0), None),
+                    ("reh.end", (405, 0), None)]
+    cursive_rows.sort(key=lambda row: g[row[0]])
+    size, body, records = 6 + 4 * len(cursive_rows), b"", b""
+    for _, entry, leave in cursive_rows:
+        for place in (entry, leave):
+            records += u16s(size + len(body) if place else 0)
+            body += anchor(*place) if place else b""
+    cursive = u16s(1, size + len(body), len(cursive_rows)) + records + body \
+        + coverage1([g[row[0]] for row in cursive_rows])
+
+    # Pairs, format 1, with a value for both glyphs: reh then beh.init or meem (right to left: moved and narrower)
+    pair_set = u16s(2, g["meem"], -30, -30, 5, g["beh.init"], -55, -55, 0)
+    pairs = u16s(1, 12 + len(pair_set), 0x0005, 0x0004, 1, 12) + pair_set + coverage1(ids("reh"))
+    latin_pairs = u16s(1, 12 + 6, 0x0004, 0, 1, 12) + u16s(1, g["e"], -45) + coverage1(ids("e"))
+    gpos = layout_table(
+        [(b"DFLT", [5]), (b"arab", [0, 1, 2, 3, 4]), (b"hebr", [5]), (b"latn", [5, 6, 7])],
+        [(b"curs", [0]), (b"mark", [1, 2]), (b"mkmk", [3]), (b"kern", [4]), (b"dist", [5, 7]), (b"mark", [8]),
+         (b"mkmk", [9]), (b"kern", [10])],
+        [
+            lookup(3, [cursive], 0x0009),  # right to left, over marks
+            lookup(4, [to_base]), lookup(5, [to_ligature]), lookup(6, [to_mark], 0x0100),  # marks of class 1 only
+            lookup(2, [pairs], 0x0008),
+            lookup(8, [chain3(["meem.fina meem"], ["space"], [], [(0, 6)])], 0x0008),  # a narrower space after meem
+            lookup(1, [u16s(1, 8, 0x0004, -70) + coverage1(ids("space"))]),
+            lookup(1, [u16s(2, 12, 0x0002, 2, -25, -35) + coverage1(ids("heh reh"))]),  # lowers two letters
+            lookup(4, [others]), lookup(6, [stacked]), lookup(9, [extension(2, latin_pairs)]),
+        ])
+    glyph_classes = classdef2([(g[n], g[n], 3 if n in marks else 2 if "_" in n else 1)
+                               for n in sorted(g, key=g.get) if n != ".notdef"])
+    attachment = classdef2(sorted((g[n], g[n], 1) for n in ("fatha", "kasra", "shadda", "dotbelow")))
+    gdef = u16s(1, 0, 12, 0, 0, 12 + len(glyph_classes)) + glyph_classes + attachment
+    font = basic_tables(widths, {c: i for i, (_, c, _) in enumerate(COMPLEX_GLYPHS) if c}, {g["space"]})
+    font.update({b"GSUB": gsub, b"GPOS": gpos, b"GDEF": gdef})
+    ps_name = "PdfLibComplex-Regular".encode("utf-16-be")
+    font[b"name"] = u16s(0, 1, 18) + u16s(3, 1, 0x409, 6, len(ps_name), 0) + ps_name
+    return sfnt(font, 0x00010000)
 
 
 # -- CCITT fax coding (ITU-T T.4 and T.6), to make CCITTFaxDecode test images.
@@ -1430,6 +1637,7 @@ def main():
         "fonts.ttc": collection([ttf_font(), cff_font()]),
         "font-shaping.ttf": shaping_font(layout=True),
         "font-kern.ttf": shaping_font(layout=False),
+        "font-complex.ttf": complex_font(),
         "images.pdf": images_pdf(),
         "lzw-zeros.bin": lzw_encode(bytes(2_000_000)),  # 2 MB from a few KB: for size limits
         **png_files(),

@@ -16,6 +16,7 @@ from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Sequence
 
 from .fonts import StandardFont
+from ._shaping import TextLine
 from .structure import _Element, begin, begin_part, end, marked, tagging
 from .truetype import TrueTypeFont
 
@@ -186,7 +187,7 @@ class _Placed:
     font: StandardFont | TrueTypeFont
     size: float
     leading: float
-    lines: list[bytes]
+    lines: list[TextLine]
     content_height: float
     resource: str = ""
     split: bool = False  # part of a split row: aligned to the top
@@ -237,7 +238,7 @@ def _fitting(table: Table, placed: list[_Placed], starts: list[int], y: float, b
 
 
 def _layout(table: Table, row: _Row, x: float, widths: list[float]) -> tuple[list[_Placed], float]:
-    from .document import wrap_text
+    from .document import wrap_lines
 
     placed = []
     height = 0.0
@@ -256,7 +257,7 @@ def _layout(table: Table, row: _Row, x: float, widths: list[float]) -> tuple[lis
         font = cell.font or (table.header_font if row.header else table.font)
         size = cell.size or table.size
         leading = table.leading if table.leading is not None else size * 1.2
-        lines = wrap_text(font, cell.text, size, inner)
+        lines = wrap_lines(font, cell.text, size, inner)
         content = _content_height(font, size, leading, len(lines))
         placed.append(_Placed(cell, left, width, font, size, leading, lines, content))
         height = max(height, content + 2 * table.padding)
@@ -331,7 +332,7 @@ def draw_table(page: "Page", table: Table, x: float, top: float, width: float, b
     for placed, _, _, _, _ in drawn:  # every font is checked before anything is drawn
         for p in placed:
             if p.cell.text:
-                p.resource = page._use_font(p.font, p.cell.text)
+                p.resource = page._use_font(p.font, p.cell.text, p.lines)
     # In a tagged document the table is a Table element of TR rows of TH and TD cells. A table
     # drawn on several pages is one element; its header rows on the later pages are artifacts.
     element = None
@@ -415,16 +416,16 @@ def _draw_row(page: "Page", table: Table, row: _Row, placed: list[_Placed], top:
         c.set_fill_rgb(*(p.cell.color or table.color))  # type: ignore[misc]
         c.begin_text().set_font(p.resource, p.size)
         baseline = text_top - p.font.ascent * p.size / 1000
-        for codes in p.lines:
-            line_width = p.font.code_width(codes) * p.size / 1000
+        for line in p.lines:
+            line_width = line.width * p.size / 1000
             if align == "left":
                 left = p.x + table.padding
             elif align == "center":
                 left = p.x + (p.width - line_width) / 2
             else:
                 left = p.x + p.width - table.padding - line_width
-            if codes:
-                c.set_text_matrix(1, 0, 0, 1, left, baseline).show_kerned(p.font.kerned(codes))
+            if line.codes:
+                line.show(c.set_text_matrix(1, 0, 0, 1, left, baseline), p.size)
             baseline -= p.leading
         c.end_text()
         end(page, cell)

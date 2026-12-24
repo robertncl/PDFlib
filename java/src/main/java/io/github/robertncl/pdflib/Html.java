@@ -1332,7 +1332,7 @@ final class Html {
 
         double width(Style s, String text) {
             Font font = font(s);
-            return font.codeWidth(font.encode(clean(font, text))) * s.size / 1000;
+            return font.line(clean(font, text)).width * s.size / 1000;
         }
 
         /** Height above and below the baseline of a line box for {@code s}, half-leading included. */
@@ -2036,17 +2036,17 @@ final class Html {
                     runs.get(runs.size() - 1).decorative = part.decorative;
                 }
             }
-            List<byte[]> codes = new ArrayList<>();
+            List<TextLine> shaped = new ArrayList<>();
             double total = 0;
             for (Part run : runs) {
                 if (run.image == null) {
                     Font font = font(run.style);
                     run.text = clean(font, run.text);
-                    byte[] encoded = font.encode(run.text);
-                    codes.add(encoded);
-                    run.width = font.codeWidth(encoded) * run.style.size / 1000;
+                    TextLine text = font.line(run.text);
+                    shaped.add(text);
+                    run.width = text.width * run.style.size / 1000;
                 } else {
-                    codes.add(new byte[0]);
+                    shaped.add(null);
                 }
             }
             for (Part run : runs) {
@@ -2080,8 +2080,8 @@ final class Html {
                 marker = null;
                 Font font = font(mk.style());
                 String text = clean(font, mk.text());
-                byte[] encoded = font.encode(text);
-                double mx = mk.right() - font.codeWidth(encoded) * mk.style().size / 1000;
+                TextLine label = font.line(text);
+                double mx = mk.right() - label.width * mk.style().size / 1000;
                 boolean opened = Structure.begin(pg, "Lbl");
                 String resource = pg.fontResource(font, text);
                 c.saveState();
@@ -2090,7 +2090,8 @@ final class Html {
                     c.setFillRgb(mc.red(), mc.green(), mc.blue());
                 }
                 c.beginText().setFont(resource, mk.style().size).setTextMatrix(1, 0, 0, 1, mx, baseline);
-                c.showKerned(font.kerned(encoded)).endText().restoreState();
+                label.show(c, mk.style().size);
+                c.endText().restoreState();
                 Structure.end(pg, opened);
             }
 
@@ -2137,7 +2138,7 @@ final class Html {
                         color = runColor;
                     }
                     c.setTextMatrix(1, 0, 0, 1, xs[i], baseline + run.style.rise);
-                    c.showKerned(font.kerned(codes.get(i)));
+                    shaped.get(i).show(c, run.style.size);
                 }
                 c.endText().restoreState();
                 Structure.end(pg, opened);

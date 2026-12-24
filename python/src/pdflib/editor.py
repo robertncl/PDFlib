@@ -52,6 +52,7 @@ from .filters import flate_encode
 from .graphics import Paint, ext_gstates, patterns, shadings
 from .errors import PdfPermissionError, PdfSyntaxError, PdfUnsupportedError
 from .fonts import StandardFont
+from ._shaping import TextLine
 from .truetype import TrueTypeFont
 from .images import Image
 from . import layers as _layers
@@ -274,8 +275,8 @@ class Editor(Tagging):
         self._tagged = bool(value)
 
     # Used by the drawing methods of Page.
-    def _use_font(self, font: StandardFont | TrueTypeFont, text: str) -> str:
-        return _use_font(self._fonts, self._glyphs, font, text)
+    def _use_font(self, font: StandardFont | TrueTypeFont, text: str, lines: list[TextLine] | None = None) -> str:
+        return _use_font(self._fonts, self._glyphs, font, text, lines)
 
     def _image_resource(self, image: Image) -> str:
         entry = self._images.get(id(image))
@@ -307,7 +308,7 @@ class Editor(Tagging):
         if font is not None and not isinstance(font, TrueTypeFont):
             raise TypeError("font is a TrueTypeFont")
         fill = self._fills[name] = plan_fill(self.reader, node, value, font)
-        record_text(self._use_font, fill.font, fill.texts, fill.typed)
+        record_text(self._use_font, fill.font, fill.texts, fill.typed, fill.lines)
 
     def add_layer(self, name: str, visible: bool = True, *, printable: bool | None = None, locked: bool = False,
                   parent: Layer | None = None) -> Layer:

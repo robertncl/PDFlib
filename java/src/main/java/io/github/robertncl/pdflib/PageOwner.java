@@ -1,10 +1,17 @@
 package io.github.robertncl.pdflib;
 
+import java.util.List;
+
 /** What a {@link Page}'s drawing methods need from the document it belongs to. */
 interface PageOwner {
 
     /** The resource name for a font, the same for every page of the owner; {@code text} is drawn with it. */
-    String fontResource(Font font, String text);
+    default String fontResource(Font font, String text) {
+        return fontResource(font, text, null);
+    }
+
+    /** As above; {@code lines} are those the text was broken into, or null. */
+    String fontResource(Font font, String text, List<TextLine> lines);
 
     /** The resource name for an image, the same for every page of the owner. */
     String imageResource(Image image);

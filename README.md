@@ -41,6 +41,7 @@ same calls produce byte-identical files in every language.
 | TrueType fonts: embedding with subsetting, any Unicode text | ✅ | ✅ | ✅ |
 | OpenType CFF fonts (`.otf`, subset) and font collections (`.ttc`, `.otc`) | ✅ | ✅ | ✅ |
 | Ligatures (GSUB `liga`) and kerning (GPOS `kern`, `kern` table) for TrueType/OpenType fonts | ✅ | ✅ | ✅ |
+| Arabic, Hebrew and other right-to-left text: bidirectional order, joined letters, placed marks (GSUB, GPOS) | ✅ | ✅ | ✅ |
 | Object streams and cross-reference streams on output | ✅ | ✅ | ✅ |
 | Image extraction (JPEG and JPEG 2000 as they are, others as PNG); CCITT fax, JPEG, JPEG 2000 and JBIG2 decoding | ✅ | ✅ | ✅ |
 | HTML and CSS to PDF (basic: blocks, inline styles, lists, tables, images, links) | ✅ | ✅ | ✅ |
@@ -121,6 +122,11 @@ encoding (Standard, WinAnsi, MacRoman, the Symbol font's, with `Differences`
 and Adobe glyph names, including `uniXXXX` and `uXXXXX`). Composite (Type 0)
 fonts are read through their embedded CMaps and Identity-H/V.
 
+`extract_text` gives right-to-left lines in reading order, and uses `ActualText` where a file has
+it. The order is worked out from the letters on the line, as a PDF does not record it, so a line
+that mixes both directions can come out differently from how it was written. `extract_chunks` gives
+the characters from left to right, as they are drawn.
+
 Without a ToUnicode map, text in the predefined CJK CMaps (ISO 32000-1 Table 118) is also read:
 
 - Unicode: UCS-2, UTF-16, UTF-8, UTF-32;
@@ -140,7 +146,8 @@ font's default width. That only affects how spaces between words are inferred.
 
 Not yet: CNS-EUC and Johab CMaps; Identity-H fonts with neither ToUnicode nor an embedded `cmap`,
 which need Adobe's CID-to-Unicode tables; Type 3 glyph
-procedures, marked-content `ActualText`, and text in annotations. For untrusted
+procedures, and text in annotations. Marked content with an `ActualText` gives that text in
+place of what its glyphs map to. For untrusted
 files, the work for one page is capped at two million content operators and
 256 MiB of content (`MAX_CONTENT_BYTES`), counting a form's content each time it
 is drawn, so forms that draw each other many times over cannot run for hours,
@@ -465,7 +472,7 @@ drawn in a way the subsetter does not follow (arithmetic, or an accented letter 
 two others). A font taken from a collection (`.ttc` or `.otc`, by index) is written out as a font
 file of its own.
 
-Text is shaped simply. The font's ligatures (GSUB `liga`: single and ligature substitutions) are
+The font's ligatures (GSUB `liga`: single and ligature substitutions) are
 formed within words. Pairs are kerned with the GPOS `kern` feature (pair adjustment, by glyph and
 by class), or else with the legacy `kern` table. Kerned text is written with `TJ`, and the
 measured widths include the kerning, so wrapping and alignment match what is drawn. A ligature
@@ -474,15 +481,43 @@ copies and extracts as the letters it replaces. Turn either off before drawing w
 `setKerning(false)`; in .NET, the `Ligatures` and `Kerning` properties. A damaged layout table is
 ignored, and the font then draws without shaping.
 
+Right-to-left text, connected scripts and combining marks work in the same calls, with a font that
+has them:
+
+```python
+font = TrueTypeFont.open("Amiri-Regular.ttf")
+page.draw_text("السعر 1,250 ريال (خصم 10%)", 72, 700, font=font, size=16)
+page.draw_text_box(text, 72, 660, width=300, font=font, size=14, align="right")
+```
+
+- Strings are in reading order, as they are typed. Each line is put in its visual order with the
+  Unicode bidirectional algorithm (UAX #9), including brackets, numbers and the direction controls.
+  A paragraph's direction comes from its first strong letter. Text stays left-aligned unless you ask
+  for `right`.
+- Letters of Arabic, Syriac and the other joining scripts take their initial, medial, final and
+  isolated forms, also across a line break inside a word. The font's GSUB lookups of all types are
+  applied, and its GPOS lookups place marks and connected letters. If a font has no glyph for an
+  accented letter it is drawn as the letter and its mark, and the other way round.
+- `font.ligatures = False` leaves the ligatures a script requires, such as lam-alef.
+- Copying and searching give the characters back. Where glyphs do not stand for characters one by
+  one, the PDF says what they are with `ActualText`. That is up to the viewer: some ignore it, or
+  give words of a line in another order.
+- Text without such characters is drawn exactly as before.
+
+`draw_text`, text boxes, tables, form fields, annotations and HTML all use this. In HTML, each run
+of one style is ordered by itself: there is no `dir` attribute yet, so a right-to-left line of
+several styles comes out in the wrong order.
+
 The font's embedding permissions are honored (OS/2 `fsType`): a restricted
 font is refused, and a font that may not be subset is embedded whole. Fonts are
 read defensively: a damaged or hostile font raises `FontFormatError`
 (`FontFormatException` in Java and .NET), never reads out of bounds, and
 cannot loop through composite glyphs.
 
-Not yet: complex shaping (contextual lookups, mark positioning, lookup flags,
-Arabic, Indic and other complex scripts, right-to-left order), kerning for the
-standard fonts, and vertical writing. CFF2 (variable `.otf`) fonts are refused.
+Not yet: Indic and other scripts whose letters change places (Devanagari, Khmer,
+Myanmar), Arabic with fonts that have only the old presentation forms and no
+GSUB table, the extra final forms of Syriac alaph, kerning for the standard fonts,
+and vertical writing. CFF2 (variable `.otf`) fonts are refused.
 
 ## HTML
 

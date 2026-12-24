@@ -205,7 +205,7 @@ public final class ContentBuilder {
     }
 
     /**
-     * Shows runs of codes ({@code byte[]}) with position adjustments ({@code Integer}, in
+     * Shows runs of codes ({@code byte[]}) with position adjustments ({@code Integer} or {@code Long}, in
      * thousandths of the font size) between them (TJ, 9.4.3); one run alone is shown with Tj.
      */
     public ContentBuilder showKerned(java.util.List<Object> parts) {
@@ -220,12 +220,29 @@ public final class ContentBuilder {
             if (parts.get(i) instanceof byte[] codes) {
                 new PdfString(codes).writeTo(out);
             } else {
-                PdfObject.writeAscii(out, PdfReal.format((Integer) parts.get(i)));
+                PdfObject.writeAscii(out, PdfReal.format(((Number) parts.get(i)).doubleValue()));
             }
         }
         out.write(']');
         out.write(' ');
         return op("TJ");
+    }
+
+    /** Raises the text that follows above the baseline (9.3.7). */
+    public ContentBuilder setTextRise(double rise) {
+        PdfObject.writeAscii(out, PdfReal.format(rise) + " ");
+        return op("Ts");
+    }
+
+    /**
+     * Begins a marked-content sequence that stands for {@code text}, whatever its glyphs map to
+     * (ActualText, 14.9.4): {@code /Span <</ActualText (...)>> BDC}.
+     */
+    public ContentBuilder beginActualText(String text) {
+        PdfObject.writeAscii(out, "/Span <</ActualText ");
+        PdfString.text(text).writeTo(out);
+        PdfObject.writeAscii(out, ">> ");
+        return op("BDC");
     }
 
     /** Begins a marked-content sequence (14.6): {@code /tag BMC}. */

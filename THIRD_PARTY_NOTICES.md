@@ -22,6 +22,64 @@ tables that text extraction uses to turn character codes back into Unicode:
 - `java/src/main/java/io/github/robertncl/pdflib/EncodingData.java`
 - `dotnet/src/PdfLib/EncodingData.cs`
 
-Each generated file says that it was derived from the AFM files. No other
-third-party code or data is included in the libraries. pypdf, PDFBox and PdfPig
-are used only by the test suites and are not distributed with this project.
+Each generated file says that it was derived from the AFM files.
+
+## Unicode Character Database
+
+`tools/gen_unicode.py` reads files of the Unicode Character Database 16.0.0,
+which are not in this repository, and writes the character properties that
+right-to-left text and shaping need into generated source files:
+
+- `python/src/pdflib/_unicode_tables.py`
+- `java/src/main/java/io/github/robertncl/pdflib/UnicodeTables.java`
+- `dotnet/src/PdfLib/UnicodeTables.cs`
+
+`testdata/bidi.txt`, used only by the test suites, is a selection of the cases in
+its `BidiCharacterTest.txt`. These files are under the following license:
+
+```
+UNICODE LICENSE V3
+
+COPYRIGHT AND PERMISSION NOTICE
+
+Copyright © 1991-2026 Unicode, Inc.
+
+NOTICE TO USER: Carefully read the following legal agreement. BY
+DOWNLOADING, INSTALLING, COPYING OR OTHERWISE USING DATA FILES, AND/OR
+SOFTWARE, YOU UNEQUIVOCALLY ACCEPT, AND AGREE TO BE BOUND BY, ALL OF THE
+TERMS AND CONDITIONS OF THIS AGREEMENT. IF YOU DO NOT AGREE, DO NOT
+DOWNLOAD, INSTALL, COPY, DISTRIBUTE OR USE THE DATA FILES OR SOFTWARE.
+
+Permission is hereby granted, free of charge, to any person obtaining a
+copy of data files and any associated documentation (the "Data Files") or
+software and any associated documentation (the "Software") to deal in the
+Data Files or Software without restriction, including without limitation
+the rights to use, copy, modify, merge, publish, distribute, and/or sell
+copies of the Data Files or Software, and to permit persons to whom the
+Data Files or Software are furnished to do so, provided that either (a)
+this copyright and permission notice appear with all copies of the Data
+Files or Software, or (b) this copyright and permission notice appear in
+associated Documentation.
+
+THE DATA FILES AND SOFTWARE ARE PROVIDED "AS IS", WITHOUT WARRANTY OF ANY
+KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT OF
+THIRD PARTY RIGHTS.
+
+IN NO EVENT SHALL THE COPYRIGHT HOLDER OR HOLDERS INCLUDED IN THIS NOTICE
+BE LIABLE FOR ANY CLAIM, OR ANY SPECIAL INDIRECT OR CONSEQUENTIAL DAMAGES,
+OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS,
+WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION,
+ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THE DATA
+FILES OR SOFTWARE.
+
+Except as contained in this notice, the name of a copyright holder shall
+not be used in advertising or otherwise to promote the sale, use or other
+dealings in these Data Files or Software without prior written
+authorization of the copyright holder.
+```
+
+## Other
+
+No other third-party code or data is included in the libraries. pypdf, PDFBox and
+PdfPig are used only by the test suites and are not distributed with this project.

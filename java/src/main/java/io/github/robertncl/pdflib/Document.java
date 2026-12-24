@@ -179,8 +179,8 @@ public final class Document implements PageOwner {
     }
 
     @Override
-    public String fontResource(Font font, String text) {
-        return Font.use(fonts, glyphs, font, text);
+    public String fontResource(Font font, String text, List<TextLine> lines) {
+        return Font.use(fonts, glyphs, font, text, lines);
     }
 
     /**

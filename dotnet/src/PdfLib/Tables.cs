@@ -216,7 +216,7 @@ public sealed class Table
 
     /// <summary>A cell laid out: where it is, its style and its lines.</summary>
     private sealed record Placed(Cell Cell, double X, double Width, Font Font, double Size, double Leading,
-        List<byte[]> Lines, double ContentHeight, bool Split = false);
+        List<TextLine> Lines, double ContentHeight, bool Split = false);
 
     /// <summary>
     /// Laid-out cells of a row, or of part of one: <paramref name="Number"/> is the body row index
@@ -249,7 +249,7 @@ public sealed class Table
         for (int i = 0; i < full.Cells.Count; i++)
         {
             Placed p = full.Cells[i];
-            List<byte[]> lines = p.Lines.GetRange(starts[i], counts[i]);
+            List<TextLine> lines = p.Lines.GetRange(starts[i], counts[i]);
             cells.Add(p with { Lines = lines, ContentHeight = ContentHeight(p.Font, p.Size, p.Leading, lines.Count), Split = true });
         }
         return new Laid(cells, PartHeight(full, counts), full.Row, number, before);
@@ -309,7 +309,7 @@ public sealed class Table
             Font f = cell.Font ?? (row.Header ? HeaderFont : Font);
             double s = cell.Size ?? _size;
             double lead = _leading ?? s * 1.2;
-            List<byte[]> lines = f.Wrap(cell.Text, s, inner);
+            List<TextLine> lines = f.WrapLines(cell.Text, s, inner);
             double content = ContentHeight(f, s, lead, lines.Count);
             placed.Add(new Placed(cell, left, width, f, s, lead, lines, content));
             height = Math.Max(height, content + 2 * _padding);
@@ -416,7 +416,7 @@ public sealed class Table
             {
                 if (p.Cell.Text.Length > 0)
                 {
-                    resources[p] = page.FontResource(p.Font, p.Cell.Text);
+                    resources[p] = page.FontResource(p.Font, p.Cell.Text, p.Lines);
                 }
             }
         }
@@ -542,18 +542,18 @@ public sealed class Table
             c.SetFillRgb(fill.Red, fill.Green, fill.Blue);
             c.BeginText().SetFont(resources[p], p.Size);
             double baseline = textTop - p.Font.Ascent * p.Size / 1000;
-            foreach (byte[] codes in p.Lines)
+            foreach (TextLine line in p.Lines)
             {
-                double lineWidth = p.Font.CodeWidth(codes) * p.Size / 1000;
+                double lineWidth = line.Width * p.Size / 1000;
                 double left = a switch
                 {
                     Align.Left => p.X + _padding,
                     Align.Center => p.X + (p.Width - lineWidth) / 2,
                     _ => p.X + p.Width - _padding - lineWidth,
                 };
-                if (codes.Length > 0)
+                if (line.Codes.Length > 0)
                 {
-                    c.SetTextMatrix(1, 0, 0, 1, left, baseline).ShowKerned(p.Font.Kerned(codes));
+                    line.Show(c.SetTextMatrix(1, 0, 0, 1, left, baseline), p.Size);
                 }
                 baseline -= p.Leading;
             }

@@ -298,7 +298,8 @@ public sealed class Editor : IPageOwner
         return page;
     }
 
-    string IPageOwner.FontResource(Font font, string text) => Font.Use(_fonts, _glyphs, font, text);
+    string IPageOwner.FontResource(Font font, string text, IEnumerable<TextLine>? lines) =>
+        Font.Use(_fonts, _glyphs, font, text, lines);
 
     string IPageOwner.ImageResource(Image image)
     {
@@ -359,7 +360,7 @@ public sealed class Editor : IPageOwner
             throw new ArgumentException($"the document has no field named '{name}'");
         }
         Forms.Fill fill = Forms.PlanFill(Reader, node, value, font);
-        Forms.RecordText(this, fill.Font, fill.Texts, fill.Typed);
+        Forms.RecordText(this, fill.Font, fill.Texts, fill.Typed, fill.Lines);
         int index = _fills.FindIndex(f => f.Name == name);
         if (index >= 0)
         {

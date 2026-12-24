@@ -166,6 +166,11 @@ class ContentBuilder:
     def next_line(self) -> "ContentBuilder":
         return self._op(b"T*")
 
+    def set_text_rise(self, rise: float) -> "ContentBuilder":
+        """Raise the text that follows above the baseline (9.3.7)."""
+        self._out += _num(rise) + b" "
+        return self._op(b"Ts")
+
     def show_text(self, codes: bytes) -> "ContentBuilder":
         """Show already-encoded character codes (see :meth:`StandardFont.encode`)."""
         self._out += PdfString(codes).to_bytes() + b" "
@@ -198,6 +203,12 @@ class ContentBuilder:
         if not isinstance(mcid, int) or mcid < 0:
             raise ValueError("an MCID is a non-negative whole number")
         self._out += b"<</MCID %d>> " % mcid
+        return self._op(b"BDC")
+
+    def begin_actual_text(self, text: str) -> "ContentBuilder":
+        """Begin a marked-content sequence that stands for ``text``, whatever its
+        glyphs map to (ActualText, 14.9.4): ``/Span <</ActualText (...)>> BDC``."""
+        self._out += b"/Span <</ActualText " + PdfString.text(text).to_bytes() + b">> "
         return self._op(b"BDC")
 
     def end_marked_content(self) -> "ContentBuilder":
