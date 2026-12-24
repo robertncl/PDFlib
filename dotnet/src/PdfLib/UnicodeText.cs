@@ -51,6 +51,9 @@ internal static class UnicodeText
     private static readonly HashSet<int> Closing = new();
     private static readonly Dictionary<(int, int), int> Composed = new();
     private static readonly Dictionary<int, int[]> Decomposed = new();
+    private static readonly Dictionary<int, int[]> Splits = new();
+    private static readonly Runs SyllabicRuns = new Runs(UnicodeTables.Syllabic);
+    private static readonly Runs PlaceRuns = new Runs(UnicodeTables.Places);
 
     static UnicodeText()
     {
@@ -70,6 +73,11 @@ internal static class UnicodeText
         {
             Composed[(parts[i], parts[i + 1])] = parts[i + 2];
             Decomposed[parts[i + 2]] = new[] { parts[i], parts[i + 1] };
+        }
+        parts = Numbers(UnicodeTables.Splits);
+        for (int i = 0; i < parts.Length; i += 3)
+        {
+            Splits[parts[i]] = new[] { parts[i + 1], parts[i + 2] };
         }
     }
 
@@ -132,6 +140,17 @@ internal static class UnicodeText
         return CombiningRuns.Of(c);
     }
 
+    /// <summary>What a character is in a syllable, for scripts written in them: see <see cref="Syllables"/>.</summary>
+    internal static int Syllabic(int c) => SyllabicRuns.Of(c);
+
+    /// <summary>The side of its letter a sign goes on, for scripts written in syllables: see
+    /// <see cref="Syllables"/>.</summary>
+    internal static int Side(int c) => PlaceRuns.Of(c);
+
+    /// <summary>The two signs that make up a vowel sign, or the letter and nukta of a letter that is always written
+    /// so; or null.</summary>
+    internal static int[]? Split(int c) => Splits.GetValueOrDefault(c);
+
     /// <summary>The OpenType tag of a character's script; <c>zyyy</c> for common characters and <c>zinh</c> for
     /// those that take the script of the one before.</summary>
     internal static string ScriptTag(int c)
@@ -166,7 +185,7 @@ internal static class UnicodeText
     }
 
     /// <summary>Whether drawing <c>text</c> takes more than one glyph after another, left to right: it has
-    /// letters written right to left or joined, or combining marks.</summary>
+    /// letters written right to left, joined or in syllables, or combining marks.</summary>
     internal static bool IsComplex(string text)
     {
         return CodePoints(text).Any(c =>
@@ -178,7 +197,7 @@ internal static class UnicodeText
             int t = BidiClass(c);
             int j = JoiningType(c);
             return t == Rtl || t == AL || t == AN || t == RLE || t == RLO || t == RLI || JoinsRight <= j && j <= JoinsBoth
-                    || CombiningClass(c) != 0;
+                    || CombiningClass(c) != 0 || 0x900 <= c && c < 0x2000 && Syllabic(c) != 0;
         });
     }
 
@@ -678,10 +697,19 @@ internal static class UnicodeText
         return CodePoints(text).Any(c => c >= 0x590 && (BidiClass(c) == Rtl || BidiClass(c) == AL));
     }
 
-    /// <summary>Whether <c>text</c> has only marks, which are drawn over a letter.</summary>
+    /// <summary>Whether <c>text</c> has only marks, which are drawn over a letter; those of scripts written in
+    /// syllables may take room of their own.</summary>
     internal static bool IsMarks(string text)
     {
-        return CodePoints(text).All(c => c >= 0x300 && BidiClass(c) == NSM);
+        return CodePoints(text).All(c => c >= 0x300 && BidiClass(c) == NSM && Syllabic(c) == 0);
+    }
+
+    /// <summary>Whether <c>c</c> follows a letter in a script written in syllables, so that no word starts with
+    /// it.</summary>
+    internal static bool IsSign(int c)
+    {
+        int kind = Syllabic(c);
+        return 3 <= kind && kind <= 8 && Side(c) != 1 || 13 <= kind && kind <= 15 || kind == 17 || kind == 19;
     }
 
     /// <summary><c>text</c>, in the order it is read, as it is seen from left to right.</summary>

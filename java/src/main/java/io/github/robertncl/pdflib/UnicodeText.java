@@ -60,12 +60,15 @@ final class UnicodeText {
     private static final Runs JOINING = new Runs(UnicodeTables.JOINING);
     private static final Runs COMBINING = new Runs(UnicodeTables.COMBINING);
     private static final Runs SCRIPTS = new Runs(UnicodeTables.SCRIPTS);
+    private static final Runs SYLLABIC = new Runs(UnicodeTables.SYLLABIC);
+    private static final Runs PLACES = new Runs(UnicodeTables.PLACES);
     private static final String[] TAGS = UnicodeTables.SCRIPT_TAGS.split(",");
     private static final Map<Integer, Integer> MIRRORS = new HashMap<>();
     private static final Set<Integer> OPENING = new HashSet<>();
     private static final Set<Integer> CLOSING = new HashSet<>();
     private static final Map<Long, Integer> COMPOSED = new HashMap<>();
     private static final Map<Integer, int[]> DECOMPOSED = new HashMap<>();
+    private static final Map<Integer, int[]> SPLITS = new HashMap<>();
 
     static {
         int[] pairs = numbers(UnicodeTables.MIRRORS);
@@ -81,6 +84,10 @@ final class UnicodeText {
         for (int i = 0; i < parts.length; i += 3) {
             COMPOSED.put((long) parts[i] << 32 | parts[i + 1], parts[i + 2]);
             DECOMPOSED.put(parts[i + 2], new int[] {parts[i], parts[i + 1]});
+        }
+        parts = numbers(UnicodeTables.SPLITS);
+        for (int i = 0; i < parts.length; i += 3) {
+            SPLITS.put(parts[i], new int[] {parts[i + 1], parts[i + 2]});
         }
     }
 
@@ -134,6 +141,16 @@ final class UnicodeText {
         return COMBINING.of(c);
     }
 
+    /** What a character is in a syllable, for scripts written in them: see {@link Syllables}. */
+    static int syllabic(int c) {
+        return SYLLABIC.of(c);
+    }
+
+    /** The side of its letter a sign goes on, for scripts written in syllables: see {@link Syllables}. */
+    static int side(int c) {
+        return PLACES.of(c);
+    }
+
     /**
      * The OpenType tag of a character's script; {@code zyyy} for common characters and {@code zinh}
      * for those that take the script of the one before.
@@ -157,6 +174,14 @@ final class UnicodeText {
         return DECOMPOSED.get(c);
     }
 
+    /**
+     * The two signs that make up a vowel sign, or the letter and nukta of a letter that is always
+     * written so; or null.
+     */
+    static int[] split(int c) {
+        return SPLITS.get(c);
+    }
+
     /** Whether {@code c} only controls the layout, and is never seen itself. */
     static boolean isIgnorable(int c) {
         return 0x200B <= c && c <= 0x200F || 0x202A <= c && c <= 0x202E || 0x2060 <= c && c <= 0x206F || c == 0x034F
@@ -166,7 +191,7 @@ final class UnicodeText {
 
     /**
      * Whether drawing {@code text} takes more than one glyph after another, left to right: it has
-     * letters written right to left or joined, or combining marks.
+     * letters written right to left, joined or in syllables, or combining marks.
      */
     static boolean isComplex(String text) {
         return text.codePoints().anyMatch(c -> {
@@ -176,7 +201,7 @@ final class UnicodeText {
             int t = bidiClass(c);
             int j = joiningType(c);
             return t == R || t == AL || t == AN || t == RLE || t == RLO || t == RLI || RIGHT <= j && j <= DUAL
-                    || combiningClass(c) != 0;
+                    || combiningClass(c) != 0 || 0x900 <= c && c < 0x2000 && syllabic(c) != 0;
         });
     }
 
@@ -567,9 +592,18 @@ final class UnicodeText {
         return text.codePoints().anyMatch(c -> c >= 0x590 && (bidiClass(c) == R || bidiClass(c) == AL));
     }
 
-    /** Whether {@code text} has only marks, which are drawn over a letter. */
+    /**
+     * Whether {@code text} has only marks, which are drawn over a letter; those of scripts written in
+     * syllables may take room of their own.
+     */
     static boolean isMarks(String text) {
-        return text.codePoints().allMatch(c -> c >= 0x300 && bidiClass(c) == NSM);
+        return text.codePoints().allMatch(c -> c >= 0x300 && bidiClass(c) == NSM && syllabic(c) == 0);
+    }
+
+    /** Whether {@code c} follows a letter in a script written in syllables, so that no word starts with it. */
+    static boolean isSign(int c) {
+        int kind = syllabic(c);
+        return 3 <= kind && kind <= 8 && side(c) != 1 || 13 <= kind && kind <= 15 || kind == 17 || kind == 19;
     }
 
     /** {@code text}, in the order it is read, as it is seen from left to right. */

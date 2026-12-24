@@ -28,7 +28,7 @@ from ._encodings import ENCODINGS, NAMES
 from ._standard14 import FONTS as _STANDARD14
 from ._standard14 import WIN_ANSI as _WIN_ANSI_CODES
 from .errors import PdfError, PdfSyntaxError
-from ._unicode import is_marks, to_logical, to_visual
+from ._unicode import is_marks, is_sign, to_logical, to_visual
 from .objects import (
     PdfArray,
     PdfDictionary,
@@ -991,7 +991,7 @@ def _layout(chunks: list[TextChunk]) -> str:
         previous_end = None
         for _, _, start, _, end, chunk in line:
             if previous_end is not None and text and not text.endswith(" ") and not chunk.text.startswith(" "):
-                if start - previous_end > chunk.space_width * 0.5:
+                if start - previous_end > chunk.space_width * 0.5 and not is_sign(ord(chunk.text[0])):
                     text += " "
             text += chunk.text
             previous_end = end if previous_end is None else max(previous_end, end)

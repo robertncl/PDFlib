@@ -5,6 +5,7 @@ namespace PdfLib;
 /// the OpenType specification describe: the bidirectional algorithm gives the order of the line (see
 /// <c>UnicodeText</c>); cursive letters, such as Arabic, get the form their neighbors call for (The Unicode
 /// Standard, 9.2: the <c>isol</c>, <c>fina</c>, <c>medi</c> and <c>init</c> features; see <c>Paragraph</c>);
+/// scripts written in syllables, such as Devanagari, are put in the order they are drawn (see <c>Syllables</c>);
 /// all GSUB lookup types apply, for the features <c>ccmp</c>, <c>locl</c>, <c>rlig</c>, <c>calt</c>,
 /// <c>rclt</c>, <c>liga</c> and <c>clig</c>, with lookup flags and the GDEF table; all GPOS lookup types apply,
 /// for <c>kern</c>, <c>mark</c>, <c>mkmk</c>, <c>curs</c>, <c>dist</c>, <c>abvm</c> and <c>blwm</c>. A font is
@@ -116,6 +117,26 @@ internal sealed class Shaping
 
         public string Said { get; set; } = "";
 
+        // For scripts written in syllables, see Syllables: what its character is, that character, its
+        // syllable, its place there, the features it is for, whether a ligature or a multiple
+        // substitution made it, and whether it is only there to control the shaping.
+
+        public int KindOf { get; set; }
+
+        public int Character { get; set; }
+
+        public int Syllable { get; set; }
+
+        public int Place { get; set; }
+
+        public int Mask { get; set; }
+
+        public bool Ligated { get; set; }
+
+        public bool Multiplied { get; set; }
+
+        public bool Hidden { get; set; }
+
         public Glyph(int glyph, string text, int kind, string form, bool split, int start, int end)
         {
             Id = glyph;
@@ -199,6 +220,7 @@ internal sealed class Shaping
         // The run being shaped
         private long _work;
         private string _form = "";
+        private readonly HashSet<string> _old = new(); // newer script tags the font has only the older one of
 
         private protected Table(Layout.IReader? r, GlyphClasses gdef, int numGlyphs, int extension, int context, int chained)
         {
@@ -222,6 +244,12 @@ internal sealed class Shaping
         private protected List<Glyph> Run { get; private set; } = new();
 
         private protected int Numbers { get; set; }
+
+        /// <summary>Only glyphs with it in their mask.</summary>
+        private protected int Bit { get; set; }
+
+        /// <summary>Only within a syllable.</summary>
+        private protected bool Inside { get; set; }
 
         // -- reading ----------------------------------------------------------------
 
@@ -269,7 +297,12 @@ internal sealed class Shaping
                 scripts.TryAdd(R.Tag(scriptList + 2 + 6L * i), (long)scriptList + R.U16(scriptList + 6 + 6L * i));
             }
             long table = 0;
-            foreach (string name in new[] { script, "DFLT", "dflt", "latn" })
+            string newer = Syllables.NewTag(script);
+            if (newer != script && !scripts.ContainsKey(newer) && scripts.ContainsKey(script))
+            {
+                _old.Add(newer);
+            }
+            foreach (string name in new[] { newer, script, "DFLT", "dflt", "latn" })
             {
                 if (scripts.TryGetValue(name, out table))
                 {
@@ -321,7 +354,11 @@ internal sealed class Shaping
             return output;
         }
 
-        private Lookup? GetLookup(int index)
+        /// <summary>Whether the font follows the older specification of the script with (newer) tag
+        /// <paramref name="tag"/>.</summary>
+        public bool HasOldTag(string tag) => _old.Contains(tag);
+
+        private protected Lookup? GetLookup(int index)
         {
             if (_lookups.TryGetValue(index, out Lookup? found))
             {
@@ -388,6 +425,14 @@ internal sealed class Shaping
 
         // -- applying lookups ----------------------------------------------------------
 
+        /// <summary>Puts other glyphs in the place of the run, which is returned.</summary>
+        private protected List<Glyph> Swap(List<Glyph> glyphs)
+        {
+            List<Glyph> before = Run;
+            Run = glyphs;
+            return before;
+        }
+
         private protected void Begin(List<Glyph> glyphs)
         {
             Run = glyphs;
@@ -439,11 +484,12 @@ internal sealed class Shaping
 
         private bool Takes(int i)
         {
-            return _form.Length == 0 || Run[i].Form == _form;
+            Glyph g = Run[i];
+            return (_form.Length == 0 || g.Form == _form) && (Bit == 0 || (g.Mask & Bit) != 0);
         }
 
         /// <summary>Whether the lookup's flags say to pass over glyph <c>i</c>.</summary>
-        private bool Skips(Lookup lookup, int i)
+        private protected bool Skips(Lookup lookup, int i)
         {
             return Skips(lookup.Flag, lookup.MarkSet, i);
         }
@@ -486,9 +532,14 @@ internal sealed class Shaping
         /// over; or -1.</summary>
         private protected int Next(Lookup lookup, int i, int by)
         {
+            int syllable = Run[i].Syllable;
             for (i += by; i >= 0 && i < Run.Count; i += by)
             {
                 Step();
+                if (Inside && Run[i].Syllable != syllable)
+                {
+                    return -1;
+                }
                 if (!Skips(lookup, i))
                 {
                     return i;
@@ -498,7 +549,7 @@ internal sealed class Shaping
         }
 
         /// <summary>Applies a lookup at glyph <c>i</c>: where to go on, or -1 if it does not apply.</summary>
-        private int Apply(Lookup lookup, int i, int depth)
+        private protected int Apply(Lookup lookup, int i, int depth)
         {
             foreach (var (at, index) in Candidates(lookup, Run[i].Id))
             {
@@ -562,10 +613,21 @@ internal sealed class Shaping
         {
             for (int k = 0; k < count; k++)
             {
-                i = Next(lookup, i, by);
-                if (i < 0 || !test(R.U16(at + 2L * k), Run[i].Id))
+                while (true)
                 {
-                    return false;
+                    i = Next(lookup, i, by);
+                    if (i < 0)
+                    {
+                        return false;
+                    }
+                    if (test(R.U16(at + 2L * k), Run[i].Id))
+                    {
+                        break;
+                    }
+                    if (!Run[i].Hidden)
+                    {
+                        return false;
+                    }
                 }
             }
             return true;
@@ -757,6 +819,8 @@ internal sealed class Shaping
     /// <summary>The GSUB table.</summary>
     internal sealed class Substitutions : Table
     {
+        private readonly Dictionary<string, bool> _made = new();
+        private Dictionary<string, List<int>> _now = new(); // the features of the script being shaped
         private int _longest;
 
         public Substitutions(Layout.IReader? r, GlyphClasses gdef, int numGlyphs)
@@ -785,6 +849,101 @@ internal sealed class Shaping
                 }
                 ApplyLookups(chosen);
             }
+        }
+
+        // For scripts written in syllables
+
+        public void Use(string script) => _now = Features(script);
+
+        public void Start(List<Glyph> glyphs)
+        {
+            Begin(glyphs);
+            _longest = 1024 + 32 * glyphs.Count;
+        }
+
+        /// <summary>Applies features, each to the glyphs with a bit in their mask (0: to all), together: in the order
+        /// of their lookups. <paramref name="within"/> a syllable, but for those that are <paramref name="free"/>.</summary>
+        public void Stage(List<Syllables.Feature> features, bool within, List<Syllables.Feature> free)
+        {
+            SortedDictionary<int, (int Bit, bool Within)> chosen = new();
+            for (int k = 0; k < 2; k++)
+            {
+                foreach (Syllables.Feature feature in k == 0 ? features : free)
+                {
+                    foreach (int index in _now.GetValueOrDefault(feature.Tag) ?? new List<int>())
+                    {
+                        (int Bit, bool Within) scope = (feature.Bit, k == 0 && within);
+                        if (chosen.TryGetValue(index, out var old))
+                        {
+                            scope = (old.Bit != 0 && scope.Bit != 0 ? old.Bit | scope.Bit : 0, old.Within && scope.Within);
+                        }
+                        chosen[index] = scope;
+                    }
+                }
+            }
+            foreach (var (index, scope) in chosen)
+            {
+                (Bit, Inside) = scope;
+                ApplyLookups(new SortedDictionary<int, string> { [index] = "" });
+            }
+            (Bit, Inside) = (0, false);
+        }
+
+        /// <summary>The glyphs, without those that only controlled the shaping.</summary>
+        public List<Glyph> End()
+        {
+            List<Glyph> output = new();
+            foreach (Glyph g in Run)
+            {
+                if (!g.Hidden)
+                {
+                    output.Add(g);
+                }
+                else if (output.Count > 0)
+                {
+                    output[^1].End = Math.Max(output[^1].End, g.End);
+                }
+            }
+            return output;
+        }
+
+        /// <summary>Whether a feature replaces these glyphs, with nothing around them.</summary>
+        public bool Makes(string tag, params int[] glyphs)
+        {
+            if (!_now.TryGetValue(tag, out List<int>? lookups))
+            {
+                return false;
+            }
+            string key = tag + string.Join(',', glyphs);
+            if (!_made.TryGetValue(key, out bool found))
+            {
+                List<Glyph> kept = Run;
+                foreach (int index in lookups)
+                {
+                    Lookup? lookup = GetLookup(index);
+                    Swap(glyphs.Select(id =>
+                    {
+                        Glyph g = new(id, "", BaseGlyph, "", false, 0, 0);
+                        Set(g, id);
+                        return g;
+                    }).ToList());
+                    if (lookup is not null && !Skips(lookup, 0) && Apply(lookup, 0, 0) == Run.Count)
+                    {
+                        found = true;
+                        break;
+                    }
+                }
+                Swap(kept);
+                _made[key] = found;
+            }
+            return found;
+        }
+
+        /// <summary>Notes the class of a glyph as the character map gives it.</summary>
+        public void Classify(Glyph g, int c)
+        {
+            g.Kind = Gdef.Classes is not null ? Gdef.Classes.Of(g.Id)
+                : UnicodeText.CombiningClass(c) != 0 || UnicodeText.BidiClass(c) == UnicodeText.NSM ? MarkGlyph : BaseGlyph;
         }
 
         private void Set(Glyph g, int glyph)
@@ -902,10 +1061,19 @@ internal sealed class Shaping
                     part.Component = g.Component;
                     part.Part = k;
                     part.Sequence = Numbers;
+                    part.KindOf = g.KindOf;
+                    part.Character = g.Character;
+                    part.Syllable = g.Syllable;
+                    part.Place = g.Place;
+                    part.Mask = g.Mask;
+                    part.Ligated = g.Ligated;
+                    part.Multiplied = true;
+                    part.Hidden = g.Hidden;
                     more.Add(part);
                 }
                 g.Part = 0;
                 g.Sequence = Numbers;
+                g.Multiplied = true;
                 Run.InsertRange(i + 1, more);
             }
             return i + glyphs.Length;
@@ -991,6 +1159,9 @@ internal sealed class Shaping
                 }
                 first.Ligature = number;
                 first.Component = component;
+                first.Ligated = true;
+                first.Multiplied = false;
+                first.Hidden = false;
                 if (Gdef.Classes is null && !marks)
                 {
                     first.Kind = LigatureGlyph;
@@ -1354,6 +1525,10 @@ internal sealed class Shaping
                     && Run[j - 1].Part == Run[j].Part - 1 && Run[j - 1].Kind != MarkGlyph)
             {
                 Step();
+                if (GetCoverage(at + R.U16(at + 4)).Index(Run[j].Id) >= 0)
+                {
+                    break; // but the font may place them on another
+                }
                 j--;
             }
             if (j < 0)

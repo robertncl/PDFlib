@@ -33,6 +33,7 @@ final class Paragraph {
     private final String[] forms;
     private final String[] scripts;
     private int split;
+    private Set<Integer> syllablesAt; // where syllables start, once needed
 
     /** A glyph, its place, and what the glyphs it is one of say. */
     private record Placed(int glyph, long x, long y, String said) {
@@ -87,9 +88,118 @@ final class Paragraph {
                 : UnicodeText.isIgnorable(c) || font.canEncode(Character.toString(c));
     }
 
-    /** Whether a word may be cut before character {@code i}: not between a letter and its marks. */
+    /**
+     * Whether a word may be cut before character {@code i}: not between a letter and its marks, or
+     * inside a syllable of a script written in them.
+     */
     boolean canBreak(int i) {
-        return UnicodeText.combiningClass(chars[i]) == 0 && !UnicodeText.isIgnorable(chars[i]);
+        int c = chars[i];
+        if (syllablesAt == null) {
+            syllablesAt = syllableStarts();
+        }
+        return UnicodeText.combiningClass(c) == 0 && !UnicodeText.isIgnorable(c)
+                && UnicodeText.bidiClass(c) != UnicodeText.NSM
+                && (syllablesAt.contains(i) || UnicodeText.syllabic(c) == 0 || !Syllables.isSyllabic(scripts[i]))
+                && !(Syllables.isThai(scripts[i]) && i > 0 && Syllables.isJoined(chars[i - 1], c));
+    }
+
+    private Set<Integer> syllableStarts() {
+        Set<Integer> out = new java.util.HashSet<>();
+        int start = 0;
+        for (int i = 1; i <= chars.length; i++) {
+            if (i == chars.length || !scripts[i].equals(scripts[start])) {
+                for (Syllables.Syllable s : Syllables.of(Arrays.copyOfRange(chars, start, i), scripts[start])) {
+                    out.add(start + s.start());
+                }
+                for (int k = start; k < i && Syllables.isThai(scripts[start]); k++) {
+                    out.add(k);
+                }
+                start = i;
+            }
+        }
+        return out;
+    }
+
+    /** The glyphs of characters as the font's character map has them; each character's text with the first of them. */
+    private List<Shaping.Glyph> glyphs(List<Syllables.Made> made, List<String> saidBy, Shaping.Substitutions gsub) {
+        List<Shaping.Glyph> out = new ArrayList<>();
+        int told = 0; // characters whose text a glyph has
+        for (Syllables.Made m : made) {
+            String text = m.start() >= told ? String.join("", saidBy.subList(m.start(), m.end())) : "";
+            told = Math.max(told, m.end());
+            Shaping.Glyph g = new Shaping.Glyph(font.glyph(m.c()), text, Shaping.BASE, "", false, m.start(), m.end());
+            gsub.classify(g, m.c());
+            g.hidden = UnicodeText.isIgnorable(m.c());
+            out.add(g);
+        }
+        return out;
+    }
+
+    private static List<Syllables.Feature> features(String... tags) {
+        return Arrays.stream(tags).map(t -> new Syllables.Feature(t, 0)).toList();
+    }
+
+    /** The glyphs of a run in a script written in syllables, in the order they are drawn. */
+    private List<Shaping.Glyph> syllables(int start, int end, String script, Shaping.Substitutions gsub,
+            List<String> saidBy) {
+        int[] part = Arrays.copyOfRange(chars, start, end);
+        for (int c : part) {
+            saidBy.add(Character.toString(c));
+        }
+        List<Syllables.Made> made = Syllables.characters(part, script, font);
+        List<Shaping.Glyph> run = glyphs(made, saidBy, gsub);
+        try {
+            if (gsub.damaged) {
+                run.removeIf(g -> g.hidden);
+                return run;
+            }
+            gsub.use(script);
+            if (Syllables.isThai(script)) {
+                gsub.start(run);
+                gsub.stage(features("locl", "ccmp"), false, List.of());
+                gsub.stage(font.isLigatures() ? features("rlig", "calt", "rclt", "liga", "clig")
+                        : features("rlig", "calt", "rclt"), false, List.of());
+                return gsub.end();
+            }
+            run = Syllables.shape(run, made.stream().mapToInt(Syllables.Made::c).toArray(), script, gsub,
+                    font.isLigatures(), at -> {
+                        int glyph = font.glyph(Syllables.CIRCLE);
+                        if (glyph == 0) {
+                            return null;
+                        }
+                        Shaping.Glyph g = new Shaping.Glyph(glyph, "", Shaping.BASE, "", false, at, at);
+                        gsub.classify(g, Syllables.CIRCLE);
+                        return g;
+                    });
+        } catch (FontFormatException e) {
+            gsub.damaged = true;
+            run = glyphs(made, saidBy, gsub);
+            run.removeIf(g -> g.hidden);
+            return run;
+        }
+        // A syllable whose glyphs are not in the order of its characters stands for them as a whole.
+        int first = 0;
+        for (int i = 1; i <= run.size(); i++) {
+            if (i == run.size() || run.get(i).syllable != run.get(first).syllable) {
+                List<Shaping.Glyph> group = run.subList(first, i);
+                boolean inOrder = true;
+                int low = group.get(0).start;
+                int high = group.get(0).end;
+                for (int k = 1; k < group.size(); k++) {
+                    inOrder &= group.get(k - 1).start <= group.get(k).start;
+                    low = Math.min(low, group.get(k).start);
+                    high = Math.max(high, group.get(k).end);
+                }
+                if (!inOrder) {
+                    for (Shaping.Glyph g : group) {
+                        g.start = low;
+                        g.end = high;
+                    }
+                }
+                first = i;
+            }
+        }
+        return run;
     }
 
     TextLine line() {
@@ -174,8 +284,10 @@ final class Paragraph {
         List<Placed> placed = new ArrayList<>();
         List<Layout.Shaped> glyphs = new ArrayList<>();
         long pen = 0;
-        for (int[] run : runs) {
-            pen = shape(run[0], run[1], (run[2] & 1) != 0, pen, placed, glyphs);
+        synchronized (font) { // its layout tables hold the run being shaped
+            for (int[] run : runs) {
+                pen = shape(run[0], run[1], (run[2] & 1) != 0, pen, placed, glyphs);
+            }
         }
         return line(placed, glyphs, pen);
     }
@@ -188,7 +300,12 @@ final class Paragraph {
         List<String> saidBy = new ArrayList<>(); // the text of each character
         boolean apart = false;
         boolean cursive = false;
-        for (Formed formed : ordered(start, end)) {
+        String script = scripts[start];
+        boolean syllabic = Syllables.isSyllabic(script);
+        if (syllabic) {
+            run = syllables(start, end, script, tables.substitutions, saidBy);
+        }
+        for (Formed formed : syllabic ? List.<Formed>of() : ordered(start, end)) {
             int c = formed.c();
             String text = formed.text();
             if (UnicodeText.isIgnorable(c)) {
@@ -216,13 +333,12 @@ final class Paragraph {
             apart = false;
             cursive |= !formed.form().isEmpty();
         }
-        String script = scripts[start];
         List<Shaping.Glyph> original = new ArrayList<>();
         for (Shaping.Glyph g : run) {
             original.add(new Shaping.Glyph(g.glyph, g.text, g.kind, "", false, g.start, g.start + 1));
         }
         try {
-            if (!tables.substitutions.damaged) {
+            if (!tables.substitutions.damaged && !syllabic) {
                 tables.substitutions.apply(run, script, cursive, font.isLigatures());
             }
         } catch (FontFormatException e) { // the glyphs as they were
@@ -250,9 +366,10 @@ final class Paragraph {
         if (font.isKerning() && !rtl) {
             kern(run);
         }
+        boolean narrow = !syllabic || script.equals("sinh") || script.equals("mymr") || Syllables.isThai(script);
         // Marks take no room. One that no anchor places stays where its glyph draws it, over what is before.
         for (Shaping.Glyph g : run) {
-            if (g.kind == Shaping.MARK) {
+            if (g.kind == Shaping.MARK && narrow) {
                 if (g.on == null && !rtl) {
                     g.x -= g.advance;
                 }
@@ -288,6 +405,17 @@ final class Paragraph {
                     }
                     if (rtl) {
                         Collections.reverse(cluster);
+                    }
+                } else if (syllabic && i > from && !cluster.get(0).text.isEmpty()) {
+                    Shaping.Glyph g = cluster.get(0);
+                    StringBuilder text = new StringBuilder();
+                    for (String t : saidBy.subList(g.start, g.end)) {
+                        text.append(UnicodeText.isIgnorable(t.codePointAt(0)) ? "" : t);
+                    }
+                    g.text = text.toString();
+                    if (!g.text.isEmpty() && !font.drawnFor(g.glyph, g.text.codePointAt(0)).equals(g.text)) {
+                        split = 1 - split; // it may stand for something else in another place
+                        g.said = split + g.text;
                     }
                 }
                 order.addAll(cluster);

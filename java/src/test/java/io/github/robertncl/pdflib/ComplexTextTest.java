@@ -64,7 +64,7 @@ class ComplexTextTest {
                 HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(sample())));
     }
 
-    private static String described(TextLine line) {
+    static String described(TextLine line) {
         StringBuilder out = new StringBuilder().append(line.width).append(' ');
         String between = "";
         for (TextLine.Part part : line.parts) {

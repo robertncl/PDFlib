@@ -8,14 +8,17 @@ This script writes the few properties that shaping needs, from one version:
 - the joining type of cursive letters, such as Arabic;
 - the canonical combining class, and the characters that a letter and a
   combining mark compose;
-- the script, as its OpenType script tag.
+- the script, as its OpenType script tag;
+- for the scripts written in syllables (Devanagari, Khmer, ...), what a character
+  is in one, its place, and the parts of vowel signs that go on several sides.
 
 Sources: files of the Unicode Character Database 16.0.0, which are not in this
 repository (THIRD_PARTY_NOTICES.md has their license). Download into a folder,
 from https://www.unicode.org/Public/16.0.0/ucd/: extracted/DerivedBidiClass.txt,
 extracted/DerivedJoiningType.txt, extracted/DerivedCombiningClass.txt,
-BidiMirroring.txt, BidiBrackets.txt, Scripts.txt, UnicodeData.txt and
-CompositionExclusions.txt; and fontTools for the
+BidiMirroring.txt, BidiBrackets.txt, Scripts.txt, UnicodeData.txt,
+CompositionExclusions.txt, IndicSyllabicCategory.txt and
+IndicPositionalCategory.txt; and fontTools for the
 OpenType script tags. Run from the repository root:
 
     python3 tools/gen_unicode.py FOLDER
@@ -38,6 +41,18 @@ BIDI = ("L R AL EN ES ET AN CS NSM BN B S WS ON LRE LRO RLE RLO PDF LRI RLI FSI 
 BIDI_LONG = {"Left_To_Right": "L", "Right_To_Left": "R", "Arabic_Letter": "AL", "European_Terminator": "ET",
              "Boundary_Neutral": "BN"}
 JOINING = "U R L D C T".split()
+SYLLABIC = ["Other", "Consonant", "Vowel_Independent", "Vowel_Dependent", "Nukta", "Virama", "Bindu",
+            "Cantillation_Mark", "Consonant_Medial", "Consonant_Preceding_Repha", "Consonant_Placeholder", "Joiner",
+            "Non_Joiner", "Invisible_Stacker", "Asat", "Register_Shifter", "Vowel", "Tone_Mark", "Avagraha",
+            "Pure_Killer"]
+# Those that work the same in the scripts it is for.
+SYLLABIC_AS = {"Consonant_Dead": "Consonant", "Consonant_Head_Letter": "Consonant", "Consonant_With_Stacker": "Consonant",
+               "Consonant_Final": "Consonant_Medial", "Consonant_Subjoined": "Consonant_Medial", "Number": "Consonant_Placeholder",
+               "Visarga": "Bindu", "Syllable_Modifier": "Bindu", "Gemination_Mark": "Bindu",
+               "Consonant_Killer": "Pure_Killer"}
+POSITIONAL = ["NA", "Left", "Top", "Right", "Bottom"]
+SYLLABIC_SCRIPTS = ("Devanagari Bengali Gurmukhi Gujarati Oriya Tamil Telugu Kannada Malayalam Sinhala Khmer Myanmar Thai "
+                    "Lao").split()
 
 
 def records(folder, name):
@@ -97,6 +112,25 @@ def build(folder):
         return names.index(tag)
 
     scripts = values(folder, "Scripts.txt", script, 0)
+    used = [False] * 0x110000
+    for missing, first, last, fields in records(folder, "Scripts.txt"):
+        if not missing and fields[0] in SYLLABIC_SCRIPTS:
+            used[first:last + 1] = [True] * (last + 1 - first)
+    for c in [0x00A0, 0x00D7, 0x200C, 0x200D, 0x25CC, *range(0x0951, 0x0953), *range(0x1CD0, 0x1CFB)]:
+        used[c] = True
+
+    def syllabic(name, _):
+        name = SYLLABIC_AS.get(name, name)
+        return SYLLABIC.index(name) if name in SYLLABIC else 0
+
+    syllabics = [v if u else 0 for v, u in zip(values(folder, "IndicSyllabicCategory.txt", syllabic, 0), used)]
+    syllabics[0x25CC] = SYLLABIC.index("Consonant_Placeholder")
+    # A sign on several sides goes where its last part does, after its other parts are split off.
+    places = [v if u else 0 for v, u in
+              zip(values(folder, "IndicPositionalCategory.txt",
+                         lambda v, _: 1 if v == "Visual_Order_Left" else next(
+                             (POSITIONAL.index(n) for n in ("Right", "Bottom", "Top", "Left") if n in v.split("_And_")), 0),
+                         0), used)]
     mirrors = {first: int(fields[0], 16) for missing, first, _, fields in records(folder, "BidiMirroring.txt")
                if not missing}
     brackets = {}
@@ -108,13 +142,15 @@ def build(folder):
     assert all(mirrors[b] == a for a, b in mirrors.items())
     excluded = {first for _, first, _ in ((0, int(line.split("#")[0], 16), 0) for line in
                 (folder / "CompositionExclusions.txt").read_text(encoding="utf-8").split("\n") if line[:1].isalnum())}
-    compositions = []
+    compositions, splits = [], []
     for line in (folder / "UnicodeData.txt").read_text(encoding="utf-8").split("\n"):
         fields = line.split(";")
         if len(fields) > 5 and fields[5] and fields[5][0] != "<":
             c, parts = int(fields[0], 16), [int(p, 16) for p in fields[5].split()]
             if len(parts) == 2 and c not in excluded and combining[parts[1]] and not combining[parts[0]]:
                 compositions.append((*parts, c))
+            if len(parts) == 2 and used[c] and (c in excluded or fields[2] in ("Mc", "Mn")):
+                splits.append((c, *parts))
     pairs = [(a, b) for a, b in sorted(mirrors.items()) if a < b]
     return [
         ("BIDI", "Bidirectional classes: indexes into BIDI_CLASSES; the others are L.", runs(bidi, 0)),
@@ -127,6 +163,10 @@ def build(folder):
         ("COMPOSITIONS", "Letters, marks and the characters they compose, three numbers each.",
          " ".join(f"{a:x} {b:x} {c:x}" for a, b, c in sorted(compositions))),
         ("SCRIPT_TAGS", "OpenType script tags.", ",".join(names)),
+        ("SYLLABIC", "What characters are in a syllable; see Syllables.", runs(syllabics, 0)),
+        ("PLACES", "Places of vowel signs and medials: 1 left, 2 top, 3 right, 4 bottom.", runs(places, 0)),
+        ("SPLITS", "Vowel signs in two parts, and letters with a nukta, with their parts, three numbers each.",
+         " ".join(f"{c:x} {a:x} {b:x}" for c, a, b in sorted(splits))),
         ("BIDI_CLASSES", "Names of the bidirectional classes.", ",".join(BIDI)),
     ]
 

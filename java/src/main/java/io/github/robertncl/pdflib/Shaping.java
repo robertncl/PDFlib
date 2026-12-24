@@ -19,6 +19,8 @@ import java.util.TreeMap;
  *   <li>cursive letters, such as Arabic, get the form their neighbors call for (The Unicode
  *       Standard, 9.2: the {@code isol}, {@code fina}, {@code medi} and {@code init} features; see
  *       {@link Paragraph});
+ *   <li>scripts written in syllables, such as Devanagari, are put in the order they are drawn (see
+ *       {@link Syllables});
  *   <li>all GSUB lookup types apply, for the features {@code ccmp}, {@code locl}, {@code rlig},
  *       {@code calt}, {@code rclt}, {@code liga} and {@code clig}, with lookup flags and the GDEF
  *       table;
@@ -110,6 +112,17 @@ final class Shaping {
         long height;
         boolean heightKnown;
         String said = "";
+        // For scripts written in syllables, see Syllables: what its character is, that character, its
+        // syllable, its place there, the features it is for, whether a ligature or a multiple
+        // substitution made it, and whether it is only there to control the shaping.
+        int kindOf;
+        int character;
+        int syllable;
+        int place;
+        int mask;
+        boolean ligated;
+        boolean multiplied;
+        boolean hidden;
 
         Glyph(int glyph, String text, int kind, String form, boolean split, int start, int end) {
             this.glyph = glyph;
@@ -184,6 +197,9 @@ final class Shaping {
         List<Glyph> run;
         private long work;
         private String form = "";
+        int bit; // only glyphs with it in their mask
+        boolean inside; // only within a syllable
+        private final Set<String> old = new HashSet<>(); // newer script tags the font has only the older one of
         int numbers;
 
         Table(Layout.Reader r, GlyphClasses gdef, int numGlyphs, int extension, int context, int chained) {
@@ -238,7 +254,11 @@ final class Shaping {
                 scripts.putIfAbsent(r.tag(scriptList + 2 + 6L * i), (long) scriptList + r.u16(scriptList + 6 + 6L * i));
             }
             Long table = null;
-            for (String tag : List.of(script, "DFLT", "dflt", "latn")) {
+            String newer = Syllables.newTag(script);
+            if (!newer.equals(script) && !scripts.containsKey(newer) && scripts.containsKey(script)) {
+                old.add(newer);
+            }
+            for (String tag : List.of(newer, script, "DFLT", "dflt", "latn")) {
                 table = scripts.get(tag);
                 if (table != null) {
                     break;
@@ -278,7 +298,12 @@ final class Shaping {
             return out;
         }
 
-        private Lookup lookup(int index) {
+        /** Whether the font follows the older specification of the script with (newer) tag {@code tag}. */
+        final boolean hasOldTag(String tag) {
+            return old.contains(tag);
+        }
+
+        final Lookup lookup(int index) {
             Lookup found = lookups.get(index);
             if (found != null) {
                 return found;
@@ -379,11 +404,12 @@ final class Shaping {
         }
 
         private boolean takes(int i) {
-            return form.isEmpty() || run.get(i).form.equals(form);
+            Glyph g = run.get(i);
+            return (form.isEmpty() || g.form.equals(form)) && (bit == 0 || (g.mask & bit) != 0);
         }
 
         /** Whether the lookup's flags say to pass over glyph {@code i}. */
-        private boolean skips(Lookup lookup, int i) {
+        final boolean skips(Lookup lookup, int i) {
             return skips(lookup.flag(), lookup.markSet(), i);
         }
 
@@ -415,8 +441,12 @@ final class Shaping {
 
         /** The glyph after {@code i}, or before it with {@code by} -1, that the lookup does not pass over; or -1. */
         final int next(Lookup lookup, int i, int by) {
+            int syllable = run.get(i).syllable;
             for (i += by; i >= 0 && i < run.size(); i += by) {
                 step();
+                if (inside && run.get(i).syllable != syllable) {
+                    return -1;
+                }
                 if (!skips(lookup, i)) {
                     return i;
                 }
@@ -425,7 +455,7 @@ final class Shaping {
         }
 
         /** Applies a lookup at glyph {@code i}: where to go on, or -1 if it does not apply. */
-        private int apply(Lookup lookup, int i, int depth) {
+        final int apply(Lookup lookup, int i, int depth) {
             for (long[] candidate : candidates(lookup, run.get(i).glyph)) {
                 step();
                 int after;
@@ -471,10 +501,18 @@ final class Shaping {
 
         final boolean around(Lookup lookup, int i, long at, int count, Test test, int by) {
             for (int k = 0; k < count; k++) {
-                i = next(lookup, i, by);
-                if (i < 0 || !test.matches(r.u16(at + 2L * k), run.get(i).glyph)) {
-                    return false;
-                }
+                do {
+                    i = next(lookup, i, by);
+                    if (i < 0) {
+                        return false;
+                    }
+                    if (test.matches(r.u16(at + 2L * k), run.get(i).glyph)) {
+                        break;
+                    }
+                    if (!run.get(i).hidden) {
+                        return false;
+                    }
+                } while (true);
             }
             return true;
         }
@@ -633,6 +671,8 @@ final class Shaping {
     /** The GSUB table. */
     static final class Substitutions extends Table {
         private int longest;
+        private Map<String, List<Integer>> now = Map.of(); // the features of the script being shaped
+        private final Map<String, Boolean> made = new HashMap<>();
 
         Substitutions(Layout.Reader r, GlyphClasses gdef, int numGlyphs) {
             super(r, gdef, numGlyphs, 7, 5, 6);
@@ -654,6 +694,95 @@ final class Shaping {
                 }
                 applyLookups(chosen);
             }
+        }
+
+        // For scripts written in syllables
+
+        void use(String script) {
+            now = features(script);
+        }
+
+        void start(List<Glyph> glyphs) {
+            begin(glyphs);
+            longest = 1024 + 32 * glyphs.size();
+        }
+
+        /** The glyphs a lookup is for: those with a bit in their mask (0: all), and whether it stays in a syllable. */
+        private record Scope(int bit, boolean within) {
+        }
+
+        /**
+         * Applies features, each to the glyphs with a bit in their mask (0: to all), together: in the
+         * order of their lookups. {@code within} a syllable, but for those that are {@code free}.
+         */
+        void stage(List<Syllables.Feature> features, boolean within, List<Syllables.Feature> free) {
+            TreeMap<Integer, Scope> chosen = new TreeMap<>();
+            for (int k = 0; k < 2; k++) {
+                for (Syllables.Feature feature : k == 0 ? features : free) {
+                    for (int index : now.getOrDefault(feature.tag(), List.of())) {
+                        chosen.merge(index, new Scope(feature.bit(), k == 0 && within),
+                                (a, b) -> new Scope(a.bit() != 0 && b.bit() != 0 ? a.bit() | b.bit() : 0,
+                                        a.within() && b.within()));
+                    }
+                }
+            }
+            for (Map.Entry<Integer, Scope> entry : chosen.entrySet()) {
+                bit = entry.getValue().bit();
+                inside = entry.getValue().within();
+                applyLookups(new TreeMap<>(Map.of(entry.getKey(), "")));
+            }
+            bit = 0;
+            inside = false;
+        }
+
+        /** The glyphs, without those that only controlled the shaping. */
+        List<Glyph> end() {
+            List<Glyph> out = new ArrayList<>();
+            for (Glyph g : run) {
+                if (!g.hidden) {
+                    out.add(g);
+                } else if (!out.isEmpty()) {
+                    Glyph last = out.get(out.size() - 1);
+                    last.end = Math.max(last.end, g.end);
+                }
+            }
+            return out;
+        }
+
+        /** Whether a feature replaces these glyphs, with nothing around them. */
+        boolean makes(String tag, int... glyphs) {
+            List<Integer> lookups = now.get(tag);
+            if (lookups == null || lookups.isEmpty()) {
+                return false;
+            }
+            String key = tag + java.util.Arrays.toString(glyphs);
+            Boolean found = made.get(key);
+            if (found == null) {
+                List<Glyph> kept = run;
+                found = false;
+                for (int index : lookups) {
+                    Lookup lookup = lookup(index);
+                    run = new ArrayList<>();
+                    for (int glyph : glyphs) {
+                        Glyph g = new Glyph(glyph, "", BASE, "", false, 0, 0);
+                        set(g, glyph);
+                        run.add(g);
+                    }
+                    if (lookup != null && !skips(lookup, 0) && apply(lookup, 0, 0) == run.size()) {
+                        found = true;
+                        break;
+                    }
+                }
+                run = kept;
+                made.put(key, found);
+            }
+            return found;
+        }
+
+        /** Notes the class of a glyph as the character map gives it. */
+        void classify(Glyph g, int c) {
+            g.kind = gdef.classes != null ? gdef.classes.of(g.glyph)
+                    : UnicodeText.combiningClass(c) != 0 || UnicodeText.bidiClass(c) == UnicodeText.NSM ? MARK : BASE;
         }
 
         private void set(Glyph g, int glyph) {
@@ -745,10 +874,19 @@ final class Shaping {
                     part.component = g.component;
                     part.part = k;
                     part.sequence = numbers;
+                    part.kindOf = g.kindOf;
+                    part.character = g.character;
+                    part.syllable = g.syllable;
+                    part.place = g.place;
+                    part.mask = g.mask;
+                    part.ligated = g.ligated;
+                    part.multiplied = true;
+                    part.hidden = g.hidden;
                     more.add(part);
                 }
                 g.part = 0;
                 g.sequence = numbers;
+                g.multiplied = true;
                 run.addAll(i + 1, more);
             }
             return i + glyphs.length;
@@ -820,6 +958,9 @@ final class Shaping {
                 }
                 first.ligature = number;
                 first.component = component;
+                first.ligated = true;
+                first.multiplied = false;
+                first.hidden = false;
                 if (gdef.classes == null && !marks) {
                     first.kind = LIGATURE;
                 }
@@ -1116,6 +1257,9 @@ final class Shaping {
             while (j > 0 && run.get(j).part > 0 && run.get(j - 1).sequence == run.get(j).sequence
                     && run.get(j - 1).part == run.get(j).part - 1 && run.get(j - 1).kind != MARK) {
                 step();
+                if (coverage(at + r.u16(at + 4)).index(run.get(j).glyph) >= 0) {
+                    break; // but the font may place them on another
+                }
                 j--;
             }
             if (j < 0) {

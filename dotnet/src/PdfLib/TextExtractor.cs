@@ -1389,7 +1389,8 @@ public static class TextExtractor
             {
                 string chunkText = item.Chunk.Text;
                 if (previousEnd is double prev && text.Length > 0 && text[^1] != ' ' && !chunkText.StartsWith(' ')
-                    && item.Start - prev > item.Chunk.SpaceWidth * 0.5)
+                    && item.Start - prev > item.Chunk.SpaceWidth * 0.5
+                    && !UnicodeText.IsSign(char.ConvertToUtf32(chunkText, 0)))
                 {
                     text.Append(' ');
                 }
