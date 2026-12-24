@@ -652,7 +652,7 @@ public class Page {
      * one row fits. {@link Document#addTable} adds pages as needed.
      */
     public TableResult drawTable(Table table, double x, double top, double width, double bottom, int start) {
-        return table.draw(this, x, top, width, bottom, start, null, false, null);
+        return table.draw(this, x, top, width, bottom, start, List.of(), false, null);
     }
 
     /**
@@ -665,7 +665,7 @@ public class Page {
     public TableResult drawTable(Table table, double x, double top, double width, double bottom, TableResult from,
             boolean split) {
         return table.draw(this, x, top, width, bottom, from == null ? 0 : from.nextRow(),
-                from == null ? null : from.lines(), split, null);
+                from == null ? List.of() : from.done(), split, null);
     }
 
     /** Draws {@code barcode} in black, its default height; see {@link #drawBarcode(Barcode, double, double, double, Double, Paint, String)}. */

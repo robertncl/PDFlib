@@ -30,7 +30,7 @@ same calls produce byte-identical files in every language.
 | Editing encrypted files (same passwords, permissions enforced) | ✅ | ✅ | ✅ |
 | Redaction: text, images, paths, forms and annotations removed from areas of a page | ✅ | ✅ | ✅ |
 | Digital signatures: sign (PAdES B-B; RSA PKCS #1 v1.5, RSA-PSS, or ECDSA on P-256/P-384/P-521) and verify; RFC 3161 time stamps on signatures (B-T) and documents; validation data in a DSS (B-LT, B-LTA); certification (DocMDP) | ✅ | ✅ | ✅ |
-| Tables: wrapped cells, column spans, repeated headers, page breaks, rows split across pages | ✅ | ✅ | ✅ |
+| Tables: wrapped cells, column and row spans, repeated headers, page breaks, rows split across pages | ✅ | ✅ | ✅ |
 | Barcodes: Code 128, QR Code | ✅ | ✅ | ✅ |
 | Text extraction from predefined CJK CMaps (Shift-JIS, EUC, GBK, GB 18030, Big5, UHC, UTF-8/16/32) | ✅ | ✅ | ✅ |
 | Tagged PDF: structure tree, reading order, alternate text, artifacts, language; links, annotations and form fields | ✅ | ✅ | ✅ |
@@ -562,6 +562,9 @@ returns the last one. The three languages write the same bytes. What it does:
   `page-break-before`/`-after` (or `break-before`/`-after`) start new pages.
 - **Inline text.** Fonts, sizes, bold, italic, colors, underline, line-through, background colors,
   `sub`, `sup` and `br`. Lines break at spaces; a word longer than a line breaks between letters.
+  `text-align: justify` stretches the spaces of every line but the last one.
+- **Tables.** `colspan` and `rowspan`, `thead`, `tbody` and `tfoot`, `caption`. Header rows repeat on
+  each page.
 - **Right to left.** As in browsers, text goes from left to right unless the markup says otherwise:
   put `dir="rtl"` (or `auto`) on `html` or any element, or use `direction` in CSS. It turns lines,
   alignment, list markers and indents, and the columns of tables. `bdi`, `bdo` and `unicode-bidi`
@@ -576,7 +579,7 @@ returns the last one. The three languages write the same bytes. What it does:
 
 CSS properties: `display` (none, block, inline, list-item), `color`, `background-color`,
 `font-family`, `font-size`, `font-weight`, `font-style`, `text-align` (left, center, right, start,
-end), `direction`, `unicode-bidi`,
+end, and justify, but not in table cells), `direction`, `unicode-bidi`,
 `text-decoration`, `line-height`, `white-space` (pre or not), `margin`, `padding` (added to the
 margin; also `-inline-start` and `-inline-end`), `vertical-align` (sub, super), `list-style-type`, `width` and `height` (images and tables)
 and `border` (on tables: borders drawn or not).
@@ -590,7 +593,7 @@ Style sheets are bounded too: a document whose rules would take more than 50 mil
 anything is drawn.
 
 Not supported: floats, positioning, flex and grid layout, borders and padding drawn as boxes,
-justified text, `rowspan`, rich text inside table cells (each cell is plain text in one style),
+rich text inside table cells (each cell is plain text in one style),
 backgrounds behind tables, scripts, forms, and CSS selectors beyond the simple ones above. A table
 row taller than a page is split between pages, as `add_table` does.
 
@@ -672,10 +675,15 @@ Columns take a share of the width given when the table is drawn. Cell text wraps
 - background;
 - horizontal alignment (left, center, right);
 - vertical alignment (top, middle, bottom);
-- column span.
+- column span and row span.
 
 Otherwise they take the row's background and the table's style. Each row is as tall as its
 tallest cell. Header rows (bold on light gray by default) repeat at the top of each page.
+
+A cell with a row span (`Cell("2025", rowspan=3)`, `new Cell("2025").rowspan(3)`,
+`new Cell("2025") { Rowspan = 3 }`) covers its columns in the rows below, which leave those cells out.
+Its last row is made taller if its text needs it. It ends with the header rows, or with the table,
+at the latest.
 
 `page.draw_table` draws the rows that fit above `bottom` and returns the next row to draw.
 That works on the pages of an `Editor` too. `Document.add_table` keeps adding pages until the
@@ -692,10 +700,13 @@ Rows are split between pages, between lines of their cells' text:
   `start` to the next call (Java and .NET: the overload that takes a `TableResult`), with the
   same width, to go on with that row's next lines; `result.split` says whether the row was
   split.
+- Rows joined by a cell with a row span move to the next page together, like one row. If they do
+  not fit on a page, or with `split_rows`, they are split between rows where possible, and the
+  text of the cell goes on on the next page.
 
 Each part of a split row shows the lines of each cell that fit, aligned to the top, and
 keeps the cells' backgrounds and borders. In a tagged document the row stays one `TR`
-element, and each cell one `TD`, across the pages. Not yet: row spans, splitting a single line
+element, and each cell one `TD`, across the pages. Not yet: splitting a single line
 taller than a page, and fixed row heights.
 
 `rtl` on a table puts its first column at the right: `Table(3, rtl=True)`, `new Table(…).rtl(true)`,

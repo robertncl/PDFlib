@@ -2,7 +2,8 @@ package io.github.robertncl.pdflib;
 
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.IdentityHashMap;
+import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 
@@ -11,16 +12,29 @@ import java.util.Map;
  * wrapped text, across as many pages as they need.
  *
  * <p>The columns have relative widths ({@code new Table(1, 2, 1)} makes the middle one twice as
- * wide). A cell may span several columns. Header rows are drawn again at the top of every page the
- * table continues on. Each row is as tall as its tallest cell. A row that does not fit on a page is
- * split between lines of its cells' text, when the caller asks for that: each part shows the lines
- * of each cell that fit, aligned to the top, and the rest goes on the next page.
- * The setters give the style of every cell, unless a row or cell says otherwise: header rows use
+ * wide). A cell may span several columns and rows. Header rows are drawn again at the top of every
+ * page the table continues on. Each row is as tall as its tallest cell; the last row of a cell that
+ * spans several makes up the height the cell still needs. A row that does not fit on a page is split
+ * between lines of its cells' text, when the caller asks for that: each part shows the lines of each
+ * cell that fit, aligned to the top, and the rest goes on the next page. Rows that a cell joins stay
+ * together, as if they were one row; where they are split, it is between rows if that is possible.
+ *
+ * <p>The setters give the style of every cell, unless a row or cell says otherwise: header rows use
  * the header font and background. Setters return this table, so calls can be chained.
  */
 public final class Table {
 
-    private record Row(List<Cell> cells, Color background, boolean header) {
+    /** A row: {@code columns} are the first column of each cell, and {@code above} the cells of rows
+     *  above that reach into it. */
+    private record Row(List<Cell> cells, Color background, boolean header, int[] columns, List<Key> above) {
+    }
+
+    /** A cell, by its row (among the header rows, or among the others) and its index there. */
+    private record Key(int row, int index) {
+    }
+
+    /** The cell that covers a column in the rows to come, up to row {@code end}. */
+    private record Cover(Key key, int end) {
     }
 
     private final double[] weights;
@@ -36,20 +50,22 @@ public final class Table {
     private Page.Align align = Page.Align.LEFT;
     private Page.VAlign valign = Page.VAlign.TOP;
     private boolean rtl;
-    private final List<Row> rows = new ArrayList<>();
+    private final List<Row> headers = new ArrayList<>();
+    private final List<Row> body = new ArrayList<>();
+    private Cover[] covers;
     private PageOwner elementDocument; // with element: the Table element, when drawn in a tagged document
     private Structure.Element element;
-    // A row split between pages, when tagged: its document, body row index, TR element and cells.
-    private PageOwner splitDocument;
-    private int splitRow;
-    private Structure.Element splitTr;
-    private List<Structure.Element> splitCells;
-    // The layout of the row split last, so that a very tall row is wrapped once, not again on every
-    // page it goes on.
-    private Row splitLayoutRow;
-    private double splitLayoutX;
-    private double[] splitLayoutWidths;
-    private Laid splitLayout;
+    // What goes on on another page, when tagged: the document, the elements of the cells, and the row
+    // that was split and its TR element, if one was.
+    private PageOwner goingDocument;
+    private Map<Key, Structure.Element> going = Map.of();
+    private int goingRow;
+    private Structure.Element goingTr;
+    // The layout of rows with cells that go on, by row, so that a very tall cell is wrapped once, not
+    // again on every page it goes on.
+    private double keptX;
+    private double[] keptWidths;
+    private Map<Integer, List<Placed>> kept = Map.of();
 
     /** A table whose columns have these relative widths. */
     public Table(double... widths) {
@@ -151,11 +167,11 @@ public final class Table {
     }
 
     public int getHeaderRows() {
-        return (int) rows.stream().filter(Row::header).count();
+        return headers.size();
     }
 
     public int getBodyRows() {
-        return (int) rows.stream().filter(r -> !r.header()).count();
+        return body.size();
     }
 
     private void add(List<?> cells, Color background, boolean header) {
@@ -166,11 +182,47 @@ public final class Table {
             row.add(cell);
             spans += cell.colspan;
         }
-        if (spans != weights.length) {
-            throw new IllegalArgumentException("the row's cells span " + spans + " columns; the table has "
-                    + weights.length);
+        List<Row> rows = header ? headers : body;
+        int number = rows.size();
+        Cover[] covered = new Cover[weights.length];
+        LinkedHashSet<Key> reaching = new LinkedHashSet<>();
+        int free = 0;
+        for (int i = 0; i < covered.length; i++) {
+            if (number > 0 && covers[i] != null && covers[i].end() > number) {
+                covered[i] = covers[i];
+                reaching.add(covers[i].key());
+            } else {
+                free++;
+            }
         }
-        rows.add(new Row(row, background, header));
+        if (spans != free) {
+            throw new IllegalArgumentException("the row's cells span " + spans + " columns; the table has "
+                    + weights.length + (free < weights.length ? ", " + free
+                            + " of them not covered by cells of rows above" : ""));
+        }
+        List<Key> above = new ArrayList<>(reaching);
+        if (!above.isEmpty() && above.equals(rows.get(number - 1).above())) {
+            above = rows.get(number - 1).above(); // one list for all the rows of a tall cell
+        }
+        int[] columns = new int[row.size()];
+        int column = 0;
+        for (int index = 0; index < columns.length; index++) {
+            Cell cell = row.get(index);
+            while (covered[column] != null) {
+                column++;
+            }
+            columns[index] = column;
+            Cover cover = new Cover(new Key(number, index), (int) Math.min((long) number + cell.rowspan, Integer.MAX_VALUE));
+            for (int k = column; k < column + cell.colspan; k++) {
+                if (covered[k] != null) {
+                    throw new IllegalArgumentException("a cell that spans columns runs into a cell of a row above");
+                }
+                covered[k] = cover;
+            }
+            column += cell.colspan;
+        }
+        rows.add(new Row(row, background, header, columns, above));
+        covers = covered;
     }
 
     /** Adds a row drawn at the top of the table on every page. Header rows come before the other rows. */
@@ -186,7 +238,8 @@ public final class Table {
         return this;
     }
 
-    /** Adds a row: its cells (strings, or {@link Cell} for more control) must span every column. */
+    /** Adds a row: its cells (strings, or {@link Cell} for more control) must span every column,
+     *  but for those that cells of rows above reach into. */
     public Table addRow(Object... cells) {
         return addRow(Arrays.asList(cells), null);
     }
@@ -200,84 +253,106 @@ public final class Table {
 
     /** A cell laid out: where it is, its style and its lines. */
     private record Placed(Cell cell, double x, double width, Font font, double size, double leading,
-            List<TextLine> lines, double contentHeight, boolean split) {
+            List<TextLine> lines) {
     }
 
-    /** Laid-out cells of a row, or of part of one: {@code number} is the body row index (-1 for a
-     *  header) and {@code before} the lines of each cell drawn on earlier pages, or null. */
-    private record Laid(List<Placed> cells, double height, Row row, int number, int[] before) {
+    /** What a page shows of a cell: {@code count} lines from {@code first} on, from {@code top} down. */
+    private static final class Shown {
+        final Placed placed;
+        final Row row;
+        final Key key;
+        final int end; // the row after its last one
+        final int first;
+        final double top;
+        boolean part; // some of it is on another page: its text is aligned to the top
+        int count;
+        double height;
+        String resource;
+
+        Shown(Placed placed, Row row, Key key, int end, int first, double top, boolean part) {
+            this.placed = placed;
+            this.row = row;
+            this.key = key;
+            this.end = end;
+            this.first = first;
+            this.top = top;
+            this.part = part;
+        }
+
+        int rest() {
+            return placed.lines().size() - first;
+        }
+
+        List<TextLine> lines() {
+            return placed.lines().subList(first, first + count);
+        }
     }
 
-    private static double contentHeight(Font font, double size, double leading, int lines) {
+    /** A row on a page: its number (-1 for a header), the cells that begin there, and its top. */
+    private record Drawn(int number, Row row, List<Shown> cells, double top) {
+    }
+
+    private static double contentHeight(Placed p, int lines) {
         if (lines == 0) {
             return 0.0;
         }
-        return (font.getAscent() - font.getDescent()) * size / 1000 + (lines - 1) * leading;
+        return (p.font().getAscent() - p.font().getDescent()) * p.size() / 1000 + (lines - 1) * p.leading();
     }
 
-    /** The height of a part of a row that shows {@code counts[i]} lines of each cell. */
-    private double partHeight(Laid full, int[] counts) {
+    /** The height of a cell that shows so many lines. */
+    private double need(Shown shown, int lines) {
+        return contentHeight(shown.placed, lines) + 2 * padding;
+    }
+
+    /**
+     * How many of the lines left in a cell fit between its top and {@code bottom}: the test is the one
+     * a whole row passes, so the count agrees with it.
+     */
+    private int fitting(Shown shown, double bottom) {
+        Placed p = shown.placed;
+        int left = shown.rest();
+        double space = shown.top - bottom - 2 * padding
+                - (p.font().getAscent() - p.font().getDescent()) * p.size() / 1000;
+        int k = space < 0 ? 0 : Math.min(left, 1 + (int) Math.min(space / p.leading(), left));
+        while (k > 0 && !(shown.top - need(shown, k) >= bottom)) {
+            k--;
+        }
+        while (k < left && shown.top - need(shown, k + 1) >= bottom) {
+            k++;
+        }
+        return k;
+    }
+
+    /** The height of row {@code number} from {@code y} down: that of its tallest cell, or what the
+     *  cells from rows above that end with it still need. */
+    private double rowHeight(List<Shown> own, List<Shown> above, int number, double y) {
         double height = 0.0;
-        for (int i = 0; i < counts.length; i++) {
-            Placed p = full.cells().get(i);
-            height = Math.max(height, contentHeight(p.font(), p.size(), p.leading(), counts[i]) + 2 * padding);
+        for (Shown shown : own) {
+            if (shown.end == number + 1) {
+                height = Math.max(height, need(shown, shown.rest()));
+            }
+        }
+        for (Shown shown : above) {
+            if (shown.end == number + 1) {
+                height = Math.max(height, need(shown, shown.rest()) - (shown.top - y));
+            }
         }
         return height;
     }
 
-    /** The lines {@code starts[i]} to {@code starts[i] + counts[i]} of each cell, and the height they need. */
-    private Laid part(Laid full, int[] starts, int[] counts, int number, int[] before) {
-        List<Placed> cells = new ArrayList<>();
-        for (int i = 0; i < full.cells().size(); i++) {
-            Placed p = full.cells().get(i);
-            List<TextLine> lines = p.lines().subList(starts[i], starts[i] + counts[i]);
-            double content = contentHeight(p.font(), p.size(), p.leading(), lines.size());
-            cells.add(new Placed(p.cell(), p.x(), p.width(), p.font(), p.size(), p.leading(), lines, content, true));
-        }
-        return new Laid(cells, partHeight(full, counts), full.row(), number, before);
-    }
-
-    /**
-     * How many of the lines left in each cell, from {@code starts}, fit between {@code y} and
-     * {@code bottom}: the test is the one a whole row passes, so the counts agree with it.
-     */
-    private int[] fitting(Laid full, int[] starts, double y, double bottom) {
-        int[] counts = new int[starts.length];
-        for (int i = 0; i < starts.length; i++) {
-            Placed p = full.cells().get(i);
-            int left = p.lines().size() - starts[i];
-            double space = y - bottom - 2 * padding - (p.font().getAscent() - p.font().getDescent()) * p.size() / 1000;
-            int k = space < 0 ? 0 : Math.min(left, 1 + (int) Math.min(space / p.leading(), left));
-            while (k > 0 && !fits(p, k, y, bottom)) {
-                k--;
-            }
-            while (k < left && fits(p, k + 1, y, bottom)) {
-                k++;
-            }
-            counts[i] = k;
-        }
-        return counts;
-    }
-
-    private boolean fits(Placed p, int lines, double y, double bottom) {
-        return y - (contentHeight(p.font(), p.size(), p.leading(), lines) + 2 * padding) >= bottom;
-    }
-
-    private Laid layout(Row row, double x, double[] widths) {
+    private List<Placed> layout(Row row, double x, double[] widths) {
         List<Placed> placed = new ArrayList<>();
-        double height = 0.0;
-        int column = 0;
-        for (Cell cell : row.cells()) {
+        for (int index = 0; index < row.cells().size(); index++) {
+            Cell cell = row.cells().get(index);
+            int column = row.columns()[index];
             double left = x;
-            int before = rtl ? column + cell.colspan : 0;
-            for (int i = before; i < (rtl ? widths.length : column); i++) {
+            for (int i = rtl ? column + cell.colspan : 0; i < (rtl ? widths.length : column); i++) {
                 left += widths[i];
             }
             double width = 0.0;
             for (int i = column; i < column + cell.colspan; i++) {
                 width += widths[i];
             }
-            column += cell.colspan;
             double inner = width - 2 * padding;
             if (inner <= 0) {
                 throw new IllegalArgumentException("a column is too narrow for the padding");
@@ -285,31 +360,145 @@ public final class Table {
             Font f = cell.font != null ? cell.font : row.header() ? headerFont : font;
             double s = cell.size != null ? cell.size : size;
             double lead = leading != null ? leading : s * 1.2;
-            List<TextLine> lines = f.wrapLines(cell.text, s, inner, cell.base);
-            double content = contentHeight(f, s, lead, lines.size());
-            placed.add(new Placed(cell, left, width, f, s, lead, lines, content, false));
-            height = Math.max(height, content + 2 * padding);
+            placed.add(new Placed(cell, left, width, f, s, lead, f.wrapLines(cell.text, s, inner, cell.base)));
         }
-        return new Laid(placed, height, row, -1, null);
+        return placed;
+    }
+
+    /** The header rows or the body rows of the table, laid out as they are needed. */
+    private final class Section {
+        final List<Row> rows;
+        final double x;
+        final double[] widths;
+        final Map<Key, Integer> done; // lines drawn on earlier pages, of cells that go on
+        final Map<Integer, List<Placed>> placed = new HashMap<>();
+
+        Section(List<Row> rows, double x, double[] widths, Map<Key, Integer> done) {
+            this.rows = rows;
+            this.x = x;
+            this.widths = widths;
+            this.done = done;
+        }
+
+        List<Placed> layout(int number) {
+            List<Placed> found = placed.get(number);
+            if (found == null) {
+                found = Table.this.layout(rows.get(number), x, widths);
+                placed.put(number, found);
+            }
+            return found;
+        }
+
+        private Shown shown(Key key, double y) {
+            Placed cell = layout(key.row()).get(key.index());
+            int end = (int) Math.min((long) key.row() + cell.cell().rowspan, rows.size());
+            int first = Math.min(done.getOrDefault(key, 0), cell.lines().size());
+            return new Shown(cell, rows.get(key.row()), key, end, first, y, done.containsKey(key));
+        }
+
+        /** The cells of a row whose top is at {@code y}. */
+        List<Shown> own(int number, double y) {
+            List<Shown> found = new ArrayList<>();
+            for (int index = 0; index < rows.get(number).cells().size(); index++) {
+                found.add(shown(new Key(number, index), y));
+            }
+            return found;
+        }
+
+        /** The cells of rows above that reach into a row, from {@code y} on. */
+        List<Shown> above(int number, double y) {
+            List<Shown> found = new ArrayList<>();
+            for (Key key : rows.get(number).above()) {
+                found.add(shown(key, y));
+            }
+            return found;
+        }
+
+        /** Whether a row, and those that cells join to it, fit between {@code y} and {@code bottom}. */
+        boolean fits(int number, double y, double bottom) {
+            List<Shown> above = above(number, y);
+            while (true) {
+                List<Shown> own = own(number, y);
+                y -= rowHeight(own, above, number, y);
+                if (!(y >= bottom)) {
+                    return false;
+                }
+                number++;
+                if (number == rows.size() || rows.get(number).above().isEmpty()) {
+                    return true;
+                }
+                above = reaching(above, own, number);
+            }
+        }
+    }
+
+    /** The cells that reach into row {@code number}. */
+    private static List<Shown> reaching(List<Shown> above, List<Shown> own, int number) {
+        List<Shown> found = new ArrayList<>();
+        for (Shown shown : joined(above, own)) {
+            if (shown.end > number) {
+                found.add(shown);
+            }
+        }
+        return found;
+    }
+
+    private static List<Shown> joined(List<Shown> first, List<Shown> second) {
+        List<Shown> all = new ArrayList<>(first);
+        all.addAll(second);
+        return all;
+    }
+
+    /** Ends the cells that end with a row, whose height is known now; returns those that go on. */
+    private static List<Shown> finish(List<Shown> own, List<Shown> above, int number, double y, double height) {
+        for (Shown shown : own) {
+            if (shown.end == number + 1) {
+                shown.count = shown.rest();
+                shown.height = height;
+            }
+        }
+        for (Shown shown : above) {
+            if (shown.end == number + 1) {
+                shown.count = shown.rest();
+                shown.height = shown.top - y;
+            }
+        }
+        return reaching(above, own, number + 1);
+    }
+
+    /** The lines drawn of the cells that go on in row {@code start}; empty if they are not of this table. */
+    private Map<Key, Integer> known(int start, List<TableResult.Done> done) {
+        if (done.isEmpty() || start == body.size()) {
+            return Map.of();
+        }
+        Map<Key, Integer> found = new HashMap<>();
+        int own = 0;
+        for (TableResult.Done d : done) {
+            Key key = new Key(d.row(), d.index());
+            if (d.row() == start ? d.index() >= body.get(start).cells().size()
+                    : !body.get(start).above().contains(key)) {
+                return Map.of();
+            }
+            own += d.row() == start ? 1 : 0;
+            found.put(key, Math.max(d.lines(), 0));
+        }
+        return own == 0 || own == body.get(start).cells().size() ? found : Map.of();
     }
 
     /**
      * Draws the rows that fit; see {@link Page#drawTable}. With {@code nextTop}, the top of the table
      * on the pages to come, a row is split also when it would not fit whole on such a page.
      */
-    TableResult draw(Page page, double x, double top, double width, double bottom, int start, int[] done,
-            boolean split, Double nextTop) {
+    TableResult draw(Page page, double x, double top, double width, double bottom, int start,
+            List<TableResult.Done> given, boolean split, Double nextTop) {
         if (!Double.isFinite(x) || !Double.isFinite(top) || !Double.isFinite(bottom)) {
             throw new IllegalArgumentException("x, top and bottom must be finite numbers");
         }
         positive(width, "width", false);
-        List<Row> body = rows.stream().filter(r -> !r.header()).toList();
         if (start < 0 || start > body.size()) {
             throw new IllegalArgumentException("start must be a body row index from 0 to " + body.size());
         }
-        if (done != null && (start == body.size() || done.length != body.get(start).cells().size())) {
-            done = null; // not from this table: start the row from its beginning
-        }
+        Map<Key, Integer> done = known(start, given);
         double total = 0.0;
         for (double w : weights) {
             total += w;
@@ -318,74 +507,104 @@ public final class Table {
         for (int i = 0; i < weights.length; i++) {
             widths[i] = width * weights[i] / total;
         }
-        List<Laid> headers = new ArrayList<>();
         double y = top;
         Double fresh = nextTop; // where rows start on a new page
-        for (Row row : rows) {
-            if (row.header()) {
-                Laid laid = layout(row, x, widths);
-                headers.add(laid);
-                y -= laid.height();
-                if (fresh != null) {
-                    fresh -= laid.height();
-                }
+        List<Drawn> drawn = new ArrayList<>();
+        Section header = new Section(headers, x, widths, Map.of());
+        List<Shown> active = new ArrayList<>(); // cells that reach into the next row
+        for (int number = 0; number < headers.size(); number++) {
+            List<Shown> own = header.own(number, y);
+            double height = rowHeight(own, active, number, y);
+            drawn.add(new Drawn(-1, headers.get(number), own, y));
+            y -= height;
+            active = finish(own, active, number, y, height);
+            if (fresh != null) {
+                fresh -= height;
             }
         }
         if (y < bottom) {
-            return new TableResult(page, start, top, done); // not even the header rows fit
+            return new TableResult(page, start, top, given); // not even the header rows fit
         }
-        List<Laid> drawn = new ArrayList<>();
+        Section section = new Section(body, x, widths, done);
+        if (keptWidths != null && keptX == x && Arrays.equals(keptWidths, widths)) {
+            section.placed.putAll(kept);
+        }
         int index = start;
-        int[] stopped = null; // lines of each cell drawn, if the last row drawn was split
+        List<Shown> going = new ArrayList<>(); // the cells that go on on another page
+        if (start < body.size()) {
+            active = section.above(start, y);
+        }
+        List<Shown> first = active;
         while (index < body.size()) {
-            int[] before = index == start ? done : null;
-            Laid full = before != null && splitLayout != null && splitLayoutRow == body.get(index) && splitLayoutX == x
-                    && Arrays.equals(splitLayoutWidths, widths) ? splitLayout : layout(body.get(index), x, widths);
-            int[] starts = new int[full.cells().size()];
-            Laid laid = new Laid(full.cells(), full.height(), full.row(), index, null);
-            if (before != null) { // the rest of a row split on an earlier page
-                int[] counts = new int[starts.length];
-                for (int i = 0; i < starts.length; i++) {
-                    int lines = full.cells().get(i).lines().size();
-                    starts[i] = Math.min(Math.max(before[i], 0), lines);
-                    counts[i] = lines - starts[i];
-                }
-                laid = part(full, starts, counts, index, before);
+            if ((index == start || body.get(index).above().isEmpty()) // rows that cells join stay together,
+                    && !section.fits(index, y, bottom) && !split // if they fit on a page
+                    && (fresh == null || section.fits(index, fresh, bottom))) {
+                break;
             }
-            if (y - laid.height() >= bottom) {
-                drawn.add(laid);
-                y -= laid.height();
+            List<Shown> own = section.own(index, y);
+            double height = rowHeight(own, active, index, y);
+            if (y - height >= bottom) {
+                drawn.add(new Drawn(index, body.get(index), joined(first, own), y));
+                first = List.of();
+                y -= height;
+                active = finish(own, active, index, y, height);
                 index++;
                 continue;
             }
-            if (split || (fresh != null && fresh - laid.height() < bottom)) { // draw the lines that fit; the rest goes on
-                int[] counts = fitting(full, starts, y, bottom);
-                if (Arrays.stream(counts).anyMatch(c -> c > 0)) {
-                    Laid part = part(full, starts, counts, index, before);
-                    drawn.add(part);
-                    y -= part.height();
-                    stopped = new int[counts.length];
-                    for (int i = 0; i < counts.length; i++) {
-                        stopped[i] = starts[i] + counts[i];
+            if (split || (fresh != null && fresh - height < bottom)) { // draw the lines that fit; the rest goes on
+                // Lines of the row's own cells; only of those from above if it has none, or is the first on the page.
+                boolean alone = drawn.size() == headers.size() || own.stream().noneMatch(s -> s.rest() > 0);
+                boolean any = false;
+                for (Shown shown : own) {
+                    shown.count = fitting(shown, bottom);
+                    any |= shown.count > 0;
+                }
+                for (Shown shown : active) {
+                    shown.count = fitting(shown, bottom);
+                    any |= alone && shown.count > fitting(shown, y);
+                }
+                if (any) {
+                    going = joined(active, own);
+                    height = 0.0;
+                    for (Shown shown : going) {
+                        height = Math.max(height, need(shown, shown.count) - (shown.top - y));
                     }
-                    splitLayoutRow = body.get(index);
-                    splitLayoutX = x;
-                    splitLayoutWidths = widths;
-                    splitLayout = full;
+                    drawn.add(new Drawn(index, body.get(index), joined(first, own), y));
+                    y -= height;
+                    for (Shown shown : active) {
+                        shown.height = shown.top - y;
+                    }
+                    for (Shown shown : own) {
+                        shown.height = height;
+                    }
                 }
             }
             break;
         }
-        if (!body.isEmpty() && drawn.isEmpty()) {
-            return new TableResult(page, start, top, done); // nothing drawn: no room for the next row, or none left
+        if (!body.isEmpty() && drawn.size() == headers.size()) {
+            return new TableResult(page, start, top, given); // nothing drawn: no room for the next row, or none left
         }
-        List<Laid> all = new ArrayList<>(headers);
-        all.addAll(drawn);
-        Map<Placed, String> resources = new IdentityHashMap<>(); // every font is checked before anything is drawn
-        for (Laid laid : all) {
-            for (Placed p : laid.cells()) {
+        if (going.isEmpty()) { // the page ends between rows, perhaps inside cells that join them
+            going = active;
+            for (Shown shown : going) {
+                shown.count = fitting(shown, y);
+                shown.height = shown.top - y;
+            }
+        }
+        keptX = x;
+        keptWidths = widths;
+        kept = new HashMap<>();
+        List<TableResult.Done> stopped = new ArrayList<>();
+        for (Shown shown : going) {
+            shown.part = true;
+            kept.put(shown.key.row(), section.layout(shown.key.row()));
+            stopped.add(new TableResult.Done(shown.key.row(), shown.key.index(), shown.first + shown.count));
+        }
+        for (Drawn row : drawn) { // every font is checked before anything is drawn
+            for (Shown shown : row.cells()) {
+                Placed p = shown.placed;
                 if (!p.cell().text.isEmpty()) {
-                    resources.put(p, page.fontResource(p.font(), p.cell().text, p.lines()));
+                    shown.resource = page.fontResource(p.font(), p.cell().text, shown.lines());
                 }
             }
         }
@@ -393,66 +612,63 @@ public final class Table {
         // drawn on several pages is one element; its header rows on the later pages are artifacts.
         Structure.Element tableElement = null;
         boolean headersContent = true;
+        Map<Key, Structure.Element> before = Map.of(); // the elements of cells that go on from an earlier page
+        int beforeRow = -1;
+        Structure.Element beforeTr = null;
         if (Structure.tagging(page)) {
-            if ((start > 0 || done != null) && element != null && elementDocument == page.owner()) {
+            if ((start > 0 || !done.isEmpty()) && element != null && elementDocument == page.owner()) {
                 tableElement = element;
                 headersContent = false;
+                if (!done.isEmpty() && goingDocument == page.owner()) {
+                    before = this.going;
+                    beforeRow = goingRow;
+                    beforeTr = goingTr;
+                }
             } else {
                 tableElement = new Structure.Element("Table", page.owner().tags().current(), null, null);
                 element = tableElement;
                 elementDocument = page.owner();
             }
         }
+        Map<Key, Structure.Element> elements = new HashMap<>();
+        Structure.Element stoppedTr = null;
         ContentBuilder c = page.getContent();
         c.saveState();
-        y = top;
-        for (Laid laid : all) {
+        for (Drawn row : drawn) {
+            boolean content = !row.row().header() || headersContent;
             // A row split between pages is one TR element, its cells one element each.
-            boolean goOn = tableElement != null && laid.before() != null && splitTr != null
-                    && splitDocument == page.owner() && splitRow == laid.number();
-            Tagged tagged = drawRow(page, laid, y, resources, tableElement,
-                    !laid.row().header() || headersContent, goOn ? splitTr : null, goOn ? splitCells : null);
-            if (tableElement != null && stopped != null && laid.number() == index) {
-                splitDocument = page.owner();
-                splitRow = index;
-                splitTr = tagged.tr();
-                splitCells = tagged.cells();
+            Structure.Element tr = null;
+            if (tableElement != null && content) {
+                tr = beforeTr != null && row.number() == beforeRow ? beforeTr
+                        : new Structure.Element("TR", tableElement, null, null);
             }
-            y -= laid.height();
+            drawRow(page, row, tr, tableElement != null && !content, before, elements);
+            if (row.number() == index) {
+                stoppedTr = tr;
+            }
         }
         c.restoreState();
+        if (tableElement != null && !going.isEmpty()) {
+            goingDocument = page.owner();
+            this.going = elements;
+            goingRow = index;
+            goingTr = stoppedTr;
+        }
         return new TableResult(page, index, y, stopped);
     }
 
-    /** A row's TR element and its cells' elements, when tagged. */
-    private record Tagged(Structure.Element tr, List<Structure.Element> cells) {
-    }
-
-    /**
-     * Draws one row, or part of one, and returns its elements. {@code goOnTr} and {@code goOnCells}
-     * are those of the row's part on an earlier page, to go on with.
-     */
-    private Tagged drawRow(Page page, Laid laid, double top, Map<Placed, String> resources,
-            Structure.Element tableElement, boolean isContent, Structure.Element goOnTr,
-            List<Structure.Element> goOnCells) {
+    /** Draws the cells that begin in a row on this page. With {@code tr}, the row's element, those
+     *  whose elements are in {@code before} go on, and the others get one, which goes into {@code elements}. */
+    private void drawRow(Page page, Drawn drawn, Structure.Element tr, boolean repeated,
+            Map<Key, Structure.Element> before, Map<Key, Structure.Element> elements) {
         ContentBuilder c = page.getContent();
-        double height = laid.height();
-        Row row = laid.row();
-        Structure.Element tr = null;
-        List<Structure.Element> cells = new ArrayList<>();
-        boolean artifact = false;
-        if (tableElement != null) {
-            if (isContent) {
-                tr = goOnTr != null ? goOnTr : new Structure.Element("TR", tableElement, null, null);
-            } else {
-                artifact = Structure.begin(page, "Artifact");
-            }
-        }
+        double top = drawn.top();
+        boolean artifact = repeated && Structure.begin(page, "Artifact");
         List<Color> backgrounds = new ArrayList<>();
         boolean anyBackground = false;
-        for (Placed p : laid.cells()) {
-            Color background = p.cell().background != null ? p.cell().background
-                    : row.background() != null ? row.background() : row.header() ? headerBackground : null;
+        for (Shown s : drawn.cells()) {
+            Color background = s.placed.cell().background != null ? s.placed.cell().background
+                    : s.row.background() != null ? s.row.background() : s.row.header() ? headerBackground : null;
             backgrounds.add(background);
             anyBackground |= background != null;
         }
@@ -461,49 +677,48 @@ public final class Table {
             for (int i = 0; i < backgrounds.size(); i++) {
                 Color background = backgrounds.get(i);
                 if (background != null) {
-                    Placed p = laid.cells().get(i);
+                    Shown s = drawn.cells().get(i);
                     c.setFillRgb(background.red(), background.green(), background.blue())
-                            .rectangle(p.x(), top - height, p.width(), height).fill();
+                            .rectangle(s.placed.x(), top - s.height, s.placed.width(), s.height).fill();
                 }
             }
             Structure.end(page, marked);
         }
-        for (int i = 0; i < laid.cells().size(); i++) {
-            Placed p = laid.cells().get(i);
-            boolean drawsText = !p.cell().text.isEmpty() && !p.lines().isEmpty();
+        for (Shown s : drawn.cells()) {
+            Placed p = s.placed;
+            List<TextLine> lines = s.lines();
+            boolean drawsText = !p.cell().text.isEmpty() && !lines.isEmpty();
             boolean cell = false;
             if (tr != null) {
-                if (goOnCells != null) { // the rest of a split row: its cells go on
-                    Structure.Element made = goOnCells.get(i);
-                    cells.add(made);
-                    if (made != null && drawsText) {
-                        cell = Structure.beginPart(page, made);
-                    }
-                } else {
-                    Map<String, Object> attributes = Structure.cellAttributes(row.header(), p.cell().colspan);
+                Structure.Element made = s.row.header() ? null : before.get(s.key); // the rest of a cell
+                if (made == null) {
                     // An empty cell, or one whose lines all go on the next page, has no content here.
-                    Structure.Element made = new Structure.Element(row.header() ? "TH" : "TD", tr, null, attributes);
-                    cells.add(made);
-                    if (drawsText) {
-                        cell = Structure.beginPart(page, made);
-                    }
+                    made = new Structure.Element(s.row.header() ? "TH" : "TD", tr, null,
+                            Structure.cellAttributes(s.row.header(), p.cell().colspan, s.end - s.key.row()));
+                }
+                if (!s.row.header()) {
+                    elements.put(s.key, made);
+                }
+                if (drawsText) {
+                    cell = Structure.beginPart(page, made);
                 }
             }
             if (!drawsText) {
                 continue;
             }
-            Page.VAlign v = p.split() ? Page.VAlign.TOP : p.cell().valign != null ? p.cell().valign : valign;
+            double content = contentHeight(p, lines.size());
+            Page.VAlign v = s.part ? Page.VAlign.TOP : p.cell().valign != null ? p.cell().valign : valign;
             double textTop = switch (v) {
                 case TOP -> top - padding;
-                case MIDDLE -> top - (height - p.contentHeight()) / 2;
-                case BOTTOM -> top - height + padding + p.contentHeight();
+                case MIDDLE -> top - (s.height - content) / 2;
+                case BOTTOM -> top - s.height + padding + content;
             };
             Page.Align a = p.cell().align != null ? p.cell().align : align;
             Color fill = p.cell().color != null ? p.cell().color : color;
             c.setFillRgb(fill.red(), fill.green(), fill.blue());
-            c.beginText().setFont(resources.get(p), p.size());
+            c.beginText().setFont(s.resource, p.size());
             double baseline = textTop - p.font().getAscent() * p.size() / 1000;
-            for (TextLine line : p.lines()) {
+            for (TextLine line : lines) {
                 double lineWidth = line.width * p.size() / 1000;
                 double left = switch (a) {
                     case LEFT -> p.x() + padding;
@@ -518,16 +733,15 @@ public final class Table {
             c.endText();
             Structure.end(page, cell);
         }
-        if (borderWidth > 0) {
+        if (borderWidth > 0 && !drawn.cells().isEmpty()) {
             boolean marked = Structure.begin(page, "Artifact");
             c.setLineWidth(borderWidth).setStrokeRgb(borderColor.red(), borderColor.green(), borderColor.blue());
-            for (Placed p : laid.cells()) {
-                c.rectangle(p.x(), top - height, p.width(), height);
+            for (Shown s : drawn.cells()) {
+                c.rectangle(s.placed.x(), top - s.height, s.placed.width(), s.height);
             }
             c.stroke();
             Structure.end(page, marked);
         }
         Structure.end(page, artifact);
-        return new Tagged(tr, cells);
     }
 }

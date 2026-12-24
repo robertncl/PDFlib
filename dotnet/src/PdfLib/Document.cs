@@ -582,7 +582,7 @@ public class Page
     /// fits. <see cref="Document.AddTable"/> adds pages as needed.
     /// </summary>
     public TableResult DrawTable(Table table, double x, double top, double width, double bottom = 0, int start = 0) =>
-        (table ?? throw new ArgumentNullException(nameof(table))).Draw(this, x, top, width, bottom, start);
+        (table ?? throw new ArgumentNullException(nameof(table))).Draw(this, x, top, width, bottom, start, new());
 
     /// <summary>
     /// Draws <paramref name="table"/> like <see cref="DrawTable(Table, double, double, double, double, int)"/>,
@@ -594,7 +594,7 @@ public class Page
     public TableResult DrawTable(Table table, double x, double top, double width, double bottom, TableResult? from,
         bool split = false) =>
         (table ?? throw new ArgumentNullException(nameof(table)))
-            .Draw(this, x, top, width, bottom, from?.NextRow ?? 0, from?.Lines, split);
+            .Draw(this, x, top, width, bottom, from?.NextRow ?? 0, from?.Cells ?? new(), split);
 
     /// <summary>Draws a straight line.</summary>
     public void DrawLine(double x1, double y1, double x2, double y2, double lineWidth = 1, Paint? color = null) =>
@@ -1531,14 +1531,13 @@ public sealed class Document : IPageOwner
         page ??= AddPage();
         CheckPage(page);
         double rest = nextTop ?? top;
-        TableResult result = table.Draw(page, x, top, width, bottom, 0, null, splitRows, rest);
+        TableResult result = table.Draw(page, x, top, width, bottom, 0, new(), splitRows, rest);
         while (result.NextRow < table.BodyRows)
         {
             TableResult before = result;
             page = AddPage(page.Width, page.Height);
-            result = table.Draw(page, x, rest, width, bottom, before.NextRow, before.Lines, splitRows, rest);
-            if (result.NextRow == before.NextRow && (result.Lines ?? []).SequenceEqual(before.Lines ?? [])
-                && (result.Lines is null) == (before.Lines is null))
+            result = table.Draw(page, x, rest, width, bottom, before.NextRow, before.Cells, splitRows, rest);
+            if (result.NextRow == before.NextRow && result.Cells.SequenceEqual(before.Cells))
             {
                 throw new ArgumentException($"row {before.NextRow} of the table, with the header rows, "
                     + "does not fit on a page, not even one line of it");

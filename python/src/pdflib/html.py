@@ -20,8 +20,8 @@ CSS selectors are simple: a type, classes and an id (``p``, ``.note``,
 ``#top``, ``td.total``), in comma-separated lists; rules with other selectors
 are skipped. Supported properties: ``display`` (none, block, inline,
 list-item), ``color``, ``background-color``, ``font-family``, ``font-size``,
-``font-weight``, ``font-style``, ``text-align`` (left, center, right),
-``text-decoration``, ``line-height``, ``white-space`` (pre or not),
+``font-weight``, ``font-style``, ``text-align`` (left, center, right; and
+justify, but not in table cells), ``text-decoration``, ``line-height``, ``white-space`` (pre or not),
 ``margin``, ``padding`` (added to the margin), ``page-break-before`` and
 ``-after`` (and ``break-before``, ``break-after``), ``vertical-align`` (sub,
 super), ``list-style-type``, ``width`` and ``height`` (images, tables) and
@@ -631,7 +631,7 @@ class _Style:
         self.color: tuple[float, float, float] | None = None
         self.underline = False
         self.strike = False
-        self.align = "start"  # left, center, right, start or end
+        self.align = "start"  # left, center, right, start, end or justify
         self.line_height = 1.2
         self.lh_abs: float | None = None
         self.pre = False
@@ -670,9 +670,11 @@ class _Style:
         return s
 
     def side(self) -> str:
-        """Where lines are aligned to: left, center or right."""
+        """Where lines are aligned to: left, center or right; for ``justify``, where its last line is."""
         if self.align in ("start", "end"):
             return "right" if self.rtl == (self.align == "start") else "left"
+        if self.align == "justify":
+            return "right" if self.rtl else "left"
         return self.align
 
     def controls(self) -> tuple[str, str]:
@@ -766,10 +768,8 @@ def _apply(s: _Style, name: str, value: str, parent: _Style, base: float) -> Non
         elif v == "normal":
             s.italic = False
     elif name == "text-align":
-        if v in ("left", "right", "center", "start", "end"):
+        if v in ("left", "right", "center", "start", "end", "justify"):
             s.align = v
-        elif v == "justify":
-            s.align = "start"
     elif name == "unicode-bidi":
         if v in ("normal", "embed", "isolate", "bidi-override", "isolate-override", "plaintext"):
             s.bidi = v
@@ -923,6 +923,24 @@ class _Segment:
         return found
 
 
+class _TableRow:
+    """A row of a table, and those of its part of the table: ``thead``, ``tbody`` or ``tfoot``."""
+
+    __slots__ = ("node", "style", "group", "index")
+
+    def __init__(self, node: _Node, style: _Style, group: list["_TableRow"], index: int) -> None:
+        self.node = node
+        self.style = style
+        self.group = group
+        self.index = index  # in the group
+
+    def span(self, cell: _Node) -> int:
+        """How many rows a cell of the row spans: as it says, but not past the group; 0 is up to its end."""
+        left = len(self.group) - self.index
+        span = _int(cell.attrs.get("rowspan", ""), 1)
+        return left if span == 0 else min(max(span, 1), left)
+
+
 class _Atom:
     """What lines break between: a word (perhaps in several styles, with images)."""
 
@@ -936,12 +954,13 @@ class _Atom:
 
 
 class _Line:
-    __slots__ = ("parts", "anchors", "width")
+    __slots__ = ("parts", "anchors", "width", "full")
 
     def __init__(self) -> None:
         self.parts: list[_Part] = []
         self.anchors: list[str] = []
         self.width = 0.0
+        self.full = False  # the text goes on on the next line, and not because of a line break
 
 
 class _Layout:
@@ -1055,11 +1074,11 @@ class _Layout:
 
     @staticmethod
     def clean(font: Font, text: str) -> str:
-        """``text`` with the characters ``font`` cannot show replaced by ``?``."""
+        """``text`` with the characters ``font`` cannot show replaced by ``?``; line breaks stay."""
         if font.can_encode(text):
             return text
         question = "?" if font.can_encode("?") else ""
-        return "".join(ch if font.can_encode(ch) else question for ch in text)
+        return "".join(ch if ch == "\n" or font.can_encode(ch) else question for ch in text)
 
     def width(self, s: _Style, text: str) -> float:
         font = self.font(s)
@@ -1215,13 +1234,14 @@ class _Layout:
         self.marker = None
 
     def table(self, node: _Node, s: _Style) -> None:
-        header: list[tuple[_Node, _Style]] = []
-        body: list[tuple[_Node, _Style]] = []
-        foot: list[tuple[_Node, _Style]] = []
+        header: list[_TableRow] = []
+        body: list[_TableRow] = []
+        foot: list[_TableRow] = []
         caption: tuple[_Node, _Style] | None = None
 
-        def rows(parent: _Node, ps: _Style, into: list[tuple[_Node, _Style]] | None) -> None:
+        def rows(parent: _Node, ps: _Style, into: list[_TableRow] | None) -> None:
             nonlocal caption
+            group: list[_TableRow] = []  # the rows of this part of the table, which cells do not reach out of
             for kid in parent.kids:
                 if isinstance(kid, str):
                     continue
@@ -1229,38 +1249,61 @@ class _Layout:
                 if ks.display == "none":
                     continue
                 if kid.tag == "tr":
-                    (into if into is not None else body).append((kid, ks))
+                    row = _TableRow(kid, ks, group, len(group))
+                    group.append(row)
+                    (into if into is not None else body).append(row)
                 elif kid.tag in ("thead", "tbody", "tfoot"):
                     rows(kid, ks, header if kid.tag == "thead" else foot if kid.tag == "tfoot" else body)
+                    group = []
                 elif kid.tag == "caption" and caption is None:
                     caption = (kid, ks)
 
         rows(node, s, None)
-        if not header:  # leading rows of th cells only are header rows
-            while body and _all_th(body[0][0]):
-                header.append(body.pop(0))
+        if not header:  # leading rows of th cells only are header rows, with all the rows their cells reach into
+            count = reach = 0
+            for i, row in enumerate(body):
+                if not _all_th(row.node):
+                    break
+                for kid in row.node.kids:
+                    if isinstance(kid, _Node):
+                        reach = max(reach, i + row.span(kid))
+                if reach <= i + 1:
+                    count = i + 1
+            header, body = body[:count], body[count:]
         if not body and not foot:  # nothing to repeat headers above
             body, header = header, []
-        all_rows = [(r, rs, True) for r, rs in header] + [(r, rs, False) for r, rs in body + foot]
         built: list[tuple[list[Cell], tuple[float, float, float] | None, bool]] = []
+        free: list[tuple[int, int]] = []  # for each row, the columns known then, and how many of them are free
         columns = 0
-        for row, rs, is_header in all_rows:
+        covers: list[int] = []  # for each column, the row after the last one that a cell covers it in
+        for number, row in enumerate(header + body + foot):
             cells: list[Cell] = []
-            spans = 0
-            for kid in row.kids:
+            column = 0
+            for kid in row.node.kids:
                 if isinstance(kid, str) or kid.tag not in ("td", "th"):
                     continue
-                cs = self.style(kid, rs, "tr")
+                cs = self.style(kid, row.style, "tr")
                 if cs.display == "none":
                     continue
                 font = self.font(cs)
+                while column < len(covers) and covers[column] > number:
+                    column += 1
                 span = min(max(_int(kid.attrs.get("colspan", ""), 1), 1), 1000)
-                cells.append(Cell(self.clean(font, _cell_text(kid)), colspan=span, font=font, size=cs.size,
-                                  color=cs.color or (0, 0, 0), background=cs.background, align=cs.side()))
+                for k in range(1, span):  # it ends where a cell of a row above begins
+                    if column + k < len(covers) and covers[column + k] > number:
+                        span = k
+                        break
+                covers += [0] * (column + span - len(covers))
+                height = row.span(kid)
+                covers[column:column + span] = [number + height] * span
+                column += span
+                cells.append(Cell(self.clean(font, _cell_text(kid)), colspan=span, rowspan=height, font=font,
+                                  size=cs.size, color=cs.color or (0, 0, 0), background=cs.background,
+                                  align=cs.side()))
                 cells[-1]._base = -1 if cs.bidi == "plaintext" else int(cs.rtl)
-                spans += span
-            columns = max(columns, spans)
-            built.append((cells, rs.background, is_header))
+            free.append((len(covers), sum(1 for c in covers if c <= number)))
+            columns = len(covers)
+            built.append((cells, row.style.background, number < len(header)))
         if caption is not None:
             self.paragraph([("text", _cell_text(caption[0]), caption[1], None)], caption[1], "Caption")
         if columns == 0:
@@ -1275,9 +1318,8 @@ class _Layout:
         table = Table(columns, font=self.font(s), size=s.size, color=s.color or (0, 0, 0),
                       padding=3.0 if padding is None or padding < 0 else padding,
                       border_width=0.75 if s.border else 0.0, header_background=None, rtl=s.rtl)
-        for cells, background, is_header in built:
-            spans = sum(c.colspan for c in cells)
-            cells = cells + [Cell("") for _ in range(columns - spans)]
+        for (cells, background, is_header), (known, missing) in zip(built, free):
+            cells = cells + [Cell("") for _ in range(missing + columns - known)]
             if is_header:
                 table.add_header_row(cells, background=background)
             else:
@@ -1442,7 +1484,7 @@ class _Layout:
                 for part in atom.parts:
                     if part.image is None:
                         part.width = self.part_width(part)
-                atom.width = sum(p.width for p in atom.parts)
+                atom.width = _width(atom.parts)
             segment = new_segment()
 
         buffers: dict[int, list[str]] = {}  # the characters of each text part, joined at the end
@@ -1544,6 +1586,7 @@ class _Layout:
                 space = atom.space
                 space.width = self.part_width(space)
             if line.parts and line.width + (space.width if space else 0.0) + atom.width > available:
+                line.full = True
                 lines.append(line)
                 line = _Line()
                 space = None
@@ -1552,11 +1595,12 @@ class _Layout:
                 pieces = self.split(atom.parts, available)
                 for piece in pieces[:-1]:
                     line.parts = piece
-                    line.width = sum(p.width for p in piece)
+                    line.width = _width(piece)
+                    line.full = True
                     lines.append(line)
                     line = _Line()
                 line.parts = list(pieces[-1])
-                line.width = sum(p.width for p in line.parts)
+                line.width = _width(line.parts)
                 continue
             if space is not None:
                 line.parts.append(space)
@@ -1640,9 +1684,10 @@ class _Layout:
         page = self.page
         c = page.content
 
+        justified = s.align == "justify" and line.full
         runs: list[_Part] = []
-        for part in line.parts:
-            last = runs[-1] if runs else None
+        for part in _cut_at_spaces(line.parts) if justified else line.parts:
+            last = runs[-1] if runs and not justified else None
             if part.image is None and last is not None and last.image is None and last.style is part.style \
                     and last.link == part.link and (part.segment is None or last.end == part.start):
                 last.text += part.text
@@ -1669,8 +1714,14 @@ class _Layout:
                 run.width = line.width * run.style.size / 1000
             else:
                 shaped.append(None)
-        total = sum(r.width for r in runs)
+        total = _width(runs)
         available = self.right - self.left
+        spaces = [r for r in runs if r.image is None and r.text == " "] if justified else []
+        if spaces and total < available:  # the spaces take what is left
+            extra = (available - total) / len(spaces)
+            for run in spaces:
+                run.width += extra
+            total = available
         x = self.left
         side = s.side()
         if total < available:
@@ -1835,6 +1886,33 @@ class _Layout:
                 uri = _uri(href)
                 if uri is not None:
                     page._link((rect, uri, None, None, contents), element)
+
+
+def _width(parts: list[_Part]) -> float:
+    """The width of some parts. Not with ``sum``, which adds in other ways since Python 3.12."""
+    total = 0.0
+    for part in parts:
+        total += part.width
+    return total
+
+
+def _cut_at_spaces(parts: list[_Part]) -> list[_Part]:
+    """The parts of a line with every space a part of its own."""
+    out: list[_Part] = []
+    for part in parts:
+        if part.image is not None or " " not in part.text or part.text == " ":
+            out.append(part)
+            continue
+        start = 0
+        for i in range(len(part.text) + 1):
+            if i == len(part.text) or part.text[i] == " ":
+                for a, b in ((start, i), (i, min(i + 1, len(part.text)))):
+                    if a < b and part.segment is not None:
+                        out.append(part.slice(part.start + a, part.start + b))
+                    elif a < b:
+                        out.append(_Part(part.style, part.link, part.text[a:b]))
+                start = i + 1
+    return out
 
 
 def _int(text: str, default: int) -> int:

@@ -372,8 +372,8 @@ final class Structure {
         return treeRef;
     }
 
-    /** Attributes of a table cell (14.8.5.7): the owner, the scope of a header, the columns spanned. */
-    static Map<String, Object> cellAttributes(boolean header, int colspan) {
+    /** Attributes of a table cell (14.8.5.7): the owner, the scope of a header, the columns and rows spanned. */
+    static Map<String, Object> cellAttributes(boolean header, int colspan, int rowspan) {
         Map<String, Object> a = new LinkedHashMap<>();
         a.put("O", "Table");
         if (header) {
@@ -381,6 +381,9 @@ final class Structure {
         }
         if (colspan > 1) {
             a.put("ColSpan", colspan);
+        }
+        if (rowspan > 1) {
+            a.put("RowSpan", rowspan);
         }
         return a;
     }

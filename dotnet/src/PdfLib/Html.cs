@@ -979,8 +979,9 @@ internal static class Html
             Rise = Rise, Rtl = Rtl,
         };
 
-        /// <summary>Where lines are aligned to: left, center or right.</summary>
-        internal string Side() => Align is "start" or "end" ? Rtl == (Align == "start") ? "right" : "left" : Align;
+        /// <summary>Where lines are aligned to: left, center or right; for <c>justify</c>, where its last line is.</summary>
+        internal string Side() => Align is "start" or "end" ? Rtl == (Align == "start") ? "right" : "left"
+            : Align == "justify" ? Rtl ? "right" : "left" : Align;
 
         /// <summary>The characters that open and close what <c>unicode-bidi</c> asks for (UAX #9).</summary>
         internal (string Open, string Close) Controls() => Bidi switch
@@ -1123,11 +1124,8 @@ internal static class Html
             case "text-align":
                 switch (v)
                 {
-                    case "left" or "right" or "center" or "start" or "end":
+                    case "left" or "right" or "center" or "start" or "end" or "justify":
                         s.Align = v;
-                        break;
-                    case "justify":
-                        s.Align = "start";
                         break;
                 }
                 break;
@@ -1408,6 +1406,7 @@ internal static class Html
         internal List<Part> Parts = new();
         internal readonly List<string> Anchors = new();
         internal double Width;
+        internal bool Full; // the text goes on on the next line, and not because of a line break
     }
 
     private enum ItemKind { Text, Break, Image, Anchor, Open, Close }
@@ -1439,9 +1438,26 @@ internal static class Html
     /// <summary>The marker of a list item, and its edge next to the item.</summary>
     private sealed record Marker(string Text, Style Style, double Edge);
 
-    private sealed record RowEntry(Node Row, Style Style);
+    /// <summary>The rows of one part of a table: a <c>thead</c>, <c>tbody</c> or <c>tfoot</c>.</summary>
+    private sealed class RowGroup
+    {
+        internal int Count { get; set; }
+    }
 
-    private sealed record BuiltRow(List<Cell> Cells, Color? Background, bool Header);
+    /// <summary>A row, and its index in its part of the table.</summary>
+    private sealed record RowEntry(Node Row, Style Style, RowGroup Group, int Index)
+    {
+        /// <summary>How many rows a cell of the row spans: as it says, but not past the group; 0 is up to its end.</summary>
+        internal int Span(Node cell)
+        {
+            int left = Group.Count - Index;
+            int span = Integer(cell.Attrs.GetValueOrDefault("rowspan", ""), 1);
+            return span == 0 ? left : Math.Min(Math.Max(span, 1), left);
+        }
+    }
+
+    /// <summary>The cells of a row, with the columns known then and how many of them are free.</summary>
+    private sealed record BuiltRow(List<Cell> Cells, Color? Background, bool Header, int Known, int Free);
 
     private sealed class Layout
     {
@@ -1652,7 +1668,7 @@ internal static class Html
             var output = new StringBuilder();
             foreach (var (_, ch) in CodePoints(text))
             {
-                output.Append(font.CanEncode(ch) ? ch : question);
+                output.Append(ch == "\n" || font.CanEncode(ch) ? ch : question);
             }
             return output.ToString();
         }
@@ -1891,6 +1907,7 @@ internal static class Html
         private void Rows(Node parent, Style ps, List<RowEntry>? into, List<RowEntry> header, List<RowEntry> body,
             List<RowEntry> foot, ref (Node Node, Style Style)? caption)
         {
+            var group = new RowGroup(); // the rows of this part of the table, which cells do not reach out of
             foreach (object kid in parent.Kids)
             {
                 if (kid is not Node k)
@@ -1905,7 +1922,7 @@ internal static class Html
                 switch (k.Tag)
                 {
                     case "tr":
-                        (into ?? body).Add(new RowEntry(k, ks));
+                        (into ?? body).Add(new RowEntry(k, ks, group, group.Count++));
                         break;
                     case "thead":
                         Rows(k, ks, header, header, body, foot, ref caption);
@@ -1920,6 +1937,10 @@ internal static class Html
                         caption ??= (k, ks);
                         break;
                 }
+                if (k.Tag is "thead" or "tbody" or "tfoot")
+                {
+                    group = new RowGroup();
+                }
             }
         }
 
@@ -1930,13 +1951,23 @@ internal static class Html
             var foot = new List<RowEntry>();
             (Node Node, Style Style)? caption = null;
             Rows(node, s, null, header, body, foot, ref caption);
-            if (header.Count == 0) // leading rows of th cells only are header rows
+            if (header.Count == 0) // leading rows of th cells only are header rows, with all their cells reach into
             {
-                while (body.Count > 0 && AllTh(body[0].Row))
+                int count = 0;
+                int reach = 0;
+                for (int i = 0; i < body.Count && AllTh(body[i].Row); i++)
                 {
-                    header.Add(body[0]);
-                    body.RemoveAt(0);
+                    foreach (Node k in body[i].Row.Kids.OfType<Node>())
+                    {
+                        reach = Math.Max(reach, i + body[i].Span(k));
+                    }
+                    if (reach <= i + 1)
+                    {
+                        count = i + 1;
+                    }
                 }
+                header = body.GetRange(0, count);
+                body = body.GetRange(count, body.Count - count);
             }
             if (body.Count == 0 && foot.Count == 0) // nothing to repeat headers above
             {
@@ -1947,12 +1978,12 @@ internal static class Html
             all.AddRange(body);
             all.AddRange(foot);
             var built = new List<BuiltRow>();
-            int columns = 0;
+            var covers = new List<int>(); // for each column, the row after the last one that a cell covers it in
             for (int r = 0; r < all.Count; r++)
             {
                 RowEntry entry = all[r];
                 var cells = new List<Cell>();
-                int spans = 0;
+                int column = 0;
                 foreach (object kid in entry.Row.Kids)
                 {
                     if (kid is not Node k || k.Tag is not ("td" or "th"))
@@ -1966,17 +1997,41 @@ internal static class Html
                     }
                     Font font = FontOf(cs);
                     int span = Math.Min(Math.Max(Integer(k.Attrs.GetValueOrDefault("colspan", ""), 1), 1), 1000);
+                    while (column < covers.Count && covers[column] > r)
+                    {
+                        column++;
+                    }
+                    for (int i = 1; i < span; i++) // it ends where a cell of a row above begins
+                    {
+                        if (column + i < covers.Count && covers[column + i] > r)
+                        {
+                            span = i;
+                        }
+                    }
+                    int height = entry.Span(k);
+                    for (int i = column; i < column + span; i++)
+                    {
+                        if (i < covers.Count)
+                        {
+                            covers[i] = r + height;
+                        }
+                        else
+                        {
+                            covers.Add(r + height);
+                        }
+                    }
+                    column += span;
                     cells.Add(new Cell(Clean(font, CellText(k)))
                     {
-                        Colspan = span, Font = font, Size = cs.Size, Color = cs.Color ?? Color.Black,
+                        Colspan = span, Rowspan = height, Font = font, Size = cs.Size, Color = cs.Color ?? Color.Black,
                         Background = cs.Background, Align = AlignOf(cs.Side()),
                         BaseLevel = cs.Bidi == "plaintext" ? -1 : cs.Rtl ? 1 : 0,
                     });
-                    spans += span;
                 }
-                columns = Math.Max(columns, spans);
-                built.Add(new BuiltRow(cells, entry.Style.Background, r < header.Count));
+                built.Add(new BuiltRow(cells, entry.Style.Background, r < header.Count, covers.Count,
+                    covers.Count(end => end <= r)));
             }
+            int columns = covers.Count;
             if (caption is { } c)
             {
                 Paragraph(new List<Item> { new(ItemKind.Text, CellText(c.Node), c.Style, null, null) }, c.Style, "Caption");
@@ -2009,8 +2064,7 @@ internal static class Html
             foreach (BuiltRow row in built)
             {
                 var cells = new List<object>(row.Cells);
-                int spans = row.Cells.Sum(cell => cell.Colspan);
-                for (int i = spans; i < columns; i++)
+                for (int i = row.Free + columns - row.Known; i > 0; i--)
                 {
                     cells.Add(new Cell(""));
                 }
@@ -2491,6 +2545,7 @@ internal static class Html
                 }
                 if (line.Parts.Count > 0 && line.Width + (sp?.Width ?? 0.0) + atom.Width > available)
                 {
+                    line.Full = true;
                     lines.Add(line);
                     line = new Line();
                     sp = null;
@@ -2503,6 +2558,7 @@ internal static class Html
                     {
                         line.Parts = pieces[i];
                         line.Width = Sum(line.Parts);
+                        line.Full = true;
                         lines.Add(line);
                         line = new Line();
                     }
@@ -2648,10 +2704,11 @@ internal static class Html
             Page pg = Page;
             ContentBuilder c = pg.Content;
 
+            bool justified = s.Align == "justify" && line.Full;
             var runs = new List<Part>();
-            foreach (Part part in line.Parts)
+            foreach (Part part in justified ? CutAtSpaces(line.Parts) : line.Parts)
             {
-                Part? last = runs.Count > 0 ? runs[^1] : null;
+                Part? last = runs.Count > 0 && !justified ? runs[^1] : null;
                 if (part.Image is null && last is not null && last.Image is null && ReferenceEquals(last.Style, part.Style)
                     && last.Link == part.Link && (part.Segment is null || last.End == part.Start))
                 {
@@ -2707,6 +2764,19 @@ internal static class Html
                 total += run.Width;
             }
             double available = _right - _left;
+            if (justified && total < available) // the spaces take what is left
+            {
+                List<Part> spaces = runs.FindAll(r => r.Image is null && r.Text == " ");
+                if (spaces.Count > 0)
+                {
+                    double extra = (available - total) / spaces.Count;
+                    foreach (Part run in spaces)
+                    {
+                        run.Width += extra;
+                    }
+                    total = available;
+                }
+            }
             double x = _left;
             if (total < available)
             {
@@ -2977,6 +3047,38 @@ internal static class Html
         "right" => PdfLib.Align.Right,
         _ => PdfLib.Align.Left,
     };
+
+    /// <summary>The parts of a line with every space a part of its own.</summary>
+    private static List<Part> CutAtSpaces(List<Part> parts)
+    {
+        var output = new List<Part>();
+        foreach (Part part in parts)
+        {
+            if (part.Image is not null || !part.Text.Contains(' ') || part.Text == " ")
+            {
+                output.Add(part);
+                continue;
+            }
+            int[] chars = UnicodeText.CodePoints(part.Text);
+            int start = 0;
+            for (int i = 0; i <= chars.Length; i++)
+            {
+                if (i == chars.Length || chars[i] == ' ')
+                {
+                    foreach (var (a, b) in new[] { (start, i), (i, Math.Min(i + 1, chars.Length)) })
+                    {
+                        if (a < b)
+                        {
+                            output.Add(part.Segment is not null ? part.Slice(part.Start + a, part.Start + b)
+                                : new Part(part.Style, part.Link, string.Concat(chars[a..b].Select(UnicodeText.ToText)), 0));
+                        }
+                    }
+                    start = i + 1;
+                }
+            }
+        }
+        return output;
+    }
 
     internal static int Integer(string text, int defaultValue)
     {

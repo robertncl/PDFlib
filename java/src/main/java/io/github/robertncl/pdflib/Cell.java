@@ -1,14 +1,16 @@
 package io.github.robertncl.pdflib;
 
 /**
- * A cell of a {@link Table}: its text, the columns it spans, and its own style, where it differs
- * from the row's and the table's (null means: as the table says). Setters return this cell, so
- * calls can be chained.
+ * A cell of a {@link Table}: its text, the columns and rows it spans, and its own style, where it
+ * differs from the row's and the table's (null means: as the table says). A cell that spans more rows
+ * than there are ends with the header rows, or with the table. Setters return this cell, so calls can
+ * be chained.
  */
 public final class Cell {
 
     final String text;
     int colspan = 1;
+    int rowspan = 1;
     Font font;
     Double size;
     Color color;
@@ -26,6 +28,14 @@ public final class Cell {
             throw new IllegalArgumentException("colspan is a positive whole number");
         }
         this.colspan = columns;
+        return this;
+    }
+
+    public Cell rowspan(int rows) {
+        if (rows < 1) {
+            throw new IllegalArgumentException("rowspan is a positive whole number");
+        }
+        this.rowspan = rows;
         return this;
     }
 

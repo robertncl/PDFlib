@@ -843,10 +843,13 @@ final class Html {
             return s;
         }
 
-        /** Where lines are aligned to: left, center or right. */
+        /** Where lines are aligned to: left, center or right; for {@code justify}, where its last line is. */
         String side() {
             if (align.equals("start") || align.equals("end")) {
                 return rtl == align.equals("start") ? "right" : "left";
+            }
+            if (align.equals("justify")) {
+                return rtl ? "right" : "left";
             }
             return align;
         }
@@ -976,8 +979,7 @@ final class Html {
             }
             case "text-align" -> {
                 switch (v) {
-                    case "left", "right", "center", "start", "end" -> s.align = v;
-                    case "justify" -> s.align = "start";
+                    case "left", "right", "center", "start", "end", "justify" -> s.align = v;
                     default -> {
                     }
                 }
@@ -1216,6 +1218,7 @@ final class Html {
         List<Part> parts = new ArrayList<>();
         final List<String> anchors = new ArrayList<>();
         double width;
+        boolean full; // the text goes on on the next line, and not because of a line break
     }
 
     /** Inline content: text, a line break, an image, an anchor, or the controls around an element. */
@@ -1438,7 +1441,7 @@ final class Html {
             StringBuilder out = new StringBuilder();
             text.codePoints().forEach(cp -> {
                 String ch = chars(cp);
-                out.append(font.canEncode(ch) ? ch : question);
+                out.append(cp == '\n' || font.canEncode(ch) ? ch : question);
             });
             return out.toString();
         }
@@ -1634,7 +1637,15 @@ final class Html {
             marker = null;
         }
 
-        record RowEntry(Node row, Style style) {
+        /** A row, and those of its part of the table: {@code thead}, {@code tbody} or {@code tfoot}. */
+        record RowEntry(Node row, Style style, List<Integer> group, int index) {
+
+            /** How many rows a cell of the row spans: as it says, but not past the group; 0 is up to its end. */
+            int span(Node cell) {
+                int left = group.get(0) - index;
+                int span = integer(cell.attrs.getOrDefault("rowspan", ""), 1);
+                return span == 0 ? left : Math.min(Math.max(span, 1), left);
+            }
         }
 
         private Node caption;
@@ -1642,6 +1653,8 @@ final class Html {
 
         private void rows(Node parent, Style ps, List<RowEntry> into, List<RowEntry> header, List<RowEntry> body,
                 List<RowEntry> foot) {
+            // The number of rows of this part of the table, which cells do not reach out of.
+            List<Integer> group = new ArrayList<>(List.of(0));
             for (Object kid : parent.kids) {
                 if (!(kid instanceof Node k)) {
                     continue;
@@ -1651,7 +1664,10 @@ final class Html {
                     continue;
                 }
                 switch (k.tag) {
-                    case "tr" -> (into != null ? into : body).add(new RowEntry(k, ks));
+                    case "tr" -> {
+                        (into != null ? into : body).add(new RowEntry(k, ks, group, group.get(0)));
+                        group.set(0, group.get(0) + 1);
+                    }
                     case "thead" -> rows(k, ks, header, header, body, foot);
                     case "tfoot" -> rows(k, ks, foot, header, body, foot);
                     case "tbody" -> rows(k, ks, body, header, body, foot);
@@ -1664,10 +1680,14 @@ final class Html {
                     default -> {
                     }
                 }
+                if (k.tag.equals("thead") || k.tag.equals("tbody") || k.tag.equals("tfoot")) {
+                    group = new ArrayList<>(List.of(0));
+                }
             }
         }
 
-        record BuiltRow(List<Cell> cells, Color background, boolean header) {
+        /** The cells of a row, with the columns known then and how many of them are free. */
+        record BuiltRow(List<Cell> cells, Color background, boolean header, int known, int free) {
         }
 
         void table(Node node, Style s) {
@@ -1679,10 +1699,21 @@ final class Html {
             rows(node, s, null, header, body, foot);
             Node tableCaption = caption;
             Style tableCaptionStyle = captionStyle;
-            if (header.isEmpty()) { // leading rows of th cells only are header rows
-                while (!body.isEmpty() && allTh(body.get(0).row())) {
-                    header.add(body.remove(0));
+            if (header.isEmpty()) { // leading rows of th cells only are header rows, with all their cells reach into
+                int count = 0;
+                int reach = 0;
+                for (int i = 0; i < body.size() && allTh(body.get(i).row()); i++) {
+                    for (Object kid : body.get(i).row().kids) {
+                        if (kid instanceof Node k) {
+                            reach = Math.max(reach, i + body.get(i).span(k));
+                        }
+                    }
+                    if (reach <= i + 1) {
+                        count = i + 1;
+                    }
                 }
+                header = new ArrayList<>(body.subList(0, count));
+                body = new ArrayList<>(body.subList(count, body.size()));
             }
             if (body.isEmpty() && foot.isEmpty()) { // nothing to repeat headers above
                 body = header;
@@ -1692,11 +1723,11 @@ final class Html {
             all.addAll(body);
             all.addAll(foot);
             List<BuiltRow> built = new ArrayList<>();
-            int columns = 0;
+            List<Integer> covers = new ArrayList<>(); // for each column, the row after the last a cell covers it in
             for (int r = 0; r < all.size(); r++) {
                 RowEntry entry = all.get(r);
                 List<Cell> cells = new ArrayList<>();
-                int spans = 0;
+                int column = 0;
                 for (Object kid : entry.row().kids) {
                     if (!(kid instanceof Node k) || !(k.tag.equals("td") || k.tag.equals("th"))) {
                         continue;
@@ -1707,15 +1738,35 @@ final class Html {
                     }
                     Font font = font(cs);
                     int span = Math.min(Math.max(integer(k.attrs.getOrDefault("colspan", ""), 1), 1), 1000);
-                    cells.add(new Cell(clean(font, cellText(k))).colspan(span).font(font).size(cs.size)
+                    while (column < covers.size() && covers.get(column) > r) {
+                        column++;
+                    }
+                    for (int i = 1; i < span; i++) { // it ends where a cell of a row above begins
+                        if (column + i < covers.size() && covers.get(column + i) > r) {
+                            span = i;
+                        }
+                    }
+                    int height = entry.span(k);
+                    for (int i = column; i < column + span; i++) {
+                        if (i < covers.size()) {
+                            covers.set(i, r + height);
+                        } else {
+                            covers.add(r + height);
+                        }
+                    }
+                    column += span;
+                    cells.add(new Cell(clean(font, cellText(k))).colspan(span).rowspan(height).font(font).size(cs.size)
                             .color(cs.color != null ? cs.color : BLACK).background(cs.background)
                             .align(align(cs.side())));
                     cells.get(cells.size() - 1).base = cs.bidi.equals("plaintext") ? -1 : cs.rtl ? 1 : 0;
-                    spans += span;
                 }
-                columns = Math.max(columns, spans);
-                built.add(new BuiltRow(cells, entry.style().background, r < header.size()));
+                int free = 0;
+                for (int end : covers) {
+                    free += end <= r ? 1 : 0;
+                }
+                built.add(new BuiltRow(cells, entry.style().background, r < header.size(), covers.size(), free));
             }
+            int columns = covers.size();
             if (tableCaption != null) {
                 paragraph(new ArrayList<>(List.of(new Item(Item.TEXT, cellText(tableCaption), tableCaptionStyle, null,
                         null))), tableCaptionStyle, "Caption");
@@ -1737,11 +1788,7 @@ final class Html {
                     .border(s.border ? 0.75 : 0.0, BLACK).headerBackground(null).rtl(s.rtl);
             for (BuiltRow row : built) {
                 List<Object> cells = new ArrayList<>(row.cells());
-                int spans = 0;
-                for (Cell c : row.cells()) {
-                    spans += c.colspan;
-                }
-                for (int i = spans; i < columns; i++) {
+                for (int i = row.free() + columns - row.known(); i > 0; i--) {
                     cells.add(new Cell(""));
                 }
                 if (row.header()) {
@@ -2117,6 +2164,7 @@ final class Html {
                     sp.width = partWidth(sp);
                 }
                 if (!line.parts.isEmpty() && line.width + (sp != null ? sp.width : 0.0) + atom.width() > available) {
+                    line.full = true;
                     lines.add(line);
                     line = new Line();
                     sp = null;
@@ -2127,6 +2175,7 @@ final class Html {
                     for (int i = 0; i < pieces.size() - 1; i++) {
                         line.parts = pieces.get(i);
                         line.width = sum(line.parts);
+                        line.full = true;
                         lines.add(line);
                         line = new Line();
                     }
@@ -2262,9 +2311,10 @@ final class Html {
             Page pg = page;
             ContentBuilder c = pg.getContent();
 
+            boolean justified = s.align.equals("justify") && line.full;
             List<Part> runs = new ArrayList<>();
-            for (Part part : line.parts) {
-                Part last = runs.isEmpty() ? null : runs.get(runs.size() - 1);
+            for (Part part : justified ? cutAtSpaces(line.parts) : line.parts) {
+                Part last = runs.isEmpty() || justified ? null : runs.get(runs.size() - 1);
                 if (part.image == null && last != null && last.image == null && last.style == part.style
                         && java.util.Objects.equals(last.link, part.link)
                         && (part.segment == null || last.end == part.start)) {
@@ -2305,6 +2355,16 @@ final class Html {
                 total += run.width;
             }
             double available = right - left;
+            if (justified && total < available) { // the spaces take what is left
+                List<Part> spaces = runs.stream().filter(r -> r.image == null && r.text.equals(" ")).toList();
+                if (!spaces.isEmpty()) {
+                    double extra = (available - total) / spaces.size();
+                    for (Part run : spaces) {
+                        run.width += extra;
+                    }
+                    total = available;
+                }
+            }
             double x = left;
             if (total < available) {
                 if (s.side().equals("center")) {
@@ -2544,6 +2604,32 @@ final class Html {
             case "right" -> Page.Align.RIGHT;
             default -> Page.Align.LEFT;
         };
+    }
+
+    /** The parts of a line with every space a part of its own. */
+    static List<Part> cutAtSpaces(List<Part> parts) {
+        List<Part> out = new ArrayList<>();
+        for (Part part : parts) {
+            if (part.image != null || part.text.indexOf(' ') < 0 || part.text.equals(" ")) {
+                out.add(part);
+                continue;
+            }
+            int[] chars = part.text.codePoints().toArray();
+            int start = 0;
+            for (int i = 0; i <= chars.length; i++) {
+                if (i == chars.length || chars[i] == ' ') {
+                    int[][] pieces = {{start, i}, {i, Math.min(i + 1, chars.length)}};
+                    for (int[] piece : pieces) {
+                        if (piece[0] < piece[1]) {
+                            out.add(part.segment != null ? part.slice(part.start + piece[0], part.start + piece[1])
+                                    : new Part(part.style, part.link, new String(chars, piece[0], piece[1] - piece[0]), 0));
+                        }
+                    }
+                    start = i + 1;
+                }
+            }
+        }
+        return out;
     }
 
     static int integer(String text, int defaultValue) {

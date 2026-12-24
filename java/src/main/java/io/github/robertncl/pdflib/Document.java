@@ -148,6 +148,8 @@ public final class Document implements PageOwner {
      * page either: then it is split at once, between lines of its cells' text, over as many pages as
      * it needs.
      * With {@code splitRows}, every row that reaches the end of a page is split there.
+     * Rows that a cell joins ({@link Cell#rowspan}) count as one row here, but are split between them
+     * where that is possible.
      *
      * @throws IllegalArgumentException if the header rows and one line of a row do not fit on a page
      */
@@ -158,12 +160,12 @@ public final class Document implements PageOwner {
         }
         checkPage(page);
         double rest = nextTop != null ? nextTop : top;
-        TableResult result = table.draw(page, x, top, width, bottom, 0, null, splitRows, rest);
+        TableResult result = table.draw(page, x, top, width, bottom, 0, List.of(), splitRows, rest);
         while (result.nextRow() < table.getBodyRows()) {
             TableResult before = result;
             page = addPage(page.getWidth(), page.getHeight());
-            result = table.draw(page, x, rest, width, bottom, before.nextRow(), before.lines(), splitRows, rest);
-            if (result.nextRow() == before.nextRow() && java.util.Arrays.equals(result.lines(), before.lines())) {
+            result = table.draw(page, x, rest, width, bottom, before.nextRow(), before.done(), splitRows, rest);
+            if (result.nextRow() == before.nextRow() && result.done().equals(before.done())) {
                 throw new IllegalArgumentException("row " + before.nextRow()
                         + " of the table, with the header rows, does not fit on a page, not even one line of it");
             }
