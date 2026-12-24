@@ -159,11 +159,17 @@ public final class Document implements PageOwner {
             page = addPage();
         }
         checkPage(page);
+        return addTable(table, x, top, width, bottom, page, nextTop, splitRows, null);
+    }
+
+    /** As the public one, on the pages that {@code nextPage} gives (new ones if null). */
+    TableResult addTable(Table table, double x, double top, double width, double bottom, Page page, Double nextTop,
+            boolean splitRows, java.util.function.Supplier<Page> nextPage) {
         double rest = nextTop != null ? nextTop : top;
         TableResult result = table.draw(page, x, top, width, bottom, 0, List.of(), splitRows, rest);
         while (result.nextRow() < table.getBodyRows()) {
             TableResult before = result;
-            page = addPage(page.getWidth(), page.getHeight());
+            page = nextPage != null ? nextPage.get() : addPage(page.getWidth(), page.getHeight());
             result = table.draw(page, x, rest, width, bottom, before.nextRow(), before.done(), splitRows, rest);
             if (result.nextRow() == before.nextRow() && result.done().equals(before.done())) {
                 throw new IllegalArgumentException("row " + before.nextRow()

@@ -1213,13 +1213,18 @@ class Document(Tagging):
         if page is None:
             page = self.add_page()
         self._check_page(page)
+        return self._add_table(table, x, top, width, bottom, page, next_top, split_rows, None)
+
+    def _add_table(self, table: "Table", x: float, top: float, width: float, bottom: float, page: Page,
+                   next_top: float | None, split_rows: bool, next_page: "Callable[[], Page] | None") -> "TableResult":
+        """As :meth:`add_table`, on the pages that ``next_page`` gives (new ones if None)."""
         from .tables import draw_table
 
         rest = next_top if next_top is not None else top
         result = draw_table(page, table, x, top, width, bottom, 0, split_rows, rest)
         while result.next_row < table.body_rows:
             before = result
-            page = self.add_page(page.width, page.height)
+            page = next_page() if next_page is not None else self.add_page(page.width, page.height)
             result = draw_table(page, table, x, rest, width, bottom, before, split_rows, rest)
             if result.next_row == before.next_row and result._done == before._done:  # not even on a new page
                 raise ValueError(f"row {before.next_row} of the table, with the header rows, "

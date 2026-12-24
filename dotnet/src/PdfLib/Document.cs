@@ -1530,12 +1530,19 @@ public sealed class Document : IPageOwner
         ArgumentNullException.ThrowIfNull(table);
         page ??= AddPage();
         CheckPage(page);
+        return AddTableOn(table, x, top, width, bottom, page, nextTop, splitRows, null);
+    }
+
+    /// <summary>As the public one, on the pages that <paramref name="nextPage"/> gives (new ones if null).</summary>
+    internal TableResult AddTableOn(Table table, double x, double top, double width, double bottom, Page page, double? nextTop,
+        bool splitRows, Func<Page>? nextPage)
+    {
         double rest = nextTop ?? top;
         TableResult result = table.Draw(page, x, top, width, bottom, 0, new(), splitRows, rest);
         while (result.NextRow < table.BodyRows)
         {
             TableResult before = result;
-            page = AddPage(page.Width, page.Height);
+            page = nextPage?.Invoke() ?? AddPage(page.Width, page.Height);
             result = table.Draw(page, x, rest, width, bottom, before.NextRow, before.Cells, splitRows, rest);
             if (result.NextRow == before.NextRow && result.Cells.SequenceEqual(before.Cells))
             {

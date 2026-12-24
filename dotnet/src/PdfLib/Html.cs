@@ -512,7 +512,7 @@ internal static class Html
     /// <summary>The most work the style sheets may take: for each element, the rules that may apply to it and their declarations.</summary>
     internal const long MaxStyleWork = 50_000_000;
 
-    private const int MaxBoxes = 8; // floats deeper in each other are laid out as if they did not float
+    private const int MaxBoxes = 16; // floats and flex containers deeper in each other are ordinary blocks
     private const int MaxBeside = 200; // floats next to each other; more go below them
     private const double Slack = 0.001; // added to the width of text, for it not to wrap
     private const double Near = 1e-6; // lengths closer than this are the same
@@ -979,6 +979,23 @@ internal static class Html
         internal string Clear = "none"; // left, right, both or none
         internal bool Contain; // floats inside do not reach out of the block, nor do those outside reach in
         internal bool BorderBox; // the width includes the padding
+        internal bool Flex; // a flex container; the next ones are for it
+        internal string Direction = "row"; // or column, row-reverse, column-reverse
+        internal string Wrap = "nowrap"; // or wrap, wrap-reverse
+        internal string Justify = "normal";
+        internal string AlignItems = "stretch"; // or start, end, center
+        internal double RowGap;
+        internal double ColumnGap;
+        internal string AlignSelf = "auto"; // for what is in a flex container, as the next ones
+        internal double Grow;
+        internal double Shrink = 1.0;
+        internal double? Basis; // both null: the width
+        internal double? BasisPct;
+        internal int Order;
+        internal double? MinWidth;
+        internal double? MaxWidth;
+        internal bool AutoLeft; // whether the margins are auto
+        internal bool AutoRight;
 
         /// <summary>A style with all the same properties.</summary>
         internal Style Copy() => (Style)MemberwiseClone();
@@ -1067,6 +1084,95 @@ internal static class Html
 
     private static bool Digits(string v) => v.Length > 0 && v.All(Digit);
 
+    /// <summary>Sets <c>flex-basis</c>; returns whether <paramref name="v"/> is one.</summary>
+    private static bool SetBasis(Style s, string v, double em)
+    {
+        Match m = Number.Match(v);
+        if (v is "auto" or "content")
+        {
+            s.Basis = null;
+            s.BasisPct = null;
+        }
+        else if (m.Success && m.Groups[2].Value == "%" && ParseNumber(m.Groups[1].Value) >= 0)
+        {
+            s.Basis = null;
+            s.BasisPct = ParseNumber(m.Groups[1].Value);
+        }
+        else
+        {
+            if (Length(v, s.Size, em) is not double length || length < 0)
+            {
+                return false;
+            }
+            s.Basis = length;
+            s.BasisPct = null;
+        }
+        return true;
+    }
+
+    /// <summary>A number of at least 0, or null.</summary>
+    private static double? Factor(string v)
+    {
+        Match m = Number.Match(v);
+        return m.Success && m.Groups[2].Length == 0 && ParseNumber(m.Groups[1].Value) is >= 0 and <= 1e6 and var number ? number : null;
+    }
+
+    /// <summary>The <c>flex</c> shorthand.</summary>
+    private static void SetFlex(Style s, string v, double em)
+    {
+        if (v is "none" or "auto" or "initial")
+        {
+            s.Grow = v == "auto" ? 1.0 : 0.0;
+            s.Shrink = v == "none" ? 0.0 : 1.0;
+            s.Basis = null;
+            s.BasisPct = null;
+            return;
+        }
+        var factors = new List<double>();
+        string? basis = null;
+        foreach (string word in Split(v))
+        {
+            if (Factor(word) is double factor && factors.Count < 2)
+            {
+                factors.Add(factor);
+            }
+            else if (basis is null)
+            {
+                basis = word;
+            }
+            else
+            {
+                return;
+            }
+        }
+        if ((factors.Count > 0 || basis is not null) && SetBasis(s, basis ?? "0", em))
+        {
+            s.Grow = factors.Count > 0 ? factors[0] : 1.0;
+            s.Shrink = factors.Count > 1 ? factors[1] : 1.0;
+        }
+    }
+
+    private static string Alignment(string v, string otherwise) => v switch
+    {
+        "stretch" or "normal" => "stretch",
+        "flex-start" or "start" or "self-start" or "baseline" => "start",
+        "flex-end" or "end" or "self-end" => "end",
+        "center" => "center",
+        _ => otherwise,
+    };
+
+    private static void SetAuto(Style s, string name, int side, string v)
+    {
+        if (name[0] == 'm' && side == 3)
+        {
+            s.AutoLeft = v == "auto";
+        }
+        else if (name[0] == 'm' && side == 1)
+        {
+            s.AutoRight = v == "auto";
+        }
+    }
+
     private static void Apply(Style s, string name, string value, Style parent, double @base)
     {
         string v = Lower(value);
@@ -1077,16 +1183,99 @@ internal static class Html
                 {
                     case "none" or "block" or "inline" or "list-item" or "table":
                         s.Display = v;
+                        s.Flex = false;
                         break;
                     case "inline-block" or "inline-flex" or "inline-grid":
                         s.Display = "inline";
+                        s.Flex = false;
                         break;
                     case "flex" or "grid" or "flow-root":
                         s.Display = "block";
                         s.Contain = true;
+                        s.Flex = v == "flex";
                         break;
                 }
                 break;
+            case "flex-direction" or "flex-wrap" or "flex-flow":
+                foreach (string word in Split(v))
+                {
+                    if (word is "row" or "row-reverse" or "column" or "column-reverse" && name != "flex-wrap")
+                    {
+                        s.Direction = word;
+                    }
+                    else if (word is "nowrap" or "wrap" or "wrap-reverse" && name != "flex-direction")
+                    {
+                        s.Wrap = word;
+                    }
+                }
+                break;
+            case "justify-content":
+                if (v is "normal" or "stretch" or "flex-start" or "start" or "left" or "center" or "flex-end" or "end" or "right"
+                    or "space-between" or "space-around" or "space-evenly")
+                {
+                    s.Justify = v;
+                }
+                break;
+            case "align-items":
+                s.AlignItems = Alignment(v, s.AlignItems);
+                break;
+            case "align-self":
+                s.AlignSelf = v == "auto" ? v : Alignment(v, s.AlignSelf);
+                break;
+            case "gap" or "grid-gap" or "row-gap" or "column-gap":
+            {
+                List<double?> gaps = Split(v).Take(2).Select(word => word == "normal" ? 0.0 : Length(word, s.Size, @base)).ToList();
+                if (gaps.Count > 0 && gaps.All(gap => gap >= 0))
+                {
+                    if (name != "column-gap")
+                    {
+                        s.RowGap = gaps[0]!.Value;
+                    }
+                    if (name != "row-gap")
+                    {
+                        s.ColumnGap = gaps[^1]!.Value;
+                    }
+                }
+                break;
+            }
+            case "flex":
+                SetFlex(s, v, @base);
+                break;
+            case "flex-basis":
+                SetBasis(s, v, @base);
+                break;
+            case "flex-grow" or "flex-shrink":
+                if (Factor(v) is double factor)
+                {
+                    if (name == "flex-grow")
+                    {
+                        s.Grow = factor;
+                    }
+                    else
+                    {
+                        s.Shrink = factor;
+                    }
+                }
+                break;
+            case "order":
+                s.Order = Integer(v, s.Order);
+                break;
+            case "min-width" or "max-width":
+            {
+                double? limit = Length(v, s.Size, @base);
+                if (v is "auto" or "none" || limit >= 0)
+                {
+                    if (name == "min-width")
+                    {
+                        s.MinWidth = limit;
+                    }
+                    else
+                    {
+                        s.MaxWidth = limit;
+                    }
+                }
+                break;
+            }
             case "float" or "clear":
                 if (v is "inline-start" or "inline-end")
                 {
@@ -1227,6 +1416,10 @@ internal static class Html
                     if (name == "margin")
                     {
                         s.Margin = sides;
+                        List<string> words = Split(v);
+                        int count = Math.Min(words.Count, 4); // the left one is the last, the second, or the only one
+                        s.AutoLeft = words[count == 4 ? 3 : count == 1 ? 0 : 1] == "auto";
+                        s.AutoRight = words[count == 1 ? 0 : 1] == "auto";
                     }
                     else
                     {
@@ -1245,7 +1438,9 @@ internal static class Html
             {
                 if (BoxSides(new List<string> { value }, s.Size, @base) is { } sides)
                 {
-                    (name[0] == 'm' ? s.Margin : s.Padding)[s.Rtl == name.EndsWith("start", StringComparison.Ordinal) ? 1 : 3] = sides[0];
+                    int inlineSide = s.Rtl == name.EndsWith("start", StringComparison.Ordinal) ? 1 : 3;
+                    (name[0] == 'm' ? s.Margin : s.Padding)[inlineSide] = sides[0];
+                    SetAuto(s, name, inlineSide, v);
                 }
                 break;
             }
@@ -1319,6 +1514,7 @@ internal static class Html
                     if (sides is not null)
                     {
                         (name[0] == 'm' ? s.Margin : s.Padding)[side] = sides[0];
+                        SetAuto(s, name, side, v);
                     }
                 }
                 break;
@@ -1445,6 +1641,57 @@ internal static class Html
     /// of the one it is in; the width and height are with its margins.</summary>
     private sealed record Box(Node Node, Style Style, string? Link, double Width, double Height, string Clear);
 
+    /// <summary>An element in a flex container, or text, with its style.</summary>
+    private sealed record Child(Node Node, Style Style);
+
+    /// <summary>A style for a box, and the width the element says it has, with its margins, or null.</summary>
+    private sealed record Sized(Style Style, double? Width);
+
+    /// <summary>What is in a flex container, with its widths; they include its margins.</summary>
+    private sealed class FlexItem
+    {
+        internal FlexItem(Child child)
+        {
+            Node = child.Node;
+            Style = child.Style;
+            AutoLeft = Style.AutoLeft;
+            AutoRight = Style.AutoRight;
+            Align = Style.AlignSelf;
+            Grow = Style.Grow;
+            Shrink = Style.Shrink;
+        }
+
+        internal Node Node { get; }
+
+        internal Style Style { get; set; }
+
+        internal bool AutoLeft { get; }
+
+        internal bool AutoRight { get; }
+
+        internal string Align { get; }
+
+        internal double Grow { get; }
+
+        internal double Shrink { get; }
+
+        internal double Inner { get; set; } // its padding and margins
+
+        internal double Base { get; set; } // its width before it grows or shrinks
+
+        internal double Least { get; set; }
+
+        internal double Most { get; set; } = double.PositiveInfinity;
+
+        internal double Width { get; set; }
+
+        internal double Wanted { get; set; }
+
+        internal bool Frozen { get; set; }
+
+        internal double Weight(bool growing) => growing ? Grow : Shrink * Math.Max(0.0, Base - Inner);
+    }
+
     /// <summary>A float drawn on this page, at the left or not, with the side of it that faces the text.</summary>
     private sealed record FloatBeside(bool Left, double Edge, double Top, double Bottom);
 
@@ -1557,6 +1804,13 @@ internal static class Html
         private readonly Dictionary<Node, Style> _styles;
         private readonly Dictionary<Node, Widths> _widths;
         private readonly Dictionary<(Node Node, double Width), double> _heights;
+        private readonly Dictionary<Node, List<Child>> _items;
+        // The pages, and which one this is. Columns next to each other go on on the same ones.
+        private readonly List<Page> _pages = new();
+        private int _at;
+        // For each row of columns, what was drawn before on the pages that it is on.
+        private readonly List<Dictionary<int, ContentBuilder>> _captures = new();
+        private double _fill; // how high the next box is at least
 
         /// <summary>A layout that draws in a document of its own, to see how high something in <paramref name="of"/> is.</summary>
         private Layout(Layout of)
@@ -1584,6 +1838,8 @@ internal static class Html
             _styles = of._styles;
             _widths = of._widths;
             _heights = of._heights;
+            _items = of._items;
+            _pages.Add(Page);
             _lists.AddRange(of._lists.Select(list => new ListState(list.Ordered, list.Counter)));
         }
 
@@ -1595,6 +1851,7 @@ internal static class Html
             _styles = new();
             _widths = new();
             _heights = new();
+            _items = new();
             _rules = rules;
             _doc = doc;
             _pageWidth = o.PageSize.Width;
@@ -1614,6 +1871,7 @@ internal static class Html
             Page = doc.AddPage(_pageWidth, _pageHeight);
             _y = _top;
             _tallest = _top - _bottom;
+            _pages.Add(Page);
         }
 
         private readonly RuleIndex _rules;
@@ -1818,11 +2076,36 @@ internal static class Html
 
         // -- pages
 
+        /// <summary>The page after this one: a new one, or one that a column before this one has made.</summary>
+        private Page NextPage()
+        {
+            _at++;
+            if (_at == _pages.Count)
+            {
+                _pages.Add(_doc.AddPage(_pageWidth, _pageHeight));
+            }
+            Page next = _pages[_at];
+            Capture(next);
+            return next;
+        }
+
+        /// <summary>Keep what is drawn on a page from now on apart, for the rows of columns it is in.</summary>
+        private void Capture(Page on)
+        {
+            foreach (Dictionary<int, ContentBuilder> captured in _captures)
+            {
+                if (captured.TryAdd(_at, on.Content))
+                {
+                    on.Content = new ContentBuilder();
+                }
+            }
+        }
+
         private void NewPage()
         {
             Flush(Page);
             _floats = new();
-            Page = _doc.AddPage(_pageWidth, _pageHeight);
+            Page = NextPage();
             _y = _top;
             _pending = 0.0;
             _pageUsed = false;
@@ -1839,11 +2122,34 @@ internal static class Html
             {
                 Flush(Page);
             }
+            Paint(Page, _y, dy);
+            _y -= dy;
+        }
+
+        private void Paint(Page on, double from, double dy)
+        {
             foreach (Background b in _backgrounds)
             {
-                Page.DrawRect(b.Left, _y - dy, b.Right - b.Left, dy, fill: b.Color, noStroke: true);
+                on.DrawRect(b.Left, from - dy, b.Right - b.Left, dy, fill: b.Color, noStroke: true);
             }
-            _y -= dy;
+        }
+
+        /// <summary>As <see cref="Advance"/>, but not past the end of the page.</summary>
+        private void Down(double dy)
+        {
+            if (_y - dy >= _bottom)
+            {
+                Advance(dy);
+            }
+        }
+
+        /// <summary>Take up the pending space if there is room; if not, what comes next starts a page.</summary>
+        private void Settle()
+        {
+            if (_y - _pending >= _bottom)
+            {
+                Leave();
+            }
         }
 
         /// <summary>Draw what floats have left for later.</summary>
@@ -1945,6 +2251,9 @@ internal static class Html
 
         private void Block(Node node, Style s, bool boxed)
         {
+            double least = _fill;
+            _fill = 0.0;
+            double beginY = _y;
             if (s.BreakBefore)
             {
                 _forceBreak = true;
@@ -1977,7 +2286,7 @@ internal static class Html
             if (boxed)
             {
                 Ensure(0);
-                Advance(s.Padding[0]);
+                Down(s.Padding[0]);
             }
             _left += s.Padding[3];
             _right -= s.Padding[1];
@@ -2006,12 +2315,20 @@ internal static class Html
                 _ => null,
             };
             StructureGroup? group = structure is not null && _doc.Tagged ? _doc.Group(structure) : null;
+            bool flex = s.Flex && _nested < MaxBoxes;
             if (tag is "ul" or "ol")
             {
                 bool ordered = tag == "ol";
                 int start = ordered ? Integer(node.Attrs.GetValueOrDefault("start", ""), 1) : 1;
                 _lists.Add(new ListState(ordered, start));
-                Flow(node, s, "P");
+                if (flex)
+                {
+                    Flex(node, s);
+                }
+                else
+                {
+                    Flow(node, s, "P");
+                }
                 _lists.RemoveAt(_lists.Count - 1);
             }
             else if (s.Display == "list-item")
@@ -2036,9 +2353,14 @@ internal static class Html
                 Inline(node, s, _within, items);
                 Paragraph(items, s, "P");
             }
-            else
+            else if (flex)
             {
-                Flow(node, s, Headings.Contains(tag) ? "H" + tag[1] : "P");
+                Flex(node, s);
+            }
+            else // "#" is for text in it
+            {
+                bool heading = Headings.Contains(tag.StartsWith('#') ? tag[1..] : tag);
+                Flow(node, s, heading ? "H" + tag[^1] : "P");
             }
             group?.Dispose();
             _left = savedLeft;
@@ -2057,12 +2379,21 @@ internal static class Html
             }
             if (boxed)
             {
-                Advance(_pending);
-                Advance(s.Padding[2]);
+                Down(_pending);
+                double low = beginY - least + s.Margin[2] + s.Padding[2];
+                if (least > 0 && _y > low)
+                {
+                    Advance(_y - low);
+                }
+                Down(s.Padding[2]);
                 _pending = s.Margin[2];
                 if (background is not null)
                 {
                     _backgrounds.RemoveAt(_backgrounds.Count - 1);
+                }
+                if (s.BreakAfter)
+                {
+                    _forceBreak = true;
                 }
                 return;
             }
@@ -2231,6 +2562,12 @@ internal static class Html
                 low = w.Low;
                 high = w.High;
             }
+            else if (s.Flex && node.Tag is not ("img" or "hr"))
+            {
+                Widths w = NaturalFlex(node, s);
+                low = w.Low;
+                high = w.High;
+            }
             else if (node.Tag == "img")
             {
                 Inline(node, s, null, items);
@@ -2331,34 +2668,46 @@ internal static class Html
                 return new Box(node, s, link, 0, 0, s.Clear);
             }
             double room = _right - _left;
-            double inner = s.Padding[1] + s.Padding[3];
-            double margins = s.Margin[1] + s.Margin[3];
-            double? width = s.Width;
-            if (width is null && s.WidthPct is not null && s.WidthPct > 0)
+            Sized sized = SizedOf(node, s, link, room);
+            if (sized.Width is not double w)
             {
-                width = room * s.WidthPct / 100;
+                Widths natural = Natural(node, sized.Style);
+                w = Math.Min(Math.Max(natural.Low, room), natural.High + Slack);
             }
-            string clear = s.Clear;
-            s = s.Copy();
+            w = Math.Max(1.0, Math.Min(w, room));
+            return new Box(node, sized.Style, link, w, HeightOf(node, sized.Style, link, w), s.Clear);
+        }
+
+        /// <summary>A style for a box in <paramref name="room"/>, and the width the element says it has.</summary>
+        private Sized SizedOf(Node node, Style of, string? link, double room)
+        {
+            double inner = of.Padding[1] + of.Padding[3];
+            double margins = of.Margin[1] + of.Margin[3];
+            double? width = of.Width;
+            if (width is null && of.WidthPct is double percent && percent > 0)
+            {
+                width = room * percent / 100;
+            }
+            Style s = of.Copy();
             s.BreakBefore = false;
             s.BreakAfter = false;
             s.Clear = "none";
-            if (width is not null && s.BorderBox)
+            if (width is double given && s.BorderBox)
             {
-                width = Math.Max(1.0, width.Value - inner);
+                width = Math.Max(1.0, given - inner);
             }
             s.Width = width;
             s.WidthPct = null;
             if (node.Tag == "img")
             {
-                var items = new List<Item>();
+                var image = new List<Item>();
                 double before = _right;
                 _right = _left + Math.Max(1.0, room - inner - margins);
-                ImageOf(node, s, link, items);
+                ImageOf(node, s, link, image);
                 _right = before;
-                if (items.Count > 0 && items[0].Kind == ItemKind.Image)
+                if (image.Count > 0 && image[0].Kind == ItemKind.Image)
                 {
-                    width = items[0].Part!.Width;
+                    width = image[0].Part!.Width;
                     s.LhAbs = 0.0; // nothing but the image
                 }
                 else
@@ -2366,28 +2715,29 @@ internal static class Html
                     width = null;
                 }
             }
-            double w;
-            if (width is null)
-            {
-                Widths natural = Natural(node, s);
-                w = Math.Min(Math.Max(natural.Low, room), natural.High + Slack);
-            }
-            else
-            {
-                w = width.Value + (inner + margins);
-            }
-            w = Math.Max(1.0, Math.Min(w, room));
-            if (!_heights.TryGetValue((node, w), out double height))
-            {
-                var trial = new Layout(this);
-                height = trial._top - trial.DrawBox(new Box(node, s, link, w, 0, clear), _left, trial._top);
-                _heights[(node, w)] = height;
-            }
-            return new Box(node, s, link, w, height, clear);
+            return new Sized(s, width + (inner + margins));
         }
 
-        /// <summary>Draw a box with its top left corner at (x, from), margins included; returns its bottom.</summary>
-        private double DrawBox(Box box, double x, double from)
+        /// <summary>How high an element is as a box of a width.</summary>
+        private double HeightOf(Node node, Style s, string? link, double width)
+        {
+            if (!_heights.TryGetValue((node, width), out double height))
+            {
+                var trial = new Layout(this);
+                height = trial._top - trial.DrawBox(new Box(node, s, link, width, 0, "none"), _left, trial._top, 0.0, false);
+                _heights[(node, width)] = height;
+            }
+            return height;
+        }
+
+        /// <summary>The address that the content of <paramref name="node"/> links to, if the element itself is in <paramref name="link"/>.</summary>
+        private static string? LinkOf(Node node, string? link) =>
+            node.Tag == "a" && node.Attrs.TryGetValue("href", out string? href) ? Strip(href) : link;
+
+        /// <summary>Draw a box with its top left corner at (x, from), margins included; returns its bottom. It is at
+        /// least <paramref name="height"/> high. With <paramref name="marked"/>, the marker of the list item it is in goes with its
+        /// first line.</summary>
+        private double DrawBox(Box box, double x, double from, double height, bool marked)
         {
             double savedLeft = _left;
             double savedRight = _right;
@@ -2413,14 +2763,15 @@ internal static class Html
             _pending = 0.0;
             _forceBreak = false;
             _backgrounds = new();
-            _marker = null;
+            _marker = marked ? _marker : null;
             _element = null;
             _link = null;
             _floats = new();
             _over = new();
             _overBottom = from;
             Node node = box.Node;
-            _within = node.Tag == "a" && node.Attrs.TryGetValue("href", out string? href) ? Strip(href) : box.Link;
+            _within = LinkOf(node, box.Link);
+            _fill = height;
             _fixed = true;
             _depth++;
             _nested++;
@@ -2443,7 +2794,7 @@ internal static class Html
             _pending = savedPending;
             _forceBreak = savedBreak;
             _backgrounds = savedBackgrounds;
-            _marker = savedMarker;
+            _marker = marked ? null : savedMarker;
             _element = savedElement;
             _link = savedLink;
             _floats = savedFloats;
@@ -2464,6 +2815,7 @@ internal static class Html
                 _styles.Clear();
                 _widths.Clear();
                 _heights.Clear();
+                _items.Clear();
             }
         }
 
@@ -2530,7 +2882,7 @@ internal static class Html
                 r = _right;
             }
             bool atLeft = box.Style.Floats == "left";
-            double end = DrawBox(box, atLeft ? l : r - box.Width, from);
+            double end = DrawBox(box, atLeft ? l : r - box.Width, from, 0.0, false);
             if (from - end > Near)
             {
                 _floats.Add(new FloatBeside(atLeft, atLeft ? l + box.Width : r - box.Width, from, end));
@@ -2780,6 +3132,501 @@ internal static class Html
             return new();
         }
 
+        // -- flex containers
+
+        /// <summary>What a flex container lays out: its elements, and the text between them, in their order.</summary>
+        private List<Child> FlexItems(Node node, Style s)
+        {
+            if (_items.TryGetValue(node, out List<Child>? known))
+            {
+                return known;
+            }
+            var found = new List<Child>();
+            var text = new List<string>();
+            foreach (object kid in node.Kids)
+            {
+                if (kid is string words)
+                {
+                    text.Add(words);
+                    continue;
+                }
+                var k = (Node)kid;
+                Style ks = StyleOf(k, s, node.Tag);
+                if (ks.Display == "none" || k.Tag == "br")
+                {
+                    continue;
+                }
+                EndText(node, s, text, found);
+                if (ks.Floats != "none" || ks.Clear != "none")
+                {
+                    ks = ks.Copy();
+                    ks.Floats = "none";
+                    ks.Clear = "none";
+                }
+                found.Add(new Child(k, ks));
+            }
+            EndText(node, s, text, found);
+            found = found.OrderBy(c => c.Style.Order).ToList(); // which keeps those of one order as they are
+            _items[node] = found;
+            return found;
+        }
+
+        /// <summary>Makes an item of the text collected, if there is any.</summary>
+        private void EndText(Node node, Style s, List<string> text, List<Child> found)
+        {
+            if (Strip(string.Concat(text)).Length > 0)
+            {
+                var made = new Node(node.Tag.StartsWith('#') ? node.Tag : "#" + node.Tag, new Dictionary<string, string>());
+                made.Kids.AddRange(text);
+                Style style = s.Child();
+                style.Display = "block";
+                found.Add(new Child(made, style));
+            }
+            text.Clear();
+        }
+
+        private Widths NaturalFlex(Node node, Style s)
+        {
+            double low = 0.0;
+            double high = 0.0;
+            bool row = s.Direction.StartsWith("row", StringComparison.Ordinal);
+            bool first = true;
+            foreach (Child child in FlexItems(node, s))
+            {
+                Widths w = Natural(child.Node, child.Style);
+                double a = w.Low;
+                double b = w.High;
+                if (child.Style.Width is not null && child.Node.Tag != "img" && child.Node.Tag != "table")
+                {
+                    b = Outer(child.Style, child.Style.Width.Value);
+                    a = Math.Min(a, b);
+                }
+                a += Slack;
+                b += Slack;
+                if (!row)
+                {
+                    low = Math.Max(low, a);
+                    high = Math.Max(high, b);
+                    continue;
+                }
+                double gap = first ? 0.0 : s.ColumnGap;
+                first = false;
+                high += b + gap;
+                low = s.Wrap == "nowrap" ? low + a + gap : Math.Max(low, a);
+            }
+            return new Widths(low, high);
+        }
+
+        /// <summary>The width with its margins of an element that has <c>width</c> in its style.</summary>
+        private static double Outer(Style s, double width)
+        {
+            double inner = s.Padding[1] + s.Padding[3];
+            return (s.BorderBox ? Math.Max(width, inner) : width + inner) + (s.Margin[1] + s.Margin[3]);
+        }
+
+        /// <summary>Lay out the children of a flex container.</summary>
+        private void Flex(Node node, Style s)
+        {
+            _hold++;
+            List<Child> found = FlexItems(node, s);
+            double room = _right - _left;
+            if (s.Direction.StartsWith("column", StringComparison.Ordinal))
+            {
+                bool backwards = s.Direction == "column-reverse";
+                for (int i = 0; i < found.Count; i++)
+                {
+                    if (i > 0)
+                    {
+                        Settle();
+                        _pending = Math.Max(_pending, s.RowGap);
+                    }
+                    FlexBlock(found[backwards ? found.Count - 1 - i : i], s, room);
+                }
+            }
+            else
+            {
+                var rows = new List<List<FlexItem>>();
+                double used = 0.0;
+                foreach (Child child in found)
+                {
+                    FlexItem item = FlexItemOf(child, room);
+                    // What cannot shrink enough goes to the next line, even if the container does not wrap: it
+                    // would be off the page.
+                    double size = s.Wrap == "nowrap" && item.Shrink > 0 ? item.Least : item.Width;
+                    if (rows.Count == 0 || used + s.ColumnGap + size > room + Near)
+                    {
+                        rows.Add(new List<FlexItem>());
+                        used = size;
+                    }
+                    else
+                    {
+                        used += s.ColumnGap + size;
+                    }
+                    rows[^1].Add(item);
+                }
+                bool backwards = s.Wrap == "wrap-reverse";
+                for (int i = 0; i < rows.Count; i++)
+                {
+                    if (i > 0)
+                    {
+                        Settle();
+                        _pending = Math.Max(_pending, s.RowGap);
+                    }
+                    FlexLine(rows[backwards ? rows.Count - 1 - i : i], s, room);
+                }
+            }
+            _hold--;
+            Forget();
+        }
+
+        private FlexItem FlexItemOf(Child child, double room)
+        {
+            Style ks = child.Style;
+            var item = new FlexItem(child);
+            Sized sized = SizedOf(child.Node, ks, _within, room);
+            item.Style = sized.Style;
+            double? given = sized.Width;
+            Widths natural = Natural(child.Node, ks);
+            double low = child.Node.Tag == "img" && given is double g ? g : natural.Low;
+            item.Inner = ks.Padding[1] + ks.Padding[3] + ks.Margin[1] + ks.Margin[3];
+            item.Base = given ?? natural.High + Slack;
+            if (ks.Basis is double basis)
+            {
+                item.Base = Outer(ks, basis);
+            }
+            else if (ks.BasisPct is double percent)
+            {
+                item.Base = Outer(ks, room * percent / 100);
+            }
+            item.Least = given is double w ? Math.Min(low + Slack, w) : low + Slack;
+            Limit(item, ks, room);
+            item.Width = Math.Min(Math.Max(item.Base, item.Least), item.Most);
+            return item;
+        }
+
+        /// <summary>Apply {@code min-width} and {@code max-width}. Nothing is wider than the container.</summary>
+        private void Limit(FlexItem item, Style ks, double room)
+        {
+            if (ks.MinWidth is double minWidth)
+            {
+                item.Least = Outer(ks, minWidth);
+            }
+            item.Least = Math.Max(1.0, Math.Min(item.Least, room));
+            item.Most = ks.MaxWidth is double maxWidth ? Math.Max(item.Least, Math.Min(Outer(ks, maxWidth), room)) : room;
+            if (item.Node.Tag != "img")
+            {
+                item.Style.Width = null; // it is as wide as its box
+            }
+        }
+
+        /// <summary>Let the items of a line grow or shrink into <c>space</c> (9.7 of CSS Flexible Box Layout).</summary>
+        private static void Share(List<FlexItem> line, double space)
+        {
+            double total = 0.0;
+            foreach (FlexItem item in line)
+            {
+                total += item.Width;
+            }
+            bool growing = total < space;
+            foreach (FlexItem item in line)
+            {
+                double factor = growing ? item.Grow : item.Shrink;
+                item.Frozen = factor == 0 || (growing ? item.Base > item.Width : item.Base < item.Width);
+            }
+            double first = 0.0;
+            for (int round = 0; round < 50; round++)
+            {
+                double free = space;
+                double factors = 0.0;
+                double weights = 0.0;
+                foreach (FlexItem item in line)
+                {
+                    free -= item.Frozen ? item.Width : item.Base;
+                    if (!item.Frozen)
+                    {
+                        factors += growing ? item.Grow : item.Shrink;
+                        weights += item.Weight(growing);
+                    }
+                }
+                if (round == 0)
+                {
+                    first = free;
+                }
+                if (factors == 0)
+                {
+                    break;
+                }
+                if (growing && factors < 1 && first * factors < free)
+                {
+                    free = first * factors;
+                }
+                double change = 0.0;
+                foreach (FlexItem item in line)
+                {
+                    item.Wanted = item.Width;
+                    if (!item.Frozen)
+                    {
+                        item.Wanted = item.Base + (weights > 0 ? free * item.Weight(growing) / weights : 0.0);
+                        item.Width = Math.Min(Math.Max(item.Wanted, item.Least), item.Most);
+                        change += item.Width - item.Wanted;
+                    }
+                }
+                if (change == 0)
+                {
+                    break;
+                }
+                foreach (FlexItem item in line)
+                {
+                    if (change > 0 ? item.Width > item.Wanted : item.Width < item.Wanted)
+                    {
+                        item.Frozen = true;
+                    }
+                }
+            }
+        }
+
+        /// <summary>Lay out a row of a flex container.</summary>
+        private void FlexLine(List<FlexItem> line, Style s, double room)
+        {
+            int count = line.Count;
+            double gaps = s.ColumnGap * (count - 1);
+            Share(line, room - gaps);
+            double free = room - gaps;
+            int autos = 0;
+            foreach (FlexItem item in line)
+            {
+                free -= item.Width;
+                autos += (item.AutoLeft ? 1 : 0) + (item.AutoRight ? 1 : 0);
+            }
+            free = Math.Max(0.0, free);
+            bool backwards = s.Direction == "row-reverse";
+            bool flipped = s.Rtl != backwards; // the first one is at the right
+            double start = 0.0;
+            double between = 0.0;
+            if (autos == 0) // if not, they take what is left
+            {
+                between = s.Justify switch
+                {
+                    "space-between" => count > 1 ? free / (count - 1) : 0.0,
+                    "space-around" => free / count,
+                    "space-evenly" => free / (count + 1),
+                    _ => 0.0,
+                };
+                start = s.Justify switch
+                {
+                    "center" => free / 2,
+                    "space-around" => between / 2,
+                    "space-evenly" => between,
+                    "flex-end" => free,
+                    "start" => backwards ? free : 0.0,
+                    "end" => backwards ? 0.0 : free,
+                    "left" => flipped ? free : 0.0,
+                    "right" => flipped ? 0.0 : free,
+                    _ => 0.0,
+                };
+            }
+            double height = 0.0;
+            var boxes = new List<Box>();
+            var xs = new double[count];
+            for (int i = 0; i < count; i++)
+            {
+                FlexItem item = line[i];
+                double itemHeight = HeightOf(item.Node, item.Style, _within, item.Width);
+                height = Math.Max(height, itemHeight);
+                boxes.Add(new Box(item.Node, item.Style, _within, item.Width, itemHeight, "none"));
+                if (flipped ? item.AutoRight : item.AutoLeft)
+                {
+                    start += free / autos;
+                }
+                xs[i] = flipped ? _right - start - item.Width : _left + start;
+                start += item.Width + s.ColumnGap + between;
+                if (flipped ? item.AutoLeft : item.AutoRight)
+                {
+                    start += free / autos;
+                }
+            }
+            if (height <= _tallest)
+            {
+                Fit(height);
+            }
+            if (!_fixed && (height > _tallest || _y - _pending - height < _bottom - Near))
+            {
+                Columns(boxes, xs);
+                return;
+            }
+            Ensure(height);
+            double from = _y;
+            List<byte[]> savedOver = _over;
+            double savedOverBottom = _overBottom;
+            _over = new();
+            for (int i = 0; i < count; i++)
+            {
+                FlexItem item = line[i];
+                Box box = boxes[i];
+                string align = item.Align == "auto" ? s.AlignItems : item.Align;
+                double low = align switch { "end" => height - box.Height, "center" => (height - box.Height) / 2, _ => 0.0 };
+                bool stretched = align == "stretch" && item.Node.Tag != "img";
+                DrawBox(box, xs[i], from - low, stretched ? height : 0.0, i == 0);
+            }
+            List<byte[]> drawn = _over;
+            _over = new();
+            Advance(height);
+            _over = drawn;
+            Flush(Page);
+            _over = savedOver;
+            _overBottom = savedOverBottom;
+        }
+
+        /// <summary>Lay out boxes next to each other that are too high for a page: each goes on on the next pages.</summary>
+        private void Columns(List<Box> boxes, double[] xs)
+        {
+            Ensure(0);
+            Page firstPage = Page;
+            int first = _at;
+            double from = _y;
+            bool used = _pageUsed;
+            var captured = new Dictionary<int, ContentBuilder>();
+            _captures.Add(captured);
+            Capture(Page);
+            double savedLeft = _left;
+            double savedRight = _right;
+            List<Background> savedBackgrounds = _backgrounds;
+            Structure.Element? savedElement = _element;
+            var savedLink = _link;
+            List<FloatBeside> savedFloats = _floats;
+            List<byte[]> savedOver = _over;
+            double savedOverBottom = _overBottom;
+            string? savedWithin = _within;
+            int last = _at;
+            double low = from;
+            for (int i = 0; i < boxes.Count; i++)
+            {
+                Box box = boxes[i];
+                Page = firstPage;
+                _at = first;
+                _y = from;
+                _pageUsed = used;
+                _pending = 0.0;
+                _forceBreak = false;
+                _left = xs[i];
+                _right = xs[i] + box.Width;
+                _backgrounds = new();
+                _element = null;
+                _link = null;
+                _floats = new();
+                _over = new();
+                _within = LinkOf(box.Node, box.Link);
+                if (i > 0)
+                {
+                    _marker = null;
+                }
+                bool contain = box.Style.Contain;
+                box.Style.Contain = true;
+                _nested++;
+                Block(box.Node, box.Style, true);
+                _nested--;
+                box.Style.Contain = contain;
+                Down(_pending);
+                Flush(Page);
+                if (_at > last || (_at == last && _y < low))
+                {
+                    last = _at;
+                    low = _y;
+                }
+            }
+            _left = savedLeft;
+            _right = savedRight;
+            _backgrounds = savedBackgrounds;
+            _element = savedElement;
+            _link = savedLink;
+            _floats = savedFloats;
+            _over = savedOver;
+            _overBottom = savedOverBottom;
+            _within = savedWithin;
+            _marker = null;
+            _captures.RemoveAt(_captures.Count - 1);
+            for (int i = first; i <= last; i++)
+            {
+                Page on = _pages[i];
+                byte[] drawn = on.Content.Data;
+                on.Content = captured[i];
+                double upper = i == first ? from : _top;
+                double lower = i == last ? low : _bottom;
+                if (upper > lower)
+                {
+                    Paint(on, upper, upper - lower);
+                }
+                if (drawn.Length > 0)
+                {
+                    on.Content.Raw(drawn);
+                }
+            }
+            if (last != first)
+            {
+                Flush(firstPage);
+                _floats = new();
+            }
+            Page = _pages[last];
+            _at = last;
+            _y = low;
+            _pending = 0.0;
+            _forceBreak = false;
+            _pageUsed = true;
+        }
+
+        /// <summary>Lay out what is in a flex container that is a column.</summary>
+        private void FlexBlock(Child child, Style s, double room)
+        {
+            Style ks = child.Style;
+            Node node = child.Node;
+            var item = new FlexItem(child);
+            Sized sized = SizedOf(node, ks, _within, room);
+            item.Style = sized.Style;
+            item.Style.BreakBefore = ks.BreakBefore;
+            item.Style.BreakAfter = ks.BreakAfter;
+            string align = item.Align == "auto" ? s.AlignItems : item.Align;
+            Limit(item, ks, room);
+            bool autos = item.AutoLeft || item.AutoRight;
+            double width = room;
+            if (sized.Width is double given)
+            {
+                width = given;
+            }
+            else if (align != "stretch" || autos)
+            {
+                Widths natural = Natural(node, ks);
+                width = Math.Min(Math.Max(natural.Low, room), natural.High + Slack);
+            }
+            width = Math.Max(1.0, Math.Min(Math.Min(width, item.Most), room));
+            if (ks.MinWidth is not null)
+            {
+                width = Math.Max(width, item.Least);
+            }
+            double free = room - width;
+            double start = align == "end" ? free : align == "center" ? free / 2 : 0.0;
+            if (s.Rtl)
+            {
+                start = free - start;
+            }
+            if (autos)
+            {
+                start = !item.AutoLeft ? 0.0 : !item.AutoRight ? free : free / 2;
+            }
+            double savedLeft = _left;
+            double savedRight = _right;
+            string? savedWithin = _within;
+            _left += start;
+            _right = _left + width;
+            _within = LinkOf(node, _within);
+            item.Style.Contain = true;
+            _nested++;
+            Block(node, item.Style, true);
+            _nested--;
+            _left = savedLeft;
+            _right = savedRight;
+            _within = savedWithin;
+        }
+
         // -- lists and tables
 
         private void ListItem(Node node, Style s)
@@ -3018,7 +3865,7 @@ internal static class Html
             }
             Ensure(0);
             Placed(_y);
-            TableResult result = _doc.AddTable(table, s.Rtl ? _right - width : _left, _y, width, _bottom, Page, _top);
+            TableResult result = _doc.AddTableOn(table, s.Rtl ? _right - width : _left, _y, width, _bottom, Page, _top, false, NextPage);
             if (!ReferenceEquals(result.Page, Page))
             {
                 Flush(Page);
