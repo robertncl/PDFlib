@@ -2,6 +2,7 @@ package io.github.robertncl.pdflib;
 
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -44,6 +45,15 @@ final class Layout {
 
         /** Throws if {@code size} bytes at {@code offset} are not all in the table. */
         void require(long offset, long size);
+
+        /**
+         * {@code count}, noted as entries that are about to be read and kept. The offsets of a layout
+         * table can lead to the same entries again and again, so a small damaged font could ask for
+         * any number: throws past {@link #MAX_ENTRIES} for one reader.
+         */
+        int take(int count);
+
+        int MAX_ENTRIES = 500_000;
     }
 
     /** A glyph and the text it stands for. */
@@ -58,7 +68,7 @@ final class Layout {
 
         Coverage(Reader r, long at) {
             format = r.u16(at);
-            int count = r.u16(at + 2);
+            int count = r.take(r.u16(at + 2));
             if (format == 1) {
                 int previous = -1;
                 for (int i = 0; i < count; i++) {
@@ -96,12 +106,12 @@ final class Layout {
             format = r.u16(at);
             if (format == 1) {
                 start = r.u16(at + 2);
-                classes = new int[r.u16(at + 4)];
+                classes = new int[r.take(r.u16(at + 4))];
                 for (int i = 0; i < classes.length; i++) {
                     classes[i] = r.u16(at + 6 + 2L * i);
                 }
             } else if (format == 2) {
-                ranges = readRanges(r, at + 4, r.u16(at + 2));
+                ranges = readRanges(r, at + 4, r.take(r.u16(at + 2)));
             } else {
                 throw new FontFormatException("unknown class definition format " + format);
             }
@@ -160,16 +170,20 @@ final class Layout {
         int lookupList = r.u16(8);
         int featureCount = r.u16(featureList);
         TreeSet<Integer> chosen = new TreeSet<>();
-        int scripts = r.u16(scriptList);
-        for (int i = 0; i < scripts; i++) {
-            long script = scriptList + r.u16(scriptList + 2 + 6L * i + 4);
+        TreeSet<Long> scripts = new TreeSet<>();
+        int scriptCount = r.u16(scriptList);
+        for (int i = 0; i < scriptCount; i++) {
+            scripts.add((long) scriptList + r.u16(scriptList + 2 + 6L * i + 4));
+        }
+        Set<Integer> seen = new HashSet<>(); // features: each is read once, as each script table is
+        for (long script : scripts) {
             int defaultLangSys = r.u16(script);
             if (defaultLangSys == 0) {
                 continue;
             }
             long langSys = script + defaultLangSys;
             List<Integer> indexes = new ArrayList<>();
-            int count = r.u16(langSys + 4);
+            int count = r.take(r.u16(langSys + 4));
             for (int k = 0; k < count; k++) {
                 indexes.add(r.u16(langSys + 6 + 2L * k));
             }
@@ -178,9 +192,9 @@ final class Layout {
                 indexes.add(required);
             }
             for (int f : indexes) {
-                if (f < featureCount && features.contains(r.tag(featureList + 2 + 6L * f))) {
+                if (seen.add(f) && f < featureCount && features.contains(r.tag(featureList + 2 + 6L * f))) {
                     long feature = featureList + r.u16(featureList + 2 + 6L * f + 4);
-                    int lookups = r.u16(feature + 2);
+                    int lookups = r.take(r.u16(feature + 2));
                     for (int k = 0; k < lookups; k++) {
                         chosen.add(r.u16(feature + 4 + 2L * k));
                     }
@@ -195,7 +209,7 @@ final class Layout {
             long at = lookupList + r.u16(lookupList + 2 + 2L * index);
             int kind = r.u16(at);
             List<long[]> subtables = new ArrayList<>();
-            int count = r.u16(at + 4);
+            int count = r.take(r.u16(at + 4));
             for (int k = 0; k < count; k++) {
                 long sub = at + r.u16(at + 6 + 2L * k);
                 int subKind = kind;
@@ -242,21 +256,21 @@ final class Layout {
                     if (kind == 1 && format == 1) {
                         parsed.add(new Subtable(DELTA, new Coverage(r, at + r.u16(at + 2)), r.i16(at + 4), null, null));
                     } else if (kind == 1 && format == 2) {
-                        int[] substitutes = new int[r.u16(at + 4)];
+                        int[] substitutes = new int[r.take(r.u16(at + 4))];
                         for (int i = 0; i < substitutes.length; i++) {
                             substitutes[i] = r.u16(at + 6 + 2L * i);
                         }
                         parsed.add(new Subtable(ARRAY, new Coverage(r, at + r.u16(at + 2)), 0, substitutes, null));
                     } else if (kind == 4 && format == 1) {
                         List<List<int[]>> sets = new ArrayList<>();
-                        int setCount = r.u16(at + 4);
+                        int setCount = r.take(r.u16(at + 4));
                         for (int i = 0; i < setCount; i++) {
                             long ligSet = at + r.u16(at + 6 + 2L * i);
                             List<int[]> ligatures = new ArrayList<>(); // {ligature glyph, components...}
-                            int count = r.u16(ligSet);
+                            int count = r.take(r.u16(ligSet));
                             for (int k = 0; k < count; k++) {
                                 long lig = ligSet + r.u16(ligSet + 2 + 2L * k);
-                                int components = r.u16(lig + 2);
+                                int components = r.take(r.u16(lig + 2));
                                 int[] ligature = new int[Math.max(1, components)];
                                 ligature[0] = r.u16(lig);
                                 for (int c = 0; c < components - 1; c++) {
@@ -376,7 +390,7 @@ final class Layout {
                         int xAdvance = (format1 & 0x4) != 0 ? 2 * Integer.bitCount(format1 & 0x3) : -1;
                         Coverage coverage = new Coverage(gpos, at + gpos.u16(at + 2));
                         if (format == 1) {
-                            long[] sets = new long[gpos.u16(at + 8)];
+                            long[] sets = new long[gpos.take(gpos.u16(at + 8))];
                             for (int i = 0; i < sets.length; i++) {
                                 sets[i] = at + gpos.u16(at + 10 + 2L * i);
                             }
@@ -406,6 +420,11 @@ final class Layout {
             return lookups.isEmpty() && legacy.isEmpty();
         }
 
+        /** Whether the pairs are from the kern table. */
+        boolean isLegacy() {
+            return lookups.isEmpty() && !legacy.isEmpty();
+        }
+
         private void readKernTable(Reader k) {
             if (k.u16(0) != 0) {
                 return; // Apple's version 1 table is not read
@@ -417,7 +436,7 @@ final class Layout {
                 int coverage = k.u16(at + 4);
                 if (coverage >> 8 == 0 && (coverage & 0x7) == 0x1) { // format 0, horizontal, not minimum or cross-stream
                     Map<Long, Integer> pairs = new HashMap<>();
-                    int count = k.u16(at + 6);
+                    int count = k.take(k.u16(at + 6));
                     for (int i = 0; i < count; i++) {
                         long p = at + 14 + 6L * i;
                         pairs.putIfAbsent((long) k.u16(p) << 16 | k.u16(p + 2), k.i16(p + 4));
@@ -437,7 +456,7 @@ final class Layout {
         private Map<Integer, Integer> pairSet(long at, int xAdvance, int size) {
             Map<Integer, Integer> values = new HashMap<>();
             try {
-                int count = r.u16(at);
+                int count = r.take(r.u16(at));
                 for (int k = 0; k < count; k++) {
                     long record = at + 2 + (long) size * k;
                     values.putIfAbsent(r.u16(record), xAdvance >= 0 ? r.i16(record + 2 + xAdvance) : 0);

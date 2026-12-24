@@ -221,8 +221,8 @@ public final class Editor implements PageOwner {
     }
 
     @Override
-    public String fontResource(Font font, String text) {
-        return Font.use(fonts, glyphs, font, text);
+    public String fontResource(Font font, String text, List<TextLine> lines) {
+        return Font.use(fonts, glyphs, font, text, lines);
     }
 
     @Override
@@ -280,7 +280,7 @@ public final class Editor implements PageOwner {
             throw new IllegalArgumentException("the document has no field named '" + name + "'");
         }
         Forms.Fill fill = Forms.planFill(reader, node, value, font);
-        Forms.recordText(this, fill.font, fill.texts, fill.typed);
+        Forms.recordText(this, fill.font, fill.texts, fill.typed, fill.lines);
         fills.put(name, fill);
     }
 

@@ -20,7 +20,7 @@ decoded once per page, however often it is used.
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Callable, Iterator
 
 from . import _cjk
@@ -28,6 +28,7 @@ from ._encodings import ENCODINGS, NAMES
 from ._standard14 import FONTS as _STANDARD14
 from ._standard14 import WIN_ANSI as _WIN_ANSI_CODES
 from .errors import PdfError, PdfSyntaxError
+from ._unicode import is_marks, to_logical, to_visual
 from .objects import (
     PdfArray,
     PdfDictionary,
@@ -576,6 +577,7 @@ class TextChunk:
     the chunk's font, also on the page.
     """
 
+    #: The characters from left to right, so right-to-left text starts with its end.
     text: str
     x: float
     y: float
@@ -604,13 +606,25 @@ class _TextState:
         return other
 
 
+#: Operators that go to another line.
+_MOVES = frozenset(("BT", "Td", "TD", "Tm", "T*", "'", '"', "cm", "Q"))
+
+
 class _Extractor:
     def __init__(self, reader: "PdfReader") -> None:
         self.reader = reader
         self.chunks: list[TextChunk] = []
         # For each chunk, the marked content it is in: the form's object number (0 for the page), and the MCID.
         self.marks: list[tuple[int, int] | None] = []
+        # And the line it is shown on, a number for each time the content moves to one; and how far text rise
+        # moves it from that line.
+        self.places: list[tuple[int, float, float]] = []
+        self._line = 0
         self._open: list[tuple[int, int] | None] = []  # of the marked content open now
+        # The replacement text in force (14.9.4): how many marks were open before its own, and the text; and
+        # the chunk that has it, once something is shown.
+        self._actual: tuple[int, str] | None = None
+        self._actual_chunk = -1
         self.operations = 0
         self.content_bytes = 0
         self._fonts: dict[int, _Font | None] = {}  # by id of the font dictionary
@@ -653,6 +667,8 @@ class _Extractor:
             self.operations += 1
             if self.operations > MAX_OPERATIONS:
                 raise PdfSyntaxError(f"page content runs more than {MAX_OPERATIONS} operators")
+            if op in _MOVES:
+                self._line += 1
             if op == "q":
                 if len(stack) < _MAX_STATE_DEPTH:
                     stack.append((ctm, ts.copy()))
@@ -724,18 +740,43 @@ class _Extractor:
                     self._form(resources, args[-1].value, ctm)
             elif op in ("BMC", "BDC"):
                 mark = self._mcid(resources, args[-1]) if op == "BDC" and args else None
+                if self._actual is None and op == "BDC" and args:
+                    text = self._actual_text(resources, args[-1])
+                    if text is not None:
+                        self._actual, self._actual_chunk = (len(self._open), text), -1
                 self._open.append(mark if mark is not None else self._open[-1] if self._open else None)
             elif op == "EMC":
                 if len(self._open) > base:
                     self._open.pop()
+                    self._close_actual()
         del self._open[base:]
+        self._close_actual()
+
+    def _close_actual(self) -> None:
+        if self._actual is not None and len(self._open) <= self._actual[0]:
+            self._actual = None
+
+    def _properties(self, resources: PdfDictionary | None, properties: PdfObject) -> PdfObject | None:
+        """A property list, given itself or by its name in the resources."""
+        r = self.reader.resolve
+        if isinstance(properties, PdfName):
+            lists = r(resources.get("Properties")) if resources is not None else None
+            return r(lists.get(properties.value)) if isinstance(lists, PdfDictionary) else None
+        return properties
+
+    def _actual_text(self, resources: PdfDictionary | None, properties: PdfObject) -> str | None:
+        """The text that marked content stands for, if its property list says so."""
+        found = self._properties(resources, properties)
+        text = self.reader.resolve(found.get("ActualText")) if isinstance(found, PdfDictionary) else None
+        if not isinstance(text, PdfString):
+            return None
+        self.count_bytes(len(text.value))  # a short name may stand for a long text, any number of times
+        return text.to_text()
 
     def _mcid(self, resources: PdfDictionary | None, properties: PdfObject) -> tuple[int, int] | None:
         """The marked content a property list, or the name of one, identifies (14.7.4.2)."""
         r = self.reader.resolve
-        if isinstance(properties, PdfName):
-            lists = r(resources.get("Properties")) if resources is not None else None
-            properties = r(lists.get(properties.value)) if isinstance(lists, PdfDictionary) else None
+        properties = self._properties(resources, properties)  # type: ignore[assignment]
         mcid = r(properties.get("MCID")) if isinstance(properties, PdfDictionary) else None
         if not isinstance(mcid, PdfInteger):
             return None
@@ -756,7 +797,7 @@ class _Extractor:
         a, b, c, d, e, f = tm
         for length, code in codes:
             text, width, space = glyph(length, code)
-            parts.append(text)
+            parts.append(text if len(text) < 2 else to_visual(text))
             tx = (width * size + (char_spacing + (word_spacing if space else 0.0))) * scale
             # tm = _multiply((1, 0, 0, 1, tx, 0), tm), written out: the same arithmetic, without a call a glyph.
             a, b, c, d, e, f = (1.0 * a + 0.0 * c, 1.0 * b + 0.0 * d, 0.0 * a + 1.0 * c, 0.0 * b + 1.0 * d,
@@ -769,9 +810,88 @@ class _Extractor:
         if space <= 0:
             space = 0.25 * (1000 * font.scale if font.scale > 0 else 1)
         space_width = space * math.hypot(start[0], start[1])
-        self.chunks.append(TextChunk("".join(parts), start[4], start[5], end[4], end[5], size, space_width))
+        text = "".join(parts)
+        rise_x, rise_y = ts.rise * (tm[2] * ctm[0] + tm[3] * ctm[2]), ts.rise * (tm[2] * ctm[1] + tm[3] * ctm[3])
+        if self._actual is not None:
+            if self._actual_chunk >= 0:  # the text is there already
+                self._widen(self._actual_chunk, start[4] - rise_x, start[5] - rise_y, end[4] - rise_x, end[5] - rise_y)
+                return tm
+            text = to_visual(self._actual[1])
+            self._actual_chunk = len(self.chunks)
+        self.chunks.append(TextChunk(text, start[4], start[5], end[4], end[5], size, space_width))
         self.marks.append(self._open[-1] if self._open else None)
+        self.places.append((self._line, rise_x, rise_y))
         return tm
+
+    def _widen(self, index: int, x: float, y: float, end_x: float, end_y: float) -> None:
+        """Make a chunk reach from (x, y) to (end_x, end_y) too, places on the line itself, if they are on its line."""
+        chunk = self.chunks[index]
+        _, rise_x, rise_y = self.places[index]
+        x, y, end_x, end_y = x + rise_x, y + rise_y, end_x + rise_x, end_y + rise_y
+        dx, dy = end_x - x, end_y - y
+        length = math.sqrt(dx * dx + dy * dy)
+        if length <= 1e-9:
+            return  # a mark
+        ox, oy = dx / length, dy / length
+        if abs(ox * (y - chunk.y) - oy * (x - chunk.x)) > 0.5 * chunk.size:
+            return
+        if ox * (x - chunk.x) + oy * (y - chunk.y) < 0:
+            chunk = replace(chunk, x=x, y=y)
+        if ox * (end_x - chunk.end_x) + oy * (end_y - chunk.end_y) > 0:
+            chunk = replace(chunk, end_x=end_x, end_y=end_y)
+        self.chunks[index] = chunk
+
+    def pieces(self) -> list[tuple[TextChunk, tuple[int, int] | None]]:
+        """The chunks, each with its marked content, where those that one line of the
+        content shows without a space between them are one, on the line itself: marks
+        go back over their letter, and connected letters may be above the line."""
+        out: list[tuple[TextChunk, tuple[int, int] | None]] = []
+        texts: list[list[str]] = []  # of each piece
+        waiting: list[int] = []  # marks shown before the letter they are on
+        last: tuple[int, tuple[int, int] | None] | None = None  # the line and marked content of the last piece
+        end = 0.0  # where that ends, along the line from where it started
+        for i in range(len(self.chunks) + 1):
+            place = (self.places[i][0], self.marks[i]) if i < len(self.chunks) else None
+            if waiting and (self.places[waiting[0]][0], self.marks[waiting[0]]) != place:  # no letter came
+                out.append((self._on_line(waiting[0]), self.marks[waiting[0]]))
+                texts.append([self.chunks[k].text for k in waiting])
+                waiting = []
+                last = None
+            if place is None or not self.chunks[i].text:
+                continue
+            chunk = self._on_line(i)
+            dx, dy = chunk.end_x - chunk.x, chunk.end_y - chunk.y
+            width = math.sqrt(dx * dx + dy * dy)
+            is_mark = width <= 1e-9 or is_marks(chunk.text)
+            if last == place:
+                first = out[-1][0]
+                dx, dy = first.end_x - first.x, first.end_y - first.y
+                length = math.sqrt(dx * dx + dy * dy)
+                ox, oy = dx / length, dy / length
+                start = ox * (chunk.x - first.x) + oy * (chunk.y - first.y)
+                if 0.0 <= start <= end + chunk.space_width * 0.5:
+                    if start + width > end and not is_mark:
+                        end = start + width
+                        out[-1] = replace(first, end_x=chunk.end_x, end_y=chunk.end_y), place[1]
+                    texts[-1] += [*(self.chunks[k].text for k in waiting), chunk.text]
+                    waiting = []
+                    continue
+            if is_mark:
+                waiting.append(i)
+                continue
+            out.append((chunk, place[1]))
+            texts.append([*(self.chunks[k].text for k in waiting), chunk.text])
+            waiting = []
+            last, end = place, width
+        return [(replace(chunk, text="".join(text)), mark) for (chunk, mark), text in zip(out, texts)]
+
+    def _on_line(self, index: int) -> TextChunk:
+        """A chunk as it would be without text rise."""
+        chunk = self.chunks[index]
+        _, x, y = self.places[index]
+        if x == 0.0 and y == 0.0:
+            return chunk
+        return replace(chunk, x=chunk.x - x, y=chunk.y - y, end_x=chunk.end_x - x, end_y=chunk.end_y - y)
 
     def _font(self, resources: PdfDictionary | None, name: str) -> _Font | None:
         r = self.reader.resolve
@@ -875,7 +995,7 @@ def _layout(chunks: list[TextChunk]) -> str:
                     text += " "
             text += chunk.text
             previous_end = end if previous_end is None else max(previous_end, end)
-        out.append(text)
+        out.append(to_logical(text))
     return "\n".join(out)
 
 
@@ -908,7 +1028,7 @@ def _extract(reader: "PdfReader", page: PdfDictionary) -> _Extractor:
 
 def extract_text(reader: "PdfReader", page: PdfDictionary) -> str:
     """The text on a page, in reading order, one line per line of text."""
-    return _layout(extract_chunks(reader, page))
+    return _layout([chunk for chunk, _ in _extract(reader, page).pieces()])
 
 
 def _inherited(reader: "PdfReader", page: PdfDictionary, key: str) -> PdfObject | None:

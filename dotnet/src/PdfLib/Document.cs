@@ -3,8 +3,9 @@ namespace PdfLib;
 /// <summary>What a <see cref="Page"/>'s drawing methods need from the document it belongs to.</summary>
 internal interface IPageOwner
 {
-    /// <summary>The resource name for a font, the same for every page of the owner; <paramref name="text"/> is drawn with it.</summary>
-    string FontResource(Font font, string text);
+    /// <summary>The resource name for a font, the same for every page of the owner; <paramref name="text"/> is drawn with it,
+    /// broken into <paramref name="lines"/> if it is.</summary>
+    string FontResource(Font font, string text, IEnumerable<TextLine>? lines = null);
 
     /// <summary>The resource name for an image, the same for every page of the owner.</summary>
     string ImageResource(Image image);
@@ -162,7 +163,7 @@ public class Page
     {
         if (annotation is Annotation.TextBox { Font: TrueTypeFont font } box)
         {
-            _document.FontResource(font, box.Text + " ");
+            _document.FontResource(font, box.Text + " ", box.Lines());
         }
         annotation.Layer = CurrentLayer();
         annotation.Place = Structure.PlaceOf(this, "Annot");
@@ -190,7 +191,7 @@ public class Page
     internal void AddField(Forms.NewField field)
     {
         _document.ClaimFieldName(field.Name);
-        Forms.RecordText(_document, field.Font, field.Texts, field.Typed);
+        Forms.RecordText(_document, field.Font, field.Texts, field.Typed, field.Lines());
         field.Layer = CurrentLayer();
         for (int i = 0; i < field.WidgetCount; i++)
         {
@@ -330,7 +331,7 @@ public class Page
     {
         double[] rect = Annotation.Box(x, y, width, height);
         font ??= "Helvetica-Bold";
-        int textWidth = font.CodeWidth(font.Encode(text));
+        long textWidth = font.Line(text).Width;
         double size = Math.Min(height * 0.6, (width - 8) * 1000 / Math.Max(1, textWidth));
         if (!(size > 0))
         {
@@ -477,9 +478,9 @@ public class Page
         return resource;
     }
 
-    internal string FontResource(Font font, string text)
+    internal string FontResource(Font font, string text, IEnumerable<TextLine>? lines = null)
     {
-        string resource = _document.FontResource(font, text);
+        string resource = _document.FontResource(font, text, lines);
         if (!_fonts.Exists(f => f.Key == resource))
         {
             _fonts.Add(new(resource, font));
@@ -507,7 +508,7 @@ public class Page
     {
         CheckSize(size);
         Font f = font ?? throw new ArgumentNullException(nameof(font));
-        byte[] codes = f.Encode(text);
+        TextLine line = f.Line(text);
         string resource = FontResource(f, text);
         bool marked = Structure.Begin(this, "P");
         Content.SaveState();
@@ -515,10 +516,11 @@ public class Page
         {
             SetPaint(c, false);
         }
-        Content.BeginText().SetFont(resource, size).MoveText(x, y).ShowKerned(f.Kerned(codes)).EndText();
+        line.Show(Content.BeginText().SetFont(resource, size).MoveText(x, y), size);
+        Content.EndText();
         Content.RestoreState();
         Structure.End(this, marked);
-        return f.CodeWidth(codes) * size / 1000;
+        return line.Width * size / 1000;
     }
 
     /// <summary>
@@ -543,8 +545,8 @@ public class Page
         CheckSize(size);
         Font f = font ?? throw new ArgumentNullException(nameof(font));
         double lead = leading ?? size * 1.2;
-        List<byte[]> lines = f.Wrap(text, size, width);
-        string resource = FontResource(f, text);
+        List<TextLine> lines = f.WrapLines(text, size, width);
+        string resource = FontResource(f, text, lines);
         bool marked = Structure.Begin(this, "P");
         Content.SaveState();
         if (color is { } c)
@@ -553,9 +555,9 @@ public class Page
         }
         Content.BeginText().SetFont(resource, size);
         double baseline = y - f.Ascent * size / 1000;
-        foreach (byte[] codes in lines)
+        foreach (TextLine line in lines)
         {
-            double lineWidth = f.CodeWidth(codes) * size / 1000;
+            double lineWidth = line.Width * size / 1000;
             double offset = align switch
             {
                 Align.Center => (width - lineWidth) / 2,
@@ -563,10 +565,7 @@ public class Page
                 _ => 0.0,
             };
             Content.SetTextMatrix(1, 0, 0, 1, x + offset, baseline);
-            if (codes.Length > 0)
-            {
-                Content.ShowKerned(f.Kerned(codes));
-            }
+            line.Show(Content, size);
             baseline -= lead;
         }
         Content.EndText().RestoreState();
@@ -1556,7 +1555,8 @@ public sealed class Document : IPageOwner
         return page;
     }
 
-    string IPageOwner.FontResource(Font font, string text) => Font.Use(_fonts, _glyphs, font, text);
+    string IPageOwner.FontResource(Font font, string text, IEnumerable<TextLine>? lines) =>
+        Font.Use(_fonts, _glyphs, font, text, lines);
 
     string IPageOwner.ImageResource(Image image) => ImageResource(image);
 

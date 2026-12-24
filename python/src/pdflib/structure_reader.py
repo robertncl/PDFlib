@@ -203,8 +203,8 @@ class PageTexts:
                 raise PdfSyntaxError("the structure tree goes back and forth between pages too often")
             extractor = _extract(self.reader, self.reader._page(content.page))
             page = {}
-            for chunk, mark in zip(extractor.chunks, extractor.marks):
-                if mark is not None and chunk.text:
+            for chunk, mark in extractor.pieces():
+                if mark is not None:
                     page.setdefault(mark, []).append(chunk)
             if len(self.kept) >= _PAGES_KEPT:
                 del self.kept[next(iter(self.kept))]

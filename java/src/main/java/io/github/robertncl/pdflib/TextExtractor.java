@@ -727,10 +727,29 @@ public final class TextExtractor {
     record Mark(int form, long mcid) {
     }
 
+    private record Place(int line, double riseX, double riseY) {
+    }
+
+    /** Text on one line of the content, with its marked content. */
+    record Piece(TextChunk chunk, Mark mark) {
+    }
+
+    /** Operators that go to another line. */
+    private static final Set<String> MOVES = Set.of("BT", "Td", "TD", "Tm", "T*", "'", "\"", "cm", "Q");
+
     static final class Extractor {
         final PdfReader reader;
         final List<TextChunk> chunks = new ArrayList<>();
         final List<Mark> marks = new ArrayList<>(); // for each chunk, the marked content it is in, or null
+        // And the line it is shown on, a number for each time the content moves to one; and how far text rise
+        // moves it from that line.
+        private final List<Place> places = new ArrayList<>();
+        private int line;
+        // The replacement text in force (14.9.4), or null, and how many marks were open before its own; and the
+        // chunk that has it, once something is shown.
+        private String actual;
+        private int actualDepth;
+        private int actualChunk = -1;
         private final List<Mark> open = new ArrayList<>(); // the marked content open now; null if it has no MCID
         long operations;
         final Map<PdfDictionary, FontInfo> fonts = new IdentityHashMap<>();
@@ -785,6 +804,9 @@ public final class TextExtractor {
                 }
                 String op = operation.operator();
                 List<PdfObject> args = operation.operands();
+                if (MOVES.contains(op)) {
+                    line++;
+                }
                 switch (op) {
                     case "q" -> {
                         if (stack.size() < MAX_STATE_DEPTH) {
@@ -891,11 +913,17 @@ public final class TextExtractor {
                     }
                     case "BMC", "BDC" -> {
                         Mark mark = op.equals("BDC") && !args.isEmpty() ? mark(resources, args.get(args.size() - 1)) : null;
+                        if (actual == null && op.equals("BDC") && !args.isEmpty()) {
+                            actual = actualText(resources, args.get(args.size() - 1));
+                            actualDepth = open.size();
+                            actualChunk = -1;
+                        }
                         open.add(mark != null ? mark : innermost());
                     }
                     case "EMC" -> {
                         if (open.size() > base) {
                             open.remove(open.size() - 1);
+                            closeActual();
                         }
                     }
                     default -> {
@@ -903,19 +931,41 @@ public final class TextExtractor {
                 }
             }
             open.subList(base, open.size()).clear();
+            closeActual();
         }
 
         private Mark innermost() {
             return open.isEmpty() ? null : open.get(open.size() - 1);
         }
 
-        /** The marked content a property list, or the name of one, identifies (14.7.4.2). */
-        private Mark mark(PdfDictionary resources, PdfObject properties) {
+        private void closeActual() {
+            if (actual != null && open.size() <= actualDepth) {
+                actual = null;
+            }
+        }
+
+        /** A property list, given itself or by its name in the resources. */
+        private PdfObject properties(PdfDictionary resources, PdfObject properties) {
             if (properties instanceof PdfName name) {
-                properties = resources != null && reader.resolve(resources.get("Properties")) instanceof PdfDictionary lists
+                return resources != null && reader.resolve(resources.get("Properties")) instanceof PdfDictionary lists
                         ? reader.resolve(lists.get(name.getValue())) : null;
             }
-            return properties instanceof PdfDictionary d && reader.resolve(d.get("MCID")) instanceof PdfInteger mcid
+            return properties;
+        }
+
+        /** The text that marked content stands for, or null if its property list does not say. */
+        private String actualText(PdfDictionary resources, PdfObject properties) {
+            if (properties(resources, properties) instanceof PdfDictionary d
+                    && reader.resolve(d.get("ActualText")) instanceof PdfString text) {
+                countBytes(text.getValue().length); // a short name may stand for a long text, any number of times
+                return text.toText();
+            }
+            return null;
+        }
+
+        /** The marked content a property list, or the name of one, identifies (14.7.4.2). */
+        private Mark mark(PdfDictionary resources, PdfObject properties) {
+            return properties(resources, properties) instanceof PdfDictionary d && reader.resolve(d.get("MCID")) instanceof PdfInteger mcid
                     ? new Mark(formStack.isEmpty() ? 0 : formStack.peek(), mcid.getValue()) : null;
         }
 
@@ -934,7 +984,8 @@ public final class TextExtractor {
                 if (start == null) {
                     start = trm;
                 }
-                parts.append(font.text(length, code));
+                String shown = font.text(length, code);
+                parts.append(shown.length() < 2 ? shown : UnicodeText.toVisual(shown));
                 double spacing = ts.charSpacing + (font.isSpace(length, code) ? ts.wordSpacing : 0.0);
                 double tx = (font.width(length, code) * ts.size + spacing) * ts.scale;
                 tm = multiply(translate(tx, 0), tm);
@@ -950,9 +1001,140 @@ public final class TextExtractor {
                 space = 0.25 * (font.scale > 0 ? 1000 * font.scale : 1);
             }
             double spaceWidth = space * Math.hypot(start[0], start[1]);
-            chunks.add(new TextChunk(parts.toString(), start[4], start[5], end[4], end[5], size, spaceWidth));
+            String text = parts.toString();
+            double riseX = ts.rise * (tm[2] * ctm[0] + tm[3] * ctm[2]);
+            double riseY = ts.rise * (tm[2] * ctm[1] + tm[3] * ctm[3]);
+            if (actual != null) {
+                if (actualChunk >= 0) { // the text is there already
+                    widen(actualChunk, start[4] - riseX, start[5] - riseY, end[4] - riseX, end[5] - riseY);
+                    return tm;
+                }
+                text = UnicodeText.toVisual(actual);
+                actualChunk = chunks.size();
+            }
+            chunks.add(new TextChunk(text, start[4], start[5], end[4], end[5], size, spaceWidth));
             marks.add(innermost());
+            places.add(new Place(line, riseX, riseY));
             return tm;
+        }
+
+        /**
+         * Makes a chunk reach from (x, y) to (endX, endY) too, places on the line itself, if they are
+         * on its line.
+         */
+        private void widen(int index, double x, double y, double endX, double endY) {
+            TextChunk chunk = chunks.get(index);
+            Place place = places.get(index);
+            x += place.riseX();
+            y += place.riseY();
+            endX += place.riseX();
+            endY += place.riseY();
+            double dx = endX - x;
+            double dy = endY - y;
+            double length = Math.sqrt(dx * dx + dy * dy);
+            if (length <= 1e-9) {
+                return; // a mark
+            }
+            double ox = dx / length;
+            double oy = dy / length;
+            if (Math.abs(ox * (y - chunk.y()) - oy * (x - chunk.x())) > 0.5 * chunk.size()) {
+                return;
+            }
+            if (ox * (x - chunk.x()) + oy * (y - chunk.y()) < 0) {
+                chunk = placed(chunk, x, y, chunk.endX(), chunk.endY());
+            }
+            if (ox * (endX - chunk.endX()) + oy * (endY - chunk.endY()) > 0) {
+                chunk = placed(chunk, chunk.x(), chunk.y(), endX, endY);
+            }
+            chunks.set(index, chunk);
+        }
+
+        private static TextChunk placed(TextChunk chunk, double x, double y, double endX, double endY) {
+            return new TextChunk(chunk.text(), x, y, endX, endY, chunk.size(), chunk.spaceWidth());
+        }
+
+        /**
+         * The chunks, each with its marked content, where those that one line of the content shows
+         * without a space between them are one, on the line itself: marks go back over their letter,
+         * and connected letters may be above the line.
+         */
+        List<Piece> pieces() {
+            List<Piece> out = new ArrayList<>();
+            List<StringBuilder> texts = new ArrayList<>(); // of each piece
+            List<Integer> waiting = new ArrayList<>(); // marks shown before the letter they are on
+            int last = -1; // a chunk with the line and marked content of the last piece
+            double end = 0; // where that ends, along the line from where it started
+            for (int i = 0; i <= chunks.size(); i++) {
+                if (!waiting.isEmpty() && !together(waiting.get(0), i)) { // no letter came
+                    out.add(new Piece(onLine(waiting.get(0)), marks.get(waiting.get(0))));
+                    texts.add(taken(waiting));
+                    last = -1;
+                }
+                if (i == chunks.size() || chunks.get(i).text().isEmpty()) {
+                    continue;
+                }
+                TextChunk chunk = onLine(i);
+                double dx = chunk.endX() - chunk.x();
+                double dy = chunk.endY() - chunk.y();
+                double width = Math.sqrt(dx * dx + dy * dy);
+                boolean isMark = width <= 1e-9 || UnicodeText.isMarks(chunk.text());
+                if (last >= 0 && together(last, i)) {
+                    TextChunk first = out.get(out.size() - 1).chunk();
+                    dx = first.endX() - first.x();
+                    dy = first.endY() - first.y();
+                    double length = Math.sqrt(dx * dx + dy * dy);
+                    double ox = dx / length;
+                    double oy = dy / length;
+                    double start = ox * (chunk.x() - first.x()) + oy * (chunk.y() - first.y());
+                    if (0.0 <= start && start <= end + chunk.spaceWidth() * 0.5) {
+                        if (start + width > end && !isMark) {
+                            end = start + width;
+                            out.set(out.size() - 1, new Piece(
+                                    placed(first, first.x(), first.y(), chunk.endX(), chunk.endY()), marks.get(i)));
+                        }
+                        texts.get(texts.size() - 1).append(taken(waiting)).append(chunk.text());
+                        continue;
+                    }
+                }
+                if (isMark) {
+                    waiting.add(i);
+                    continue;
+                }
+                out.add(new Piece(chunk, marks.get(i)));
+                texts.add(taken(waiting).append(chunk.text()));
+                last = i;
+                end = width;
+            }
+            for (int i = 0; i < out.size(); i++) {
+                TextChunk c = out.get(i).chunk();
+                out.set(i, new Piece(new TextChunk(texts.get(i).toString(), c.x(), c.y(), c.endX(), c.endY(), c.size(),
+                        c.spaceWidth()), out.get(i).mark()));
+            }
+            return out;
+        }
+
+        /** Whether two chunks have the same line and marked content; {@code b} may be past the last. */
+        private boolean together(int a, int b) {
+            return b < chunks.size() && places.get(a).line() == places.get(b).line()
+                    && java.util.Objects.equals(marks.get(a), marks.get(b));
+        }
+
+        /** The texts of the chunks waiting, which then wait no more. */
+        private StringBuilder taken(List<Integer> waiting) {
+            StringBuilder text = new StringBuilder();
+            for (int i : waiting) {
+                text.append(chunks.get(i).text());
+            }
+            waiting.clear();
+            return text;
+        }
+
+        /** A chunk as it would be without text rise. */
+        private TextChunk onLine(int index) {
+            TextChunk c = chunks.get(index);
+            Place p = places.get(index);
+            return p.riseX() == 0 && p.riseY() == 0 ? c
+                    : placed(c, c.x() - p.riseX(), c.y() - p.riseY(), c.endX() - p.riseX(), c.endY() - p.riseY());
         }
 
         FontInfo font(PdfDictionary resources, String name) {
@@ -1116,7 +1298,7 @@ public final class TextExtractor {
             if (lineIndex > 0) {
                 out.append('\n');
             }
-            out.append(text);
+            out.append(UnicodeText.toLogical(text.toString()));
         }
         return out.toString();
     }
@@ -1162,7 +1344,7 @@ public final class TextExtractor {
 
     /** The text on a page, in reading order, one line per line of text. */
     public static String extractText(PdfReader reader, PdfDictionary page) {
-        return layout(extractChunks(reader, page));
+        return layout(extract(reader, page).pieces().stream().map(Piece::chunk).toList());
     }
 
     static PdfObject inherited(PdfReader reader, PdfDictionary page, String key) {

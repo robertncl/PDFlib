@@ -3,7 +3,7 @@ package io.github.robertncl.pdflib;
 /**
  * A run of text as placed on a page, in default user space (points).
  *
- * @param text the text
+ * @param text the characters from left to right, so right-to-left text starts with its end
  * @param x where the first glyph's baseline starts
  * @param y where the first glyph's baseline starts
  * @param endX where the last glyph's advance ends

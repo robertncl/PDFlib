@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Any, Callable, Sequence
 
 from .content import ContentBuilder, _num
 from .fonts import StandardFont
+from ._shaping import TextLine
 from .objects import (PdfArray, PdfDictionary, PdfInteger, PdfName, PdfObject, PdfReal, PdfReference, PdfStream,
                       PdfString)
 
@@ -345,6 +346,7 @@ class _Text(_New):
         self.size = float(size)
         self.border = border
         self.align = align
+        self.pad = 4.0 if subtype == "Stamp" else 2.0
 
     def entries(self, d: dict) -> None:
         if self.subtype == "FreeText":
@@ -356,9 +358,14 @@ class _Text(_New):
             if self.border is not None:
                 d["BS"] = {"W": 1}
 
-    def appearance(self, c: ContentBuilder, resources: dict) -> None:
-        from .document import wrap_text  # imported here: document imports this module
+    def lines(self) -> list[TextLine]:
+        """The text as it is drawn, wrapped to the box."""
+        from .document import wrap_lines  # imported here: document imports this module
 
+        width = self.rect[2] - self.rect[0] - 2 * self.pad
+        return wrap_lines(self.font, self.text, self.size, width) if width > 0 else []
+
+    def appearance(self, c: ContentBuilder, resources: dict) -> None:
         x1, y1, x2, y2 = self.rect
         font = self.font
         resources["Font"] = {"F1": font.to_dictionary() if isinstance(font, StandardFont) else self.font_ref}
@@ -367,11 +374,11 @@ class _Text(_New):
             c.set_line_width(2 if self.subtype == "Stamp" else 1).set_stroke_rgb(*border)
             inset = 1 if self.subtype == "Stamp" else 0.5
             c.rectangle(x1 + inset, y1 + inset, x2 - x1 - 2 * inset, y2 - y1 - 2 * inset).stroke()
-        pad = 4.0 if self.subtype == "Stamp" else 2.0
+        pad = self.pad
         width = x2 - x1 - 2 * pad
         if width <= 0:
             return
-        lines = wrap_text(font, self.text, self.size, width)
+        lines = self.lines()
         leading = self.size * 1.2
         if self.subtype == "Stamp":  # centered both ways
             block = (len(lines) - 1) * leading + (font.ascent - font.descent) * self.size / 1000
@@ -380,12 +387,11 @@ class _Text(_New):
             baseline = y2 - pad - font.ascent * self.size / 1000
         c.save_state().rectangle(x1, y1, x2 - x1, y2 - y1).raw(b"W n")  # clip to the box
         c.set_fill_rgb(*self.color).begin_text().set_font("F1", self.size)  # type: ignore[misc]
-        for codes in lines:
-            line_width = font.code_width(codes) * self.size / 1000
+        for line in lines:
+            line_width = line.width * self.size / 1000
             offset = {"left": 0.0, "center": (width - line_width) / 2, "right": width - line_width}[self.align]
             c.set_text_matrix(1, 0, 0, 1, x1 + pad + offset, baseline)
-            if codes:
-                c.show_kerned(font.kerned(codes))
+            line.show(c, self.size)
             baseline -= leading
         c.end_text().restore_state()
 

@@ -394,16 +394,25 @@ final class Forms {
      * The font size for a single line of text that fits the field: as tall as the field allows, at
      * most 12 points, and narrow enough for the text.
      */
-    private static double autoSize(Look look, byte[] codes) {
+    private static double autoSize(Look look, TextLine line) {
         Font font = look.font;
         double pad = look.inset() + 2;
         double size = (look.height - 2 * pad) * 1000 / (font.getAscent() - font.getDescent());
         size = Math.min(size, 12.0);
-        int textWidth = font.codeWidth(codes);
-        if (textWidth > 0) {
-            size = Math.min(size, (look.width - 2 * pad) * 1000 / textWidth);
+        if (line.width > 0) {
+            size = Math.min(size, (look.width - 2 * pad) * 1000 / line.width);
         }
         return Math.max(size, 1.0);
+    }
+
+    /** The size of a text field's text; {@code line} is it all, if it is on one line. */
+    private static double textSize(Look look, TextLine line) {
+        return look.size != 0 ? look.size : line == null ? 12.0 : autoSize(look, line);
+    }
+
+    /** The lines a text field of several lines shows. */
+    private static List<TextLine> textLines(Look look, String text) {
+        return look.font.wrapLines(text, textSize(look, null), Math.max(look.width - 2 * (look.inset() + 2), 1.0));
     }
 
     private static final byte[] TX = "/Tx BMC".getBytes(StandardCharsets.US_ASCII);
@@ -424,26 +433,24 @@ final class Forms {
         c.saveState().rectangle(inset, inset, look.width - 2 * inset, look.height - 2 * inset).raw(CLIP);
         if (!text.isEmpty()) {
             double size;
-            List<byte[]> lines;
+            List<TextLine> lines;
             double baseline;
             if (multiline) {
-                size = look.size != 0 ? look.size : 12.0;
-                lines = font.wrap(text, size, Math.max(look.width - 2 * pad, 1.0));
+                size = textSize(look, null);
+                lines = textLines(look, text);
                 baseline = look.height - pad - font.getAscent() * size / 1000;
             } else {
-                byte[] codes = font.encode(text);
-                size = look.size != 0 ? look.size : autoSize(look, codes);
-                lines = List.of(codes);
+                TextLine line = font.line(text);
+                size = textSize(look, line);
+                lines = List.of(line);
                 baseline = (look.height - (font.getAscent() - font.getDescent()) * size / 1000) / 2
                         - font.getDescent() * size / 1000;
             }
             c.beginText().setFont(look.fontName, size).raw(colorOp(look.color, false));
-            for (byte[] codes : lines) {
-                double x = aligned(look, codes, size);
+            for (TextLine line : lines) {
+                double x = aligned(look, line, size);
                 c.setTextMatrix(1, 0, 0, 1, x, baseline);
-                if (codes.length > 0) {
-                    c.showKerned(font.kerned(codes));
-                }
+                line.show(c, size);
                 baseline -= size * 1.2;
             }
             c.endText();
@@ -452,12 +459,12 @@ final class Forms {
         return c.getData();
     }
 
-    private static double aligned(Look look, byte[] codes, double size) {
+    private static double aligned(Look look, TextLine line, double size) {
         double pad = look.inset() + 2;
         if (look.align == 0) {
             return pad;
         }
-        double width = look.font.codeWidth(codes) * size / 1000;
+        double width = line.width * size / 1000;
         return look.align == 1 ? (look.width - width) / 2 : look.width - pad - width;
     }
 
@@ -479,13 +486,11 @@ final class Forms {
         if (!shown.isEmpty()) {
             c.beginText().setFont(look.fontName, size).raw(colorOp(look.color, false));
             for (int i = 0; i < shown.size(); i++) {
-                byte[] codes = font.encode(shown.get(i));
+                TextLine line = font.line(shown.get(i));
                 double baseline = top - i * leading - (leading - (font.getAscent() - font.getDescent()) * size / 1000) / 2
                         - font.getAscent() * size / 1000;
-                c.setTextMatrix(1, 0, 0, 1, aligned(look, codes, size), baseline);
-                if (codes.length > 0) {
-                    c.showKerned(font.kerned(codes));
-                }
+                c.setTextMatrix(1, 0, 0, 1, aligned(look, line, size), baseline);
+                line.show(c, size);
             }
             c.endText();
         }
@@ -588,13 +593,14 @@ final class Forms {
     /**
      * Notes in {@code owner} what an embedded font draws in a field: {@code texts}, and if a person
      * may type in it ({@code typed}) the characters of Basic Latin and Latin-1 the font has.
+     * {@code lines} are those the first text is broken into, or null.
      */
-    static void recordText(PageOwner owner, Font font, List<String> texts, boolean typed) {
+    static void recordText(PageOwner owner, Font font, List<String> texts, boolean typed, List<TextLine> lines) {
         if (!(font instanceof TrueTypeFont)) {
             return;
         }
-        for (String text : texts) {
-            owner.fontResource(font, text);
+        for (int i = 0; i < texts.size(); i++) {
+            owner.fontResource(font, texts.get(i), i == 0 ? lines : null);
         }
         for (int c = 0x20; typed && c < 0x100; c++) {
             String text = String.valueOf((char) c);
@@ -675,6 +681,11 @@ final class Forms {
             return List.of();
         }
 
+        /** The lines the first of the texts is broken into, or null if it is not. */
+        List<TextLine> lines() {
+            return null;
+        }
+
         /** Whether a person may type in the field. */
         boolean typed() {
             return false;
@@ -735,6 +746,12 @@ final class Forms {
         @Override
         List<String> texts() {
             return List.of((flags & PASSWORD) != 0 ? "*" : value, " ");
+        }
+
+        @Override
+        List<TextLine> lines() {
+            return (flags & MULTILINE) == 0 || (flags & PASSWORD) != 0 ? null
+                    : textLines(look(rect[2] - rect[0], rect[3] - rect[1], "", align), value);
         }
 
         @Override
@@ -1103,6 +1120,7 @@ final class Forms {
     static final class Fill {
         List<String> texts = List.of(); // what it shows
         boolean typed; // whether a person may type in the field
+        List<TextLine> lines; // those the first of the texts is broken into, for every widget; or null
         final Node node;
         final PdfObject value;
         final List<PdfName> widgetStates; // for buttons: each widget's new AS
@@ -1215,15 +1233,20 @@ final class Forms {
             shownOptions.add(option[1]);
         }
         List<Object[]> appearances = new ArrayList<>();
+        List<TextLine> lines = multiline ? new ArrayList<>() : null;
         for (Widget w : node.widgets) {
             Object[] lm = widgetLook(reader, w.dictionary(), font, fontName, da.size(), da.color(), align);
             Look look = (Look) lm[0];
             byte[] data = kind.equals("list") ? listAppearance(look, shownOptions, index)
                     : textAppearance(look, shown, multiline);
+            if (multiline) {
+                lines.addAll(textLines(look, shown));
+            }
             appearances.add(new Object[] {data, look, lm[1]});
         }
         Fill fill = new Fill(node, PdfString.text(text), List.of(), appearances, font, fontName, index);
         fill.texts = kind.equals("list") ? shownOptions : multiline ? List.of(shown, " ") : List.of(shown);
+        fill.lines = lines;
         fill.typed = (flags & READ_ONLY) == 0 && (kind.equals("text") || kind.equals("combo") && (flags & EDIT) != 0);
         return fill;
     }

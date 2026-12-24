@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from ._standard14 import FONTS as _FONTS
 from ._standard14 import WIN_ANSI as _WIN_ANSI
+from ._shaping import TextLine
 from .objects import PdfDictionary, PdfName
 
 __all__ = ["StandardFont", "STANDARD_FONTS", "standard_font"]
@@ -72,6 +73,10 @@ class StandardFont:
     def width(self, text: str, size: float) -> float:
         """Advance width of ``text`` at ``size`` points, in points."""
         return self.code_width(self.encode(text)) * size / 1000
+
+    def line(self, text: str) -> TextLine:
+        """``text`` as a line to draw."""
+        return TextLine.simple(self, self.encode(text))
 
     def kern_between(self, left: bytes, right: bytes) -> int:
         """Kerning between two runs of codes: none for the standard fonts."""

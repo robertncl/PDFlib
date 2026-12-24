@@ -180,7 +180,7 @@ public sealed class ContentBuilder
     }
 
     /// <summary>
-    /// Shows runs of codes (<c>byte[]</c>) with position adjustments (<c>int</c>, in thousandths
+    /// Shows runs of codes (<c>byte[]</c>) with position adjustments (<c>int</c> or <c>long</c>, in thousandths
     /// of the font size) between them (TJ, 9.4.3); one run alone is shown with Tj.
     /// </summary>
     public ContentBuilder ShowKerned(IReadOnlyList<object> parts)
@@ -202,12 +202,31 @@ public sealed class ContentBuilder
             }
             else
             {
-                PdfObject.WriteAscii(_output, PdfReal.Format((int)parts[i]));
+                PdfObject.WriteAscii(_output, PdfReal.Format(parts[i] is long wide ? wide : (int)parts[i]));
             }
         }
         _output.WriteByte((byte)']');
         _output.WriteByte((byte)' ');
         return Op("TJ");
+    }
+
+    /// <summary>Raises the text that follows above the baseline (9.3.7).</summary>
+    public ContentBuilder SetTextRise(double rise)
+    {
+        PdfObject.WriteAscii(_output, PdfReal.Format(rise) + " ");
+        return Op("Ts");
+    }
+
+    /// <summary>
+    /// Begins a marked-content sequence that stands for <paramref name="text"/>, whatever its glyphs
+    /// map to (ActualText, 14.9.4): <c>/Span &lt;&lt;/ActualText (...)&gt;&gt; BDC</c>.
+    /// </summary>
+    public ContentBuilder BeginActualText(string text)
+    {
+        PdfObject.WriteAscii(_output, "/Span <</ActualText ");
+        PdfString.Text(text).WriteTo(_output);
+        PdfObject.WriteAscii(_output, ">> ");
+        return Op("BDC");
     }
 
     /// <summary>Begins a marked-content sequence (14.6): <c>/tag BMC</c>.</summary>

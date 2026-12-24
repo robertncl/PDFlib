@@ -178,7 +178,11 @@ public class Page {
     }
 
     String fontResource(Font font, String text) {
-        String resource = document.fontResource(font, text);
+        return fontResource(font, text, null);
+    }
+
+    String fontResource(Font font, String text, List<TextLine> lines) {
+        String resource = document.fontResource(font, text, lines);
         fonts.put(resource, font);
         return resource;
     }
@@ -193,7 +197,7 @@ public class Page {
 
     void addField(Forms.NewField field) {
         owner().claimFieldName(field.name);
-        Forms.recordText(owner(), field.font, field.texts(), field.typed());
+        Forms.recordText(owner(), field.font, field.texts(), field.typed(), field.lines());
         field.layer = currentLayer();
         for (int i = 0; i < field.widgetCount(); i++) {
             Structure.Place place = Structure.place(this, "Form", null);
@@ -278,7 +282,7 @@ public class Page {
 
     void annotate(Annotation.New annotation) {
         if (annotation instanceof Annotation.Text t && t.font instanceof TrueTypeFont) {
-            owner().fontResource(t.font, t.text + " ");
+            owner().fontResource(t.font, t.text + " ", t.lines());
         }
         annotation.layer = currentLayer();
         annotation.place = Structure.place(this, "Annot", null);
@@ -453,7 +457,7 @@ public class Page {
     public void addStamp(double x, double y, double width, double height, String text, Color color, Font font,
             String author, Double opacity) {
         double[] rect = Annotation.box(x, y, width, height);
-        int textWidth = font.codeWidth(font.encode(text));
+        long textWidth = font.line(text).width;
         double size = Math.min(height * 0.6, (width - 8) * 1000 / Math.max(1, textWidth));
         if (!(size > 0)) {
             throw new IllegalArgumentException("the stamp is too small for its text");
@@ -559,17 +563,18 @@ public class Page {
     public double drawText(String text, double x, double y, Font font, double size, Paint color) {
         checkSize(size);
         Font f = java.util.Objects.requireNonNull(font, "font");
-        byte[] codes = f.encode(text);
+        TextLine line = f.line(text);
         String resource = fontResource(f, text);
         boolean marked = Structure.begin(this, "P");
         content.saveState();
         if (color != null) {
             paint(color, false);
         }
-        content.beginText().setFont(resource, size).moveText(x, y).showKerned(f.kerned(codes)).endText();
+        line.show(content.beginText().setFont(resource, size).moveText(x, y), size);
+        content.endText();
         content.restoreState();
         Structure.end(this, marked);
-        return f.codeWidth(codes) * size / 1000;
+        return line.width * size / 1000;
     }
 
     private static void checkSize(double size) {
@@ -608,8 +613,8 @@ public class Page {
         checkSize(size);
         Font f = java.util.Objects.requireNonNull(font, "font");
         double lead = leading == null ? size * 1.2 : leading;
-        List<byte[]> lines = f.wrap(text, size, width);
-        String resource = fontResource(f, text);
+        List<TextLine> lines = f.wrapLines(text, size, width);
+        String resource = fontResource(f, text, lines);
         boolean marked = Structure.begin(this, "P");
         content.saveState();
         if (color != null) {
@@ -617,8 +622,8 @@ public class Page {
         }
         content.beginText().setFont(resource, size);
         double baseline = y - f.getAscent() * size / 1000;
-        for (byte[] codes : lines) {
-            double lineWidth = f.codeWidth(codes) * size / 1000;
+        for (TextLine line : lines) {
+            double lineWidth = line.width * size / 1000;
             double offset;
             switch (align) {
                 case CENTER: offset = (width - lineWidth) / 2; break;
@@ -626,9 +631,7 @@ public class Page {
                 default: offset = 0.0;
             }
             content.setTextMatrix(1, 0, 0, 1, x + offset, baseline);
-            if (codes.length > 0) {
-                content.showKerned(f.kerned(codes));
-            }
+            line.show(content, size);
             baseline -= lead;
         }
         content.endText().restoreState();

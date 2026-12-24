@@ -18,8 +18,9 @@ the original glyph numbers; or whole, as an OpenType font program, if the font
 forbids subsetting or cannot be subset. A font of a collection (.ttc, .otc) is chosen by
 index and written out as a font file of its own.
 
-Not done: shaping (ligatures, kerning, complex scripts, right to left text),
-vertical writing.
+Text is shaped with the font's layout tables: see ``_layout`` for simple text
+and ``_shaping`` for text that is written right to left or joined, or has
+combining marks. Not done: the reordering of Indic scripts, vertical writing.
 
 Untrusted fonts: every read is checked against the table it reads from, and
 composite glyphs are followed once each, so a damaged or hostile font raises
@@ -33,7 +34,7 @@ import os
 import struct
 from typing import Callable
 
-from . import _cff, _layout
+from . import _cff, _layout, _shaping, _unicode
 from .objects import (PdfArray, PdfDictionary, PdfInteger, PdfName, PdfObject, PdfReal, PdfReference, PdfStream,
                       PdfString, to_pdf)
 
@@ -56,10 +57,22 @@ class FontFormatError(ValueError):
 class _Reader:
     """Bounds-checked big-endian reads from one table."""
 
-    __slots__ = ("data", "start", "end", "name")
+    __slots__ = ("data", "start", "end", "name", "entries")
+
+    #: The most entries kept of one table. The offsets of a layout table can lead to the
+    #: same entries again and again, so a small damaged font could ask for any number.
+    MAX_ENTRIES = 500_000
 
     def __init__(self, data: bytes, start: int, end: int, name: str) -> None:
         self.data, self.start, self.end, self.name = data, start, end, name
+        self.entries = 0
+
+    def take(self, count: int) -> int:
+        """``count``, noted as entries that are about to be read and kept."""
+        self.entries += count
+        if self.entries > self.MAX_ENTRIES:
+            raise FontFormatError(f"the {self.name} table is too large")
+        return count
 
     def _check(self, offset: int, size: int) -> int:
         if offset < 0 or self.start + offset + size > self.end:
@@ -108,6 +121,14 @@ def _assemble(tables: dict[bytes, bytes], version: int) -> bytes:
     if head_offset >= 0:
         struct.pack_into(">I", font, head_offset + 8, (0xB1B0AFBA - _checksum(bytes(font))) & 0xFFFFFFFF)
     return bytes(font)
+
+
+def _note(used: dict[int, str], glyphs: list[tuple[int, str]]) -> None:
+    """Note the first text of each glyph, or the first that it draws alone: see :data:`_shaping.PART`."""
+    for glyph, part in glyphs:
+        old = used.get(glyph)
+        if not old or old[0] == _shaping.PART and part and part[0] != _shaping.PART:
+            used[glyph] = part
 
 
 def _checksum(data: bytes) -> int:
@@ -238,6 +259,7 @@ class TrueTypeFont:
         self._substitutions: _layout.Substitutions | None = None
         self._kerns: _layout.Kerning | None = None
         self._pair_cache: dict[tuple[int, int], int] = {}
+        self._shaping: tuple[_shaping.GlyphClasses, _shaping.Substitutions, _shaping.Positions] | None = None
 
     @classmethod
     def open(cls, path: str | os.PathLike[str], index: int = 0) -> "TrueTypeFont":
@@ -392,20 +414,61 @@ class TrueTypeFont:
 
     def encode(self, text: str) -> bytes:
         """The character codes for ``text``: glyph indexes, two bytes each, after
-        ligatures are formed.
+        ligatures are formed; from left to right, so those of right-to-left text
+        start with its end.
 
         Raises ValueError for a character the font has no glyph for.
         """
+        if _unicode.is_complex(text):
+            return _shaping.Paragraph(self, text).line(0, len(text)).codes
         return b"".join(struct.pack(">H", g) for g in self._glyphs(text))
 
-    def _record(self, used: dict[int, str], text: str) -> None:
-        """Note the glyphs ``text`` draws, each with the first text it stood for."""
+    def line(self, text: str) -> _shaping.TextLine:
+        """``text`` as a line to draw. Raises ValueError like :meth:`encode`."""
+        if _unicode.is_complex(text):
+            return _shaping.Paragraph(self, text).line(0, len(text))
+        return _shaping.TextLine.simple(self, self.encode(text))
+
+    def _record(self, used: dict[int, str], text: str, lines: "list[_shaping.TextLine] | None" = None) -> None:
+        """Note the glyphs ``text`` draws, each with the first text it stood for.
+        ``lines`` are those it was broken into, if it was."""
         for line in text.split("\n"):
-            for glyph, part in self._shape(line, strict=False):
-                used.setdefault(glyph, part)
+            if not _unicode.is_complex(line):
+                glyphs = self._shape(line, strict=False)
+            elif lines is None:
+                glyphs = _shaping.Paragraph(self, line, strict=False).line(0, len(line)).glyphs
+            else:
+                continue
+            _note(used, glyphs)
+        for shaped in lines or ():
+            _note(used, shaped.glyphs)
+
+    def _has(self, c: int) -> bool:
+        """Whether complex text can have character ``c``."""
+        return self.glyph(c) != 0 or _unicode.is_ignorable(c) or _shaping.has_parts(self, c)
 
     def can_encode(self, text: str) -> bool:
+        if _unicode.is_complex(text):
+            return all(self._has(ord(c)) for c in text)
         return all(self.glyph(ord(c)) != 0 for c in text)
+
+    def _tables_for_shaping(self) -> "tuple[_shaping.GlyphClasses, _shaping.Substitutions, _shaping.Positions]":
+        """The tables for complex text, read at first use. A damaged one is left out."""
+        if self._shaping is None:
+            try:
+                gdef = _shaping.GlyphClasses(self._optional(b"GDEF"))
+            except FontFormatError:
+                gdef = _shaping.GlyphClasses(None)
+            try:
+                gsub = _shaping.Substitutions(self._optional(b"GSUB"), gdef, self.num_glyphs)
+            except FontFormatError:
+                gsub = _shaping.Substitutions(None, gdef, self.num_glyphs)
+            try:
+                gpos = _shaping.Positions(self._optional(b"GPOS"), gdef, self.num_glyphs)
+            except FontFormatError:
+                gpos = _shaping.Positions(None, gdef, self.num_glyphs)
+            self._shaping = gdef, gsub, gpos
+        return self._shaping
 
     def _width(self, glyph: int) -> int:
         return self._scale(self._advances[glyph])
@@ -452,7 +515,7 @@ class TrueTypeFont:
 
     def width(self, text: str, size: float) -> float:
         """Advance width of ``text`` at ``size`` points, in points."""
-        return self.code_width(self.encode(text)) * size / 1000
+        return self.line(text).width * size / 1000
 
     def __repr__(self) -> str:
         return f"TrueTypeFont({self.name!r})"
@@ -550,6 +613,8 @@ class TrueTypeFont:
             block = entries[i:i + 100]
             out += b"%d beginbfchar\n" % len(block)
             for glyph, text in block:
+                # Without text it is a part of a letter that another glyph stands for.
+                text = text.removeprefix(_shaping.PART) or "\u200b"
                 out += b"<%04X> <%s>\n" % (glyph, text.encode("utf-16-be").hex().upper().encode("ascii"))
             out += b"endbfchar\n"
         out += b"endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n"

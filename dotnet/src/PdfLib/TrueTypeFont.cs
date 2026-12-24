@@ -65,6 +65,7 @@ public sealed class TrueTypeFont : Font
     private readonly int _cmapFormat;
     private Layout.Substitutions? _substitutions;
     private Layout.Kerning? _kerns;
+    private Shaping? _shaping;
     private readonly Dictionary<long, int> _pairCache = new();
 
     /// <summary>Whether to use the font's ligatures (GSUB <c>liga</c>). Set it before drawing with the font.</summary>
@@ -77,12 +78,13 @@ public sealed class TrueTypeFont : Font
     private readonly ConcurrentDictionary<int, int> _glyphCache = new();
 
     /// <summary>A bounds-checked big-endian reader over one table.</summary>
-    private readonly struct Table : Layout.IReader
+    private sealed class Table : Layout.IReader
     {
         private readonly byte[] _data;
         private readonly long _start;
         private readonly long _end;
         private readonly string _tag;
+        private int _entries;
 
         public Table(TrueTypeFont font, string tag)
         {
@@ -116,6 +118,16 @@ public sealed class TrueTypeFont : Font
             {
                 throw new FontFormatException($"the {_tag} table is too short");
             }
+        }
+
+        public int Take(int count)
+        {
+            _entries += count;
+            if (_entries > Layout.IReader.MaxEntries)
+            {
+                throw new FontFormatException($"the {_tag} table is too large");
+            }
+            return count;
         }
 
         public int U16(long offset)
@@ -321,10 +333,13 @@ public sealed class TrueTypeFont : Font
     internal override int CodeSize => 2;
 
     /// <summary>Font units to thousandths of an em, rounded to the nearest (halves up).</summary>
-    private int Scale(int value)
+    private int Scale(int value) => (int)Scale((long)value);
+
+    /// <summary>As above, of a sum that may be large in a damaged font.</summary>
+    internal long Scale(long value)
     {
-        int a = value * 1000 + UnitsPerEm / 2;
-        int q = a / UnitsPerEm;
+        long a = value * 1000 + UnitsPerEm / 2;
+        long q = a / UnitsPerEm;
         return a % UnitsPerEm != 0 && a < 0 ? q - 1 : q; // floor division
     }
 
@@ -521,7 +536,7 @@ public sealed class TrueTypeFont : Font
             int glyph = Glyph(rune.Value);
             if (glyph == 0 && strict)
             {
-                throw new ArgumentException($"{Name} has no glyph for '{rune}' (U+{rune.Value:X4})");
+                throw NoGlyph(rune.Value);
             }
             glyphs.Add(new Layout.Shaped(glyph, rune.ToString()));
         }
@@ -551,12 +566,27 @@ public sealed class TrueTypeFont : Font
         return output;
     }
 
+    /// <summary>The tables for complex text, read at first use. A damaged one is left out.</summary>
+    internal Shaping LayoutTables() => _shaping ??= new Shaping(Optional, NumGlyphs);
+
+    /// <summary>The font's legacy kern table, if that is what it has to kern with.</summary>
+    internal Layout.Kerning? LegacyKerning()
+    {
+        var (_, kerns) = ReadLayout();
+        return kerns.IsLegacy ? kerns : null;
+    }
+
     private List<int> Glyphs(string text) => Shape(text).Select(s => s.Glyph).ToList();
 
-    /// <summary>Returns the character codes for <paramref name="text"/>: glyph indexes, two bytes each.</summary>
+    /// <summary>Returns the character codes for <paramref name="text"/>: glyph indexes, two bytes each,
+    /// after ligatures are formed; from left to right, so those of right-to-left text start with its end.</summary>
     /// <exception cref="ArgumentException">The font has no glyph for a character.</exception>
     public override byte[] Encode(string text)
     {
+        if (UnicodeText.IsComplex(text))
+        {
+            return new Paragraph(this, text, true).Line().Codes;
+        }
         List<int> glyphs = Glyphs(text);
         var output = new byte[glyphs.Count * 2];
         for (int i = 0; i < glyphs.Count; i++)
@@ -568,8 +598,21 @@ public sealed class TrueTypeFont : Font
     }
 
     /// <inheritdoc/>
+    internal override TextLine Line(string text) =>
+        UnicodeText.IsComplex(text) ? new Paragraph(this, text, true).Line() : base.Line(text);
+
+    /// <summary>Whether complex text can have character <paramref name="c"/>.</summary>
+    internal bool Has(int c) => Glyph(c) != 0 || UnicodeText.IsIgnorable(c) || Paragraph.Parts(this, c).Count > 0;
+
+    internal ArgumentException NoGlyph(int c) => new($"{Name} has no glyph for '{new Rune(c)}' (U+{c:X4})");
+
+    /// <inheritdoc/>
     public override bool CanEncode(string text)
     {
+        if (UnicodeText.IsComplex(text))
+        {
+            return UnicodeText.CodePoints(text).All(Has);
+        }
         foreach (Rune rune in text.EnumerateRunes())
         {
             if (Glyph(rune.Value) == 0)
@@ -580,7 +623,9 @@ public sealed class TrueTypeFont : Font
         return true;
     }
 
-    private int GlyphWidth(int glyph) => Scale(_advances[glyph]);
+    internal int Advance(int glyph) => _advances[glyph];
+
+    internal int GlyphWidth(int glyph) => Scale(_advances[glyph]);
 
     /// <summary>Total advance width of character codes, kerning included, in thousandths of the font size.</summary>
     public override int CodeWidth(ReadOnlySpan<byte> codes)
@@ -643,24 +688,47 @@ public sealed class TrueTypeFont : Font
     }
 
     /// <inheritdoc/>
-    public override double Width(string text, double size) => CodeWidth(Encode(text)) * size / 1000;
+    public override double Width(string text, double size) => Line(text).Width * size / 1000;
 
     /// <inheritdoc/>
     public override string ToString() => $"TrueTypeFont({Name})";
 
     // -- embedding --------------------------------------------------------------------------------
 
-    /// <summary>Notes the glyphs <paramref name="text"/> draws, each with the first text it stood for.</summary>
-    internal void Record(Dictionary<int, string> used, string text)
+    /// <summary>Notes the glyphs <paramref name="text"/> draws, each with the first text it stood for.
+    /// <paramref name="lines"/> are those it was broken into, if it was.</summary>
+    internal void Record(Dictionary<int, string> used, string text, IEnumerable<TextLine>? lines)
     {
         foreach (string line in text.Split('\n'))
         {
-            foreach (var shaped in Shape(line, strict: false))
+            if (!UnicodeText.IsComplex(line))
             {
-                used.TryAdd(shaped.Glyph, shaped.Text);
+                Note(used, Shape(line, strict: false));
+            }
+            else if (lines is null)
+            {
+                Note(used, new Paragraph(this, line, false).Line().Glyphs);
+            }
+        }
+        foreach (TextLine line in lines ?? Array.Empty<TextLine>())
+        {
+            Note(used, line.Glyphs);
+        }
+    }
+
+    /// <summary>Notes the first text of each glyph, or the first that it draws alone: see <see cref="Paragraph.PartMark"/>.</summary>
+    private static void Note(Dictionary<int, string> used, List<Layout.Shaped> glyphs)
+    {
+        foreach (var (glyph, text) in glyphs)
+        {
+            if (!used.TryGetValue(glyph, out string? old) || old.Length == 0 || IsPart(old) && text.Length > 0 && !IsPart(text))
+            {
+                used[glyph] = text;
             }
         }
     }
+
+    private static bool IsPart(string text) => text.Length > 0 && text[0] == Paragraph.PartMark[0];
 
     /// <summary>Glyph 0, the glyphs drawn, and every glyph they are built from, sorted.</summary>
     private List<int> KeptGlyphs(Dictionary<int, string> used)
@@ -735,7 +803,7 @@ public sealed class TrueTypeFont : Font
     public byte[] Subset(string text)
     {
         var used = new Dictionary<int, string>();
-        Record(used, text);
+        Record(used, text, null);
         List<int> kept = KeptGlyphs(used);
         return CffSubset(kept) ?? Program(new HashSet<int>(kept));
     }
@@ -902,8 +970,13 @@ public sealed class TrueTypeFont : Font
         {
             var block = entries.GetRange(i, Math.Min(100, entries.Count - i));
             output.Append(block.Count).Append(" beginbfchar\n");
-            foreach (var (glyph, text) in block)
+            foreach (var (glyph, noted) in block)
             {
+                string text = IsPart(noted) ? noted[1..] : noted;
+                if (text.Length == 0) // a part of a letter that another glyph stands for
+                {
+                    text = "\u200B";
+                }
                 output.Append($"<{glyph:X4}> <")
                     .Append(Convert.ToHexString(Encoding.BigEndianUnicode.GetBytes(text)))
                     .Append(">\n");

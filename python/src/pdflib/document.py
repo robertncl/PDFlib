@@ -24,6 +24,8 @@ from .forms import (
     _Checkbox, _Choice, _FieldFonts, _NewField, _Objects, _RadioGroup, _TextField, form_dictionary, record_text, write_fields,
 )
 from .fonts import StandardFont, standard_font
+from ._shaping import Paragraph, TextLine
+from ._unicode import is_complex
 from .graphics import (
     BLEND_MODES,
     Gradient,
@@ -222,9 +224,9 @@ class Page:
         begin(self, tag, alt)
         return MarkedContent(self)
 
-    def _use_font(self, font: StandardFont | TrueTypeFont, text: str) -> str:
+    def _use_font(self, font: StandardFont | TrueTypeFont, text: str, lines: list[TextLine] | None = None) -> str:
         """The resource name of ``font``, which draws ``text`` on this page."""
-        resource = self.document._use_font(font, text)
+        resource = self.document._use_font(font, text, lines)
         self.fonts[resource] = font.name if isinstance(font, StandardFont) else font
         return resource
 
@@ -267,7 +269,7 @@ class Page:
 
     def _annotate(self, annotation: _New) -> None:
         if isinstance(annotation, _Text) and isinstance(annotation.font, TrueTypeFont):
-            self.document._use_font(annotation.font, annotation.text + " ")
+            self.document._use_font(annotation.font, annotation.text + " ", annotation.lines())
         annotation.layer = _layers.current(self)
         annotation.place = place(self, "Annot")
         self._target().annotations.append(annotation)
@@ -346,7 +348,7 @@ class Page:
         as fits on one line."""
         x1, y1, x2, y2 = _box(x, y, width, height)
         f = _font(font)
-        text_width = f.code_width(f.encode(text))
+        text_width = f.line(text).width
         size = min(height * 0.6, (width - 8) * 1000 / max(1, text_width))
         if size <= 0:
             raise ValueError("the stamp is too small for its text")
@@ -357,7 +359,7 @@ class Page:
 
     def _add_field(self, field: _NewField) -> None:
         self.document._claim_field_name(field.name)
-        record_text(self.document._use_font, field.font, field.texts(), field.typed())
+        record_text(self.document._use_font, field.font, field.texts(), field.typed(), field.lines())
         field.layer = _layers.current(self)
         if getattr(self.document, "_tagged", False):
             field.places = [place(self, "Form") for _ in range(field.widget_count())]
@@ -425,16 +427,17 @@ class Page:
         """
         _check_size(size)
         f = _font(font)
-        codes = f.encode(text)
+        line = f.line(text)
         resource = self._use_font(f, text)
         c = self.content
         with marked(self, "P"):
             c.save_state()
             if color is not None:
                 self._paint(color, stroke=False)
-            c.begin_text().set_font(resource, size).move_text(x, y).show_kerned(f.kerned(codes)).end_text()
+            line.show(c.begin_text().set_font(resource, size).move_text(x, y), size)
+            c.end_text()
             c.restore_state()
-        return f.code_width(codes) * size / 1000
+        return line.width * size / 1000
 
     def draw_text_box(self, text: str, x: float, y: float, width: float, font: str | TrueTypeFont = "Helvetica",
                       size: float = 12, leading: float | None = None, align: str = "left",
@@ -457,8 +460,8 @@ class Page:
         f = _font(font)
         if leading is None:
             leading = size * 1.2
-        lines = wrap_text(f, text, size, width)
-        resource = self._use_font(f, text)
+        lines = wrap_lines(f, text, size, width)
+        resource = self._use_font(f, text, lines)
         c = self.content
         with marked(self, "P"):
             c.save_state()
@@ -466,8 +469,8 @@ class Page:
                 self._paint(color, stroke=False)
             c.begin_text().set_font(resource, size)
             baseline = y - f.ascent * size / 1000
-            for codes in lines:
-                line_width = f.code_width(codes) * size / 1000
+            for line in lines:
+                line_width = line.width * size / 1000
                 if align == "center":
                     offset = (width - line_width) / 2
                 elif align == "right":
@@ -475,8 +478,7 @@ class Page:
                 else:
                     offset = 0.0
                 c.set_text_matrix(1, 0, 0, 1, x + offset, baseline)
-                if codes:
-                    c.show_kerned(f.kerned(codes))
+                line.show(c, size)
                 baseline -= leading
             c.end_text().restore_state()
         return baseline + leading + f.descent * size / 1000
@@ -941,12 +943,21 @@ def _font(font: str | StandardFont | TrueTypeFont) -> StandardFont | TrueTypeFon
 
 def wrap_text(font: StandardFont | TrueTypeFont, text: str, size: float, width: float) -> list[bytes]:
     """Break ``text`` into encoded lines no wider than ``width`` points."""
+    return [line.codes for line in wrap_lines(font, text, size, width)]
+
+
+def wrap_lines(font: StandardFont | TrueTypeFont, text: str, size: float, width: float) -> list[TextLine]:
+    """Break ``text`` into lines no wider than ``width`` points."""
     step = font.code_size
     limit = width * 1000 / size  # in font units, to compare with integer widths
-    lines: list[bytes] = []
     space = font.encode(" ")
     space_width = font.code_width(space)
+    out: list[TextLine] = []
     for paragraph in text.split("\n"):
+        if isinstance(font, TrueTypeFont) and is_complex(paragraph):
+            out += _wrap_complex(Paragraph(font, paragraph), limit, space_width)
+            continue
+        lines: list[bytes] = []
         line = bytearray()
         line_width = 0
         for word in paragraph.split(" "):
@@ -980,19 +991,83 @@ def wrap_text(font: StandardFont | TrueTypeFont, text: str, size: float, width: 
                 start = cut
             line, line_width = bytearray(codes[start:]), word_width
         lines.append(bytes(line))
+        out += [TextLine.simple(font, codes) for codes in lines]
+    return out
+
+
+def _wrap_complex(paragraph: Paragraph, limit: float, space_width: int) -> list[TextLine]:
+    """Break complex text at spaces. Its words are measured alone, to find how many
+    fit, and the line then as a whole, as its words may change each other."""
+    chars = paragraph.chars
+    words: list[tuple[int, int, int]] = []  # start, end, width
+    start = 0
+    for i in range(len(chars) + 1):
+        if i == len(chars) or chars[i] == 0x20:
+            words.append((start, i, paragraph.line(start, i).width))
+            start = i + 1
+    lines: list[TextLine] = []
+    k = 0
+    while k < len(words):
+        first = words[k][0]
+        count, total = 1, words[k][2]
+        while k + count < len(words) and total + space_width + words[k + count][2] <= limit:
+            total += space_width + words[k + count][2]
+            count += 1
+        line = paragraph.line(first, words[k + count - 1][1])
+        if line.width > limit and count > 1:
+            low, high = 1, count - 1  # the most words that do fit
+            line = paragraph.line(first, words[k][1])
+            while low < high:
+                middle = (low + high + 1) // 2
+                shorter = paragraph.line(first, words[k + middle - 1][1])
+                if shorter.width <= limit:
+                    low, line = middle, shorter
+                else:
+                    high = middle - 1
+            count = low
+        if line.width > limit:  # one word, too wide alone: as much of it as fits, and the rest as a word again
+            start, end, _ = words[k]
+            cuts = [*(i for i in range(first + 1, end) if paragraph.can_break(i)), end]
+            low = 0
+            while True:
+                line, reach = paragraph.line(start, cuts[low]), 1
+                while low + reach < len(cuts):  # look twice as far each time, then between
+                    longer = paragraph.line(start, cuts[low + reach])
+                    if longer.width > limit:
+                        break
+                    low, line, reach = low + reach, longer, 2 * reach
+                high = min(low + reach, len(cuts)) - 1
+                while low < high:
+                    middle = (low + high + 1) // 2
+                    longer = paragraph.line(start, cuts[middle])
+                    if longer.width <= limit:
+                        low, line = middle, longer
+                    else:
+                        high = middle - 1
+                if low == len(cuts) - 1:
+                    break
+                lines.append(line)
+                start = cuts[low]
+                low += 1
+            words[k] = start, end, line.width
+            if start != first and line.width <= limit:
+                continue
+        lines.append(line)
+        k += count
     return lines
 
 
 def _use_font(fonts: dict[str | TrueTypeFont, str], glyphs: dict[TrueTypeFont, dict[int, str]],
-              font: StandardFont | TrueTypeFont, text: str) -> str:
+              font: StandardFont | TrueTypeFont, text: str, lines: list[TextLine] | None = None) -> str:
     """The resource name for ``font`` (F1, F2, ... in order of first use), noting
-    the glyphs ``text`` draws if it is a TrueType font, to embed them."""
+    the glyphs ``text`` draws if it is a TrueType font, to embed them. ``lines`` are
+    those the text was broken into."""
     key: str | TrueTypeFont = font.name if isinstance(font, StandardFont) else font
     resource = fonts.get(key)
     if resource is None:
         resource = fonts[key] = f"F{len(fonts) + 1}"
     if isinstance(font, TrueTypeFont):
-        font._record(glyphs.setdefault(font, {}), text)
+        font._record(glyphs.setdefault(font, {}), text, lines)
     return resource
 
 
@@ -1203,8 +1278,8 @@ class Document(Tagging):
         self.pages.append(page)
         return page
 
-    def _use_font(self, font: StandardFont | TrueTypeFont, text: str) -> str:
-        return _use_font(self._fonts, self._glyphs, font, text)
+    def _use_font(self, font: StandardFont | TrueTypeFont, text: str, lines: list[TextLine] | None = None) -> str:
+        return _use_font(self._fonts, self._glyphs, font, text, lines)
 
     def _image_resource(self, image: Image) -> str:
         entry = self._images.get(id(image))

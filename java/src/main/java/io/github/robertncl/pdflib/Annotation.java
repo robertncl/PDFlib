@@ -506,6 +506,16 @@ public record Annotation(String subtype, double[] rect, String contents, String 
             this.align = java.util.Objects.requireNonNull(align, "align");
         }
 
+        private double pad() {
+            return subtype.equals("Stamp") ? 4.0 : 2.0;
+        }
+
+        /** The text as it is drawn, wrapped to the box. */
+        List<TextLine> lines() {
+            double width = rect[2] - rect[0] - 2 * pad();
+            return width > 0 ? font.wrapLines(text, size, width) : List.of();
+        }
+
         @Override
         boolean writesColor() {
             return subtype.equals("Stamp"); // for FreeText, C would be the background (12.5.6.6)
@@ -539,12 +549,12 @@ public record Annotation(String subtype, double[] rect, String contents, String 
                 double inset = stamp ? 1 : 0.5;
                 c.rectangle(x1 + inset, y1 + inset, x2 - x1 - 2 * inset, y2 - y1 - 2 * inset).stroke();
             }
-            double pad = stamp ? 4.0 : 2.0;
+            double pad = pad();
             double width = x2 - x1 - 2 * pad;
             if (width <= 0) {
                 return;
             }
-            List<byte[]> lines = font.wrap(text, size, width);
+            List<TextLine> lines = lines();
             double leading = size * 1.2;
             double baseline;
             if (stamp) { // centered both ways
@@ -555,17 +565,15 @@ public record Annotation(String subtype, double[] rect, String contents, String 
             }
             c.saveState().rectangle(x1, y1, x2 - x1, y2 - y1).raw("W n".getBytes(StandardCharsets.US_ASCII));
             c.setFillRgb(color.red(), color.green(), color.blue()).beginText().setFont("F1", size);
-            for (byte[] codes : lines) {
-                double lineWidth = font.codeWidth(codes) * size / 1000;
+            for (TextLine line : lines) {
+                double lineWidth = line.width * size / 1000;
                 double offset = switch (align) {
                     case CENTER -> (width - lineWidth) / 2;
                     case RIGHT -> width - lineWidth;
                     default -> 0.0;
                 };
                 c.setTextMatrix(1, 0, 0, 1, x1 + pad + offset, baseline);
-                if (codes.length > 0) {
-                    c.showKerned(font.kerned(codes));
-                }
+                line.show(c, size);
                 baseline -= leading;
             }
             c.endText().restoreState();

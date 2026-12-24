@@ -197,15 +197,15 @@ internal sealed class StructureReader
                 }
                 TextExtractor.Extractor extractor = TextExtractor.Extract(_reader, _reader.PageAt(index));
                 page = new Dictionary<(int, long), List<TextChunk>>();
-                for (int i = 0; i < extractor.Chunks.Count; i++)
+                foreach (var (chunk, marked) in extractor.Pieces())
                 {
-                    if (extractor.Marks[i] is { } mark && extractor.Chunks[i].Text.Length > 0)
+                    if (marked is { } mark)
                     {
                         if (!page.TryGetValue(mark, out var chunks))
                         {
                             page[mark] = chunks = new List<TextChunk>();
                         }
-                        chunks.Add(extractor.Chunks[i]);
+                        chunks.Add(chunk);
                     }
                 }
                 if (_kept.Count >= PagesKept)

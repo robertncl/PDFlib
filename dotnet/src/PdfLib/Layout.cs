@@ -31,6 +31,15 @@ internal static class Layout
 
         /// <summary>Throws if <paramref name="size"/> bytes at <paramref name="offset"/> are not all in the table.</summary>
         void Require(long offset, long size);
+
+        /// <summary>
+        /// <paramref name="count"/>, noted as entries that are about to be read and kept. The offsets
+        /// of a layout table can lead to the same entries again and again, so a small damaged font
+        /// could ask for any number: throws past <see cref="MaxEntries"/> for one reader.
+        /// </summary>
+        int Take(int count);
+
+        const int MaxEntries = 500_000;
     }
 
     /// <summary>A glyph and the text it stands for.</summary>
@@ -46,7 +55,7 @@ internal static class Layout
         public Coverage(IReader r, long at)
         {
             _format = r.U16(at);
-            int count = r.U16(at + 2);
+            int count = r.Take(r.U16(at + 2));
             if (_format == 1)
             {
                 int previous = -1;
@@ -96,7 +105,7 @@ internal static class Layout
             if (_format == 1)
             {
                 _start = r.U16(at + 2);
-                _classes = new int[r.U16(at + 4)];
+                _classes = new int[r.Take(r.U16(at + 4))];
                 for (int i = 0; i < _classes.Length; i++)
                 {
                     _classes[i] = r.U16(at + 6 + 2L * i);
@@ -104,7 +113,7 @@ internal static class Layout
             }
             else if (_format == 2)
             {
-                _ranges = ReadRanges(r, at + 4, r.U16(at + 2));
+                _ranges = ReadRanges(r, at + 4, r.Take(r.U16(at + 2)));
             }
             else
             {
@@ -177,10 +186,15 @@ internal static class Layout
         int lookupList = r.U16(8);
         int featureCount = r.U16(featureList);
         var chosen = new SortedSet<int>();
-        int scripts = r.U16(scriptList);
-        for (int i = 0; i < scripts; i++)
+        var scripts = new SortedSet<long>();
+        int scriptCount = r.U16(scriptList);
+        for (int i = 0; i < scriptCount; i++)
         {
-            long script = scriptList + r.U16(scriptList + 2 + 6L * i + 4);
+            scripts.Add(scriptList + r.U16(scriptList + 2 + 6L * i + 4));
+        }
+        var seen = new HashSet<int>(); // features: each is read once, as each script table is
+        foreach (long script in scripts)
+        {
             int defaultLangSys = r.U16(script);
             if (defaultLangSys == 0)
             {
@@ -188,7 +202,7 @@ internal static class Layout
             }
             long langSys = script + defaultLangSys;
             var indexes = new List<int>();
-            int count = r.U16(langSys + 4);
+            int count = r.Take(r.U16(langSys + 4));
             for (int k = 0; k < count; k++)
             {
                 indexes.Add(r.U16(langSys + 6 + 2L * k));
@@ -200,10 +214,10 @@ internal static class Layout
             }
             foreach (int f in indexes)
             {
-                if (f < featureCount && features.Contains(r.Tag(featureList + 2 + 6L * f)))
+                if (seen.Add(f) && f < featureCount && features.Contains(r.Tag(featureList + 2 + 6L * f)))
                 {
                     long feature = featureList + r.U16(featureList + 2 + 6L * f + 4);
-                    int lookups = r.U16(feature + 2);
+                    int lookups = r.Take(r.U16(feature + 2));
                     for (int k = 0; k < lookups; k++)
                     {
                         chosen.Add(r.U16(feature + 4 + 2L * k));
@@ -221,7 +235,7 @@ internal static class Layout
             long at = lookupList + r.U16(lookupList + 2 + 2L * index);
             int kind = r.U16(at);
             var subtables = new List<(int, long)>();
-            int count = r.U16(at + 4);
+            int count = r.Take(r.U16(at + 4));
             for (int k = 0; k < count; k++)
             {
                 long sub = at + r.U16(at + 6 + 2L * k);
@@ -278,7 +292,7 @@ internal static class Layout
                     }
                     else if (kind == 1 && format == 2)
                     {
-                        var substitutes = new int[r.U16(at + 4)];
+                        var substitutes = new int[r.Take(r.U16(at + 4))];
                         for (int i = 0; i < substitutes.Length; i++)
                         {
                             substitutes[i] = r.U16(at + 6 + 2L * i);
@@ -288,16 +302,16 @@ internal static class Layout
                     else if (kind == 4 && format == 1)
                     {
                         var sets = new List<List<int[]>>();
-                        int setCount = r.U16(at + 4);
+                        int setCount = r.Take(r.U16(at + 4));
                         for (int i = 0; i < setCount; i++)
                         {
                             long ligSet = at + r.U16(at + 6 + 2L * i);
                             var ligatures = new List<int[]>(); // {ligature glyph, components...}
-                            int count = r.U16(ligSet);
+                            int count = r.Take(r.U16(ligSet));
                             for (int k = 0; k < count; k++)
                             {
                                 long lig = ligSet + r.U16(ligSet + 2 + 2L * k);
-                                int components = r.U16(lig + 2);
+                                int components = r.Take(r.U16(lig + 2));
                                 var ligature = new int[Math.Max(1, components)];
                                 ligature[0] = r.U16(lig);
                                 for (int c = 0; c < components - 1; c++)
@@ -435,7 +449,7 @@ internal static class Layout
                         var coverage = new Coverage(gpos, at + gpos.U16(at + 2));
                         if (format == 1)
                         {
-                            var sets = new long[gpos.U16(at + 8)];
+                            var sets = new long[gpos.Take(gpos.U16(at + 8))];
                             for (int i = 0; i < sets.Length; i++)
                             {
                                 sets[i] = at + gpos.U16(at + 10 + 2L * i);
@@ -467,6 +481,9 @@ internal static class Layout
 
         public bool IsEmpty => _lookups.Count == 0 && _legacy.Count == 0;
 
+        /// <summary>Whether the pairs are from the kern table.</summary>
+        public bool IsLegacy => _lookups.Count == 0 && _legacy.Count > 0;
+
         private void ReadKernTable(IReader k)
         {
             if (k.U16(0) != 0)
@@ -482,7 +499,7 @@ internal static class Layout
                 if (coverage >> 8 == 0 && (coverage & 0x7) == 0x1) // format 0, horizontal, not minimum or cross-stream
                 {
                     var pairs = new Dictionary<long, int>();
-                    int count = k.U16(at + 6);
+                    int count = k.Take(k.U16(at + 6));
                     for (int i = 0; i < count; i++)
                     {
                         long p = at + 14 + 6L * i;
@@ -508,7 +525,7 @@ internal static class Layout
             var values = new Dictionary<int, int>();
             try
             {
-                int count = _r!.U16(at);
+                int count = _r!.Take(_r.U16(at));
                 for (int k = 0; k < count; k++)
                 {
                     long record = at + 2 + (long)size * k;

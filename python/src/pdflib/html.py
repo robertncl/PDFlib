@@ -42,6 +42,7 @@ from typing import TYPE_CHECKING, Any, Mapping, Sequence
 
 from .errors import PdfError
 from .fonts import StandardFont, standard_font
+from ._shaping import TextLine
 from .images import Image
 from .structure import _Element, begin, begin_part, end, tagging
 from .tables import Cell, Table
@@ -979,7 +980,7 @@ class _Layout:
 
     def width(self, s: _Style, text: str) -> float:
         font = self.font(s)
-        return font.code_width(font.encode(self.clean(font, text))) * s.size / 1000
+        return font.line(self.clean(font, text)).width * s.size / 1000
 
     def metrics(self, s: _Style) -> tuple[float, float]:
         """Height above and below the baseline of a line box for ``s``, half-leading included."""
@@ -1478,16 +1479,16 @@ class _Layout:
             else:
                 runs.append(_Part(part.style, part.link, part.text, part.width, part.image, part.height, part.alt))
                 runs[-1].decorative = part.decorative
-        codes: list[bytes] = []
+        shaped: list[TextLine | None] = []
         for run in runs:
             if run.image is None:
                 font = self.font(run.style)
                 run.text = self.clean(font, run.text)
-                encoded = font.encode(run.text)
-                codes.append(encoded)
-                run.width = font.code_width(encoded) * run.style.size / 1000
+                line = font.line(run.text)
+                shaped.append(line)
+                run.width = line.width * run.style.size / 1000
             else:
-                codes.append(b"")
+                shaped.append(None)
         total = sum(r.width for r in runs)
         available = self.right - self.left
         x = self.left
@@ -1511,15 +1512,16 @@ class _Layout:
             self.marker = None
             font = self.font(ms)
             text = self.clean(font, text)
-            encoded = font.encode(text)
-            mx = right - font.code_width(encoded) * ms.size / 1000
+            line = font.line(text)
+            mx = right - line.width * ms.size / 1000
             opened = begin(page, "Lbl")
             resource = page._use_font(font, text)
             c.save_state()
             if ms.color is not None:
                 c.set_fill_rgb(*ms.color)
             c.begin_text().set_font(resource, ms.size).set_text_matrix(1, 0, 0, 1, mx, baseline)
-            c.show_kerned(font.kerned(encoded)).end_text().restore_state()
+            line.show(c, ms.size)
+            c.end_text().restore_state()
             end(page, opened)
 
         elements: list[_Element | None] = [None] * len(runs)  # each link's, in a tagged document
@@ -1544,7 +1546,7 @@ class _Layout:
             current_font: tuple[str, float] | None = None
             color = (0.0, 0.0, 0.0)
             for i in part:
-                run, rx, encoded = runs[i], xs[i], codes[i]
+                run, rx, line = runs[i], xs[i], shaped[i]
                 font = self.font(run.style)
                 resource = page._use_font(font, run.text)
                 if current_font != (resource, run.style.size):
@@ -1555,7 +1557,7 @@ class _Layout:
                     c.set_fill_rgb(*run_color)
                     color = run_color
                 c.set_text_matrix(1, 0, 0, 1, rx, baseline + run.style.rise)
-                c.show_kerned(font.kerned(encoded))
+                line.show(c, run.style.size)  # type: ignore[union-attr]
             c.end_text().restore_state()
             end(page, opened)
 
