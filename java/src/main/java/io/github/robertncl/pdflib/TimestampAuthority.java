@@ -86,11 +86,11 @@ public final class TimestampAuthority {
                 throw new IllegalArgumentException("the time stamp authority refused the request (status " + code
                         + (texts.isEmpty() ? "" : ": " + String.join("; ", texts)) + ")");
             }
-            token = response.child(1, Asn1.SEQUENCE).raw;
+            token = response.child(1, Asn1.SEQUENCE).raw();
         } catch (Asn1.Asn1Exception | IndexOutOfBoundsException e) {
             throw new IllegalArgumentException("the time stamp authority's answer cannot be read");
         }
-        TimestampInfo checked = Signatures.checkToken(token, data);
+        TimestampInfo checked = new Signatures.Token(token).check(Signatures.Signed.all(data));
         if (!checked.valid()) {
             throw new IllegalArgumentException("the time stamp authority's answer cannot be used: " + checked.problem());
         }

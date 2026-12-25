@@ -11,6 +11,10 @@ namespace PdfLib;
 /// </summary>
 public sealed class CertificateKey
 {
+    /// <summary>How often a document can have the private key used: once is enough, but any file can name a certificate.</summary>
+    private const int MaxTries = 64;
+    private const int MaxContent = 4096; // bytes in an envelope, which holds 24 and padding
+
     private readonly RSA? _key;
     private readonly Ec.Key? _ec;
 
@@ -220,40 +224,38 @@ public sealed class CertificateKey
         return t0.Sign < 0 ? t0 + n : t0;
     }
 
-    /// <summary>
-    /// The envelope's key from a RecipientInfo; null if it is not for this key, or made in a way that
-    /// is not supported.
-    /// </summary>
-    private byte[]? ContentKey(Asn1.Node recipient)
+    /// <summary>The envelope's key as a RecipientInfo has it for this key; null if it is for others.</summary>
+    private byte[]? EncryptedKey(Asn1.Node recipient)
+    {
+        if (_ec is null) // KeyTransRecipientInfo
+        {
+            return recipient.Tag == Asn1.Sequence && IsFor(recipient.Child(1)) ? recipient.Child(3).ToOctets() : null;
+        }
+        return recipient.Tag != 0xA1 ? null // [1] KeyAgreeRecipientInfo
+            : recipient.Children()[^1].Children().FirstOrDefault(item => IsFor(item.Child(0)))?.Child(1).ToOctets();
+    }
+
+    /// <summary>The envelope's key, decrypted; null if it was made in a way that is not supported.</summary>
+    private byte[]? ContentKey(Asn1.Node recipient, byte[] encrypted)
     {
         if (_ec is null)
         {
-            if (recipient.Tag != Asn1.Sequence || !IsFor(recipient.Child(1))) // KeyTransRecipientInfo
-            {
-                return null;
-            }
             Asn1.Node transport = recipient.Child(2, Asn1.Sequence);
-            byte[] data = recipient.Child(3).ToOctets();
             return transport.Child(0, Asn1.Oid).ToOid() switch
             {
-                CertificateInfo.Rsa => Decrypt(data),
-                Recipients.RsaesOaep => OaepDecrypt(transport, data),
+                CertificateInfo.Rsa => Decrypt(encrypted),
+                Recipients.RsaesOaep => OaepDecrypt(transport, encrypted),
                 _ => null,
             };
-        }
-        if (recipient.Tag != 0xA1) // [1] KeyAgreeRecipientInfo
-        {
-            return null;
         }
         List<Asn1.Node> parts = recipient.Children();
         byte[]? material = parts[2].Tag == 0xA1 ? parts[2].Child(0).ToOctets() : null; // [1]
         Asn1.Node algorithm = parts[^2];
-        byte[]? encrypted = parts[^1].Children().FirstOrDefault(item => IsFor(item.Child(0)))?.Child(1).ToOctets();
         string? digest = Recipients.Ecdh.GetValueOrDefault(algorithm.Child(0, Asn1.Oid).ToOid());
         Asn1.Node wrap = algorithm.Child(1, Asn1.Sequence);
         int size = Recipients.AesWrap.GetValueOrDefault(wrap.Child(0, Asn1.Oid).ToOid());
         Asn1.Node originator = parts[1].Child(0);
-        if (encrypted is null || digest is null || size == 0 || originator.Tag != 0xA1) // [1] OriginatorPublicKey
+        if (digest is null || size == 0 || originator.Tag != 0xA1) // [1] OriginatorPublicKey
         {
             return null;
         }
@@ -271,8 +273,32 @@ public sealed class CertificateKey
         return Recipients.Unwrap(Recipients.AgreedKey(digest, shared, wrap.Raw, material, size), encrypted);
     }
 
+    /// <summary>
+    /// The contents of the first of these CMS EnvelopedData that was made for this key, and holds a seed and
+    /// permissions; null if there is none.
+    /// </summary>
+    internal byte[]? OpenEnvelopes(IEnumerable<byte[]> envelopes)
+    {
+        int tries = MaxTries;
+        foreach (byte[] der in envelopes)
+        {
+            if (OpenEnvelope(der, ref tries) is { Length: >= 24 } content)
+            {
+                return content;
+            }
+        }
+        return null;
+    }
+
     /// <summary>The contents of a CMS EnvelopedData (RFC 5652, 6), if it was made for this key; null if not.</summary>
     internal byte[]? OpenEnvelope(byte[] der)
+    {
+        int tries = MaxTries;
+        return OpenEnvelope(der, ref tries);
+    }
+
+    /// <summary>The same; <paramref name="tries"/> is how often the private key may still be used.</summary>
+    private byte[]? OpenEnvelope(byte[] der, ref int tries)
     {
         byte[]? contentKey = null;
         int size;
@@ -288,7 +314,16 @@ public sealed class CertificateKey
             int i = parts[1].Tag == 0xA0 ? 2 : 1; // [0] originatorInfo
             foreach (Asn1.Node recipient in parts[i].Children())
             {
-                contentKey = ContentKey(recipient);
+                if (EncryptedKey(recipient) is not byte[] encrypted)
+                {
+                    continue;
+                }
+                if (tries == 0)
+                {
+                    return null;
+                }
+                tries--;
+                contentKey = ContentKey(recipient, encrypted);
                 if (contentKey is not null)
                 {
                     break;
@@ -309,7 +344,7 @@ public sealed class CertificateKey
         {
             return null;
         }
-        if (size == 0 || contentKey.Length != size || iv.Length != 16 || data.Length == 0
+        if (size == 0 || contentKey.Length != size || iv.Length != 16 || data.Length is 0 or > MaxContent
             || data.Length % 16 != 0)
         {
             return null;
@@ -516,7 +551,8 @@ internal static class Recipients
         }
         foreach (CertificateInfo cert in output)
         {
-            if (cert.EcCurve is null && (cert.RsaModulus is null || cert.PssOnly))
+            if (cert.EcCurve is null && (cert.PssOnly || cert.RsaModulus is not { } modulus || cert.RsaExponent is not { } exponent
+                || !Signatures.RsaSupported(modulus, exponent)))
             {
                 throw new ArgumentException("only certificates with RSA keys, or EC keys on P-256, P-384 or P-521, "
                     + $"can be recipients, not '{cert.Subject}'");

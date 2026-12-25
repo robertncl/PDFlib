@@ -14,6 +14,10 @@ import javax.crypto.Cipher;
  */
 public final class CertificateKey {
 
+    /** How often a document can have the private key used: once is enough, but any file can name a certificate. */
+    private static final int MAX_TRIES = 64;
+    private static final int MAX_CONTENT = 4096; // bytes in an envelope, which holds 24 and padding
+
     private final CertificateInfo certificate;
     private final PrivateKey key; // RSA, or null
     private final Ec.Key ec; // or null
@@ -89,13 +93,13 @@ public final class CertificateKey {
     /** Whether a RecipientIdentifier names this key's certificate. */
     private boolean isFor(Asn1.Node rid) {
         if (rid.tag == Asn1.SEQUENCE) { // issuerAndSerialNumber
-            return Arrays.equals(rid.child(0).raw, certificate.issuerRaw)
-                    && Arrays.equals(rid.child(1).raw, certificate.serialRaw);
+            return Arrays.equals(rid.child(0).raw(), certificate.issuerRaw)
+                    && Arrays.equals(rid.child(1).raw(), certificate.serialRaw);
         }
         if (rid.tag == 0xA0) { // [0] RecipientKeyIdentifier, for key agreement
             return certificate.keyId != null && Arrays.equals(rid.child(0).toOctets(), certificate.keyId);
         }
-        return rid.tag == 0x80 && certificate.keyId != null && Arrays.equals(rid.content, certificate.keyId);
+        return rid.tag == 0x80 && certificate.keyId != null && Arrays.equals(rid.content(), certificate.keyId);
     }
 
     /** RSAES-PKCS1-v1_5 decryption (RFC 8017, 7.2.2); null if the data was not encrypted for this key. */
@@ -141,42 +145,41 @@ public final class CertificateKey {
         }
     }
 
-    /**
-     * The envelope's key from a RecipientInfo; null if it is not for this key, or made in a way that
-     * is not supported.
-     */
-    private byte[] contentKey(Asn1.Node recipient) {
-        if (ec == null) {
-            if (recipient.tag != Asn1.SEQUENCE || !isFor(recipient.child(1))) { // KeyTransRecipientInfo
-                return null;
-            }
-            Asn1.Node algorithm = recipient.child(2, Asn1.SEQUENCE);
-            String kind = algorithm.child(0, Asn1.OID).toOid();
-            byte[] encrypted = recipient.child(3).toOctets();
-            return kind.equals(CertificateInfo.RSA) ? decrypt(encrypted)
-                    : kind.equals(Recipients.RSAES_OAEP) ? oaepDecrypt(algorithm, encrypted) : null;
+    /** The envelope's key as a RecipientInfo has it for this key; null if it is for others. */
+    private byte[] encryptedKey(Asn1.Node recipient) {
+        if (ec == null) { // KeyTransRecipientInfo
+            return recipient.tag == Asn1.SEQUENCE && isFor(recipient.child(1)) ? recipient.child(3).toOctets() : null;
         }
         if (recipient.tag != 0xA1) { // [1] KeyAgreeRecipientInfo
             return null;
         }
+        for (Asn1.Node item : recipient.child(recipient.children().size() - 1).children()) {
+            if (isFor(item.child(0))) {
+                return item.child(1).toOctets();
+            }
+        }
+        return null;
+    }
+
+    /** The envelope's key, decrypted; null if it was made in a way that is not supported. */
+    private byte[] contentKey(Asn1.Node recipient, byte[] encrypted) {
+        if (ec == null) {
+            Asn1.Node algorithm = recipient.child(2, Asn1.SEQUENCE);
+            String kind = algorithm.child(0, Asn1.OID).toOid();
+            return kind.equals(CertificateInfo.RSA) ? decrypt(encrypted)
+                    : kind.equals(Recipients.RSAES_OAEP) ? oaepDecrypt(algorithm, encrypted) : null;
+        }
         java.util.List<Asn1.Node> parts = recipient.children();
         byte[] material = parts.get(2).tag == 0xA1 ? parts.get(2).child(0).toOctets() : null; // [1]
         Asn1.Node algorithm = parts.get(parts.size() - 2);
-        byte[] encrypted = null;
-        for (Asn1.Node item : parts.get(parts.size() - 1).children()) {
-            if (isFor(item.child(0))) {
-                encrypted = item.child(1).toOctets();
-                break;
-            }
-        }
         String digest = Recipients.ECDH.get(algorithm.child(0, Asn1.OID).toOid());
         Asn1.Node wrap = algorithm.child(1, Asn1.SEQUENCE);
         Integer size = Recipients.AES_WRAP.get(wrap.child(0, Asn1.OID).toOid());
         Asn1.Node originator = parts.get(1).child(0);
-        if (encrypted == null || digest == null || size == null || originator.tag != 0xA1) { // [1] OriginatorPublicKey
+        if (digest == null || size == null || originator.tag != 0xA1) { // [1] OriginatorPublicKey
             return null;
         }
-        byte[] bits = originator.child(1, Asn1.BIT_STRING).content;
+        byte[] bits = originator.child(1, Asn1.BIT_STRING).content();
         Ec.Point point;
         try {
             point = Ec.decodePoint(ec.curve, Arrays.copyOfRange(bits, Math.min(1, bits.length), bits.length));
@@ -184,11 +187,31 @@ public final class CertificateKey {
             return null;
         }
         byte[] shared = Ec.sharedSecret(ec.curve, ec.d, point);
-        return Recipients.unwrap(Recipients.agreedKey(digest, shared, wrap.raw, material, size), encrypted);
+        return Recipients.unwrap(Recipients.agreedKey(digest, shared, wrap.raw(), material, size), encrypted);
+    }
+
+    /**
+     * The contents of the first of these CMS EnvelopedData that was made for this key, and holds a seed and
+     * permissions; null if there is none.
+     */
+    byte[] openEnvelopes(java.util.List<byte[]> envelopes) {
+        int[] tries = {MAX_TRIES};
+        for (byte[] der : envelopes) {
+            byte[] content = openEnvelope(der, tries);
+            if (content != null && content.length >= 24) {
+                return content;
+            }
+        }
+        return null;
     }
 
     /** The contents of a CMS EnvelopedData (RFC 5652, 6), if it was made for this key; null if not. */
     byte[] openEnvelope(byte[] der) {
+        return openEnvelope(der, new int[] {MAX_TRIES});
+    }
+
+    /** The same; {@code tries} holds how often the private key may still be used. */
+    private byte[] openEnvelope(byte[] der, int[] tries) {
         byte[] contentKey = null;
         Integer size;
         byte[] iv;
@@ -201,7 +224,15 @@ public final class CertificateKey {
             java.util.List<Asn1.Node> parts = info.child(1, 0xA0).child(0, Asn1.SEQUENCE).children();
             int i = parts.get(1).tag == 0xA0 ? 2 : 1; // [0] originatorInfo
             for (Asn1.Node recipient : parts.get(i).children()) {
-                contentKey = contentKey(recipient);
+                byte[] encrypted = encryptedKey(recipient);
+                if (encrypted == null) {
+                    continue;
+                }
+                if (tries[0] == 0) {
+                    return null;
+                }
+                tries[0]--;
+                contentKey = contentKey(recipient, encrypted);
                 if (contentKey != null) {
                     break;
                 }
@@ -215,7 +246,7 @@ public final class CertificateKey {
             iv = algorithm.child(1).toOctets();
             Asn1.Node body = content.child(2);
             if (body.tag == 0x80) {
-                data = body.content;
+                data = body.content();
             } else {
                 java.io.ByteArrayOutputStream joined = new java.io.ByteArrayOutputStream();
                 for (Asn1.Node kid : body.children()) {
@@ -227,7 +258,7 @@ public final class CertificateKey {
             return null;
         }
         if (size == null || contentKey.length != size || iv.length != 16 || data.length == 0
-                || data.length % 16 != 0) {
+                || data.length > MAX_CONTENT || data.length % 16 != 0) {
             return null;
         }
         byte[] plain = SecurityHandler.cbcDecrypt(contentKey, iv, data);

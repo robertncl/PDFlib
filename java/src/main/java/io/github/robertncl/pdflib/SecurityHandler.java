@@ -388,19 +388,12 @@ final class SecurityHandler {
                 items.add(string.getValue());
             }
         }
-        byte[] seed = null;
-        long p = 0;
-        for (byte[] item : items) {
-            byte[] content = key.openEnvelope(item);
-            if (content != null && content.length >= 24) {
-                seed = Arrays.copyOf(content, 20);
-                p = new java.math.BigInteger(1, Arrays.copyOfRange(content, 20, 24)).longValue();
-                break;
-            }
-        }
-        if (seed == null) {
+        byte[] content = key.openEnvelopes(items);
+        if (content == null) {
             throw new PdfPasswordException("the document is not encrypted for this certificate");
         }
+        byte[] seed = Arrays.copyOf(content, 20);
+        long p = new java.math.BigInteger(1, Arrays.copyOfRange(content, 20, 24)).longValue();
         PdfObject flag = filterDict.containsKey("EncryptMetadata") ? filterDict.get("EncryptMetadata")
                 : encrypt.get("EncryptMetadata");
         boolean encryptMetadata = !(flag instanceof PdfBoolean b && !b.getValue());

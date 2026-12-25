@@ -255,7 +255,7 @@ final class Ec {
                 if (node.child(0, Asn1.INTEGER).toBigInteger().intValueExact() != 1) {
                     throw new Asn1.Asn1Exception("bad version");
                 }
-                d = new BigInteger(1, node.child(1, Asn1.OCTET_STRING).content);
+                d = new BigInteger(1, node.child(1, Asn1.OCTET_STRING).content());
                 List<Asn1.Node> children = node.children();
                 for (Asn1.Node extra : children.subList(2, children.size())) {
                     if (extra.tag == 0xA0) { // [0] parameters
@@ -410,7 +410,7 @@ final class Ec {
     private static BigInteger[] decodeSignature(byte[] signature) {
         try {
             Asn1.Node node = Asn1.parse(signature);
-            if (node.tag != Asn1.SEQUENCE || node.raw.length != signature.length || node.children().size() != 2) {
+            if (node.tag != Asn1.SEQUENCE || node.raw().length != signature.length || node.children().size() != 2) {
                 return null;
             }
             return new BigInteger[] {node.child(0, Asn1.INTEGER).toBigInteger(),

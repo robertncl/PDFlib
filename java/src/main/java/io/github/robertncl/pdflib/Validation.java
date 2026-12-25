@@ -30,10 +30,10 @@ final class Validation {
         try {
             node = Asn1.parse(der);
             Asn1.Node enumerated = node.child(0, 0x0A); // responseStatus
-            if (enumerated.content.length == 0) {
+            if (enumerated.content().length == 0) {
                 throw new Asn1.Asn1Exception("empty status");
             }
-            int status = new java.math.BigInteger(enumerated.content).intValue();
+            int status = new java.math.BigInteger(enumerated.content()).intValue();
             if (status != 0) {
                 throw new IllegalArgumentException("the OCSP response is not successful (status " + status + ")");
             }
@@ -41,7 +41,7 @@ final class Validation {
         } catch (Asn1.Asn1Exception | IndexOutOfBoundsException e) {
             throw new IllegalArgumentException("not an OCSP response");
         }
-        return node.raw;
+        return node.raw();
     }
 
     /** {@code der} if it is a certificate revocation list (RFC 5280, 5.1); otherwise an IllegalArgumentException. */
@@ -54,7 +54,7 @@ final class Validation {
             int i = tbs.child(0).tag == Asn1.INTEGER ? 1 : 0; // version, present in version 2
             tbs.child(i, Asn1.SEQUENCE); // signature
             tbs.child(i + 1, Asn1.SEQUENCE); // issuer
-            return node.raw;
+            return node.raw();
         } catch (Asn1.Asn1Exception | IndexOutOfBoundsException e) {
             throw new IllegalArgumentException("not a certificate revocation list");
         }

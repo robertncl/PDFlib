@@ -57,7 +57,7 @@ class EcdsaTest {
         System.arraycopy(data, 0, signed, 0, a);
         System.arraycopy(data, b, signed, a, c);
         byte[] cms = HexFormat.of().parseHex(s.substring(a + 1, b - 1));
-        return new byte[][] {signed, Asn1.parse(cms).raw, cms};
+        return new byte[][] {signed, Asn1.parse(cms).raw(), cms};
     }
 
     @Test
@@ -99,7 +99,7 @@ class EcdsaTest {
             }
             // Java's own ECDSA, an independent implementation, accepts the signature of the attributes.
             Asn1.Node info = Asn1.parse(parts[1]).child(1).child(0).children().get(4).child(0);
-            byte[] attributes = info.child(3).raw.clone();
+            byte[] attributes = info.child(3).raw().clone();
             attributes[0] = Asn1.SET;
             X509Certificate cert = (X509Certificate) CertificateFactory.getInstance("X.509")
                     .generateCertificate(Files.newInputStream(SIGNING.resolve(c[1])));

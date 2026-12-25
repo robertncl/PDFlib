@@ -203,7 +203,8 @@ final class Recipients {
             throw new IllegalArgumentException("no certificate given");
         }
         for (CertificateInfo cert : out) {
-            if (cert.ecCurve == null && (cert.rsaModulus == null || cert.pssOnly)) {
+            if (cert.ecCurve == null && (cert.rsaModulus == null || cert.pssOnly
+                    || !Signatures.rsaSupported(cert.rsaModulus, cert.rsaExponent))) {
                 throw new IllegalArgumentException("only certificates with RSA keys, or EC keys on P-256, P-384 or "
                         + "P-521, can be recipients, not '" + cert.subject() + "'");
             }

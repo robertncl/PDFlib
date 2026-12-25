@@ -25,6 +25,8 @@ final class Asn1 {
     static final int OID = 0x06;
 
     private static final int MAX_DEPTH = 64;
+    private static final int MAX_PARTS = 100_000; // of one element
+    private static final int MAX_OID = 128; // bytes; a number made from a UUID takes 19
 
     private Asn1() {
     }
@@ -125,18 +127,37 @@ final class Asn1 {
 
     // -- decoding --------------------------------------------------------------------
 
-    /** One decoded element. {@code raw} is its whole encoding, {@code content} what is inside. */
+    /**
+     * One decoded element. {@code raw} is its whole encoding, {@code content} what is inside. Its parts are
+     * decoded when they are asked for.
+     */
     static final class Node {
         final int tag;
-        final byte[] raw;
-        final byte[] content;
+        private final byte[] data;
+        private final int start; // in the data, as the other three: of the element,
+        private final int inside; // of its content,
+        private final int outside; // where that ends,
+        private final int end; // and where the element does
+        private final int depth;
         private List<Node> children;
 
-        Node(int tag, byte[] raw, byte[] content, List<Node> children) {
+        Node(int tag, byte[] data, int start, int inside, int outside, int end, int depth, List<Node> children) {
             this.tag = tag;
-            this.raw = raw;
-            this.content = content;
+            this.data = data;
+            this.start = start;
+            this.inside = inside;
+            this.outside = outside;
+            this.end = end;
+            this.depth = depth;
             this.children = children;
+        }
+
+        byte[] raw() {
+            return Arrays.copyOfRange(data, start, end);
+        }
+
+        byte[] content() {
+            return Arrays.copyOfRange(data, inside, outside);
         }
 
         boolean constructed() {
@@ -148,7 +169,12 @@ final class Asn1 {
                 if (!constructed()) {
                     throw new Asn1Exception("a primitive element has no parts");
                 }
-                children = parseAll(content, 1);
+                List<Node> parts = new ArrayList<>();
+                int pos = inside;
+                while (pos < outside) {
+                    pos = addPart(parts, data, pos, outside, depth + 1);
+                }
+                children = parts;
             }
             return children;
         }
@@ -170,6 +196,7 @@ final class Asn1 {
         }
 
         BigInteger toBigInteger() {
+            byte[] content = content();
             if (tag != INTEGER || content.length == 0) {
                 throw new Asn1Exception("not an integer");
             }
@@ -177,7 +204,9 @@ final class Asn1 {
         }
 
         String toOid() {
-            if (tag != OID || content.length == 0 || (content[content.length - 1] & 0x80) != 0) {
+            byte[] content = content();
+            if (tag != OID || content.length == 0 || (content[content.length - 1] & 0x80) != 0
+                    || content.length > MAX_OID) {
                 throw new Asn1Exception("not an object identifier");
             }
             List<BigInteger> arcs = new ArrayList<>();
@@ -202,7 +231,7 @@ final class Asn1 {
         /** An OCTET STRING's value; a constructed (BER) one is joined from its parts. */
         byte[] toOctets() {
             if (tag == OCTET_STRING) {
-                return content;
+                return content();
             }
             if (tag == (OCTET_STRING | 0x20)) {
                 ByteArrayOutputStream out = new ByteArrayOutputStream();
@@ -220,77 +249,64 @@ final class Asn1 {
      * Contents with zeros).
      */
     static Node parse(byte[] data) {
-        int[] pos = {0};
-        return parseOne(data, pos, 0);
+        return parseOne(data, 0, data.length, 0);
     }
 
-    private static List<Node> parseAll(byte[] data, int depth) {
-        List<Node> out = new ArrayList<>();
-        int[] pos = {0};
-        while (pos[0] < data.length) {
-            out.add(parseOne(data, pos, depth));
+    /** Adds the element at {@code pos} to {@code parts}, and returns where it ends. */
+    private static int addPart(List<Node> parts, byte[] data, int pos, int limit, int depth) {
+        if (parts.size() == MAX_PARTS) {
+            throw new Asn1Exception("an element has too many parts");
         }
-        return out;
+        Node part = parseOne(data, pos, limit, depth);
+        parts.add(part);
+        return part.end;
     }
 
-    private static Node parseOne(byte[] data, int[] at, int depth) {
+    /** The element at {@code start}, which ends before {@code limit}. */
+    private static Node parseOne(byte[] data, int start, int limit, int depth) {
         if (depth > MAX_DEPTH) {
             throw new Asn1Exception("elements are nested too deeply");
         }
-        int start = at[0];
-        int pos = start;
-        if (pos + 2 > data.length) {
+        if (start + 2 > limit) {
             throw new Asn1Exception("the data ends inside an element");
         }
-        int tag = data[pos] & 0xFF;
+        int tag = data[start] & 0xFF;
         if ((tag & 0x1F) == 0x1F) {
             throw new Asn1Exception("high tag numbers are not used here");
         }
-        int first = data[pos + 1] & 0xFF;
-        pos += 2;
-        if (first == 0x80) { // indefinite length (BER): parts up to an end-of-contents marker
+        long length = data[start + 1] & 0xFF;
+        int pos = start + 2;
+        if (length == 0x80) { // indefinite length (BER): parts up to an end-of-contents marker
             if ((tag & 0x20) == 0) {
                 throw new Asn1Exception("a primitive element cannot have an indefinite length");
             }
             List<Node> children = new ArrayList<>();
-            int contentStart = pos;
             while (true) {
-                if (pos + 2 > data.length) {
+                if (pos + 2 > limit) {
                     throw new Asn1Exception("the data ends inside an element");
                 }
                 if (data[pos] == 0 && data[pos + 1] == 0) {
-                    byte[] content = Arrays.copyOfRange(data, contentStart, pos);
-                    pos += 2;
-                    at[0] = pos;
-                    return new Node(tag, Arrays.copyOfRange(data, start, pos), content, children);
+                    return new Node(tag, data, start, start + 2, pos, pos + 2, depth, children);
                 }
-                int[] child = {pos};
-                children.add(parseOne(data, child, depth + 1));
-                pos = child[0];
+                pos = addPart(children, data, pos, limit, depth + 1);
             }
         }
-        long length;
-        if ((first & 0x80) != 0) {
-            int count = first & 0x7F;
-            if (count > 4 || pos + count > data.length) {
+        if ((length & 0x80) != 0) {
+            int count = (int) length & 0x7F;
+            if (count > 4 || pos + count > limit) {
                 throw new Asn1Exception("bad length");
             }
             length = 0;
             for (int i = 0; i < count; i++) {
-                length = (length << 8) | (data[pos + i] & 0xFF);
+                length = length << 8 | data[pos + i] & 0xFF;
             }
             pos += count;
-        } else {
-            length = first;
         }
-        if (pos + length > data.length) {
+        if (pos + length > limit) {
             throw new Asn1Exception("the data ends inside an element");
         }
         int end = (int) (pos + length);
-        byte[] content = Arrays.copyOfRange(data, pos, end);
-        List<Node> children = (tag & 0x20) != 0 ? parseAll(content, depth + 1) : null;
-        at[0] = end;
-        return new Node(tag, Arrays.copyOfRange(data, start, end), content, children);
+        return new Node(tag, data, start, pos, end, end, depth, null);
     }
 
     // -- PEM -----------------------------------------------------------------------------

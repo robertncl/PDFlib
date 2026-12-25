@@ -15,6 +15,8 @@ NULL_TAG = 0x05
 OID = 0x06
 
 _MAX_DEPTH = 64
+_MAX_PARTS = 100_000  # of one element
+_MAX_OID = 128  # bytes; a number made from a UUID takes 19
 
 
 class Asn1Error(ValueError):
@@ -77,15 +79,27 @@ def oid(dotted: str) -> bytes:
 
 
 class Node:
-    """One decoded element. ``raw`` is its whole encoding, ``content`` what is inside."""
+    """One decoded element. ``raw`` is its whole encoding, ``content`` what is
+    inside. Its parts are decoded when they are asked for."""
 
-    __slots__ = ("tag", "raw", "content", "_children")
+    __slots__ = ("tag", "_data", "_start", "_inside", "_outside", "_end", "_depth", "_children")
 
-    def __init__(self, tag: int, raw: bytes, content: bytes, children: list[Node] | None) -> None:
+    def __init__(self, tag: int, data: bytes, bounds: tuple[int, int, int, int], depth: int,
+                 children: list[Node] | None) -> None:
         self.tag = tag
-        self.raw = raw
-        self.content = content
+        self._data = data
+        # In the data: where the element starts, its content starts, that ends, and the element ends.
+        self._start, self._inside, self._outside, self._end = bounds
+        self._depth = depth
         self._children = children
+
+    @property
+    def raw(self) -> bytes:
+        return self._data[self._start:self._end]
+
+    @property
+    def content(self) -> bytes:
+        return self._data[self._inside:self._outside]
 
     @property
     def constructed(self) -> bool:
@@ -95,7 +109,11 @@ class Node:
         if self._children is None:
             if not self.constructed:
                 raise Asn1Error("a primitive element has no parts")
-            self._children = _parse_all(self.content, 1)
+            children: list[Node] = []
+            pos = self._inside
+            while pos < self._outside:
+                pos = _add_part(children, self._data, pos, self._outside, self._depth + 1)
+            self._children = children
         return self._children
 
     def child(self, index: int, tag: int | None = None) -> Node:
@@ -108,16 +126,18 @@ class Node:
         return kid
 
     def to_int(self) -> int:
-        if self.tag != INTEGER or not self.content:
+        content = self.content
+        if self.tag != INTEGER or not content:
             raise Asn1Error("not an integer")
-        return int.from_bytes(self.content, "big", signed=True)
+        return int.from_bytes(content, "big", signed=True)
 
     def to_oid(self) -> str:
-        if self.tag != OID or not self.content or self.content[-1] & 0x80:
+        content = self.content
+        if self.tag != OID or not content or content[-1] & 0x80 or len(content) > _MAX_OID:
             raise Asn1Error("not an object identifier")
         arcs: list[int] = []
         value = 0
-        for byte in self.content:
+        for byte in content:
             value = (value << 7) | (byte & 0x7F)
             if not byte & 0x80:
                 arcs.append(value)
@@ -137,60 +157,48 @@ class Node:
 def parse(data: bytes) -> Node:
     """The first element of ``data``; anything after it is ignored (PDF pads
     a signature's Contents with zeros)."""
-    node, _ = _parse_one(data, 0, 0)
-    return node
+    return _parse_one(data, 0, len(data), 0)
 
 
-def _parse_all(data: bytes, depth: int) -> list[Node]:
-    out = []
-    pos = 0
-    while pos < len(data):
-        node, pos = _parse_one(data, pos, depth)
-        out.append(node)
-    return out
+def _add_part(parts: list[Node], data: bytes, pos: int, limit: int, depth: int) -> int:
+    """Adds the element at ``pos`` to ``parts``, and returns where it ends."""
+    if len(parts) == _MAX_PARTS:
+        raise Asn1Error("an element has too many parts")
+    parts.append(_parse_one(data, pos, limit, depth))
+    return parts[-1]._end
 
 
-def _parse_one(data: bytes, pos: int, depth: int) -> tuple[Node, int]:
+def _parse_one(data: bytes, start: int, limit: int, depth: int) -> Node:
+    """The element at ``start``, which ends before ``limit``."""
     if depth > _MAX_DEPTH:
         raise Asn1Error("elements are nested too deeply")
-    start = pos
-    if pos + 2 > len(data):
+    if start + 2 > limit:
         raise Asn1Error("the data ends inside an element")
-    tag = data[pos]
+    tag = data[start]
     if tag & 0x1F == 0x1F:
         raise Asn1Error("high tag numbers are not used here")
-    first = data[pos + 1]
-    pos += 2
-    if first == 0x80:  # indefinite length (BER): parts up to an end-of-contents marker
+    length = data[start + 1]
+    pos = start + 2
+    if length == 0x80:  # indefinite length (BER): parts up to an end-of-contents marker
         if not tag & 0x20:
             raise Asn1Error("a primitive element cannot have an indefinite length")
-        children = []
-        content_start = pos
+        children: list[Node] = []
         while True:
-            if pos + 2 > len(data):
+            if pos + 2 > limit:
                 raise Asn1Error("the data ends inside an element")
             if data[pos] == 0 and data[pos + 1] == 0:
-                content = data[content_start:pos]
-                pos += 2
-                return Node(tag, data[start:pos], content, children), pos
-            child, pos = _parse_one(data, pos, depth + 1)
-            children.append(child)
-    if first & 0x80:
-        count = first & 0x7F
-        if count > 4 or pos + count > len(data):
+                return Node(tag, data, (start, start + 2, pos, pos + 2), depth, children)
+            pos = _add_part(children, data, pos, limit, depth + 1)
+    if length & 0x80:
+        count = length & 0x7F
+        if count > 4 or pos + count > limit:
             raise Asn1Error("bad length")
         length = int.from_bytes(data[pos:pos + count], "big")
         pos += count
-    else:
-        length = first
     end = pos + length
-    if end > len(data):
+    if end > limit:
         raise Asn1Error("the data ends inside an element")
-    content = data[pos:end]
-    children = None
-    if tag & 0x20:
-        children = _parse_all(content, depth + 1)
-    return Node(tag, data[start:end], content, children), end
+    return Node(tag, data, (start, pos, end, end), depth, None)
 
 
 # -- PEM -----------------------------------------------------------------------------
