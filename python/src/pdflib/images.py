@@ -23,7 +23,7 @@ import os
 import zlib
 
 from .errors import PdfSyntaxError, PdfUnsupportedError
-from .filters import MAX_DECODED_SIZE, apply_predictor
+from .filters import MAX_DECODED_SIZE, apply_predictor, inflate
 from .objects import PdfArray, PdfDictionary, PdfName, PdfStream, PdfString
 
 __all__ = ["Image", "ImageFormatError"]
@@ -211,12 +211,8 @@ def _png(data: bytes) -> Image:
         raise ImageFormatError(f"PNG image is too large to decode ({width}x{height})")
     try:
         # Data past what the size needs is ignored, as libpng does, and never inflated.
-        raw = zlib.decompressobj().decompress(bytes(idat), expected)
-    except zlib.error as e:
-        raise ImageFormatError(f"corrupt PNG image data: {e}") from None
-    try:
-        pixels = _unfilter(raw, passes, row_length, height, channels, depth)
-    except PdfSyntaxError as e:  # an unknown filter type
+        pixels = _unfilter(inflate(bytes(idat), expected), passes, row_length, height, channels, depth)
+    except PdfSyntaxError as e:
         raise ImageFormatError(f"corrupt PNG image data: {e}") from None
 
     if not has_alpha:

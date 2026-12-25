@@ -71,7 +71,9 @@ is damaged or missing, it rebuilds it by scanning the file (`reader.repaired`
 tells you this happened). Supported stream filters: FlateDecode and LZWDecode
 (both with PNG and TIFF predictors), ASCIIHexDecode, ASCII85Decode,
 RunLengthDecode, and the image codecs CCITTFaxDecode, DCTDecode, JBIG2Decode and
-JPXDecode. Encrypted files are covered below.
+JPXDecode. A FlateDecode stream that is damaged or cut off gives what comes before the damage,
+the same bytes in all three languages; only one that gives nothing raises `PdfSyntaxError`.
+Encrypted files are covered below.
 
 Limits for untrusted files: no filter may produce more than 256 MiB
 (`pdflib.filters.MAX_DECODED_SIZE`; pass `max_size` to `decode_filters`, or `maxSize` in Java
@@ -192,7 +194,7 @@ The images are the page's image XObjects, including those in the forms it uses: 
 | DCTDecode | `jpg` | the JPEG data, unchanged (or `png`, decoded, if you ask for it) |
 | JPXDecode | `jp2` | the JPEG 2000 data, unchanged (or `png`, decoded, if you ask for it) |
 | Gray, RGB, CMYK, indexed or ICC-based, 1 to 16 bits a component, any other filter (CCITT fax and JBIG2 included) | `png` | a PNG of the decoded pixels |
-| Anything else: Lab, Separation, DeviceN, damaged JBIG2 | `raw` | the data with the filters before the image codec undone |
+| Anything else: Lab, Separation, DeviceN, damaged JBIG2, more than 2^22 rows or 256 MiB of pixels | `raw` | the data with the filters before the image codec undone |
 
 PNGs keep gray, indexed and 8- and 16-bit RGB images at their depth. CMYK is converted to RGB
 without color management, as (1 − C)(1 − K) and so on, and RGB below 8 bits becomes 8-bit RGB.

@@ -3,6 +3,7 @@ package io.github.robertncl.pdflib;
 import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
@@ -49,6 +50,9 @@ public record PageImage(String name, int width, int height, int bitsPerComponent
     static final long MAX_PAGE_BYTES = 4L * Filters.MAX_DECODED_SIZE;
     private static final long MAX_NAME_BYTES = 64 * 1024 * 1024; // of all the names: many images can be in a form
                                                                  // with a long one
+    // The most columns and rows of an image to write as PNG: rows of a few bytes are slow.
+    private static final int MAX_COLUMNS = 1 << 24;
+    private static final int MAX_ROWS = 1 << 22;
 
     static List<PageImage> read(PdfReader reader, PdfObject resources, boolean decode) {
         List<PageImage> out = new ArrayList<>();
@@ -75,6 +79,15 @@ public record PageImage(String name, int width, int height, int bitsPerComponent
             if (decoded > MAX_PAGE_BYTES) {
                 throw new PdfSyntaxException("the images of a page decode to more than " + MAX_PAGE_BYTES + " bytes");
             }
+        }
+
+        /** Counts samples that are written out anew; false if they are too many. */
+        boolean room(long size) {
+            if (size > Filters.MAX_DECODED_SIZE) {
+                return false;
+            }
+            decoded += size;
+            return true;
         }
 
         byte[] table(PdfReader reader, PdfStream stream) {
@@ -334,18 +347,9 @@ public record PageImage(String name, int width, int height, int bitsPerComponent
             } else {
                 table = lookup instanceof PdfString s ? s.getValue() : new byte[0];
             }
-            int count = (int) Math.min(Math.max(h.getValue(), 0) + 1, 1 << bits);
-            byte[] entries = java.util.Arrays.copyOf(table, count * base[1]);
-            ByteArrayOutputStream p = new ByteArrayOutputStream();
-            for (int i = 0; i < count; i++) {
-                int[] color = new int[base[1]];
-                for (int c = 0; c < base[1]; c++) {
-                    color[c] = entries[i * base[1] + c] & 0xFF;
-                }
-                p.writeBytes(rgb(base[0], color, 8));
-            }
-            p.writeBytes(new byte[3 * ((1 << bits) - count)]); // entries past hival: black
-            palette = p.toByteArray();
+            int count = (int) Math.min(Math.max(h.getValue(), 0), (1 << bits) - 1) + 1;
+            byte[] entries = Arrays.copyOf(table, count * base[1]);
+            palette = Arrays.copyOf(rgb(base[0], entries, count, 1, 8), 3 << bits); // entries past hival: black
             kind = INDEXED;
             n = 1;
         } else {
@@ -357,11 +361,12 @@ public record PageImage(String name, int width, int height, int bitsPerComponent
             n = found[1];
         }
         long rowLong = ((long) width * n * bits + 7) / 8;
-        if (rowLong * height > Filters.MAX_DECODED_SIZE || width > 1 << 24) {
+        if (rowLong * height > Filters.MAX_DECODED_SIZE || width > MAX_COLUMNS || height > MAX_ROWS) {
             return null;
         }
         int row = (int) rowLong;
-        samples = java.util.Arrays.copyOf(samples, row * height); // short data: zeros
+        lookups.decoded += 64L * height + Math.max(0, row * height - samples.length);
+        samples = Arrays.copyOf(samples, row * height); // short data: zeros
 
         int maximum = (1 << bits) - 1;
         if (reader.resolve(d.get("Decode")) instanceof PdfArray decode && decode.size() >= 2 * n) {
@@ -401,6 +406,9 @@ public record PageImage(String name, int width, int height, int bitsPerComponent
                     samples = map(samples, width, height, n, bits, bits, tables);
                 } else { // anything else: written with 8 bits a component (16 stays 16)
                     int outBits = bits == 16 ? 16 : 8;
+                    if (bits < 8 && !lookups.room((long) width * n * height)) {
+                        return null;
+                    }
                     int top = (1 << outBits) - 1;
                     int[][] tables = new int[n][maximum + 1];
                     for (int c = 0; c < n; c++) {
@@ -413,7 +421,6 @@ public record PageImage(String name, int width, int height, int bitsPerComponent
                     }
                     samples = map(samples, width, height, n, bits, outBits, tables);
                     bits = outBits;
-                    maximum = top;
                     row = (width * n * bits + 7) / 8;
                 }
             }
@@ -431,31 +438,27 @@ public record PageImage(String name, int width, int height, int bitsPerComponent
             return writePng(width, height, bits, 2, null, samples, row);
         }
         // RGB of 1, 2 or 4 bits, and CMYK: 8-bit RGB.
-        ByteArrayOutputStream out = new ByteArrayOutputStream();
-        int[] color = new int[n];
-        for (int y = 0; y < height; y++) {
-            int[] line = unpack(samples, y * row, width * n, bits);
-            for (int x = 0; x < width; x++) {
-                System.arraycopy(line, x * n, color, 0, n);
-                out.writeBytes(rgb(kind, color, bits));
-            }
+        if (!lookups.room(width * 3L * height)) {
+            return null;
         }
-        return writePng(width, height, 8, 2, null, out.toByteArray(), width * 3);
+        return writePng(width, height, 8, 2, null, rgb(kind, samples, width, height, bits), width * 3);
     }
 
-    private static int[] unpack(byte[] data, int offset, int count, int bits) {
-        int[] out = new int[count];
-        for (int i = 0; i < count; i++) {
-            if (bits == 8) {
+    /** Fills {@code out} with the samples of a row. */
+    private static void unpack(byte[] data, int offset, int[] out, int bits) {
+        if (bits == 8) {
+            for (int i = 0; i < out.length; i++) {
                 out[i] = data[offset + i] & 0xFF;
-            } else if (bits == 16) {
+            }
+        } else if (bits == 16) {
+            for (int i = 0; i < out.length; i++) {
                 out[i] = (data[offset + 2 * i] & 0xFF) << 8 | data[offset + 2 * i + 1] & 0xFF;
-            } else {
-                int perByte = 8 / bits;
-                out[i] = (data[offset + i / perByte] >> (8 - bits * (i % perByte + 1))) & ((1 << bits) - 1);
+            }
+        } else {
+            for (int i = 0, bit = 0; i < out.length; i++, bit += bits) {
+                out[i] = data[offset + (bit >> 3)] >> 8 - bits - (bit & 7) & (1 << bits) - 1;
             }
         }
-        return out;
     }
 
     /** Each sample through its component's table, from {@code bits} to {@code outBits} a sample. */
@@ -463,8 +466,9 @@ public record PageImage(String name, int width, int height, int bitsPerComponent
         int row = (width * n * bits + 7) / 8;
         int outRow = (width * n * outBits + 7) / 8;
         byte[] out = new byte[outRow * height];
+        int[] values = new int[width * n];
         for (int y = 0; y < height; y++) {
-            int[] values = unpack(samples, y * row, width * n, bits);
+            unpack(samples, y * row, values, bits);
             int base = y * outRow;
             for (int i = 0; i < values.length; i++) {
                 int v = tables[i % n][values[i]];
@@ -482,22 +486,32 @@ public record PageImage(String name, int width, int height, int bitsPerComponent
         return out;
     }
 
-    /** One color as 8-bit RGB; CMYK without color management: each of R, G and B is (1 - C)(1 - K) and so on. */
-    private static byte[] rgb(int kind, int[] values, int bits) {
+    /**
+     * Rows of colors as 8-bit RGB; CMYK without color management: each of R, G and B is (1 - C)(1 - K) and so on.
+     */
+    private static byte[] rgb(int kind, byte[] samples, int width, int height, int bits) {
+        int n = kind == GRAY ? 1 : kind == RGB ? 3 : 4;
+        int row = (width * n * bits + 7) / 8;
         int maximum = (1 << bits) - 1;
-        int[] v = new int[values.length];
-        for (int i = 0; i < values.length; i++) {
-            v[i] = bits == 16 ? values[i] >> 8 : values[i] * 255 / maximum;
+        byte[] out = new byte[3 * width * height];
+        int[] v = new int[width * n];
+        int at = 0;
+        for (int y = 0; y < height; y++) {
+            unpack(samples, y * row, v, bits);
+            if (bits != 8) {
+                for (int i = 0; i < v.length; i++) {
+                    v[i] = bits == 16 ? v[i] >> 8 : v[i] * 255 / maximum;
+                }
+            }
+            for (int x = 0; x < v.length; x += n) {
+                int light = kind == CMYK ? 255 - v[x + 3] : 0;
+                for (int i = 0; i < 3; i++) {
+                    out[at++] = (byte) (kind == GRAY ? v[x] : kind == RGB ? v[x + i]
+                            : ((255 - v[x + i]) * light + 127) / 255);
+                }
+            }
         }
-        if (kind == GRAY) {
-            return new byte[] {(byte) v[0], (byte) v[0], (byte) v[0]};
-        }
-        if (kind == RGB) {
-            return new byte[] {(byte) v[0], (byte) v[1], (byte) v[2]};
-        }
-        int k = v[3];
-        return new byte[] {(byte) (((255 - v[0]) * (255 - k) + 127) / 255),
-            (byte) (((255 - v[1]) * (255 - k) + 127) / 255), (byte) (((255 - v[2]) * (255 - k) + 127) / 255)};
+        return out;
     }
 
     private static void chunk(ByteArrayOutputStream out, String kind, byte[] data) {

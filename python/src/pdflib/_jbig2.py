@@ -369,6 +369,7 @@ class _Decoder:
                             c <<= 1
                             left -= 1
                             if a & 0x8000:
+                                c &= 0xFFFFFFFF
                                 break
                     if symbol:
                         row[x] = 1

@@ -122,14 +122,36 @@ def _check_size(data: bytes, max_size: int) -> bytes:
 
 
 def _flate(data: bytes, max_size: int) -> bytes:
+    # One byte more than allowed tells an oversized stream apart.
+    return _check_size(inflate(data, max_size + 1), max_size)
+
+
+def inflate(data: bytes, limit: int) -> bytes:
+    """At most ``limit`` (over 0) bytes of zlib data (RFC 1950); what comes after them is ignored.
+
+    Damaged files need what can be read: of data that is cut off, all there is; of data with a
+    mistake in it, such as a wrong checksum at the end, what the bytes before the one with the
+    mistake give. PdfSyntaxError if that is nothing."""
     try:
-        # A decompressor object returns what it could decode from truncated
-        # data instead of failing, which many damaged files need. Asking for
-        # one byte more than allowed tells an oversized stream apart.
-        out = zlib.decompressobj().decompress(data, max_size + 1)
+        return zlib.decompressobj().decompress(data, limit)
     except zlib.error as e:
-        raise PdfSyntaxError(f"corrupt FlateDecode data: {e}") from None
-    return _check_size(out, max_size)
+        error = e
+    # zlib does not say how far it got, so it gets small pieces, and then single bytes of the one that fails.
+    out = bytearray()
+    inflater = zlib.decompressobj()
+    position, size = 0, 4096
+    while position < len(data) and len(out) < limit:
+        before = inflater.copy() if size > 1 else inflater
+        try:
+            out += inflater.decompress(data[position:position + size])
+            position += size
+        except zlib.error:
+            if size == 1:
+                break
+            inflater, size = before, 1
+    if not out:
+        raise PdfSyntaxError(f"corrupt FlateDecode data: {error}") from None
+    return bytes(out[:limit])
 
 
 def flate_encode(data: bytes) -> bytes:

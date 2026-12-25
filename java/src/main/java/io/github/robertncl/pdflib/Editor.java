@@ -1425,7 +1425,9 @@ public final class Editor implements PageOwner {
         };
 
         ByteArrayOutputStream out = new ByteArrayOutputStream();
-        PdfObject.writeAscii(out, "%PDF-" + reader.getHeaderVersion() + "\n");
+        // A damaged header is not worth keeping; the catalog's version still counts.
+        String version = reader.getHeaderVersion().matches("[0-9]\\.[0-9]") ? reader.getHeaderVersion() : "1.7";
+        PdfObject.writeAscii(out, "%PDF-" + version + "\n");
         out.writeBytes(new byte[] {'%', (byte) 0xE2, (byte) 0xE3, (byte) 0xCF, (byte) 0xD3, '\n'});
         int size = objects.size() + 1;
         int[] positions = new int[size];

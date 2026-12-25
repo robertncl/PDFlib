@@ -41,7 +41,9 @@ public class SharedObjectsTests
             return this;
         }
 
-        public PdfReader Open()
+        public PdfReader Open() => new(Bytes());
+
+        public byte[] Bytes()
         {
             _parts.TryAdd(1, $"<</Type/Catalog/Pages 2 0 R{Catalog}>>");
             _parts.TryAdd(2, $"<</Type/Pages/Kids[{Refs(10, 10 + Pages)}]/Count {Pages}{Tree}>>");
@@ -65,7 +67,7 @@ public class SharedObjectsTests
                 table.Append(offsets.TryGetValue(number, out long offset) ? $"{offset:D10} 00000 n\r\n" : "0000000000 65535 f\r\n");
             }
             output.Write(B($"{table}trailer\n<</Size {size}/Root 1 0 R>>\nstartxref\n{start}\n%%EOF\n"));
-            return new PdfReader(output.ToArray());
+            return output.ToArray();
         }
     }
 
