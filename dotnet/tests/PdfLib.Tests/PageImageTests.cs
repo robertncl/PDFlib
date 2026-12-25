@@ -15,7 +15,7 @@ public class PageImageTests
     private static IReadOnlyList<PageImage> Images() => new PdfReader(File.ReadAllBytes(TestData("images.pdf"))).GetImages(0);
 
     /// <summary>A PNG's IHDR and PLTE data and its inflated IDAT data, one after another.</summary>
-    private static byte[] PngParts(byte[] data)
+    internal static byte[] PngParts(byte[] data)
     {
         var header = new MemoryStream();
         var idat = new MemoryStream();

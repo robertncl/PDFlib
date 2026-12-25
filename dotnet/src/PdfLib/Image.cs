@@ -311,7 +311,7 @@ public sealed class Image
         try
         {
             // Data past what the size needs is ignored, as libpng does, and never inflated.
-            byte[] raw = Filters.InflatePrefix(idat.ToArray(), (int)expected);
+            byte[] raw = Filters.Inflate(idat.ToArray(), expected);
             pixels = Unfilter(raw, passes, (int)rowLength, h, channels, depth);
         }
         catch (PdfSyntaxException e)

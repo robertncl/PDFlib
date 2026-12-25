@@ -39,7 +39,9 @@ _MOST_PAST = 64
 
 class Decoder:
     """Past the end of the data there are 1 bits, as the standards say. An encoder leaves out only a few
-    bytes, though, so much more means damage: a few bytes must not cost the work of a large image."""
+    bytes, though, so much more means damage: a few bytes must not cost the work of a large image.
+
+    The register ``c`` has 32 bits, as in the standards. Damaged data can carry out of them."""
 
     __slots__ = ("data", "position", "a", "c", "left", "past")
 
@@ -99,4 +101,5 @@ class Decoder:
             self.c <<= 1
             self.left -= 1
             if self.a & 0x8000:
+                self.c &= 0xFFFFFFFF
                 return symbol

@@ -225,7 +225,7 @@ public class ImageTests
         Image image = Load("alpha-bomb.png");
         Assert.Equal(new byte[12], Decoded(image.XObject));
         Assert.Equal(new byte[4], Decoded(image.SMask!));
-        Assert.Equal(18, Filters.InflatePrefix(Zlib(new byte[8 << 20]), 18).Length);
+        Assert.Equal(18, Filters.Inflate(Zlib(new byte[8 << 20]), 18).Length);
     }
 
     [Fact]

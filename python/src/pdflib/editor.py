@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import math
 import os
+import re
 from bisect import bisect_left
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -1087,7 +1088,9 @@ class Editor(Tagging):
                 return PdfStream(obj.data, renumber(obj.dictionary))
             return obj
 
-        out = bytearray(b"%PDF-" + reader.header_version.encode("latin-1") + b"\n%\xe2\xe3\xcf\xd3\n")
+        # A damaged header is not worth keeping; the catalog's version still counts.
+        version = reader.header_version if re.fullmatch(r"[0-9]\.[0-9]", reader.header_version) else "1.7"
+        out = bytearray(b"%PDF-" + version.encode("ascii") + b"\n%\xe2\xe3\xcf\xd3\n")
         size = len(objects) + 1
         offsets: dict[int, int] = {}
         positions = [0] * size

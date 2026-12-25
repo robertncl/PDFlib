@@ -41,6 +41,9 @@ public sealed record PageImage(string Name, int Width, int Height, int BitsPerCo
     // The most bytes that the images of one page may decode to, all together.
     private const long MaxPageBytes = 4L * Filters.MaxDecodedSize;
     private const long MaxNameBytes = 64 * 1024 * 1024; // of all the names: many images can be in a form with a long one
+    // The most columns and rows of an image to write as PNG: rows of a few bytes are slow.
+    private const int MaxColumns = 1 << 24;
+    private const int MaxRows = 1 << 22;
     private const int Gray = 0;
     private const int Rgb = 1;
     private const int Cmyk = 2;
@@ -61,7 +64,7 @@ public sealed record PageImage(string Name, int Width, int Height, int BitsPerCo
         /// <summary>The XObject dictionaries looked at: forms can share one, with each other or the page.</summary>
         public HashSet<PdfDictionary> Listed { get; } = new(ReferenceEqualityComparer.Instance);
 
-        public long Decoded { get; private set; }
+        public long Decoded { get; set; }
 
         public long NameBytes { get; set; }
 
@@ -81,6 +84,17 @@ public sealed record PageImage(string Name, int Width, int Height, int BitsPerCo
             {
                 throw new PdfSyntaxException($"the images of a page decode to more than {MaxPageBytes} bytes");
             }
+        }
+
+        /// <summary>Counts samples that are written out anew; false if they are too many.</summary>
+        public bool Room(long size)
+        {
+            if (size > Filters.MaxDecodedSize)
+            {
+                return false;
+            }
+            Decoded += size;
+            return true;
         }
 
         public byte[] Table(PdfReader reader, PdfStream stream)
@@ -373,22 +387,10 @@ public sealed record PageImage(string Name, int Width, int Height, int BitsPerCo
             {
                 table = lookup is PdfString s ? s.Value.ToArray() : Array.Empty<byte>();
             }
-            int count = (int)Math.Min(Math.Max(h.Value, 0) + 1, 1 << bits);
-            int baseN = baseSpace.Value.N;
-            var entries = new byte[count * baseN];
-            Array.Copy(table, entries, Math.Min(table.Length, entries.Length));
-            var p = new MemoryStream();
-            for (int i = 0; i < count; i++)
-            {
-                var color = new int[baseN];
-                for (int c = 0; c < baseN; c++)
-                {
-                    color[c] = entries[i * baseN + c];
-                }
-                p.Write(ToRgb(baseSpace.Value.Kind, color, 8));
-            }
-            p.Write(new byte[3 * ((1 << bits) - count)]); // entries past hival: black
-            palette = p.ToArray();
+            int count = (int)Math.Min(Math.Max(h.Value, 0), (1 << bits) - 1) + 1;
+            Array.Resize(ref table, count * baseSpace.Value.N);
+            palette = ToRgb(baseSpace.Value.Kind, table, count, 1, 8);
+            Array.Resize(ref palette, 3 << bits); // entries past hival: black
             kind = Indexed;
             n = 1;
         }
@@ -402,11 +404,12 @@ public sealed record PageImage(string Name, int Width, int Height, int BitsPerCo
             (kind, n) = found.Value;
         }
         long rowLong = ((long)width * n * bits + 7) / 8;
-        if (rowLong * height > Filters.MaxDecodedSize || width > 1 << 24)
+        if (rowLong * height > Filters.MaxDecodedSize || width > MaxColumns || height > MaxRows)
         {
             return null;
         }
         int row = (int)rowLong;
+        lookups.Decoded += 64L * height + Math.Max(0, row * height - samples.Length);
         Array.Resize(ref samples, row * height); // short data: zeros
 
         int maximum = (1 << bits) - 1;
@@ -461,6 +464,10 @@ public sealed record PageImage(string Name, int Width, int Height, int BitsPerCo
                 else // anything else: written with 8 bits a component (16 stays 16)
                 {
                     int outBits = bits == 16 ? 16 : 8;
+                    if (bits < 8 && !lookups.Room((long)width * n * height))
+                    {
+                        return null;
+                    }
                     int top = (1 << outBits) - 1;
                     var tables = new int[n][];
                     for (int c = 0; c < n; c++)
@@ -476,7 +483,6 @@ public sealed record PageImage(string Name, int Width, int Height, int BitsPerCo
                     }
                     samples = Map(samples, width, height, n, bits, outBits, tables);
                     bits = outBits;
-                    maximum = top;
                     row = (width * n * bits + 7) / 8;
                 }
             }
@@ -497,40 +503,35 @@ public sealed record PageImage(string Name, int Width, int Height, int BitsPerCo
             return WritePng(width, height, bits, 2, null, samples, row);
         }
         // RGB of 1, 2 or 4 bits, and CMYK: 8-bit RGB.
-        var output = new MemoryStream();
-        var colorValues = new int[n];
-        for (int y = 0; y < height; y++)
-        {
-            int[] line = Unpack(samples, y * row, width * n, bits);
-            for (int x = 0; x < width; x++)
-            {
-                Array.Copy(line, x * n, colorValues, 0, n);
-                output.Write(ToRgb(kind, colorValues, bits));
-            }
-        }
-        return WritePng(width, height, 8, 2, null, output.ToArray(), width * 3);
+        return lookups.Room(width * 3L * height)
+            ? WritePng(width, height, 8, 2, null, ToRgb(kind, samples, width, height, bits), width * 3)
+            : null;
     }
 
-    private static int[] Unpack(byte[] data, int offset, int count, int bits)
+    /// <summary>Fills <paramref name="output"/> with the samples of a row.</summary>
+    private static void Unpack(byte[] data, int offset, int[] output, int bits)
     {
-        var output = new int[count];
-        for (int i = 0; i < count; i++)
+        if (bits == 8)
         {
-            if (bits == 8)
+            for (int i = 0; i < output.Length; i++)
             {
                 output[i] = data[offset + i];
             }
-            else if (bits == 16)
+        }
+        else if (bits == 16)
+        {
+            for (int i = 0; i < output.Length; i++)
             {
                 output[i] = data[offset + 2 * i] << 8 | data[offset + 2 * i + 1];
             }
-            else
+        }
+        else
+        {
+            for (int i = 0, bit = 0; i < output.Length; i++, bit += bits)
             {
-                int perByte = 8 / bits;
-                output[i] = (data[offset + i / perByte] >> (8 - bits * (i % perByte + 1))) & ((1 << bits) - 1);
+                output[i] = data[offset + (bit >> 3)] >> 8 - bits - (bit & 7) & (1 << bits) - 1;
             }
         }
-        return output;
     }
 
     /// <summary>Each sample through its component's table, from <paramref name="bits"/> to <paramref name="outBits"/> a sample.</summary>
@@ -539,9 +540,10 @@ public sealed record PageImage(string Name, int Width, int Height, int BitsPerCo
         int row = (width * n * bits + 7) / 8;
         int outRow = (width * n * outBits + 7) / 8;
         var output = new byte[outRow * height];
+        var values = new int[width * n];
         for (int y = 0; y < height; y++)
         {
-            int[] values = Unpack(samples, y * row, width * n, bits);
+            Unpack(samples, y * row, values, bits);
             int start = y * outRow;
             for (int i = 0; i < values.Length; i++)
             {
@@ -565,25 +567,36 @@ public sealed record PageImage(string Name, int Width, int Height, int BitsPerCo
         return output;
     }
 
-    /// <summary>One color as 8-bit RGB; CMYK without color management: each of R, G and B is (1 - C)(1 - K) and so on.</summary>
-    private static byte[] ToRgb(int kind, int[] values, int bits)
+    /// <summary>Rows of colors as 8-bit RGB; CMYK without color management: each of R, G and B is (1 - C)(1 - K) and so on.</summary>
+    private static byte[] ToRgb(int kind, byte[] samples, int width, int height, int bits)
     {
+        int n = kind == Gray ? 1 : kind == Rgb ? 3 : 4;
+        int row = (width * n * bits + 7) / 8;
         int maximum = (1 << bits) - 1;
-        var v = values.Select(x => bits == 16 ? x >> 8 : x * 255 / maximum).ToArray();
-        if (kind == Gray)
+        var output = new byte[3 * width * height];
+        var v = new int[width * n];
+        int at = 0;
+        for (int y = 0; y < height; y++)
         {
-            return new[] { (byte)v[0], (byte)v[0], (byte)v[0] };
+            Unpack(samples, y * row, v, bits);
+            if (bits != 8)
+            {
+                for (int i = 0; i < v.Length; i++)
+                {
+                    v[i] = bits == 16 ? v[i] >> 8 : v[i] * 255 / maximum;
+                }
+            }
+            for (int x = 0; x < v.Length; x += n)
+            {
+                int light = kind == Cmyk ? 255 - v[x + 3] : 0;
+                for (int i = 0; i < 3; i++)
+                {
+                    output[at++] = (byte)(kind == Gray ? v[x] : kind == Rgb ? v[x + i]
+                        : ((255 - v[x + i]) * light + 127) / 255);
+                }
+            }
         }
-        if (kind == Rgb)
-        {
-            return new[] { (byte)v[0], (byte)v[1], (byte)v[2] };
-        }
-        int k = v[3];
-        return new[]
-        {
-            (byte)(((255 - v[0]) * (255 - k) + 127) / 255), (byte)(((255 - v[1]) * (255 - k) + 127) / 255),
-            (byte)(((255 - v[2]) * (255 - k) + 127) / 255),
-        };
+        return output;
     }
 
     private static void Chunk(Stream output, string kind, byte[] data)
@@ -608,15 +621,21 @@ public sealed record PageImage(string Name, int Width, int Height, int BitsPerCo
         {
             foreach (byte b in bytes)
             {
-                crc ^= b;
-                for (int i = 0; i < 8; i++)
-                {
-                    crc = (crc & 1) != 0 ? crc >> 1 ^ 0xEDB88320 : crc >> 1;
-                }
+                crc = crc >> 8 ^ CrcTable[(byte)crc ^ b];
             }
             return crc;
         }
     }
+
+    private static readonly uint[] CrcTable = Enumerable.Range(0, 256).Select(b =>
+    {
+        uint crc = (uint)b;
+        for (int i = 0; i < 8; i++)
+        {
+            crc = (crc & 1) != 0 ? crc >> 1 ^ 0xEDB88320 : crc >> 1;
+        }
+        return crc;
+    }).ToArray();
 
     /// <summary>A PNG (ISO/IEC 15948) of rows already in PNG sample order, each with filter type 0.</summary>
     private static byte[] WritePng(int width, int height, int bits, int colorType, byte[]? palette, byte[] samples,

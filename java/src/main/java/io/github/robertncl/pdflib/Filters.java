@@ -1,6 +1,7 @@
 package io.github.robertncl.pdflib;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.zip.DataFormatException;
@@ -91,7 +92,7 @@ public final class Filters {
         name = ALIASES.getOrDefault(name, name);
         switch (name) {
             case "FlateDecode":
-                return applyPredictor(flate(data, maxSize, false), parms);
+                return applyPredictor(checkSize(inflate(data, maxSize + 1L), maxSize), parms);
             case "ASCIIHexDecode":
                 return asciiHex(data);
             case "ASCII85Decode":
@@ -221,45 +222,50 @@ public final class Filters {
     }
 
     /**
-     * Inflates at most {@code length} bytes of zlib data; anything after them is
-     * ignored and never inflated.
+     * At most {@code limit} bytes of zlib data (RFC 1950); what comes after them is ignored.
+     *
+     * <p>Damaged files need what can be read: of data that is cut off, all there is; of data with a mistake in
+     * it, such as a wrong checksum at the end, what the bytes before the one with the mistake give.
+     *
+     * @throws PdfSyntaxException if that is nothing
      */
-    static byte[] inflatePrefix(byte[] data, int length) {
-        return flate(data, length, true);
-    }
-
-    private static byte[] flate(byte[] data, int maxSize, boolean truncate) {
-        Inflater inflater = new Inflater();
-        inflater.setInput(data);
-        Parser.ByteBuilder out = new Parser.ByteBuilder();
+    static byte[] inflate(byte[] data, long limit) {
+        // zlib does not say how far it got, so it gets small pieces, and then single bytes of the one that fails.
+        int single = data.length; // from here on
         byte[] buffer = new byte[8192];
-        try {
-            // Returns what could be decoded from truncated data instead of failing,
-            // which many damaged files need.
-            while (!inflater.finished()) {
-                int count = inflater.inflate(buffer);
-                if (count == 0 && inflater.needsDictionary()) {
-                    // PDF defines no preset dictionary, so nothing can be decoded.
-                    throw new PdfSyntaxException("corrupt FlateDecode data: it needs a preset dictionary");
-                }
-                if (count == 0 && inflater.needsInput()) {
-                    break;
-                }
-                if (out.size() + (long) count > maxSize) {
-                    if (!truncate) {
-                        throw tooLarge(maxSize);
+        while (true) {
+            Inflater inflater = new Inflater();
+            Parser.ByteBuilder out = new Parser.ByteBuilder();
+            int position = 0;
+            int good = 0; // what the pieces before the last give
+            try {
+                while (position < data.length && out.size() < limit && !inflater.finished()) {
+                    int size = position < single ? Math.min(4096, data.length - position) : 1;
+                    good = out.size();
+                    inflater.setInput(data, position, size);
+                    int count = 1;
+                    while (count > 0 && out.size() < limit) {
+                        count = inflater.inflate(buffer, 0, (int) Math.min(buffer.length, limit - out.size()));
+                        out.add(buffer, 0, count);
                     }
-                    out.add(buffer, 0, maxSize - out.size());
-                    break;
+                    if (inflater.needsDictionary()) {
+                        throw new DataFormatException("it needs a preset dictionary");
+                    }
+                    position += size;
                 }
-                out.add(buffer, 0, count);
+                return out.toArray();
+            } catch (DataFormatException e) {
+                if (position < single) {
+                    single = position;
+                } else if (good == 0) {
+                    throw new PdfSyntaxException("corrupt FlateDecode data: " + e.getMessage());
+                } else {
+                    return Arrays.copyOf(out.toArray(), good);
+                }
+            } finally {
+                inflater.end();
             }
-        } catch (DataFormatException e) {
-            throw new PdfSyntaxException("corrupt FlateDecode data: " + e.getMessage());
-        } finally {
-            inflater.end();
         }
-        return out.toArray();
     }
 
     private static boolean boolParm(PdfDictionary parms, String key, boolean defaultValue) {

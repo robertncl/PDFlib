@@ -81,7 +81,7 @@ public static class Filters
         name = Aliases.GetValueOrDefault(name, name);
         return name switch
         {
-            "FlateDecode" => ApplyPredictor(Flate(data, maxSize, truncate: false), parms),
+            "FlateDecode" => ApplyPredictor(CheckSize(Inflate(data, maxSize + 1L), maxSize), parms),
             "ASCIIHexDecode" => AsciiHex(data),
             "ASCII85Decode" => Ascii85(data, maxSize),
             "RunLengthDecode" => RunLength(data, maxSize),
@@ -206,44 +206,67 @@ public static class Filters
     private static byte[] CheckSize(byte[] data, int maxSize) =>
         data.Length > maxSize ? throw TooLarge(maxSize) : data;
 
-    /// <summary>Inflates at most <paramref name="length"/> bytes of zlib data; anything after
-    /// them is ignored and never inflated.</summary>
-    internal static byte[] InflatePrefix(byte[] data, int length) => Flate(data, length, truncate: true);
-
-    private static byte[] Flate(byte[] data, int maxSize, bool truncate)
+    /// <summary>
+    /// At most <paramref name="limit"/> bytes of zlib data (RFC 1950); what comes after them is ignored.
+    /// Damaged files need what can be read: of data that is cut off, all there is; of data with a mistake in it, such
+    /// as a wrong checksum at the end, what the bytes before the one with the mistake give. Throws
+    /// <see cref="PdfSyntaxException"/> if that is nothing.
+    /// </summary>
+    internal static byte[] Inflate(byte[] data, long limit)
     {
-        using var input = new MemoryStream(data);
-        using var zlib = new ZLibStream(input, CompressionMode.Decompress);
-        using var output = new MemoryStream();
+        // zlib does not say how far it got, so it gets small pieces, and then single bytes of the one that fails.
+        int single = data.Length; // from here on
         var buffer = new byte[8192];
-        try
+        while (true)
         {
-            int count;
-            while ((count = zlib.Read(buffer, 0, buffer.Length)) > 0)
+            using var output = new MemoryStream();
+            using var input = new Pieces(data, single, output);
+            using var zlib = new ZLibStream(input, CompressionMode.Decompress);
+            try
             {
-                if (output.Length + count > maxSize)
+                int count = 1;
+                while (count > 0 && output.Length < limit)
                 {
-                    if (!truncate)
-                    {
-                        throw TooLarge(maxSize);
-                    }
-                    output.Write(buffer, 0, maxSize - (int)output.Length);
-                    break;
+                    count = zlib.Read(buffer, 0, (int)Math.Min(buffer.Length, limit - output.Length));
+                    output.Write(buffer, 0, count);
                 }
-                output.Write(buffer, 0, count);
+                return output.ToArray();
             }
-        }
-        catch (Exception e) when (e is InvalidDataException or IOException)
-        {
-            // Truncated data still gives what could be decoded, which many damaged
-            // files need; data that is corrupt from the start is an error. (Some corrupt
-            // data makes zlib fail with an IOException, ZLibException, instead.)
-            if (output.Length == 0)
+            // Some corrupt data makes zlib fail with an IOException, ZLibException.
+            catch (Exception e) when (e is InvalidDataException or IOException)
             {
-                throw new PdfSyntaxException($"corrupt FlateDecode data: {e.Message}");
+                if (input.Start < single)
+                {
+                    single = input.Start;
+                }
+                else if (input.Good == 0)
+                {
+                    throw new PdfSyntaxException($"corrupt FlateDecode data: {e.Message}");
+                }
+                else
+                {
+                    output.SetLength(input.Good);
+                    return output.ToArray();
+                }
             }
         }
-        return output.ToArray();
+    }
+
+    /// <summary>Data that is read in small pieces, and from a place on in single bytes.</summary>
+    private sealed class Pieces(byte[] data, int single, Stream output) : MemoryStream(data, writable: false)
+    {
+        /// <summary>Where the last piece starts.</summary>
+        internal int Start { get; private set; }
+
+        /// <summary>What the pieces before it give.</summary>
+        internal long Good { get; private set; }
+
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            Start = (int)Position;
+            Good = output.Length;
+            return base.Read(buffer, offset, Math.Min(count, Start < single ? 4096 : 1));
+        }
     }
 
     private static bool BoolParm(PdfDictionary? parms, string key, bool defaultValue) =>

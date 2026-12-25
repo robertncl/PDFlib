@@ -25,8 +25,12 @@ from __future__ import annotations
 
 import math
 import struct
+import sys
 import zlib
+from array import array
+from collections.abc import Sequence
 from dataclasses import dataclass
+from functools import cache
 from itertools import islice
 from typing import TYPE_CHECKING
 
@@ -45,6 +49,8 @@ _MAX_DEPTH = 16
 #: The most bytes that the images of one page may decode to, all together.
 MAX_PAGE_BYTES = 4 * filters.MAX_DECODED_SIZE
 _MAX_NAME_BYTES = 64 * 1024 * 1024  # of all the images' names: many images can be in a form with a long one
+_MAX_COLUMNS, _MAX_ROWS = 1 << 24, 1 << 22  # of an image to write as PNG: rows of a few bytes are slow
+_BLOCK = 1 << 16
 
 
 @dataclass(frozen=True)
@@ -90,6 +96,13 @@ class _Lookups:
     def check(self) -> None:
         if self.decoded > MAX_PAGE_BYTES:
             raise PdfSyntaxError(f"the images of a page decode to more than {MAX_PAGE_BYTES} bytes")
+
+    def room(self, size: int) -> bool:
+        """Counts samples that are written out anew; False if they are too many."""
+        if size > filters.MAX_DECODED_SIZE:
+            return False
+        self.decoded += size
+        return True
 
     def table(self, reader: "PdfReader", stream: PdfStream) -> bytes:
         if id(stream) not in self.tables:
@@ -280,8 +293,7 @@ def _png(reader: "PdfReader", d: PdfDictionary, width: int, height: int, bits: i
             table = lookup.value if isinstance(lookup, PdfString) else b""
         count = min(max(hival.value, 0) + 1, 1 << bits)
         table = (table + bytes(count * base[1]))[:count * base[1]]
-        palette = b"".join(_rgb(base[0], table[i * base[1]:(i + 1) * base[1]], 8) for i in range(count))
-        palette += bytes(3 * ((1 << bits) - count))  # entries past hival: black
+        palette = _rgb(base[0], table, count, 8) + bytes(3 * ((1 << bits) - count))  # entries past hival: black
         kind, n = "indexed", 1
     else:
         found = _components(reader, space)
@@ -289,9 +301,10 @@ def _png(reader: "PdfReader", d: PdfDictionary, width: int, height: int, bits: i
             return None
         kind, n = found
     row = (width * n * bits + 7) // 8
-    if row * height > filters.MAX_DECODED_SIZE or width > 1 << 24:
+    if row * height > filters.MAX_DECODED_SIZE or width > _MAX_COLUMNS or height > _MAX_ROWS:
         return None
-    samples = (samples + bytes(max(0, row * height - len(samples))))[:row * height]  # short data: zeros
+    lookups.decoded += 64 * height + max(0, row * height - len(samples))
+    samples = samples.ljust(row * height, b"\0")[:row * height]  # short data: zeros
 
     maximum = (1 << bits) - 1
     decode = reader.resolve(d.get("Decode"))
@@ -301,17 +314,19 @@ def _png(reader: "PdfReader", d: PdfDictionary, width: int, height: int, bits: i
         if kind == "indexed":  # Decode maps to an index (8.9.5.2)
             if values != [0.0, float(maximum)]:
                 low, high = values
-                samples = _map(samples, width, height, 1, bits, bits, [
+                samples = _map(samples, width, 1, bits, bits, [
                     [min(maximum, max(0, math.floor(low + v * (high - low) / maximum + 0.5))) for v in range(maximum + 1)]])
         elif values == [1.0, 0.0] * n:  # inverted: exact at the same depth
-            samples = _map(samples, width, height, n, bits, bits, [[maximum - v for v in range(maximum + 1)]] * n)
+            samples = _map(samples, width, n, bits, bits, [[maximum - v for v in range(maximum + 1)]] * n)
         elif values != [0.0, 1.0] * n:  # anything else: written with 8 bits a component (16 stays 16)
             out_bits = 16 if bits == 16 else 8
+            if bits < 8 and not lookups.room(width * n * height):
+                return None
             top = (1 << out_bits) - 1
             tables = [[min(top, max(0, math.floor((values[2 * c] + v * (values[2 * c + 1] - values[2 * c]) / maximum)
                                                   * top + 0.5))) for v in range(maximum + 1)] for c in range(n)]
-            samples = _map(samples, width, height, n, bits, out_bits, tables)
-            bits, maximum = out_bits, top
+            samples = _map(samples, width, n, bits, out_bits, tables)
+            bits = out_bits
             row = (width * n * bits + 7) // 8
     # A stencil mask paints where its sample is 0 (with the default Decode [0 1]):
     # as gray, painted is black, 0, so its samples are already the gray values.
@@ -323,58 +338,83 @@ def _png(reader: "PdfReader", d: PdfDictionary, width: int, height: int, bits: i
     if kind == "rgb" and bits >= 8:
         return _write_png(width, height, bits, 2, None, samples, row)
     # RGB of 1, 2 or 4 bits, and CMYK: 8-bit RGB.
-    out = bytearray()
-    for y in range(height):
-        line = _unpack(samples[y * row:(y + 1) * row], width * n, bits)
-        for x in range(width):
-            out += _rgb(kind, line[x * n:(x + 1) * n], bits)
-    return _write_png(width, height, 8, 2, None, bytes(out), width * 3)
+    if not lookups.room(width * 3 * height):
+        return None
+    return _write_png(width, height, 8, 2, None, _rgb(kind, samples, width, bits), width * 3)
 
 
-def _unpack(line: bytes, count: int, bits: int) -> list[int]:
-    if bits == 8:
-        return list(line[:count])
-    if bits == 16:
-        return [line[2 * i] << 8 | line[2 * i + 1] for i in range(count)]
-    per_byte = 8 // bits
-    mask = (1 << bits) - 1
-    return [(line[i // per_byte] >> (8 - bits * (i % per_byte + 1))) & mask for i in range(count)]
+def _unpack(samples: bytes, count: int, row: int, bits: int, values: Sequence[int]) -> bytes:
+    """Samples of 1, 2 or 4 bits, ``count`` of them in a row of ``row`` bytes, each as the byte ``values`` has for it."""
+    shifts = range(8 - bits, -1, -bits)
+    table = [bytes(values[byte >> shift & (1 << bits) - 1] for shift in shifts) for byte in range(256)]
+    out = b"".join(b"".join(map(table.__getitem__, samples[i:i + _BLOCK])) for i in range(0, len(samples), _BLOCK))
+    whole = row * 8 // bits
+    return out if whole == count else b"".join(out[i:i + count] for i in range(0, len(out), whole))
 
 
-def _pack(values: list[int], bits: int) -> bytes:
-    if bits == 8:
-        return bytes(values)
-    if bits == 16:
-        return b"".join(struct.pack(">H", v) for v in values)
-    per_byte = 8 // bits
-    out = bytearray((len(values) + per_byte - 1) // per_byte)
-    for i, v in enumerate(values):
-        out[i // per_byte] |= v << (8 - bits * (i % per_byte + 1))
-    return bytes(out)
-
-
-def _map(samples: bytes, width: int, height: int, n: int, bits: int, out_bits: int, tables: list[list[int]]) -> bytes:
+def _map(samples: bytes, width: int, n: int, bits: int, out_bits: int, tables: list[list[int]]) -> bytes:
     """Each sample through its component's table, from ``bits`` to ``out_bits`` a sample."""
+    if bits == 16:
+        values = array("H", samples)
+        if sys.byteorder == "little":
+            values.byteswap()
+        for c, table in enumerate(tables):
+            values[c::n] = array("H", map(table.__getitem__, values[c::n]))
+        if sys.byteorder == "little":
+            values.byteswap()
+        return values.tobytes()
     row = (width * n * bits + 7) // 8
-    out_row = (width * n * out_bits + 7) // 8
-    out = bytearray()
-    for y in range(height):
-        values = _unpack(samples[y * row:(y + 1) * row], width * n, bits)
-        out += _pack([tables[i % n][v] for i, v in enumerate(values)], out_bits).ljust(out_row, b"\0")
+    if bits == out_bits < 8:  # the same table for all components, so whole bytes can go through one
+        table, shifts = tables[0], range(0, 8, bits)
+        out = bytearray(samples.translate(bytes(
+            sum(table[byte >> shift & (1 << bits) - 1] << shift for shift in shifts) for byte in range(256))))
+        spare = -width * n * bits % 8  # at the end of each row
+        out[row - 1::row] = out[row - 1::row].translate(bytes(byte >> spare << spare for byte in range(256)))
+        return bytes(out)
+    if bits < 8:
+        samples = _unpack(samples, width * n, row, bits, range(1 << bits))
+    out = bytearray(samples)
+    for c, table in enumerate(tables):
+        out[c::n] = samples[c::n].translate(bytes(table).ljust(256, b"\0"))
     return bytes(out)
 
 
-def _rgb(kind: str, values: bytes | list[int], bits: int) -> bytes:
-    """One color as 8-bit RGB. CMYK is converted without color management:
+def _rgb(kind: str, samples: bytes, width: int, bits: int) -> bytes:
+    """Rows of colors as 8-bit RGB. CMYK is converted without color management:
     each of R, G and B is (1 - C)(1 - K) and so on."""
-    maximum = (1 << bits) - 1
-    v = [x >> 8 if bits == 16 else x * 255 // maximum for x in values]
-    if kind == "gray":
-        return bytes([v[0]] * 3)
+    n = {"gray": 1, "rgb": 3, "cmyk": 4}[kind]
+    if bits == 16:
+        samples = samples[::2]
+    elif bits < 8:
+        values = [v * 255 // ((1 << bits) - 1) for v in range(1 << bits)]
+        samples = _unpack(samples, width * n, (width * n * bits + 7) // 8, bits, values)
     if kind == "rgb":
-        return bytes(v[:3])
-    c, m, y, k = v[:4]
-    return bytes(((255 - x) * (255 - k) + 127) // 255 for x in (c, m, y))
+        return samples
+    out = bytearray(len(samples) // n * 3)
+    for i in range(3):
+        out[i::3] = samples if kind == "gray" else _over_black(samples[i::4], samples[3::4])
+    return bytes(out)
+
+
+def _over_black(ink: bytes, black: bytes) -> bytes:
+    """(1 - ink)(1 - black) of 8-bit samples, rounded."""
+    table = _products()
+    out = []
+    for i in range(0, len(ink), _BLOCK):
+        some, k = ink[i:i + _BLOCK], black[i:i + _BLOCK]
+        if k.count(k[0]) == len(k):  # often: 0
+            out.append(some.translate(table[k[0] << 8:(k[0] << 8) + 256]))
+            continue
+        pairs = bytearray(2 * len(some))
+        pairs[sys.byteorder == "big"::2] = some
+        pairs[sys.byteorder == "little"::2] = k
+        out.append(bytes(map(table.__getitem__, array("H", bytes(pairs)))))
+    return b"".join(out)
+
+
+@cache
+def _products() -> bytes:
+    return bytes(((255 - ink) * (255 - black) + 127) // 255 for black in range(256) for ink in range(256))
 
 
 def _chunk(kind: bytes, data: bytes) -> bytes:

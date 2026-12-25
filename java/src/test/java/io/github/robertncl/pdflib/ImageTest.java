@@ -235,7 +235,7 @@ class ImageTest {
         Image image = load("alpha-bomb.png");
         assertArrayEquals(new byte[12], decoded(image.getXObject()));
         assertArrayEquals(new byte[4], decoded(image.getSMask()));
-        assertEquals(18, Filters.inflatePrefix(FiltersTest.zlib(new byte[8 << 20]), 18).length);
+        assertEquals(18, Filters.inflate(FiltersTest.zlib(new byte[8 << 20]), 18).length);
     }
 
     @Test

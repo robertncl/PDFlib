@@ -307,7 +307,7 @@ public final class Image {
         byte[] pixels;
         try {
             // Data past what the size needs is ignored, as libpng does, and never inflated.
-            byte[] raw = Filters.inflatePrefix(idat.toArray(), (int) expected);
+            byte[] raw = Filters.inflate(idat.toArray(), expected);
             pixels = unfilter(raw, passes, (int) rowLength, h, channels, depth);
         } catch (PdfSyntaxException e) {
             throw new ImageFormatException("corrupt PNG image data: " + e.getMessage());

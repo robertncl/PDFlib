@@ -1641,7 +1641,10 @@ public sealed class Editor : IPageOwner
         }
 
         using var output = new MemoryStream();
-        PdfObject.WriteAscii(output, "%PDF-" + Reader.HeaderVersion + "\n");
+        // A damaged header is not worth keeping; the catalog's version still counts.
+        string header = Reader.HeaderVersion;
+        bool sound = header.Length == 3 && char.IsAsciiDigit(header[0]) && header[1] == '.' && char.IsAsciiDigit(header[2]);
+        PdfObject.WriteAscii(output, "%PDF-" + (sound ? header : "1.7") + "\n");
         output.Write(new byte[] { (byte)'%', 0xE2, 0xE3, 0xCF, 0xD3, (byte)'\n' });
         int size = objects.Count + 1;
         var positions = new long[size];
