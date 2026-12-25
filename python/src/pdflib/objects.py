@@ -435,6 +435,9 @@ class PdfDictionary(PdfObject, MutableMapping):
 
     def __init__(self, entries: Mapping[Any, Any] | Iterable[tuple[Any, Any]] = ()) -> None:
         self._entries: dict[str, PdfObject] = {}
+        if isinstance(entries, PdfDictionary):
+            self._entries.update(entries._entries)
+            return
         items = entries.items() if isinstance(entries, Mapping) else entries
         for key, value in items:
             self[key] = value

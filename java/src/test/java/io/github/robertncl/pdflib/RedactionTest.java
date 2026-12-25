@@ -154,11 +154,12 @@ class RedactionTest {
         looping.getDictionary().put("Resources", resources);
         List<double[]> areas = List.of(new double[] {0, 0, 50, 50});
         double[] identity = {1, 0, 0, 1, 0, 0};
-        Redactor.Result result = new Redactor(reader, areas, add).run("/Me Do".getBytes(StandardCharsets.ISO_8859_1),
-                resources, identity);
+        Redactor.Result result = new Redactor(reader, areas, add, copied -> { })
+                .run("/Me Do".getBytes(StandardCharsets.ISO_8859_1), resources, identity);
         assertTrue(result.resources() != null && added.size() <= 20);
         for (String junk : List.of("BT ) Tj ET", "1 2 3 re f [ (a) TJ", "BI /W 1 ID \0", "q ".repeat(1000) + "QQQQQ")) {
-            new Redactor(reader, areas, add).run(junk.getBytes(StandardCharsets.ISO_8859_1), new PdfDictionary(), identity);
+            new Redactor(reader, areas, add, copied -> { }).run(junk.getBytes(StandardCharsets.ISO_8859_1),
+                    new PdfDictionary(), identity);
         }
     }
 

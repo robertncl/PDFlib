@@ -156,11 +156,12 @@ def test_hostile_content():
     looping = PdfStream(b"/Me Do", PdfDictionary({"Subtype": PdfName("Form"), "BBox": [0, 0, 100, 100]}))
     resources = PdfDictionary({"XObject": PdfDictionary({"Me": looping})})
     looping.dictionary["Resources"] = resources
-    _, changed = Redactor(reader, [(0, 0, 50, 50)], add).run(b"/Me Do", resources, (1, 0, 0, 1, 0, 0))
+    redactor = Redactor(reader, [(0, 0, 50, 50)], add, lambda copied: None)
+    _, changed = redactor.run(b"/Me Do", resources, (1, 0, 0, 1, 0, 0))
     assert changed is not None and len(added) <= 20
     # Garbage content: no exception.
     for junk in (b"BT ) Tj ET", b"1 2 3 re f [ (a) TJ", b"BI /W 1 ID \x00", b"q " * 1000 + b"Q" * 5):
-        Redactor(reader, [(0, 0, 50, 50)], add).run(junk, PdfDictionary(), (1, 0, 0, 1, 0, 0))
+        Redactor(reader, [(0, 0, 50, 50)], add, lambda copied: None).run(junk, PdfDictionary(), (1, 0, 0, 1, 0, 0))
 
 
 def test_an_image_drawn_again_is_copied_once():

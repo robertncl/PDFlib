@@ -14,7 +14,7 @@ public class SharedObjectsTests
     private const string Image = "/Subtype/Image/Width 1/Height 1/BitsPerComponent 8/ColorSpace/DeviceGray";
 
     /// <summary>The objects of a file, by number: a catalog (1), a page tree node (2) with its pages (from 10), and more.</summary>
-    private sealed class Pdf
+    internal sealed class Pdf
     {
         private readonly SortedDictionary<int, string> _parts = new();
 
@@ -144,7 +144,7 @@ public class SharedObjectsTests
         Assert.Equal(10_001, new PdfReader(editor.ToBytes()).GetAnnotations(1999).Count);
         editor.FlattenFields();
         var e = Assert.Throws<PdfSyntaxException>(() => editor.ToBytes()); // each page would get a copy of its own
-        Assert.Contains("list more than 10000000 annotations, resources and content streams", e.Message);
+        Assert.Contains("copies more than 10000000 entries", e.Message);
         editor = new Editor(reader);
         for (int index = 0; index < 1000; index++)
         {

@@ -54,7 +54,7 @@ public sealed record PageImage(string Name, int Width, int Height, int BitsPerCo
     }
 
     /// <summary>Decoded color tables, by their stream, since many images can share one; and how much the images have come to.</summary>
-    private sealed class Lookups
+    internal sealed class Lookups
     {
         private readonly Dictionary<PdfStream, byte[]> _tables = new(ReferenceEqualityComparer.Instance);
 
@@ -65,11 +65,22 @@ public sealed record PageImage(string Name, int Width, int Height, int BitsPerCo
 
         public long NameBytes { get; set; }
 
+        /// <summary>
+        /// The data of a stream; <paramref name="bits"/> is what a sample has if the last filter decodes a sample at a time.
+        /// </summary>
         public byte[] Decode(PdfReader reader, PdfStream stream, int bits)
         {
             byte[] data = reader.DecodeStream(stream);
-            Decoded += data.Length * 8L / bits; // JBIG2 is decoded a bit at a time
+            Decoded += data.Length * 8L / bits;
             return data;
+        }
+
+        public void Check()
+        {
+            if (Decoded > MaxPageBytes)
+            {
+                throw new PdfSyntaxException($"the images of a page decode to more than {MaxPageBytes} bytes");
+            }
         }
 
         public byte[] Table(PdfReader reader, PdfStream stream)
@@ -118,10 +129,7 @@ public sealed record PageImage(string Name, int Width, int Height, int BitsPerCo
             if (image)
             {
                 output.Add(Image(reader, prefix + name, stream, lookups, decode));
-                if (lookups.Decoded > MaxPageBytes)
-                {
-                    throw new PdfSyntaxException($"the images of a page decode to more than {MaxPageBytes} bytes");
-                }
+                lookups.Check();
             }
             else
             {
@@ -137,7 +145,7 @@ public sealed record PageImage(string Name, int Width, int Height, int BitsPerCo
             : defaultValue;
 
     /// <summary>The full names of the filters; none if there are too many to decode.</summary>
-    private static List<string> Names(PdfReader reader, PdfDictionary d)
+    internal static List<string> Names(PdfReader reader, PdfDictionary d)
     {
         PdfObject? entry = reader.Resolve(d.Get("Filter"));
         if (entry is PdfArray { Count: > Filters.MaxFilters })

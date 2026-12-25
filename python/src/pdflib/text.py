@@ -921,8 +921,7 @@ class _Extractor:
         key = ref.number if isinstance(ref, PdfReference) else -1
         if key in self._form_stack or len(self._form_stack) >= _MAX_FORM_DEPTH:
             return  # a form that draws itself, or nesting too deep
-        matrix_array = r(form.dictionary.get("Matrix"))
-        matrix = (_matrix([r(x) for x in matrix_array]) if isinstance(matrix_array, PdfArray) else None) or _IDENTITY
+        matrix = form_matrix(self.reader, form)
         own = r(form.dictionary.get("Resources"))
         data = self.decoded(form)
         if data is None:
@@ -946,6 +945,13 @@ def _numbers(args: list[PdfObject], count: int) -> list[float] | None:
 def _matrix(args: list[PdfObject]) -> Matrix | None:
     values = _numbers(args, 6)
     return tuple(values) if values is not None else None
+
+
+def form_matrix(reader: "PdfReader", form: PdfStream) -> Matrix:
+    """A form's matrix: the first six numbers of its ``Matrix`` array (8.10.2)."""
+    array = reader.resolve(form.dictionary.get("Matrix"))
+    values = [reader.resolve(array[i]) for i in range(6)] if isinstance(array, PdfArray) and len(array) >= 6 else []
+    return _matrix(values) or _IDENTITY
 
 
 # -- reading order ---------------------------------------------------------------------
@@ -1005,14 +1011,19 @@ def extract_chunks(reader: "PdfReader", page: PdfDictionary) -> list[TextChunk]:
 
 
 def _extract(reader: "PdfReader", page: PdfDictionary) -> _Extractor:
-    r = reader.resolve
     resources = _inherited(reader, page, "Resources")
-    contents = r(page.get("Contents"))
-    streams = list(contents) if isinstance(contents, PdfArray) else [contents]
+    extractor = _Extractor(reader)
+    extractor.run(page_content(reader, page), resources if isinstance(resources, PdfDictionary) else None, _IDENTITY)
+    return extractor
+
+
+def page_content(reader: "PdfReader", page: PdfDictionary) -> bytes:
+    """A page's content streams as one (7.8.2)."""
+    contents = reader.resolve(page.get("Contents"))
     data = bytearray()
     decoded: dict[int, tuple[PdfStream, bytes]] = {}  # a page may list one stream many times
-    for item in streams:
-        stream = r(item)
+    for item in contents if isinstance(contents, PdfArray) else [contents]:
+        stream = reader.resolve(item)
         if isinstance(stream, PdfStream):
             if id(stream) not in decoded:
                 decoded[id(stream)] = (stream, reader.decode_stream(stream))
@@ -1020,10 +1031,8 @@ def _extract(reader: "PdfReader", page: PdfDictionary) -> _Extractor:
             if len(data) + len(part) + 1 > MAX_CONTENT_BYTES:
                 raise PdfSyntaxError(f"page content runs more than {MAX_CONTENT_BYTES} bytes")
             data += part
-            data += b"\n"  # streams split at token boundaries (7.8.2)
-    extractor = _Extractor(reader)
-    extractor.run(bytes(data), resources if isinstance(resources, PdfDictionary) else None, _IDENTITY)
-    return extractor
+            data += b"\n"  # streams split at token boundaries
+    return bytes(data)
 
 
 def extract_text(reader: "PdfReader", page: PdfDictionary) -> str:

@@ -92,12 +92,12 @@ def test_pages_with_the_same_annotations():
     editor.page(1998).rotate(90)
     assert len(PdfReader(editor.to_bytes()).annotations(1999)) == 10_001
     editor.flatten_fields()
-    with pytest.raises(PdfSyntaxError, match="list more than 10000000 annotations, resources and content streams"):
+    with pytest.raises(PdfSyntaxError, match="copies more than 10000000 entries"):
         editor.to_bytes()  # each page would get a copy of its own
     editor = Editor(reader)
     for index in range(1000):
         editor.page(index).draw_text("a", 9, 9)
-    with pytest.raises(PdfSyntaxError, match="list more than 10000000"):
+    with pytest.raises(PdfSyntaxError, match="copies more than 10000000"):
         editor.to_bytes()
 
 

@@ -150,9 +150,6 @@ public sealed class Editor : IPageOwner
 {
     private const int MaxInheritDepth = 64;
 
-    // The most annotations, resources and content streams that the changed pages may list, all together: each page
-    // gets a list of its own, though the file can have one for all of them.
-    private const int MaxListed = 10_000_000;
     private const int Flattened = 50; // what one annotation of a page being flattened counts for
     private static readonly double[] DefaultBox = { 0, 0, 612, 792 }; // US Letter, for a page without a MediaBox
 
@@ -701,7 +698,7 @@ public sealed class Editor : IPageOwner
     /// returns the page's annotations without those in the areas.
     /// </summary>
     private List<PdfObject> Redact(EditPage page, PdfDictionary d, List<PdfObject> annots, Changes c,
-        Func<PdfObject?, PdfObject> current, Dictionary<int, Redactor> redactors, HashSet<int> removed)
+        Func<PdfObject?, PdfObject> current, Copies copies, Dictionary<int, Redactor.Traces> redactors, HashSet<int> removed)
     {
         List<double[]> areas = page.Redactions;
         var kept = new List<PdfObject>();
@@ -754,26 +751,9 @@ public sealed class Editor : IPageOwner
             output.Add(entry);
         }
         PdfDictionary? resources = Inherited(Reader, d, "Resources") as PdfDictionary;
-        PdfObject contents = Reader.Resolve(d.Get("Contents"));
-        IEnumerable<PdfObject> streams = contents is PdfArray array ? array.Select(item => Reader.Resolve(item))
-            : new[] { contents };
-        var data = new MemoryStream();
-        bool first = true;
-        foreach (PdfObject stream in streams)
-        {
-            if (stream is PdfStream s)
-            {
-                if (!first)
-                {
-                    data.WriteByte((byte)'\n');
-                }
-                data.Write(Reader.DecodeStream(s));
-                first = false;
-            }
-        }
-        var redactor = new Redactor(Reader, areas, obj => c.Add(obj));
-        redactors[page.Reference.Number] = redactor;
-        Redactor.Result result = redactor.Run(data.ToArray(), resources, TextExtractor.Identity);
+        var redactor = new Redactor(Reader, areas, obj => c.Add(obj), copies.Count);
+        Redactor.Result result = redactor.Run(TextExtractor.PageContent(Reader, d), resources, TextExtractor.Identity);
+        redactors[page.Reference.Number] = redactor.Found; // its decoded images and fonts are not kept
         d.Set("Contents", c.Add(new PdfStream(Filters.FlateEncode(result.Content),
             new PdfDictionary().Set("Filter", new PdfName("FlateDecode")))));
         if (result.Resources is not null)
@@ -940,25 +920,16 @@ public sealed class Editor : IPageOwner
             }
         }
         Structure.AnnotationKeys keys = structure?.Keys ?? new Structure.AnnotationKeys(0);
-        var redactors = new Dictionary<int, Redactor>(); // of the redacted pages, by object number
+        var redactors = new Dictionary<int, Redactor.Traces>(); // of the redacted pages, by object number
         var removed = new HashSet<int>(); // the annotations removed from them
-        long listed = 0;
-        void Count(long items)
-        {
-            listed += items;
-            if (listed > MaxListed)
-            {
-                throw new PdfSyntaxException($"the changed pages list more than {MaxListed} annotations, resources and content streams");
-            }
-        }
-
+        var copies = new Copies();
         foreach (EditPage page in changed)
         {
             PdfDictionary d = Copy(page.Dictionary);
             var annots = new List<PdfObject>();
             if (Reader.Resolve(d.Get("Annots")) is PdfArray existingAnnots)
             {
-                Count((long)existingAnnots.Count * (page.Flatten ? Flattened : 1));
+                copies.Count(existingAnnots, page.Flatten ? (long)existingAnnots.Count * Flattened : 0);
                 annots.AddRange(existingAnnots);
             }
             var draws = new List<Forms.Draw>();
@@ -968,7 +939,7 @@ public sealed class Editor : IPageOwner
             }
             if (page.Redactions.Count > 0)
             {
-                annots = Redact(page, d, annots, c, Current, redactors, removed);
+                annots = Redact(page, d, annots, c, Current, copies, redactors, removed);
             }
             var layers = new List<(Page Layer, string Prefix)>();
             if (page.Under.Content.Data.Length > 0)
@@ -983,7 +954,8 @@ public sealed class Editor : IPageOwner
             {
                 PdfDictionary resources = Inherited(Reader, d, "Resources") as PdfDictionary ?? new PdfDictionary();
                 PdfDictionary xobjects = Reader.Resolve(resources.Get("XObject")) as PdfDictionary ?? new PdfDictionary();
-                Count((long)resources.Count + xobjects.Count);
+                copies.Count(resources);
+                copies.Count(xobjects);
                 resources = Copy(resources);
                 xobjects = Copy(xobjects);
                 var names = new Dictionary<string, string>();
@@ -1071,7 +1043,7 @@ public sealed class Editor : IPageOwner
                 var items = new List<PdfObject>();
                 if (resolved is PdfArray array)
                 {
-                    Count(array.Count);
+                    copies.Count(array);
                     items.AddRange(array);
                 }
                 else if (resolved is PdfStream)
@@ -1160,7 +1132,7 @@ public sealed class Editor : IPageOwner
         var rootRef = (PdfReference)catalogRef;
         if (redactors.Count > 0)
         {
-            PdfDictionary? treeRoot = StructureRedactor.Redact(Reader, redactors, removed,
+            PdfDictionary? treeRoot = StructureRedactor.Redact(Reader, redactors, removed, copies.Count,
                 (reference, obj) => c.Replaced[reference.Number] = (reference, obj));
             if (treeRoot is not null)
             {

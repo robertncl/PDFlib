@@ -57,17 +57,24 @@ public record PageImage(String name, int width, int height, int bitsPerComponent
     }
 
     /** Decoded color tables, by their stream, since many images can share one; and how much the images have come to. */
-    private static final class Lookups {
+    static final class Lookups {
         final Map<PdfStream, byte[]> tables = new IdentityHashMap<>();
         // The XObject dictionaries looked at: forms can share one, with each other or the page.
         final Set<PdfDictionary> listed = Collections.newSetFromMap(new IdentityHashMap<>());
         long decoded;
         long names;
 
+        /** The data of a stream; {@code bits} is what a sample has if the last filter decodes a sample at a time. */
         byte[] decode(PdfReader reader, PdfStream stream, int bits) {
             byte[] data = reader.decodeStream(stream);
-            decoded += data.length * 8L / bits; // JBIG2 is decoded a bit at a time
+            decoded += data.length * 8L / bits;
             return data;
+        }
+
+        void check() {
+            if (decoded > MAX_PAGE_BYTES) {
+                throw new PdfSyntaxException("the images of a page decode to more than " + MAX_PAGE_BYTES + " bytes");
+            }
         }
 
         byte[] table(PdfReader reader, PdfStream stream) {
@@ -109,9 +116,7 @@ public record PageImage(String name, int width, int height, int bitsPerComponent
             }
             if (image) {
                 out.add(image(reader, prefix + name, stream, lookups, decode));
-                if (lookups.decoded > MAX_PAGE_BYTES) {
-                    throw new PdfSyntaxException("the images of a page decode to more than " + MAX_PAGE_BYTES + " bytes");
-                }
+                lookups.check();
             } else {
                 walk(reader, stream.getDictionary().get("Resources"), prefix + name + "/", size, seen, depth + 1, out,
                         lookups, decode);
@@ -128,7 +133,7 @@ public record PageImage(String name, int width, int height, int bitsPerComponent
     }
 
     /** The full names of the filters; none if there are too many to decode. */
-    private static List<String> names(PdfReader reader, PdfDictionary d) {
+    static List<String> names(PdfReader reader, PdfDictionary d) {
         PdfObject filterEntry = reader.resolve(d.get("Filter"));
         List<String> names = new ArrayList<>();
         if (filterEntry instanceof PdfArray many && many.size() > Filters.MAX_FILTERS) {
