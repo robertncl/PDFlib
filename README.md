@@ -1678,4 +1678,7 @@ Java (`io.github.robertncl.pdflib`) and .NET (`PdfLib`) have the same classes:
 
 ## License
 
-MIT: see [LICENSE](LICENSE).
+MIT: see [LICENSE](LICENSE). The libraries need no other library at run time. They hold tables made
+from Adobe's font metrics and Unicode's character data, whose terms are in
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md); the wheel, the jar and the NuGet package carry
+both files.
