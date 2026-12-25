@@ -29,6 +29,9 @@ from .objects import PdfArray, PdfDictionary, PdfName, PdfStream, PdfString
 __all__ = ["Image", "ImageFormatError"]
 
 
+_MAX_ROWS = 1 << 22  # of a PNG to decode: rows of a few bytes are slow
+
+
 class ImageFormatError(ValueError):
     """The bytes are not a JPEG, PNG, GIF or BMP image this library can read."""
 
@@ -207,11 +210,12 @@ def _png(data: bytes) -> Image:
     row_length = (channels * depth * width + 7) // 8
     passes = _adam7(width, height) if interlace else [(0, 0, 1, 1, width, height)]
     expected = sum(((channels * depth * pw + 7) // 8 + 1) * ph for _, _, _, _, pw, ph in passes)
-    if max(expected, row_length * height) > MAX_DECODED_SIZE:
+    alpha_size = width * height if color_type == 3 and has_alpha else 0  # a byte a pixel
+    if max(expected, row_length * height, alpha_size) > MAX_DECODED_SIZE or height > _MAX_ROWS:
         raise ImageFormatError(f"PNG image is too large to decode ({width}x{height})")
     try:
         # Data past what the size needs is ignored, as libpng does, and never inflated.
-        pixels = _unfilter(inflate(bytes(idat), expected), passes, row_length, height, channels, depth)
+        pixels = _unfilter(inflate(bytes(idat), expected), passes, width, height, channels, depth)
     except PdfSyntaxError as e:
         raise ImageFormatError(f"corrupt PNG image data: {e}") from None
 
@@ -224,30 +228,33 @@ def _png(data: bytes) -> Image:
 
     if color_type == 3:
         assert transparency is not None
-        alpha = bytearray()
-        for y in range(height):
-            row = pixels[y * row_length : (y + 1) * row_length]
-            for x in range(width):
-                bit = x * depth
-                index = (row[bit // 8] >> (8 - depth - bit % 8)) & ((1 << depth) - 1)
-                alpha.append(transparency[index] if index < len(transparency) else 255)
-        color = pixels[: row_length * height]
+        opacity = transparency[:256].ljust(256, b"\xff")
+        if depth < 8:
+            alpha = b"".join([_unpack(pixels[y * row_length : (y + 1) * row_length], width, depth).translate(opacity)
+                              for y in range(height)])
+        else:
+            alpha = pixels.translate(opacity)
+        color = pixels
         color_bits, alpha_bits = depth, 8
     else:
         sample = depth // 8  # bytes per sample: 1 or 2
-        color_bytes = (channels - 1) * sample
-        color, alpha = bytearray(), bytearray()
-        pixel = channels * sample
-        for start in range(0, width * height * pixel, pixel):
-            color += pixels[start : start + color_bytes]
-            alpha += pixels[start + color_bytes : start + pixel]
+        color = _bytes_of(pixels, channels * sample, 0, (channels - 1) * sample)
+        alpha = _bytes_of(pixels, channels * sample, (channels - 1) * sample, sample)
         color_bits = alpha_bits = depth
 
     d = _image_dict(width, height, color_space, color_bits)
     d["Filter"] = PdfName("FlateDecode")
     soft = _image_dict(width, height, PdfName("DeviceGray"), alpha_bits)
     soft["Filter"] = PdfName("FlateDecode")
-    return Image(width, height, PdfStream(zlib.compress(bytes(color)), d), PdfStream(zlib.compress(bytes(alpha)), soft))
+    return Image(width, height, PdfStream(zlib.compress(color), d), PdfStream(zlib.compress(alpha), soft))
+
+
+def _bytes_of(pixels: bytes, size: int, first: int, count: int) -> bytes:
+    """Some of the ``size`` bytes of each pixel."""
+    out = bytearray(len(pixels) // size * count)
+    for i in range(count):
+        out[i::count] = pixels[first + i :: size]
+    return bytes(out)
 
 
 # The seven passes of Adam7: the first column and row of each, and the steps between them.
@@ -265,9 +272,10 @@ def _adam7(width: int, height: int) -> list[tuple[int, int, int, int, int, int]]
     return passes
 
 
-def _unfilter(raw: bytes, passes: list[tuple[int, int, int, int, int, int]], row_length: int, height: int,
+def _unfilter(raw: bytes, passes: list[tuple[int, int, int, int, int, int]], width: int, height: int,
               channels: int, depth: int) -> bytes:
     """Undo the row filters of each pass and put its pixels in place: the image's rows, packed."""
+    row_length = (channels * depth * width + 7) // 8
     if len(passes) == 1 and passes[0][2] == 1:  # not interlaced: one pass of the whole image
         parms = PdfDictionary({"Predictor": 15, "Colors": channels, "BitsPerComponent": depth,
                                "Columns": passes[0][4]})
@@ -275,10 +283,10 @@ def _unfilter(raw: bytes, passes: list[tuple[int, int, int, int, int, int]], row
         if len(pixels) < row_length * height:
             raise ImageFormatError("PNG image data is too short")
         return pixels[: row_length * height]
-    out = bytearray(row_length * height)
     pos = 0
-    bpp = channels * depth // 8  # bytes per pixel, for 8 and 16 bits
-    for x0, y0, dx, dy, pw, ph in passes:
+    parts = []
+    for part in passes:
+        _, _, _, _, pw, ph = part
         pass_row = (channels * depth * pw + 7) // 8
         size = (pass_row + 1) * ph
         parms = PdfDictionary({"Predictor": 15, "Colors": channels, "BitsPerComponent": depth, "Columns": pw})
@@ -286,22 +294,38 @@ def _unfilter(raw: bytes, passes: list[tuple[int, int, int, int, int, int]], row
         pos += size
         if len(rows) < pass_row * ph:
             raise ImageFormatError("PNG image data is too short")
+        parts.append((part, pass_row, rows))
+    if depth < 8:
+        return b"".join([_deinterlaced(parts, y, width, depth) for y in range(height)])
+    out = bytearray(row_length * height)
+    bpp = channels * depth // 8  # bytes per pixel
+    for (x0, y0, dx, dy, pw, ph), pass_row, rows in parts:
+        step = dx * bpp
         for j in range(ph):
             source = rows[j * pass_row : (j + 1) * pass_row]
             base = (y0 + j * dy) * row_length
-            if depth >= 8:
-                step = dx * bpp
-                for k in range(bpp):  # each byte of a pixel, for every pixel of the row at once
-                    start = base + x0 * bpp + k
-                    out[start : start + (pw - 1) * step + 1 : step] = source[k::bpp]
-            else:  # one sample a pixel (gray or palette), several pixels a byte
-                ones = (1 << depth) - 1
-                for i in range(pw):
-                    bit = i * depth
-                    value = (source[bit >> 3] >> (8 - depth - (bit & 7))) & ones
-                    at = (x0 + i * dx) * depth
-                    out[base + (at >> 3)] |= value << (8 - depth - (at & 7))
+            for k in range(bpp):  # each byte of a pixel, for every pixel of the row at once
+                start = base + x0 * bpp + k
+                out[start : start + (pw - 1) * step + 1 : step] = source[k::bpp]
     return bytes(out)
+
+
+_COLUMNS = 1 << 16  # how many pixels are put together at once, for not much more memory than the image needs
+
+
+def _deinterlaced(parts: list[tuple[tuple[int, int, int, int, int, int], int, bytes]], y: int, width: int,
+                  depth: int) -> bytes:
+    """A row of an image with several pixels a byte, from the rows of the passes."""
+    out = []
+    for first in range(0, width, _COLUMNS):
+        line = bytearray(min(_COLUMNS, width - first))
+        for (x0, y0, dx, dy, pw, _), pass_row, rows in parts:
+            count = min(_COLUMNS // dx, pw - first // dx)
+            if y >= y0 and (y - y0) % dy == 0 and count > 0:
+                start = (y - y0) // dy * pass_row + first // dx * depth // 8
+                line[x0::dx] = _unpack(rows[start : start + (count * depth + 7) // 8], count, depth)
+        out.append(_pack(line, depth))
+    return b"".join(out)
 
 
 def _indexed(width: int, height: int, palette: bytes) -> PdfDictionary:
@@ -615,13 +639,23 @@ def _scaled(value: int, channel: tuple[int, int, int]) -> int:
 
 
 _UNPACK = {bits: [bytes((b >> (8 - bits * (k + 1))) & ((1 << bits) - 1) for k in range(8 // bits)) for b in range(256)]
-           for bits in (1, 4)}
+           for bits in (1, 2, 4)}
 
 
 def _unpack(row: bytes, width: int, bits: int) -> bytes:
-    """A row of 1- or 4-bit indexes as one byte each."""
+    """A row of 1-, 2- or 4-bit indexes as one byte each."""
     table = _UNPACK[bits]
     return b"".join(table[b] for b in row)[:width]
+
+
+def _pack(row: bytes, bits: int) -> bytes:
+    """The reverse: a byte each as 1, 2 or 4 bits, the last byte filled up with zeros."""
+    value = int(row.translate(_DIGITS), 1 << bits)
+    size = (len(row) * bits + 7) // 8
+    return (value << 8 * size - len(row) * bits).to_bytes(size, "big")
+
+
+_DIGITS = b"0123456789abcdef".ljust(256, b"0")
 
 
 def _rle(data: bytes, width: int, height: int, bits: int) -> bytearray:

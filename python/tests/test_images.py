@@ -84,6 +84,24 @@ def test_interlaced_png_gives_the_same_pixels(name):
         assert decoded(interlaced.smask) == decoded(plain.smask)
 
 
+def test_interlaced_png_of_wide_rows():
+    width, height, rows = 70_001, 3, []
+    pixels = [[(x * 7 + y * x // 5) % 11 % 4 for x in range(width)] for y in range(height)]
+    for x0, y0, dx, dy in ((0, 0, 8, 8), (4, 0, 8, 8), (0, 4, 4, 8), (2, 0, 4, 4), (0, 2, 2, 4), (1, 0, 2, 2), (0, 1, 1, 2)):
+        for row in pixels[y0::dy]:
+            rows.append(b"\0" + packed(row[x0::dx]))
+    header = width.to_bytes(4, "big") + height.to_bytes(4, "big") + bytes([2, 0, 0, 0, 1])
+    image = Image.from_bytes(b"\x89PNG\r\n\x1a\n" + png_chunk(b"IHDR", header)
+                             + png_chunk(b"IDAT", zlib.compress(b"".join(rows))) + png_chunk(b"IEND", b""))
+    assert decoded(image.xobject) == b"".join(packed(row) for row in pixels)
+
+
+def packed(row):
+    """Samples of 2 bits, 4 a byte."""
+    row = row + [0] * (-len(row) % 4)
+    return bytes(a << 6 | b << 4 | c << 2 | d for a, b, c, d in zip(row[0::4], row[1::4], row[2::4], row[3::4]))
+
+
 def test_png_alpha_inflation_is_bounded_by_its_size():
     # 2x2 RGBA whose image data inflates to 8 MiB; only the 18 bytes the size
     # needs are inflated and the rest is ignored, as libpng does.
@@ -99,10 +117,15 @@ def test_png_alpha_inflation_is_bounded_by_its_size():
     assert decoded(image.smask) == bytes(4)
 
 
-def test_png_too_large_to_split_alpha():
-    header = (100_000).to_bytes(4, "big") * 2 + bytes([8, 6, 0, 0, 0])
-    data = (b"\x89PNG\r\n\x1a\n" + png_chunk(b"IHDR", header) + png_chunk(b"IDAT", zlib.compress(b"\x00"))
-            + png_chunk(b"IEND", b""))
+@pytest.mark.parametrize("width, height, depth, kind", [
+    (100_000, 100_000, 8, 6),
+    (1, 5_000_000, 8, 6),  # not much data, but too many rows
+    (20_000, 20_000, 1, 3),  # 50 MB, but its alpha has a byte a pixel
+])
+def test_png_too_large_to_split_alpha(width, height, depth, kind):
+    header = width.to_bytes(4, "big") + height.to_bytes(4, "big") + bytes([depth, kind, 0, 0, 0])
+    data = (b"\x89PNG\r\n\x1a\n" + png_chunk(b"IHDR", header) + png_chunk(b"PLTE", bytes(6))
+            + png_chunk(b"tRNS", bytes(1)) + png_chunk(b"IDAT", zlib.compress(b"\x00")) + png_chunk(b"IEND", b""))
     with pytest.raises(ImageFormatError, match="too large"):
         Image.from_bytes(data)
 

@@ -49,7 +49,14 @@ public static class Filters
     /// <param name="maxSize">The most bytes any filter may produce; more throws
     /// <see cref="PdfSyntaxException"/>.</param>
     public static byte[] Decode(byte[] data, PdfObject? filters, PdfObject? parms = null,
-        int maxSize = MaxDecodedSize)
+        int maxSize = MaxDecodedSize) =>
+        DecodeWith(data, filters, parms, maxSize, entry => entry is PdfStream s
+            ? new Jbig2.Shared(Decode(s.Data, s.Dictionary.Get("Filter"), s.Dictionary.Get("DecodeParms"), maxSize), maxSize)
+            : null);
+
+    /// <summary>The same, with a function for what a JBIG2Globals entry defines.</summary>
+    internal static byte[] DecodeWith(byte[] data, PdfObject? filters, PdfObject? parms, int maxSize,
+        Func<PdfObject?, Jbig2.Shared?> shared)
     {
         IReadOnlyList<PdfObject> names = AsList(filters);
         if (names.Count > MaxFilters)
@@ -64,7 +71,7 @@ public static class Filters
                 throw new PdfSyntaxException($"filter is not a name: {names[i]}");
             }
             PdfObject? parm = i < parmList.Count ? parmList[i] : null;
-            data = DecodeOne(data, name.Value, parm as PdfDictionary, maxSize);
+            data = DecodeOne(data, name.Value, parm as PdfDictionary, maxSize, shared);
         }
         return data;
     }
@@ -76,7 +83,8 @@ public static class Filters
         _ => new[] { value },
     };
 
-    private static byte[] DecodeOne(byte[] data, string name, PdfDictionary? parms, int maxSize)
+    private static byte[] DecodeOne(byte[] data, string name, PdfDictionary? parms, int maxSize,
+        Func<PdfObject?, Jbig2.Shared?> shared)
     {
         name = Aliases.GetValueOrDefault(name, name);
         return name switch
@@ -92,9 +100,7 @@ public static class Filters
                 BoolParm(parms, "EndOfBlock", true), BoolParm(parms, "BlackIs1", false), maxSize), // 7.4.6, Table 11
             "DCTDecode" => Jpeg.Decode(data, parms?.Get("ColorTransform") is PdfInteger t
                 ? t.Value == 0 ? 0 : t.Value == 1 ? 1 : 2 : null, maxSize), // 7.4.8, Table 13
-            "JBIG2Decode" => Jbig2.Decode(data, parms?.Get("JBIG2Globals") is PdfStream shared
-                ? Decode(shared.Data, shared.Dictionary.Get("Filter"), shared.Dictionary.Get("DecodeParms"), maxSize)
-                : Array.Empty<byte>(), maxSize), // 7.4.7, Table 12
+            "JBIG2Decode" => Jbig2.Decode(data, parms is not null ? shared(parms.Get("JBIG2Globals")) : null, maxSize), // 7.4.7, Table 12
             "JPXDecode" => Jpx.Decode(data, maxSize), // 7.4.9
             _ => throw new PdfUnsupportedException($"the {name} filter is not supported yet"),
         };

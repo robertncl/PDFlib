@@ -305,6 +305,9 @@ public sealed class PdfStream : PdfObject
         set => _data = (byte[])value.Clone();
     }
 
+    /// <summary>The data itself, not a copy.</summary>
+    internal byte[] Raw => _data;
+
     /// <summary>Always throws: a stream can only be written as an indirect object.</summary>
     public override void WriteTo(Stream output) => throw new InvalidOperationException(MustBeIndirect);
 

@@ -231,13 +231,21 @@ public class ImageTests
     [Fact]
     public void PngTooLargeToSplitAlpha()
     {
+        TooLarge(100_000, 100_000, 8, 6);
+        TooLarge(1, 5_000_000, 8, 6); // not much data, but too many rows
+        TooLarge(20_000, 20_000, 1, 3); // 50 MB, but its alpha has a byte a pixel
+    }
+
+    private static void TooLarge(int width, int height, byte depth, byte kind)
+    {
         var header = new byte[13];
-        System.Buffers.Binary.BinaryPrimitives.WriteInt32BigEndian(header, 100_000);
-        System.Buffers.Binary.BinaryPrimitives.WriteInt32BigEndian(header.AsSpan(4), 100_000);
-        header[8] = 8;
-        header[9] = 6;
+        System.Buffers.Binary.BinaryPrimitives.WriteInt32BigEndian(header, width);
+        System.Buffers.Binary.BinaryPrimitives.WriteInt32BigEndian(header.AsSpan(4), height);
+        header[8] = depth;
+        header[9] = kind;
         byte[] png = new byte[] { 0x89, (byte)'P', (byte)'N', (byte)'G', 13, 10, 26, 10 }
-            .Concat(PngChunk("IHDR", header)).Concat(PngChunk("IDAT", Zlib(new byte[1])))
+            .Concat(PngChunk("IHDR", header)).Concat(PngChunk("PLTE", new byte[6]))
+            .Concat(PngChunk("tRNS", new byte[1])).Concat(PngChunk("IDAT", Zlib(new byte[1])))
             .Concat(PngChunk("IEND", Array.Empty<byte>())).ToArray();
         var e = Assert.Throws<ImageFormatException>(() => Image.FromBytes(png));
         Assert.Contains("too large", e.Message);

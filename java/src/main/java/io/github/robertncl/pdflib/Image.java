@@ -19,6 +19,8 @@ import java.util.zip.Deflater;
  */
 public final class Image {
 
+    private static final int MAX_ROWS = 1 << 22; // of a PNG to decode: rows of a few bytes are slow
+
     private final int width;
     private final int height;
     private final PdfStream xobject;
@@ -301,7 +303,8 @@ public final class Image {
         for (int[] p : passes) {
             expected += (((long) channels * depth * p[4] + 7) / 8 + 1) * p[5];
         }
-        if (Math.max(expected, rowLength * h) > Filters.MAX_DECODED_SIZE) {
+        long alphaSize = colorType == 3 && hasAlpha ? (long) w * h : 0; // a byte a pixel
+        if (Math.max(Math.max(expected, rowLength * h), alphaSize) > Filters.MAX_DECODED_SIZE || h > MAX_ROWS) {
             throw new ImageFormatException("PNG image is too large to decode (" + w + "x" + h + ")");
         }
         byte[] pixels;

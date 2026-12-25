@@ -23,6 +23,8 @@ public class ImageFormatException : ArgumentException
 /// </summary>
 public sealed class Image
 {
+    private const int MaxRows = 1 << 22; // of a PNG to decode: rows of a few bytes are slow
+
     internal Image(int width, int height, PdfStream xobject, PdfStream? smask)
     {
         Width = width;
@@ -303,7 +305,8 @@ public sealed class Image
         {
             expected += (((long)channels * depth * p[4] + 7) / 8 + 1) * p[5];
         }
-        if (Math.Max(expected, rowLength * h) > Filters.MaxDecodedSize)
+        long alphaSize = colorType == 3 && hasAlpha ? (long)w * h : 0; // a byte a pixel
+        if (Math.Max(Math.Max(expected, rowLength * h), alphaSize) > Filters.MaxDecodedSize || h > MaxRows)
         {
             throw new ImageFormatException($"PNG image is too large to decode ({w}x{h})");
         }

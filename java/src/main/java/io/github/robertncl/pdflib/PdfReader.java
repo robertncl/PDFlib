@@ -13,6 +13,7 @@ import java.util.Collections;
 import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -78,6 +79,14 @@ public final class PdfReader {
     // Decoded object streams are kept to read more objects from them, up to this many bytes in all.
     private static final long OBJECT_STREAM_CACHE = 64L * 1024 * 1024;
     private long objectStreamBytes;
+    // What JBIG2Globals streams define is kept for other images, up to this many pixels in all.
+    private static final long GLOBALS_CACHE = 1 << 26;
+
+    private record Globals(byte[] data, Jbig2.Shared shared) {
+    }
+
+    private final Map<PdfStream, Globals> globals = new IdentityHashMap<>();
+    private long globalsSize;
     private long xrefRows;
     private PdfDictionary trailer = new PdfDictionary();
     // The newest cross-reference section, for incremental updates (7.5.6): its offset (null after
@@ -638,22 +647,35 @@ public final class PdfReader {
         PdfObject parms = resolve(d.get("DecodeParms"));
         if (parms instanceof PdfArray array) {
             PdfArray resolved = new PdfArray();
-            array.items().forEach(p -> resolved.add(withGlobals(resolve(p))));
+            for (int i = 0; i < array.size() && i < Filters.MAX_FILTERS; i++) {
+                resolved.add(resolve(array.get(i)));
+            }
             parms = resolved;
         }
-        return Filters.decode(stream.getData(), resolve(d.get("Filter")), withGlobals(parms));
+        return Filters.decodeWith(stream.getData(), resolve(d.get("Filter")), parms, Filters.MAX_DECODED_SIZE,
+                this::sharedSegments);
     }
 
-    /** A filter's parameters, with the JBIG2Globals stream in them. */
-    private PdfObject withGlobals(PdfObject parms) {
-        if (!(parms instanceof PdfDictionary own) || !(resolve(own.get("JBIG2Globals")) instanceof PdfStream shared)) {
-            return parms;
+    /** What a JBIG2Globals stream defines; often all images of a document share one. */
+    Jbig2.Shared sharedSegments(PdfObject entry) {
+        if (!(resolve(entry) instanceof PdfStream stream)) {
+            return null;
         }
-        PdfDictionary d = shared.getDictionary();
-        PdfDictionary out = new PdfDictionary(own.entries());
-        out.put("JBIG2Globals", new PdfStream(
-                Filters.decode(shared.getData(), resolve(d.get("Filter")), resolve(d.get("DecodeParms")))));
-        return out;
+        Globals kept = globals.get(stream);
+        if (kept != null && kept.data == stream.raw()) {
+            return kept.shared;
+        }
+        PdfDictionary d = stream.getDictionary();
+        byte[] decoded = Filters.decode(stream.getData(), resolve(d.get("Filter")), resolve(d.get("DecodeParms")));
+        Jbig2.Shared shared = new Jbig2.Shared(decoded, Filters.MAX_DECODED_SIZE);
+        long size = shared.work + decoded.length;
+        if (globalsSize + size > GLOBALS_CACHE) {
+            globals.clear();
+            globalsSize = 0;
+        }
+        globals.put(stream, new Globals(stream.raw(), shared));
+        globalsSize += size;
+        return shared;
     }
 
     // -- cross-reference information ---------------------------------------

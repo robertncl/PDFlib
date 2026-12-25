@@ -57,6 +57,10 @@ public sealed class PdfReader
     // Decoded object streams are kept to read more objects from them, up to this many bytes in all.
     private const long ObjectStreamCache = 64L * 1024 * 1024;
     private long _objectStreamBytes;
+    // What JBIG2Globals streams define is kept for other images, up to this many pixels in all.
+    private const long GlobalsCache = 1 << 26;
+    private readonly Dictionary<PdfStream, (byte[] Data, Jbig2.Shared Shared)> _globals = new(ReferenceEqualityComparer.Instance);
+    private long _globalsSize;
     private long _xrefRows;
     private SecurityHandler? _security;
     private int _encryptNumber;
@@ -559,26 +563,34 @@ public sealed class PdfReader
         PdfObject? parms = Resolve(d.Get("DecodeParms"));
         if (parms is PdfArray array)
         {
-            parms = new PdfArray(array.Select(p => (object?)WithGlobals(Resolve(p))));
+            parms = new PdfArray(array.Take(Filters.MaxFilters).Select(p => (object?)Resolve(p)));
         }
-        return Filters.Decode(stream.Data, Resolve(d.Get("Filter")), WithGlobals(parms));
+        return Filters.DecodeWith(stream.Data, Resolve(d.Get("Filter")), parms, Filters.MaxDecodedSize, SharedSegments);
     }
 
-    /// <summary>A filter's parameters, with the JBIG2Globals stream in them.</summary>
-    private PdfObject? WithGlobals(PdfObject? parms)
+    /// <summary>What a JBIG2Globals stream defines; often all images of a document share one.</summary>
+    internal Jbig2.Shared? SharedSegments(PdfObject? entry)
     {
-        if (parms is not PdfDictionary own || Resolve(own.Get("JBIG2Globals")) is not PdfStream shared)
+        if (Resolve(entry) is not PdfStream stream)
         {
-            return parms;
+            return null;
         }
-        var output = new PdfDictionary();
-        foreach (string key in own.Keys)
+        if (_globals.TryGetValue(stream, out (byte[] Data, Jbig2.Shared Shared) kept) && kept.Data == stream.Raw)
         {
-            output.Set(key, own.Get(key));
+            return kept.Shared;
         }
-        output.Set("JBIG2Globals", new PdfStream(Filters.Decode(shared.Data, Resolve(shared.Dictionary.Get("Filter")),
-            Resolve(shared.Dictionary.Get("DecodeParms")))));
-        return output;
+        PdfDictionary d = stream.Dictionary;
+        byte[] decoded = Filters.Decode(stream.Data, Resolve(d.Get("Filter")), Resolve(d.Get("DecodeParms")));
+        var shared = new Jbig2.Shared(decoded, Filters.MaxDecodedSize);
+        long size = shared.Work + decoded.Length;
+        if (_globalsSize + size > GlobalsCache)
+        {
+            _globals.Clear();
+            _globalsSize = 0;
+        }
+        _globals[stream] = (stream.Raw, shared);
+        _globalsSize += size;
+        return shared;
     }
 
     // -- cross-reference information ---------------------------------------

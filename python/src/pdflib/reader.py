@@ -13,7 +13,7 @@ import os
 import re
 from typing import TYPE_CHECKING, BinaryIO, Union
 
-from . import filters
+from . import _jbig2, filters
 from .errors import PdfError, PdfSyntaxError
 from .objects import (
     NULL,
@@ -59,6 +59,8 @@ _MAX_NESTED_LOADS = 32  # objects being read at once; a few suffice for any real
 _MIN_OBJECT_LIMIT = 1 << 18
 #: Decoded object streams are kept to read more objects from them, up to this many bytes in all.
 _OBJECT_STREAM_CACHE = 64 * 1024 * 1024
+#: What JBIG2Globals streams define is kept for other images, up to this many pixels in all.
+_GLOBALS_CACHE = 1 << 26
 
 
 class PdfReader:
@@ -93,6 +95,8 @@ class PdfReader:
         self._cache: dict[int, PdfObject] = {}
         self._object_streams: dict[int, tuple[bytes, list[tuple[int, int]], list[int], dict[int, int]]] = {}
         self._object_stream_bytes = 0
+        self._globals: dict[int, tuple[PdfStream, bytes, _jbig2.Shared]] = {}
+        self._globals_size = 0
         self._max_objects = max(len(self.data), _MIN_OBJECT_LIMIT)
         self._resolving: set[int] = set()
         # Sorted offsets where objects (or cross-reference sections) start. An
@@ -459,24 +463,30 @@ class PdfReader:
 
     def _decode(self, stream: PdfStream) -> bytes:
         d = stream.dictionary
-        return filters.decode(stream.data, self.resolve(d.get("Filter")), self._with_globals(d.get("DecodeParms")))
-
-    def _with_globals(self, parms: PdfObject | None) -> PdfObject:
-        """A stream's DecodeParms resolved, with the JBIG2Globals stream in it."""
-        parms = self.resolve(parms)
+        parms = self.resolve(d.get("DecodeParms"))
         if isinstance(parms, PdfArray):
-            return PdfArray([self._own_globals(self.resolve(p)) for p in parms])
-        return self._own_globals(parms)
+            parms = PdfArray([self.resolve(p) for p in parms[:filters.MAX_FILTERS]])
+        return filters.decode_with(stream.data, self.resolve(d.get("Filter")), parms, filters.MAX_DECODED_SIZE,
+                                   self._shared_segments)
 
-    def _own_globals(self, parms: PdfObject) -> PdfObject:
-        shared = self.resolve(parms.get("JBIG2Globals")) if isinstance(parms, PdfDictionary) else None
-        if not isinstance(parms, PdfDictionary) or not isinstance(shared, PdfStream):
-            return parms
-        d = shared.dictionary
-        parms = PdfDictionary(parms)
-        parms["JBIG2Globals"] = PdfStream(
-            filters.decode(shared.data, self.resolve(d.get("Filter")), self.resolve(d.get("DecodeParms"))))
-        return parms
+    def _shared_segments(self, entry: PdfObject | None) -> _jbig2.Shared | None:
+        """What a JBIG2Globals stream defines; often all images of a document share one."""
+        stream = self.resolve(entry)
+        if not isinstance(stream, PdfStream):
+            return None
+        kept = self._globals.get(id(stream))
+        if kept is not None and kept[0] is stream and kept[1] is stream.data:
+            return kept[2]
+        d = stream.dictionary
+        data = filters.decode(stream.data, self.resolve(d.get("Filter")), self.resolve(d.get("DecodeParms")))
+        shared = _jbig2.Shared(data, filters.MAX_DECODED_SIZE)
+        size = shared.work + len(data)
+        if self._globals_size + size > _GLOBALS_CACHE:
+            self._globals.clear()
+            self._globals_size = 0
+        self._globals[id(stream)] = (stream, stream.data, shared)
+        self._globals_size += size
+        return shared
 
     # -- cross-reference information ---------------------------------------
 
