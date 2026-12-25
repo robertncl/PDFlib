@@ -606,6 +606,11 @@ Style sheets are bounded too: a document whose rules would take more than 50 mil
 (each element, times the rules that may select it and their declarations) is refused before
 anything is drawn.
 
+So are tables, as a few bytes can ask for very many cells: `colspan=1000` leaves 999 empty cells in
+every shorter row, and header rows repeat on every page. A document whose tables would draw more than
+about a million cells that are not in its markup is refused, too. Every cell in the markup allows two
+more, so a long table has room for its headers.
+
 Not supported: positioning, grid layout, `inline-flex`, `align-content`, borders and padding drawn as boxes,
 rich text inside table cells (each cell is plain text in one style),
 backgrounds behind tables, scripts, forms, and CSS selectors beyond the simple ones above. A table

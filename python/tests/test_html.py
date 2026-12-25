@@ -251,3 +251,17 @@ def test_hostile_input_is_bounded():
     assert not document.pages
     # a weight with more digits than Python's int() takes
     assert text(render('<p style="font-weight: ' + "0" * 5000 + '700">heavy</p>')) == ["heavy"]
+
+
+def test_tables_with_far_more_columns_than_cells_are_refused():
+    for page in (
+            "<table border=1><tr><td colspan=1000>a" + "<tr><td>b" * 2000 + "</table>",  # empty cells
+            "<table><tr>" + "<td colspan=1000>" * 10000 + "</table>",  # columns
+            "<table><tr>" + "<td colspan=1000 rowspan=60000>" * 100 + "<tr>" * 1000 + "</table>",  # rows of many columns
+            # tables that are only measured, to place others next to them
+            "<div style='float:left'><table><tr><td colspan=1000>a" + "<tr><td>b" * 1200 + "</table></div>"):
+        with pytest.raises(ValueError, match="steps beyond their cells"):
+            render(page)
+    # the usual ways to write a cell that spans every column
+    usual = render("<table border=1><tr><td colspan=100>title" + "<tr><td>a<td>b<td>c" * 300 + "</table>")
+    assert text(usual)[0].startswith("title\nabc\nabc\n")

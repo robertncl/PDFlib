@@ -217,4 +217,21 @@ class HtmlTest {
                 "<style>" + "p{color:red}".repeat(10000) + "</style>" + "<p>x".repeat(5000)));
         assertEquals(0, document.getPages().size());
     }
+
+    @Test
+    void tablesWithFarMoreColumnsThanCellsAreRefused() {
+        for (String page : List.of(
+                "<table border=1><tr><td colspan=1000>a" + "<tr><td>b".repeat(2000) + "</table>", // empty cells
+                "<table><tr>" + "<td colspan=1000>".repeat(10000) + "</table>", // columns
+                // rows of many columns
+                "<table><tr>" + "<td colspan=1000 rowspan=60000>".repeat(100) + "<tr>".repeat(1000) + "</table>",
+                // tables that are only measured, to place others next to them
+                "<div style='float:left'><table><tr><td colspan=1000>a" + "<tr><td>b".repeat(1200) + "</table></div>")) {
+            Exception e = assertThrows(IllegalArgumentException.class, () -> render(page, null));
+            assertTrue(e.getMessage().contains("steps beyond their cells"), e.getMessage());
+        }
+        // the usual ways to write a cell that spans every column
+        assertTrue(text(render("<table border=1><tr><td colspan=100>title" + "<tr><td>a<td>b<td>c".repeat(300)
+                + "</table>", null)).get(0).startsWith("title\nabc\nabc\n"));
+    }
 }

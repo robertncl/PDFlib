@@ -113,6 +113,32 @@ public sealed record TableResult(Page Page, int NextRow, double Bottom)
 /// </remarks>
 public sealed class Table
 {
+    /// <summary>
+    /// The most work the tables of an HTML document may take beyond the cells it has, in steps. A cell
+    /// that fills up a row, or is drawn again on another page, takes 100; each column but the first that a
+    /// cell adds takes 50; a character of a header row drawn again, and a row that a cell of a row above
+    /// reaches into, 10; and a column of a row 2. Each cell the document has makes it 200 more.
+    /// </summary>
+    internal const long MaxWork = 100_000_000;
+
+    /// <summary>
+    /// Counts the steps that tables take beyond the cells they are made from, up to <see cref="MaxWork"/>: a
+    /// few bytes of HTML can ask for any number of columns, and header rows are drawn again on every page.
+    /// </summary>
+    internal sealed class Work
+    {
+        public long Steps { get; private set; }
+
+        public void Add(long more)
+        {
+            Steps += more;
+            if (Steps > MaxWork)
+            {
+                throw new ArgumentException($"the HTML's tables would take more than {MaxWork} steps beyond their cells");
+            }
+        }
+    }
+
     /// <summary>A row: <c>Columns</c> are the first column of each cell, and <c>Above</c> the cells of rows above that
     /// reach into it.</summary>
     private sealed record Row(List<Cell> Cells, Color? Background, bool Header, int[] Columns, List<Key> Above);
@@ -141,6 +167,12 @@ public sealed class Table
     private double _keptX;
     private double[]? _keptWidths;
     private Dictionary<int, List<Placed>> _kept = new();
+    // The document that has the cells that go on, and so all their characters, and these cells.
+    private IPageOwner? _notedDocument;
+    private HashSet<Key> _noted = new();
+
+    /// <summary>What counts its work, if there is a limit.</summary>
+    internal Work? Counted { get; set; }
 
     /// <summary>A table whose columns have these relative widths.</summary>
     public Table(params double[] widths)
@@ -384,36 +416,6 @@ public sealed class Table
         return height;
     }
 
-    private List<Placed> Layout(Row row, double x, double[] widths)
-    {
-        List<Placed> placed = new();
-        for (int index = 0; index < row.Cells.Count; index++)
-        {
-            Cell cell = row.Cells[index];
-            int column = row.Columns[index];
-            double left = x;
-            for (int i = Rtl ? column + cell.Colspan : 0; i < (Rtl ? widths.Length : column); i++)
-            {
-                left += widths[i];
-            }
-            double width = 0.0;
-            for (int i = column; i < column + cell.Colspan; i++)
-            {
-                width += widths[i];
-            }
-            double inner = width - 2 * _padding;
-            if (inner <= 0)
-            {
-                throw new ArgumentException("a column is too narrow for the padding");
-            }
-            Font f = cell.Font ?? (row.Header ? HeaderFont : Font);
-            double s = cell.Size ?? _size;
-            double lead = _leading ?? s * 1.2;
-            placed.Add(new Placed(cell, left, width, f, s, lead, f.WrapLines(cell.Text, s, inner, cell.BaseLevel)));
-        }
-        return placed;
-    }
-
     /// <summary>The header rows or the body rows of the table, laid out as they are needed.</summary>
     private sealed class Section
     {
@@ -423,6 +425,9 @@ public sealed class Table
         private readonly double[] _widths;
         private readonly Dictionary<Key, int> _done; // lines drawn on earlier pages, of cells that go on
         private readonly Dictionary<int, List<Placed>> _placed;
+        // Where the cells begin whose left neighbors are the columns from this one on, in a right-to-left table.
+        private readonly Dictionary<int, double> _lefts = new();
+        private double[]? _evenLefts; // the same, if the columns are all as wide
 
         public Section(Table table, List<Row> rows, double x, double[] widths, Dictionary<Key, int> done,
             Dictionary<int, List<Placed>> placed)
@@ -439,7 +444,92 @@ public sealed class Table
         {
             if (!_placed.TryGetValue(number, out List<Placed>? found))
             {
-                _placed[number] = found = _table.Layout(_rows[number], _x, _widths);
+                _placed[number] = found = Layout(_rows[number]);
+            }
+            return found;
+        }
+
+        private List<Placed> Layout(Row row)
+        {
+            List<Placed> placed = new(row.Cells.Count);
+            double edge = _x; // the left edge of a column: that of the last cell, moved on
+            int edgeColumn = 0;
+            Placed? blank = null; // the empty cell before, for the next ones
+            double blankInner = 0.0;
+            for (int index = 0; index < row.Cells.Count; index++)
+            {
+                Cell cell = row.Cells[index];
+                int column = row.Columns[index];
+                double left;
+                if (_table.Rtl)
+                {
+                    left = Left(column + cell.Colspan);
+                }
+                else
+                {
+                    while (edgeColumn < column)
+                    {
+                        edge += _widths[edgeColumn++];
+                    }
+                    left = edge;
+                }
+                double width = 0.0;
+                for (int i = column; i < column + cell.Colspan; i++)
+                {
+                    width += _widths[i];
+                }
+                double inner = width - 2 * _table._padding;
+                if (inner <= 0)
+                {
+                    throw new ArgumentException("a column is too narrow for the padding");
+                }
+                Font f = cell.Font ?? (row.Header ? _table.HeaderFont : _table.Font);
+                double s = cell.Size ?? _table._size;
+                double lead = _table._leading ?? s * 1.2;
+                bool empty = cell.Text.Length == 0;
+                List<TextLine> lines = empty && blank is not null && ReferenceEquals(blank.Font, f) && blank.Size == s
+                    && blankInner == inner && blank.Cell.BaseLevel == cell.BaseLevel
+                        ? blank.Lines : f.WrapLines(cell.Text, s, inner, cell.BaseLevel);
+                Placed made = new Placed(cell, left, width, f, s, lead, lines);
+                placed.Add(made);
+                if (empty)
+                {
+                    blank = made;
+                    blankInner = inner;
+                }
+            }
+            return placed;
+        }
+
+        /// <summary>
+        /// The left edge of a cell with the columns from <c>column</c> on at its left: their widths are
+        /// added in that order. If all are as wide, that is the edge of the column before, and one width more.
+        /// </summary>
+        private double Left(int column)
+        {
+            double left = _x;
+            if (_evenLefts is null)
+            {
+                bool even = Array.TrueForAll(_widths, w => w == _widths[0]);
+                _evenLefts = new double[even ? _widths.Length + 1 : 0];
+                for (int i = _widths.Length; even && i >= 0; i--)
+                {
+                    _evenLefts[i] = left;
+                    left += i > 0 ? _widths[i - 1] : 0.0;
+                }
+                left = _x;
+            }
+            if (_evenLefts.Length > 0)
+            {
+                return _evenLefts[column];
+            }
+            if (!_lefts.TryGetValue(column, out double found))
+            {
+                for (int i = column; i < _widths.Length; i++)
+                {
+                    left += _widths[i];
+                }
+                _lefts[column] = found = left;
             }
             return found;
         }
@@ -549,12 +639,12 @@ public sealed class Table
             return new();
         }
         Dictionary<Key, int> found = new();
+        HashSet<Key> above = new(_body[start].Above);
         int own = 0;
         foreach (TableResult.Done d in done)
         {
             Key key = new Key(d.Row, d.Index);
-            if (d.Row == start ? d.Index >= _body[start].Cells.Count
-                : !_body[start].Above.Contains(key))
+            if (d.Row == start ? d.Index >= _body[start].Cells.Count : !above.Contains(key))
             {
                 return new();
             }
@@ -617,6 +707,22 @@ public sealed class Table
             active = section.Above(start, y);
         }
         List<Shown> first = active;
+        if (Counted is not null && (start > 0 || done.Count > 0)) // what is drawn again: the headers, and the cells that go on
+        {
+            foreach (Drawn row in drawn)
+            {
+                foreach (Shown shown in row.Cells)
+                {
+                    long codes = 0;
+                    foreach (TextLine line in shown.Placed.Lines)
+                    {
+                        codes += line.Codes.Length;
+                    }
+                    Counted.Add(100 + 10 * codes);
+                }
+            }
+            Counted.Add(100L * done.Count);
+        }
         while (index < _body.Count)
         {
             if ((index == start || _body[index].Above.Count == 0) // rows that cells join stay together,
@@ -625,6 +731,7 @@ public sealed class Table
             {
                 break;
             }
+            Counted?.Add(10L * active.Count);
             List<Shown> own = section.Own(index, y);
             double height = RowHeight(own, active, index, y);
             if (y - height >= bottom)
@@ -703,10 +810,14 @@ public sealed class Table
                 Placed p = shown.Placed;
                 if (p.Cell.Text.Length > 0)
                 {
-                    shown.Resource = page.FontResource(p.Font, p.Cell.Text, shown.Lines);
+                    bool known = row.Number >= 0 && done.ContainsKey(shown.Key)
+                        && ReferenceEquals(_notedDocument, page.Owner) && _noted.Contains(shown.Key);
+                    shown.Resource = page.FontResource(p.Font, known ? "" : p.Cell.Text, shown.Lines);
                 }
             }
         }
+        _notedDocument = page.Owner;
+        _noted = new(going.Select(shown => shown.Key));
         // In a tagged document the table is a Table element of TR rows of TH and TD cells. A table
         // drawn on several pages is one _element; its header rows on the later pages are artifacts.
         Structure.Element? tableElement = null;

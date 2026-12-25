@@ -57,7 +57,7 @@ from .fonts import StandardFont, standard_font
 from ._shaping import Paragraph, TextLine, has
 from .images import Image
 from .structure import _Element, begin, begin_part, end, tagging
-from .tables import Cell, Table
+from .tables import Cell, Table, _Work
 from .truetype import TrueTypeFont
 
 if TYPE_CHECKING:
@@ -1225,6 +1225,7 @@ class _Layout:
         # For each row of columns, what was drawn before on the pages that it is on.
         self.captures: list[dict[int, ContentBuilder]] = []
         self.fill = 0.0  # how high the next box is at least
+        self.work = _Work()  # what its tables take, with those that are only measured
 
     # -- styles and fonts
 
@@ -2375,7 +2376,10 @@ class _Layout:
                     if column + k < len(covers) and covers[column + k] > number:
                         span = k
                         break
-                covers += [0] * (column + span - len(covers))
+                grown = column + span - len(covers)
+                if grown > 1:  # more columns than cells
+                    self.work.add(50 * (grown - 1))
+                covers += [0] * grown
                 height = row.span(kid)
                 covers[column:column + span] = [number + height] * span
                 column += span
@@ -2383,6 +2387,7 @@ class _Layout:
                                   size=cs.size, color=cs.color or (0, 0, 0), background=cs.background,
                                   align=cs.side()))
                 cells[-1]._base = -1 if cs.bidi == "plaintext" else int(cs.rtl)
+            self.work.add(2 * len(covers) - 200 * len(cells))
             free.append((len(covers), sum(1 for c in covers if c <= number)))
             columns = len(covers)
             built.append((cells, row.style.background, number < len(header)))
@@ -2422,8 +2427,11 @@ class _Layout:
         table = Table(columns, font=self.font(s), size=s.size, color=s.color or (0, 0, 0),
                       padding=min(self.table_padding(node, s), width / columns / 4),  # in the narrowest columns
                       border_width=0.75 if s.border else 0.0, header_background=None, rtl=s.rtl)
+        table._work = self.work
         for (cells, background, is_header), (known, missing) in zip(built, free):
-            cells = cells + [Cell("") for _ in range(missing + columns - known)]
+            short = missing + columns - known
+            self.work.add(100 * short)
+            cells = cells + [Cell("")] * short
             if is_header:
                 table.add_header_row(cells, background=background)
             else:

@@ -200,4 +200,25 @@ public class HtmlTests
             + "</style>" + string.Concat(Enumerable.Repeat("<p>x", 5000))));
         Assert.Empty(document.Pages);
     }
+
+    [Fact]
+    public void TablesWithFarMoreColumnsThanCellsAreRefused()
+    {
+        static string Times(string text, int count) => string.Concat(Enumerable.Repeat(text, count));
+        foreach (string page in new[]
+                 {
+                     "<table border=1><tr><td colspan=1000>a" + Times("<tr><td>b", 2000) + "</table>", // empty cells
+                     "<table><tr>" + Times("<td colspan=1000>", 10000) + "</table>", // columns
+                     // rows of many columns
+                     "<table><tr>" + Times("<td colspan=1000 rowspan=60000>", 100) + Times("<tr>", 1000) + "</table>",
+                     // tables that are only measured, to place others next to them
+                     "<div style='float:left'><table><tr><td colspan=1000>a" + Times("<tr><td>b", 1200) + "</table></div>",
+                 })
+        {
+            Assert.Contains("steps beyond their cells", Assert.Throws<ArgumentException>(() => Render(page)).Message);
+        }
+        // the usual ways to write a cell that spans every column
+        Assert.StartsWith("title\nabc\nabc\n",
+            Text(Render("<table border=1><tr><td colspan=100>title" + Times("<tr><td>a<td>b<td>c", 300) + "</table>"))[0]);
+    }
 }
