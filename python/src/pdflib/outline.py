@@ -134,6 +134,7 @@ class _OutlineReader:
         assert self._names is not None
         stack = [(root, 0)]
         visited: set[int] = set()
+        lists: dict[int, PdfArray] = {}  # the arrays read, by id: nodes can share one
         while stack:
             ref, depth = stack.pop()
             if isinstance(ref, PdfReference):
@@ -144,13 +145,15 @@ class _OutlineReader:
             if not isinstance(node, PdfDictionary):
                 continue
             pairs = self.reader.resolve(node.get("Names"))
-            if isinstance(pairs, PdfArray):
+            if isinstance(pairs, PdfArray) and id(pairs) not in lists:
+                lists[id(pairs)] = pairs
                 for i in range(0, len(pairs) - 1, 2):
                     key = self.reader.resolve(pairs[i])
                     if isinstance(key, PdfString):
                         self._names.setdefault(key.value, pairs[i + 1])
             kids = self.reader.resolve(node.get("Kids"))
-            if isinstance(kids, PdfArray) and depth < _MAX_NAME_TREE_DEPTH:
+            if isinstance(kids, PdfArray) and id(kids) not in lists and depth < _MAX_NAME_TREE_DEPTH:
+                lists[id(kids)] = kids
                 stack.extend((kid, depth + 1) for kid in reversed(list(kids)))
 
 

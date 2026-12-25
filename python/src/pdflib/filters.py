@@ -38,6 +38,8 @@ _WHITESPACE = b"\x00\t\n\x0c\r "
 #: data can expand to gigabytes, so decoding stops here instead of exhausting
 #: memory on a hostile file. Pass ``max_size`` to :func:`decode` to change it.
 MAX_DECODED_SIZE = 256 * 1024 * 1024
+#: The most filters a stream may have. Files use one or two; many streams can share an array of thousands.
+MAX_FILTERS = 32
 
 
 def decode(
@@ -56,6 +58,8 @@ def decode(
     Raises :class:`PdfSyntaxError` if any filter would produce more than
     ``max_size`` bytes.
     """
+    if isinstance(filters, PdfArray) and len(filters) > MAX_FILTERS:
+        raise PdfSyntaxError(f"a stream has more than {MAX_FILTERS} filters")
     names = _as_list(filters)
     parm_list = _as_list(parms)
     for i, name in enumerate(names):
@@ -70,7 +74,7 @@ def _as_list(value: PdfObject | None) -> Sequence[PdfObject]:
     if value is None or isinstance(value, PdfNull):
         return ()
     if isinstance(value, PdfArray):
-        return list(value)
+        return value[:MAX_FILTERS]
     return (value,)
 
 

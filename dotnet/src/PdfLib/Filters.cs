@@ -25,6 +25,9 @@ public static class Filters
     /// </summary>
     public const int MaxDecodedSize = 256 * 1024 * 1024;
 
+    /// <summary>The most filters a stream may have. Files use one or two; many streams can share an array of thousands.</summary>
+    public const int MaxFilters = 32;
+
     // Full names and the abbreviations allowed in inline images (8.9.7).
     private static readonly Dictionary<string, string> Aliases = new()
     {
@@ -49,6 +52,10 @@ public static class Filters
         int maxSize = MaxDecodedSize)
     {
         IReadOnlyList<PdfObject> names = AsList(filters);
+        if (names.Count > MaxFilters)
+        {
+            throw new PdfSyntaxException($"a stream has more than {MaxFilters} filters");
+        }
         IReadOnlyList<PdfObject> parmList = AsList(parms);
         for (int i = 0; i < names.Count; i++)
         {

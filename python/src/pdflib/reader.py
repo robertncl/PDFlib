@@ -91,7 +91,7 @@ class PdfReader:
         self._structure_texts: "PageTexts | None" = None
         self._entries: dict[int, _Entry] = {}
         self._cache: dict[int, PdfObject] = {}
-        self._object_streams: dict[int, tuple[bytes, list[tuple[int, int]], list[int]]] = {}
+        self._object_streams: dict[int, tuple[bytes, list[tuple[int, int]], list[int], dict[int, int]]] = {}
         self._object_stream_bytes = 0
         self._max_objects = max(len(self.data), _MIN_OBJECT_LIMIT)
         self._resolving: set[int] = set()
@@ -357,6 +357,7 @@ class PdfReader:
     def _find_pages(self) -> list[tuple[PdfReference | None, PdfDictionary]]:
         pages: list[tuple[PdfReference | None, PdfDictionary]] = []
         visited: set[int] = set()
+        lists: dict[int, PdfArray] = {}  # the Kids arrays read, by id: nodes can share one
         stack: list[PdfObject] = [self.catalog.get("Pages", NULL)]
         while stack:
             item = stack.pop()
@@ -370,7 +371,8 @@ class PdfReader:
             node_type = node.get("Type")
             kids = self.resolve(node.get("Kids"))
             if node_type == PdfName("Pages") or (node_type is None and isinstance(kids, PdfArray)):
-                if isinstance(kids, PdfArray):
+                if isinstance(kids, PdfArray) and id(kids) not in lists:
+                    lists[id(kids)] = kids
                     stack.extend(reversed(list(kids)))
             else:
                 pages.append((item if isinstance(item, PdfReference) else None, node))
@@ -410,22 +412,24 @@ class PdfReader:
             return NULL
 
     def _load_compressed(self, number: int, stream_number: int, index: int) -> PdfObject:
-        data, offsets, bounds = self._object_stream(stream_number)
+        data, offsets, bounds, positions = self._object_stream(stream_number)
         position = None
         if index < len(offsets) and offsets[index][0] == number:
             position = offsets[index][1]
         else:  # the index was wrong; look the object up by number
-            for found, pos in offsets:
-                if found == number:
-                    position = pos
-                    break
+            if not positions:
+                for found, pos in offsets:
+                    positions.setdefault(found, pos)
+            position = positions.get(number)
         if position is None:
             return NULL
         if not 0 <= position < len(data):
             raise PdfSyntaxError(f"object {number} lies outside its object stream")
         return Parser(data, position, limit=_next_bound(bounds, position)).parse_object()
 
-    def _object_stream(self, number: int) -> tuple[bytes, list[tuple[int, int]], list[int]]:
+    def _object_stream(self, number: int) -> tuple[bytes, list[tuple[int, int]], list[int], dict[int, int]]:
+        """An object stream's data, the number and offset of each object in it, where they end,
+        and the offsets by number, filled in when they are needed."""
         cached = self._object_streams.get(number)
         if cached is not None:
             return cached
@@ -449,9 +453,9 @@ class PdfReader:
         # each can be hundreds of megabytes, and a hostile file can have many.
         if self._object_stream_bytes + len(data) > _OBJECT_STREAM_CACHE:
             self._clear_object_streams()
-        self._object_streams[number] = (data, offsets, bounds)
+        found = self._object_streams[number] = (data, offsets, bounds, {})
         self._object_stream_bytes += len(data)
-        return data, offsets, bounds
+        return found
 
     def _decode(self, stream: PdfStream) -> bytes:
         d = stream.dictionary
@@ -642,7 +646,7 @@ class PdfReader:
 
         for stream_number in streams:
             try:
-                _, offsets, _ = self._object_stream(stream_number)
+                _, offsets, _, _ = self._object_stream(stream_number)
             except PdfError:
                 continue
             for index, (number, _) in enumerate(offsets):

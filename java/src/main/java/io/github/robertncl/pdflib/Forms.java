@@ -7,7 +7,9 @@ import java.util.Collections;
 import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -42,6 +44,10 @@ final class Forms {
     private static final double KAPPA = 0.5522847498;
     private static final int MAX_DEPTH = 64;
     private static final int MAX_NODES = 100_000;
+    // Fields can share what they name: an array of kids, or a parent with a long name. So these count every use.
+    private static final int MAX_KIDS = 5 * MAX_NODES;
+    private static final long MAX_NAME_BYTES = 64 * 1024 * 1024; // of all the full names together, as the file has them
+    private static final int MAX_STATES = 10 * MAX_NODES; // of all the buttons of groups together
     private static final List<String> INHERITED = List.of("FT", "Ff", "V", "DA", "Q", "Opt", "MaxLen");
     // A number as content streams write them (7.3.3): no exponents, no "Infinity" or "NaN".
     private static final Pattern NUMBER = Pattern.compile("[+-]?(?:[0-9]+\\.?[0-9]*|\\.[0-9]+)");
@@ -98,7 +104,8 @@ final class Forms {
         return obj instanceof PdfInteger i ? (int) i.getValue() : 0;
     }
 
-    private record Pending(PdfObject item, String parentName, Map<String, PdfObject> inherited, int depth) {
+    private record Pending(PdfObject item, String parentName, long parentBytes, Map<String, PdfObject> inherited,
+            int depth) {
     }
 
     /**
@@ -114,9 +121,11 @@ final class Forms {
         Set<Integer> seen = new HashSet<>();
         Deque<Pending> stack = new ArrayDeque<>();
         for (int i = fields.size() - 1; i >= 0; i--) {
-            stack.push(new Pending(fields.get(i), "", Map.of(), 0));
+            stack.push(new Pending(fields.get(i), "", 0, Map.of(), 0));
         }
         int count = 0;
+        long kidCount = 0;
+        long nameBytes = 0;
         while (!stack.isEmpty()) {
             Pending p = stack.pop();
             if (++count > MAX_NODES) {
@@ -128,7 +137,13 @@ final class Forms {
             if (!(reader.resolve(p.item()) instanceof PdfDictionary d)) {
                 continue;
             }
-            String partial = reader.resolve(d.get("T")) instanceof PdfString t ? t.toText() : "";
+            PdfString given = reader.resolve(d.get("T")) instanceof PdfString t ? t : null;
+            String partial = given != null ? given.toText() : "";
+            long size = p.parentBytes() + (given != null ? given.getValue().length : 0);
+            nameBytes += size;
+            if (nameBytes > MAX_NAME_BYTES) {
+                break;
+            }
             String name = !p.parentName().isEmpty() && !partial.isEmpty() ? p.parentName() + "." + partial
                     : partial.isEmpty() ? p.parentName() : partial;
             Map<String, PdfObject> mine = new HashMap<>(p.inherited());
@@ -138,6 +153,10 @@ final class Forms {
                 }
             }
             List<PdfObject> kidItems = reader.resolve(d.get("Kids")) instanceof PdfArray kids ? kids.items() : List.of();
+            kidCount += kidItems.size();
+            if (kidCount > MAX_KIDS) {
+                break;
+            }
             List<PdfObject> resolved = new ArrayList<>();
             boolean hasFieldKids = false;
             for (PdfObject kid : kidItems) {
@@ -149,7 +168,7 @@ final class Forms {
                 if (p.depth() + 1 < MAX_DEPTH) {
                     for (int i = kidItems.size() - 1; i >= 0; i--) {
                         if (resolved.get(i) instanceof PdfDictionary k && k.containsKey("T")) {
-                            stack.push(new Pending(kidItems.get(i), name, mine, p.depth() + 1));
+                            stack.push(new Pending(kidItems.get(i), name, size, mine, p.depth() + 1));
                         }
                     }
                 }
@@ -175,8 +194,9 @@ final class Forms {
     private static Map<Integer, Integer> widgetPages(PdfReader reader) {
         Map<Integer, Integer> pages = new HashMap<>();
         List<PdfDictionary> all = reader.pageList();
+        Set<PdfArray> seen = Collections.newSetFromMap(new IdentityHashMap<>()); // pages can share one: the first counts
         for (int index = 0; index < all.size(); index++) {
-            if (reader.resolve(all.get(index).get("Annots")) instanceof PdfArray annots) {
+            if (reader.resolve(all.get(index).get("Annots")) instanceof PdfArray annots && seen.add(annots)) {
                 int n = 0;
                 for (PdfObject item : annots) {
                     if (n++ >= MAX_NODES) {
@@ -191,8 +211,9 @@ final class Forms {
         return pages;
     }
 
+    /** The numbers of an array: a color, a rectangle or a matrix, so never more than six. */
     static double[] numbers(Function<PdfObject, PdfObject> resolve, PdfObject obj) {
-        if (!(resolve.apply(obj) instanceof PdfArray array)) {
+        if (!(resolve.apply(obj) instanceof PdfArray array) || array.size() > 6) {
             return null;
         }
         double[] out = new double[array.size()];
@@ -224,19 +245,23 @@ final class Forms {
         return obj instanceof PdfName n ? n.getValue() : null;
     }
 
+    /** The normal appearances of a button's widget, by state, or null. */
+    private static PdfDictionary looks(PdfReader reader, Widget widget) {
+        return reader.resolve(widget.dictionary().get("AP")) instanceof PdfDictionary ap
+                && reader.resolve(ap.get("N")) instanceof PdfDictionary normal ? normal : null;
+    }
+
     static List<String> onStates(PdfReader reader, List<Widget> widgets) {
-        List<String> states = new ArrayList<>();
+        Set<String> states = new LinkedHashSet<>();
+        Set<PdfDictionary> seen = Collections.newSetFromMap(new IdentityHashMap<>()); // widgets can share theirs
         for (Widget widget : widgets) {
-            if (reader.resolve(widget.dictionary().get("AP")) instanceof PdfDictionary ap
-                    && reader.resolve(ap.get("N")) instanceof PdfDictionary normal) {
-                for (String key : normal.keySet()) {
-                    if (!key.equals("Off") && !states.contains(key)) {
-                        states.add(key);
-                    }
-                }
+            PdfDictionary looks = looks(reader, widget);
+            if (looks != null && seen.add(looks)) {
+                states.addAll(looks.keySet());
             }
         }
-        return states;
+        states.remove("Off");
+        return new ArrayList<>(states);
     }
 
     /** A choice field's options as {export value, shown text}. */
@@ -265,31 +290,52 @@ final class Forms {
     static List<FormField> read(PdfReader reader) {
         Map<Integer, Integer> pages = widgetPages(reader);
         List<FormField> out = new ArrayList<>();
+        // What an array or dictionary holds is read once, however many fields share it.
+        Map<PdfObject, List<String>> valuesOf = new IdentityHashMap<>();
+        Map<PdfObject, List<String>> optionsOf = new IdentityHashMap<>();
+        Map<PdfObject, List<String>> statesOf = new IdentityHashMap<>();
+        int states = 0;
         for (Node node : fieldNodes(reader)) {
             String kind = node.kind();
             PdfObject v = node.inherited.get("V");
             String value;
-            List<String> values = new ArrayList<>();
+            List<String> values;
             if (v instanceof PdfArray array) {
-                for (PdfObject item : array) {
-                    String text = valueText(reader.resolve(item));
-                    if (text != null) {
-                        values.add(text);
+                values = valuesOf.get(array);
+                if (values == null) {
+                    values = new ArrayList<>();
+                    for (PdfObject item : array) {
+                        String text = valueText(reader.resolve(item));
+                        if (text != null) {
+                            values.add(text);
+                        }
                     }
+                    values = List.copyOf(values);
+                    valuesOf.put(array, values);
                 }
                 value = values.isEmpty() ? null : values.get(0);
             } else {
                 value = valueText(v);
-                if (value != null) {
-                    values.add(value);
-                }
+                values = value != null ? List.of(value) : List.of();
             }
-            List<String> options = new ArrayList<>();
+            List<String> options = List.of();
             if (kind.equals("checkbox") || kind.equals("radio")) {
-                options.addAll(onStates(reader, node.widgets));
-            } else {
-                for (String[] option : choiceOptions(reader, node.inherited.get("Opt"))) {
-                    options.add(option[0]);
+                PdfDictionary looks = node.widgets.size() == 1 ? looks(reader, node.widgets.get(0)) : null;
+                if (looks != null) {
+                    options = statesOf.get(looks);
+                    if (options == null) {
+                        options = List.copyOf(onStates(reader, node.widgets));
+                        statesOf.put(looks, options);
+                    }
+                } else if (states < MAX_STATES) {
+                    options = onStates(reader, node.widgets);
+                    states += options.size();
+                }
+            } else if (node.inherited.get("Opt") instanceof PdfArray opt) {
+                options = optionsOf.get(opt);
+                if (options == null) {
+                    options = choiceOptions(reader, opt).stream().map(option -> option[0]).toList();
+                    optionsOf.put(opt, options);
                 }
             }
             List<FieldWidget> widgets = new ArrayList<>();
@@ -1177,8 +1223,8 @@ final class Forms {
             }
             List<PdfName> widgetStates = new ArrayList<>();
             for (Widget w : node.widgets) {
-                List<String> own = onStates(reader, List.of(w));
-                widgetStates.add(new PdfName(own.contains(state) ? state : "Off"));
+                PdfDictionary looks = looks(reader, w);
+                widgetStates.add(new PdfName(looks != null && looks.containsKey(state) ? state : "Off"));
             }
             return new Fill(node, new PdfName(state), widgetStates, null, null, null, -1);
         }
@@ -1378,21 +1424,5 @@ final class Forms {
             draws.add(new Draw(form, cm));
         }
         return keep;
-    }
-
-    static List<String> prefixes(Iterable<String> names) {
-        List<String> out = new ArrayList<>();
-        for (String full : names) {
-            String[] parts = full.split("\\.", -1);
-            StringBuilder prefix = new StringBuilder();
-            for (int i = 0; i < parts.length; i++) {
-                if (i > 0) {
-                    prefix.append('.');
-                }
-                prefix.append(parts[i]);
-                out.add(prefix.toString());
-            }
-        }
-        return Collections.unmodifiableList(out);
     }
 }

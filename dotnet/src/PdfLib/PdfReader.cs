@@ -37,7 +37,11 @@ public sealed class PdfReader
     }
 
     /// <summary>A decoded object stream; <c>Bounds</c> are where its objects start, then its length.</summary>
-    private sealed record ObjectStream(byte[] Data, List<(long Number, long Position)> Offsets, long[] Bounds);
+    private sealed record ObjectStream(byte[] Data, List<(long Number, long Position)> Offsets, long[] Bounds)
+    {
+        /// <summary>The offsets by number, filled in when they are needed.</summary>
+        public Dictionary<long, long> Positions { get; } = new();
+    }
 
     private readonly byte[] _data;
     private readonly Dictionary<int, Entry> _entries = new();
@@ -391,6 +395,7 @@ public sealed class PdfReader
     {
         var pages = new List<PageEntry>();
         var visited = new HashSet<int>();
+        var lists = new HashSet<PdfArray>(ReferenceEqualityComparer.Instance); // the Kids arrays read: nodes can share one
         var stack = new Stack<PdfObject>();
         stack.Push(Catalog.Get("Pages") ?? PdfNull.Instance);
         var pagesType = new PdfName("Pages");
@@ -409,7 +414,7 @@ public sealed class PdfReader
             PdfObject kids = Resolve(node.Get("Kids"));
             if (pagesType.Equals(type) || (type is null && kids is PdfArray))
             {
-                if (kids is PdfArray array)
+                if (kids is PdfArray array && lists.Add(array))
                 {
                     for (int i = array.Count - 1; i >= 0; i--)
                     {
@@ -486,14 +491,14 @@ public sealed class PdfReader
         }
         else // the index was wrong; look the object up by number
         {
-            foreach (var (found, pos) in stream.Offsets)
+            if (stream.Positions.Count == 0)
             {
-                if (found == number)
+                foreach (var (found, pos) in stream.Offsets)
                 {
-                    position = pos;
-                    break;
+                    stream.Positions.TryAdd(found, pos);
                 }
             }
+            position = stream.Positions.TryGetValue(number, out long at) ? at : null;
         }
         if (position is null)
         {

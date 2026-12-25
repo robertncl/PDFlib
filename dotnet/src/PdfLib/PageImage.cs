@@ -38,6 +38,9 @@ public sealed record PageImage(string Name, int Width, int Height, int BitsPerCo
     };
 
     private const int MaxDepth = 16;
+    // The most bytes that the images of one page may decode to, all together.
+    private const long MaxPageBytes = 4L * Filters.MaxDecodedSize;
+    private const long MaxNameBytes = 64 * 1024 * 1024; // of all the names: many images can be in a form with a long one
     private const int Gray = 0;
     private const int Rgb = 1;
     private const int Cmyk = 2;
@@ -46,26 +49,52 @@ public sealed record PageImage(string Name, int Width, int Height, int BitsPerCo
     internal static List<PageImage> Read(PdfReader reader, PdfObject? resources, bool decode)
     {
         var output = new List<PageImage>();
-        Walk(reader, resources, "", new HashSet<int>(), 0, output,
-            new Dictionary<PdfStream, byte[]>(ReferenceEqualityComparer.Instance), decode);
+        Walk(reader, resources, "", 0, new HashSet<int>(), 0, output, new Lookups(), decode);
         return output;
     }
 
-    // lookups: decoded color tables, by their stream, since many images can share one.
-    private static void Walk(PdfReader reader, PdfObject? resources, string prefix, HashSet<int> seen, int depth,
-        List<PageImage> output, Dictionary<PdfStream, byte[]> lookups, bool decode)
+    /// <summary>Decoded color tables, by their stream, since many images can share one; and how much the images have come to.</summary>
+    private sealed class Lookups
+    {
+        private readonly Dictionary<PdfStream, byte[]> _tables = new(ReferenceEqualityComparer.Instance);
+
+        /// <summary>The XObject dictionaries looked at: forms can share one, with each other or the page.</summary>
+        public HashSet<PdfDictionary> Listed { get; } = new(ReferenceEqualityComparer.Instance);
+
+        public long Decoded { get; private set; }
+
+        public long NameBytes { get; set; }
+
+        public byte[] Decode(PdfReader reader, PdfStream stream, int bits)
+        {
+            byte[] data = reader.DecodeStream(stream);
+            Decoded += data.Length * 8L / bits; // JBIG2 is decoded a bit at a time
+            return data;
+        }
+
+        public byte[] Table(PdfReader reader, PdfStream stream)
+        {
+            if (!_tables.TryGetValue(stream, out byte[]? table))
+            {
+                _tables[stream] = table = Decode(reader, stream, 8);
+            }
+            return table;
+        }
+    }
+
+    private static void Walk(PdfReader reader, PdfObject? resources, string prefix, long prefixBytes, HashSet<int> seen,
+        int depth, List<PageImage> output, Lookups lookups, bool decode)
     {
         if (reader.Resolve(resources) is not PdfDictionary dict || depth > MaxDepth)
         {
             return;
         }
-        if (reader.Resolve(dict.Get("XObject")) is not PdfDictionary xobjects)
+        if (reader.Resolve(dict.Get("XObject")) is not PdfDictionary xobjects || !lookups.Listed.Add(xobjects))
         {
             return;
         }
-        foreach (string name in xobjects.Keys.ToList())
+        foreach (var (name, value) in xobjects)
         {
-            PdfObject? value = xobjects.Get(name);
             if (value is PdfReference reference && !seen.Add(reference.Number))
             {
                 continue; // a form that contains itself, or an image used twice
@@ -75,13 +104,29 @@ public sealed record PageImage(string Name, int Width, int Height, int BitsPerCo
                 continue;
             }
             PdfObject? subtype = stream.Dictionary.Get("Subtype");
-            if (new PdfName("Image").Equals(subtype))
+            bool image = new PdfName("Image").Equals(subtype);
+            if (!image && !new PdfName("Form").Equals(subtype))
+            {
+                continue;
+            }
+            long size = prefixBytes + Encoding.UTF8.GetByteCount(name);
+            lookups.NameBytes += size;
+            if (lookups.NameBytes > MaxNameBytes)
+            {
+                return;
+            }
+            if (image)
             {
                 output.Add(Image(reader, prefix + name, stream, lookups, decode));
+                if (lookups.Decoded > MaxPageBytes)
+                {
+                    throw new PdfSyntaxException($"the images of a page decode to more than {MaxPageBytes} bytes");
+                }
             }
-            else if (new PdfName("Form").Equals(subtype))
+            else
             {
-                Walk(reader, stream.Dictionary.Get("Resources"), prefix + name + "/", seen, depth + 1, output, lookups, decode);
+                Walk(reader, stream.Dictionary.Get("Resources"), prefix + name + "/", size, seen, depth + 1, output, lookups,
+                    decode);
             }
         }
     }
@@ -91,10 +136,14 @@ public sealed record PageImage(string Name, int Width, int Height, int BitsPerCo
             ? (i.Value is > int.MaxValue or < int.MinValue ? -1 : (int)i.Value)
             : defaultValue;
 
-    /// <summary>The full names of the filters.</summary>
+    /// <summary>The full names of the filters; none if there are too many to decode.</summary>
     private static List<string> Names(PdfReader reader, PdfDictionary d)
     {
         PdfObject? entry = reader.Resolve(d.Get("Filter"));
+        if (entry is PdfArray { Count: > Filters.MaxFilters })
+        {
+            return new List<string>();
+        }
         return (entry is PdfArray a ? a.Cast<PdfObject?>().ToList() : new List<PdfObject?> { entry })
             .OfType<PdfName>().Select(n => Filters.CanonicalName(n.Value)).ToList();
     }
@@ -186,7 +235,7 @@ public sealed record PageImage(string Name, int Width, int Height, int BitsPerCo
 
     /// <summary>A JPEG, JPEG 2000 or JBIG2 image as PNG, or null to leave it as it is.</summary>
     private static byte[]? Decoded(PdfReader reader, PdfDictionary d, PdfStream stream, int width, int height,
-        int bits, bool mask, Dictionary<PdfStream, byte[]> lookups)
+        int bits, bool mask, Lookups lookups)
     {
         try
         {
@@ -199,7 +248,7 @@ public sealed record PageImage(string Name, int Width, int Height, int BitsPerCo
                 }
             }
             return Sized(reader, stream, width, height, Components(reader, d.Get("ColorSpace"))?.N ?? 1, bits)
-                ? Png(reader, d, width, height, bits, mask, reader.DecodeStream(stream), lookups) : null;
+                ? Png(reader, d, width, height, bits, mask, lookups.Decode(reader, stream, bits), lookups) : null;
         }
         catch (PdfException)
         {
@@ -207,7 +256,7 @@ public sealed record PageImage(string Name, int Width, int Height, int BitsPerCo
         }
     }
 
-    private static PageImage Image(PdfReader reader, string name, PdfStream stream, Dictionary<PdfStream, byte[]> lookups,
+    private static PageImage Image(PdfReader reader, string name, PdfStream stream, Lookups lookups,
         bool decode)
     {
         PdfDictionary d = stream.Dictionary;
@@ -230,7 +279,7 @@ public sealed record PageImage(string Name, int Width, int Height, int BitsPerCo
                 }
                 return new PageImage(name, width, height, bits, space, last, format, BeforeCodec(reader, stream, names));
             }
-            byte[] samples = reader.DecodeStream(stream);
+            byte[] samples = lookups.Decode(reader, stream, 8);
             byte[]? png = Png(reader, d, width, height, bits, mask, samples, lookups);
             return png is not null
                 ? new PageImage(name, width, height, bits, space, last, "png", png)
@@ -282,7 +331,7 @@ public sealed record PageImage(string Name, int Width, int Height, int BitsPerCo
     }
 
     private static byte[]? Png(PdfReader reader, PdfDictionary d, int width, int height, int bits, bool mask,
-        byte[] samples, Dictionary<PdfStream, byte[]> lookups)
+        byte[] samples, Lookups lookups)
     {
         if (width <= 0 || height <= 0 || bits is not (1 or 2 or 4 or 8 or 16))
         {
@@ -310,12 +359,7 @@ public sealed record PageImage(string Name, int Width, int Height, int BitsPerCo
             byte[] table;
             if (lookup is PdfStream st)
             {
-                if (!lookups.TryGetValue(st, out byte[]? decoded))
-                {
-                    decoded = reader.DecodeStream(st);
-                    lookups[st] = decoded;
-                }
-                table = decoded;
+                table = lookups.Table(reader, st);
             }
             else
             {

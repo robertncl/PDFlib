@@ -1,7 +1,9 @@
 package io.github.robertncl.pdflib;
 
 import java.io.ByteArrayOutputStream;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.List;
@@ -43,23 +45,52 @@ public record PageImage(String name, int width, int height, int bitsPerComponent
             "JBIG2Decode", "raw");
     private static final int MAX_DEPTH = 16;
 
+    /** The most bytes that the images of one page may decode to, all together. */
+    static final long MAX_PAGE_BYTES = 4L * Filters.MAX_DECODED_SIZE;
+    private static final long MAX_NAME_BYTES = 64 * 1024 * 1024; // of all the names: many images can be in a form
+                                                                 // with a long one
+
     static List<PageImage> read(PdfReader reader, PdfObject resources, boolean decode) {
         List<PageImage> out = new ArrayList<>();
-        walk(reader, resources, "", new HashSet<>(), 0, out, new IdentityHashMap<>(), decode);
+        walk(reader, resources, "", 0, new HashSet<>(), 0, out, new Lookups(), decode);
         return out;
     }
 
-    // lookups: decoded color tables, by their stream, since many images can share one.
-    private static void walk(PdfReader reader, PdfObject resources, String prefix, Set<Integer> seen, int depth,
-            List<PageImage> out, Map<PdfStream, byte[]> lookups, boolean decode) {
+    /** Decoded color tables, by their stream, since many images can share one; and how much the images have come to. */
+    private static final class Lookups {
+        final Map<PdfStream, byte[]> tables = new IdentityHashMap<>();
+        // The XObject dictionaries looked at: forms can share one, with each other or the page.
+        final Set<PdfDictionary> listed = Collections.newSetFromMap(new IdentityHashMap<>());
+        long decoded;
+        long names;
+
+        byte[] decode(PdfReader reader, PdfStream stream, int bits) {
+            byte[] data = reader.decodeStream(stream);
+            decoded += data.length * 8L / bits; // JBIG2 is decoded a bit at a time
+            return data;
+        }
+
+        byte[] table(PdfReader reader, PdfStream stream) {
+            byte[] table = tables.get(stream);
+            if (table == null) {
+                table = decode(reader, stream, 8);
+                tables.put(stream, table);
+            }
+            return table;
+        }
+    }
+
+    private static void walk(PdfReader reader, PdfObject resources, String prefix, long prefixBytes, Set<Integer> seen,
+            int depth, List<PageImage> out, Lookups lookups, boolean decode) {
         if (!(reader.resolve(resources) instanceof PdfDictionary dict) || depth > MAX_DEPTH) {
             return;
         }
-        if (!(reader.resolve(dict.get("XObject")) instanceof PdfDictionary xobjects)) {
+        if (!(reader.resolve(dict.get("XObject")) instanceof PdfDictionary xobjects) || !lookups.listed.add(xobjects)) {
             return;
         }
-        for (String name : xobjects.keySet()) {
-            PdfObject value = xobjects.get(name);
+        for (Map.Entry<String, PdfObject> entry : xobjects.entries().entrySet()) {
+            String name = entry.getKey();
+            PdfObject value = entry.getValue();
             if (value instanceof PdfReference ref && !seen.add(ref.getNumber())) {
                 continue; // a form that contains itself, or an image used twice
             }
@@ -67,10 +98,22 @@ public record PageImage(String name, int width, int height, int bitsPerComponent
                 continue;
             }
             PdfObject subtype = stream.getDictionary().get("Subtype");
-            if (new PdfName("Image").equals(subtype)) {
+            boolean image = new PdfName("Image").equals(subtype);
+            if (!image && !new PdfName("Form").equals(subtype)) {
+                continue;
+            }
+            long size = prefixBytes + name.getBytes(StandardCharsets.UTF_8).length;
+            lookups.names += size;
+            if (lookups.names > MAX_NAME_BYTES) {
+                return;
+            }
+            if (image) {
                 out.add(image(reader, prefix + name, stream, lookups, decode));
-            } else if (new PdfName("Form").equals(subtype)) {
-                walk(reader, stream.getDictionary().get("Resources"), prefix + name + "/", seen, depth + 1, out,
+                if (lookups.decoded > MAX_PAGE_BYTES) {
+                    throw new PdfSyntaxException("the images of a page decode to more than " + MAX_PAGE_BYTES + " bytes");
+                }
+            } else {
+                walk(reader, stream.getDictionary().get("Resources"), prefix + name + "/", size, seen, depth + 1, out,
                         lookups, decode);
             }
         }
@@ -84,10 +127,13 @@ public record PageImage(String name, int width, int height, int bitsPerComponent
         return defaultValue;
     }
 
-    /** The full names of the filters. */
+    /** The full names of the filters; none if there are too many to decode. */
     private static List<String> names(PdfReader reader, PdfDictionary d) {
         PdfObject filterEntry = reader.resolve(d.get("Filter"));
         List<String> names = new ArrayList<>();
+        if (filterEntry instanceof PdfArray many && many.size() > Filters.MAX_FILTERS) {
+            return names;
+        }
         for (PdfObject f : filterEntry instanceof PdfArray a ? a.items() : java.util.Collections.singletonList(filterEntry)) {
             if (f instanceof PdfName n) {
                 names.add(Filters.canonicalName(n.getValue()));
@@ -170,7 +216,7 @@ public record PageImage(String name, int width, int height, int bitsPerComponent
     }
 
     private static PageImage image(PdfReader reader, String name, PdfStream stream,
-            Map<PdfStream, byte[]> lookups, boolean decode) {
+            Lookups lookups, boolean decode) {
         PdfDictionary d = stream.getDictionary();
         int width = intOf(reader, d, "Width", 0);
         int height = intOf(reader, d, "Height", 0);
@@ -191,7 +237,7 @@ public record PageImage(String name, int width, int height, int bitsPerComponent
                 byte[] data = beforeCodec(reader, stream, names);
                 return new PageImage(name, width, height, bits, space, last, CODECS.get(last), data);
             }
-            byte[] samples = reader.decodeStream(stream);
+            byte[] samples = lookups.decode(reader, stream, 8);
             byte[] png = png(reader, d, width, height, bits, mask, samples, lookups);
             return png != null ? new PageImage(name, width, height, bits, space, last, "png", png)
                     : new PageImage(name, width, height, bits, space, last, "raw", samples);
@@ -202,7 +248,7 @@ public record PageImage(String name, int width, int height, int bitsPerComponent
 
     /** A JPEG, JPEG 2000 or JBIG2 image as PNG, or null to leave it as it is. */
     private static byte[] decoded(PdfReader reader, PdfDictionary d, PdfStream stream, int width, int height,
-            int bits, boolean mask, Map<PdfStream, byte[]> lookups) {
+            int bits, boolean mask, Lookups lookups) {
         try {
             Jpx.Size jpx = jpxSize(reader, stream);
             if (jpx != null) {
@@ -213,7 +259,7 @@ public record PageImage(String name, int width, int height, int bitsPerComponent
             }
             int[] found = components(reader, d.get("ColorSpace"));
             return sized(reader, stream, width, height, found != null ? found[1] : 1, bits)
-                    ? png(reader, d, width, height, bits, mask, reader.decodeStream(stream), lookups) : null;
+                    ? png(reader, d, width, height, bits, mask, lookups.decode(reader, stream, bits), lookups) : null;
         } catch (PdfException e) {
             return null;
         }
@@ -258,7 +304,7 @@ public record PageImage(String name, int width, int height, int bitsPerComponent
     private static final int INDEXED = 3;
 
     private static byte[] png(PdfReader reader, PdfDictionary d, int width, int height, int bits, boolean mask,
-            byte[] samples, Map<PdfStream, byte[]> lookups) {
+            byte[] samples, Lookups lookups) {
         if (width <= 0 || height <= 0 || (bits != 1 && bits != 2 && bits != 4 && bits != 8 && bits != 16)) {
             return null;
         }
@@ -279,11 +325,7 @@ public record PageImage(String name, int width, int height, int bitsPerComponent
             }
             byte[] table;
             if (lookup instanceof PdfStream st) {
-                table = lookups.get(st);
-                if (table == null) {
-                    table = reader.decodeStream(st);
-                    lookups.put(st, table);
-                }
+                table = lookups.table(reader, st);
             } else {
                 table = lookup instanceof PdfString s ? s.getValue() : new byte[0];
             }

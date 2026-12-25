@@ -93,8 +93,12 @@ public sealed class PdfArray : PdfObject, IReadOnlyList<PdfObject>, IEquatable<P
 /// </summary>
 public sealed class PdfDictionary : PdfObject, IEnumerable<KeyValuePair<string, PdfObject>>, IEquatable<PdfDictionary>
 {
-    // A list keeps insertion order; dictionaries in PDF files are small.
+    // A list keeps insertion order, and is quick to search while it is short, as most dictionaries are. A longer
+    // one gets an index, and then an entry that is removed leaves its place empty (a null key) until many are.
+    private const int IndexedFrom = 16;
     private readonly List<KeyValuePair<string, PdfObject>> _entries = new();
+    private Dictionary<string, int>? _index;
+    private int _removed;
 
     /// <summary>Makes an empty dictionary.</summary>
     public PdfDictionary()
@@ -121,10 +125,10 @@ public sealed class PdfDictionary : PdfObject, IEnumerable<KeyValuePair<string, 
     };
 
     /// <summary>The number of entries.</summary>
-    public int Count => _entries.Count;
+    public int Count => _entries.Count - _removed;
 
     /// <summary>The keys, in order.</summary>
-    public IEnumerable<string> Keys => _entries.Select(e => e.Key);
+    public IEnumerable<string> Keys => _entries.Where(e => e.Key is not null).Select(e => e.Key);
 
     /// <summary>Gets an entry (null if absent) or sets one.</summary>
     public PdfObject? this[string key]
@@ -149,7 +153,7 @@ public sealed class PdfDictionary : PdfObject, IEnumerable<KeyValuePair<string, 
         {
             if (index >= 0)
             {
-                _entries.RemoveAt(index);
+                RemoveAt(index);
             }
         }
         else if (index >= 0)
@@ -159,6 +163,14 @@ public sealed class PdfDictionary : PdfObject, IEnumerable<KeyValuePair<string, 
         else
         {
             _entries.Add(new(key, converted));
+            if (_index is not null)
+            {
+                _index[key] = _entries.Count - 1;
+            }
+            else if (_entries.Count > IndexedFrom)
+            {
+                MakeIndex();
+            }
         }
         return this;
     }
@@ -174,14 +186,55 @@ public sealed class PdfDictionary : PdfObject, IEnumerable<KeyValuePair<string, 
         {
             return false;
         }
-        _entries.RemoveAt(index);
+        RemoveAt(index);
         return true;
     }
 
-    private int IndexOf(string key) => _entries.FindIndex(e => e.Key == key);
+    private int IndexOf(string key)
+    {
+        if (_index is not null)
+        {
+            return key is not null && _index.TryGetValue(key, out int found) ? found : -1;
+        }
+        for (int i = 0; i < _entries.Count; i++)
+        {
+            if (_entries[i].Key == key)
+            {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    private void RemoveAt(int index)
+    {
+        if (_index is null)
+        {
+            _entries.RemoveAt(index);
+            return;
+        }
+        _index.Remove(_entries[index].Key);
+        _entries[index] = default;
+        if (2 * ++_removed > _entries.Count)
+        {
+            _entries.RemoveAll(e => e.Key is null);
+            _removed = 0;
+            MakeIndex();
+        }
+    }
+
+    private void MakeIndex()
+    {
+        _index = new Dictionary<string, int>(_entries.Count);
+        for (int i = 0; i < _entries.Count; i++)
+        {
+            _index[_entries[i].Key] = i;
+        }
+    }
 
     /// <inheritdoc/>
-    public IEnumerator<KeyValuePair<string, PdfObject>> GetEnumerator() => _entries.GetEnumerator();
+    public IEnumerator<KeyValuePair<string, PdfObject>> GetEnumerator() =>
+        (_removed == 0 ? _entries : _entries.Where(e => e.Key is not null)).GetEnumerator();
 
     IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();
 
@@ -189,7 +242,7 @@ public sealed class PdfDictionary : PdfObject, IEnumerable<KeyValuePair<string, 
     public override void WriteTo(Stream output)
     {
         WriteAscii(output, "<<");
-        foreach (var (key, value) in _entries)
+        foreach (var (key, value) in this)
         {
             output.WriteByte((byte)' ');
             new PdfName(key).WriteTo(output);
@@ -203,7 +256,7 @@ public sealed class PdfDictionary : PdfObject, IEnumerable<KeyValuePair<string, 
     public bool Equals(PdfDictionary? other) =>
         other is not null
         && other.Count == Count
-        && _entries.All(e => other.Get(e.Key) is { } value && value.Equals(e.Value));
+        && this.All(e => other.Get(e.Key) is { } value && value.Equals(e.Value));
 
     /// <inheritdoc/>
     public override bool Equals(object? obj) => Equals(obj as PdfDictionary);
@@ -212,7 +265,7 @@ public sealed class PdfDictionary : PdfObject, IEnumerable<KeyValuePair<string, 
     public override int GetHashCode()
     {
         int hash = 0;
-        foreach (var (key, value) in _entries)
+        foreach (var (key, value) in this)
         {
             hash ^= HashCode.Combine(key, value);
         }

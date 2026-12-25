@@ -39,6 +39,8 @@ _WIDGET = PdfName("Widget")
 #: Page attributes a page can inherit from its ancestors in the page tree (7.7.3.4).
 INHERITABLE = ("Resources", "MediaBox", "CropBox", "Rotate")
 
+_MAX_INHERIT_DEPTH = 64
+
 # Used when neither a page nor its ancestors give a MediaBox, which the spec requires.
 _DEFAULT_MEDIA_BOX = (0, 0, 612, 792)
 
@@ -50,6 +52,8 @@ class PageCopier:
         self.reader = reader
         self.writer = writer
         self._map: dict[int, PdfReference] = {}
+        # Resources in a page tree node itself, by id: written as one object for all the pages that inherit them.
+        self._shared: dict[int, tuple[PdfDictionary, PdfReference]] = {}
         self._queue: deque[tuple[int, PdfReference]] = deque()
 
     def register_page(self, source: PdfReference | None, target: PdfReference) -> None:
@@ -61,19 +65,27 @@ class PageCopier:
     def copy_page(self, page: PdfDictionary, target: PdfReference, parent: PdfReference) -> None:
         """Copy ``page`` into the object ``target`` (reserved in the writer), under ``parent``."""
         merged = PdfDictionary()
+        shared: PdfDictionary | None = None
         for key, value in page.items():
             if key != "Parent":
                 merged[key] = value
         for key in INHERITABLE:
             if key not in merged:
                 inherited = self._inherited(page, key)
-                if inherited is not None:
+                if key == "Resources" and isinstance(inherited, PdfDictionary):
+                    shared = inherited
+                elif inherited is not None:
                     merged[key] = inherited
         if "MediaBox" not in merged:
             merged["MediaBox"] = list(_DEFAULT_MEDIA_BOX)
         merged["Type"] = PdfName("Page")
         copy = self._copy_direct(merged)
         assert isinstance(copy, PdfDictionary)
+        if shared is not None:
+            if id(shared) not in self._shared:
+                self._shared[id(shared)] = (shared, self.writer.reserve())
+                self.writer.set(self._shared[id(shared)][1], self._copy_direct(shared))
+            copy["Resources"] = self._shared[id(shared)][1]
         copy["Parent"] = parent
         self.writer.set(target, copy)
         self._drain()
@@ -81,7 +93,7 @@ class PageCopier:
     def _inherited(self, page: PdfDictionary, key: str) -> PdfObject | None:
         seen: set[int] = set()
         node = page
-        while True:
+        for _ in range(_MAX_INHERIT_DEPTH):
             parent_ref = node.get("Parent")
             if not isinstance(parent_ref, PdfReference) or parent_ref.number in seen:
                 return None
@@ -92,6 +104,7 @@ class PageCopier:
             if key in parent:
                 return parent[key]
             node = parent
+        return None
 
     def _copy_reference(self, ref: PdfReference) -> PdfObject:
         mapped = self._map.get(ref.number)

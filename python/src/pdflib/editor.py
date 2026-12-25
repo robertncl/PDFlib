@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import math
 import os
+from bisect import bisect_left
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -75,6 +76,10 @@ if TYPE_CHECKING:
 __all__ = ["Editor", "EditPage"]
 
 _MAX_INHERIT_DEPTH = 64
+#: The most annotations, resources and content streams that the changed pages may list, all together: each page
+#: gets a list of its own, though the file can have one for all of them.
+MAX_LISTED = 10_000_000
+_FLATTENED = 50  # what one annotation of a page being flattened counts for
 _DEFAULT_BOX = (0.0, 0.0, 612.0, 792.0)  # US Letter, for a page without a MediaBox
 
 
@@ -210,6 +215,7 @@ class Editor(Tagging):
         self._fills: dict[str, _Fill] = {}  # values set, by field name, in the order first set
         self._flatten = False
         self._field_names: set[str] | None = None
+        self._full_names: list[str] = []  # of the file's fields, sorted
         self._signing: _Signing | None = None
         self._highest_reference: int | None = None  # found when first needed
         self._layers: list[Layer] = []
@@ -454,11 +460,11 @@ class Editor(Tagging):
 
     def _claim_field_name(self, name: str) -> None:
         if self._field_names is None:
-            self._field_names = set()
-            for full in self._fields():
-                parts = full.split(".")
-                self._field_names.update(".".join(parts[:i]) for i in range(1, len(parts) + 1))
-        if name in self._field_names:
+            self._field_names = set(self._fields())
+            self._full_names = sorted(self._field_names)
+        # Taken too: the name of a field that others are in, which their full names start with.
+        at = bisect_left(self._full_names, name + ".")
+        if name in self._field_names or at < len(self._full_names) and self._full_names[at].startswith(name + "."):
             raise ValueError(f"the document already has a field named {name!r}")
         self._field_names.add(name)
 
@@ -509,11 +515,16 @@ class Editor(Tagging):
         if self._flatten:
             if any(p.fields for p in self._pages.values()):
                 raise ValueError("fields added in this edit cannot be flattened in it: save, then flatten")
+            found: dict[int, tuple[PdfArray, bool]] = {}  # by id: whether an array has widgets, however many share it
             for index, page_dict in enumerate(reader.pages):
                 annots = reader.resolve(page_dict.get("Annots"))
-                if isinstance(annots, PdfArray) and any(
+                if not isinstance(annots, PdfArray):
+                    continue
+                if id(annots) not in found:
+                    found[id(annots)] = (annots, any(
                         isinstance(d, PdfDictionary) and d.get("Subtype") == PdfName("Widget")
-                        for d in (reader.resolve(a) for a in annots)):
+                        for d in (reader.resolve(a) for a in annots)))
+                if found[id(annots)][1]:
                     self.page(index)._flatten = True
         pages = [self._pages[i] for i in sorted(self._pages) if self._pages[i]._changed()]
         font_refs = {key: _write_font(add, key, self._glyphs) for key in self._fonts
@@ -549,9 +560,20 @@ class Editor(Tagging):
         form_fields: list[PdfReference] = []
         redactors: dict[int, Redactor] = {}  # of the redacted pages, by object number
         removed: set[int] = set()  # the annotations removed from them
+        listed = 0
+
+        def count(items: int) -> None:
+            nonlocal listed
+            listed += items
+            if listed > MAX_LISTED:
+                raise PdfSyntaxError(f"the changed pages list more than {MAX_LISTED} annotations, "
+                                     "resources and content streams")
+
         for page in pages:
             d = PdfDictionary(page._dictionary)
             existing = reader.resolve(d.get("Annots"))
+            if isinstance(existing, PdfArray):
+                count(len(existing) * (_FLATTENED if page._flatten else 1))
             annots = list(existing) if isinstance(existing, PdfArray) else []
             draws: list[tuple[PdfReference, list[float]]] = []
             if page._flatten:
@@ -562,9 +584,12 @@ class Editor(Tagging):
                       if layer.content.data]
             if layers or draws:
                 resources = _inherited(reader, d, "Resources")
-                resources = PdfDictionary(resources) if isinstance(resources, PdfDictionary) else PdfDictionary()
+                resources = resources if isinstance(resources, PdfDictionary) else PdfDictionary()
                 xobjects = reader.resolve(resources.get("XObject"))
-                xobjects = PdfDictionary(xobjects) if isinstance(xobjects, PdfDictionary) else PdfDictionary()
+                xobjects = xobjects if isinstance(xobjects, PdfDictionary) else PdfDictionary()
+                count(len(resources) + len(xobjects))
+                resources = PdfDictionary(resources)
+                xobjects = PdfDictionary(xobjects)
                 names = {}
                 for layer, prefix in layers:
                     own = PdfDictionary()
@@ -607,6 +632,7 @@ class Editor(Tagging):
                 contents = d.get("Contents")
                 resolved = current(contents)
                 if isinstance(resolved, PdfArray):
+                    count(len(resolved))
                     items = list(resolved)
                 elif isinstance(resolved, PdfStream):
                     # Content streams are indirect objects (7.7.3.3); a direct one becomes one.
