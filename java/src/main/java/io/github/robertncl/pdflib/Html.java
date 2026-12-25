@@ -7,6 +7,7 @@ import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Base64;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -1615,6 +1616,7 @@ final class Html {
         // For each row of columns, what was drawn before on the pages that it is on.
         final List<Map<Integer, ContentBuilder>> captures = new ArrayList<>();
         double fill; // how high the next box is at least
+        final Table.Work work; // what its tables take, with those that are only measured
 
         /** A layout that draws in a document of its own, to see how high something in {@code of} is. */
         Layout(Layout of) {
@@ -1643,6 +1645,7 @@ final class Html {
             this.widths = of.widths;
             this.heights = of.heights;
             this.items = of.items;
+            this.work = of.work;
             this.pages.add(page);
             for (ListState list : of.lists) {
                 lists.add(new ListState(list.ordered, list.counter));
@@ -1657,6 +1660,7 @@ final class Html {
             this.widths = new java.util.IdentityHashMap<>();
             this.heights = new java.util.IdentityHashMap<>();
             this.items = new java.util.IdentityHashMap<>();
+            this.work = new Table.Work();
             this.rules = rules;
             this.doc = doc;
             this.pageWidth = o.width;
@@ -3297,6 +3301,10 @@ final class Html {
                         }
                     }
                     int height = entry.span(k);
+                    int grown = column + span - covers.size();
+                    if (grown > 1) { // more columns than cells
+                        work.add(50L * (grown - 1));
+                    }
                     for (int i = column; i < column + span; i++) {
                         if (i < covers.size()) {
                             covers.set(i, r + height);
@@ -3310,6 +3318,7 @@ final class Html {
                             .align(align(cs.side())));
                     cells.get(cells.size() - 1).base = cs.bidi.equals("plaintext") ? -1 : cs.rtl ? 1 : 0;
                 }
+                work.add(2L * covers.size() - 200L * cells.size());
                 int free = 0;
                 for (int end : covers) {
                     free += end <= r ? 1 : 0;
@@ -3368,11 +3377,12 @@ final class Html {
             Table table = Table.columns(columns).font(font(s)).size(s.size).color(s.color != null ? s.color : BLACK)
                     .padding(Math.min(tablePadding(node, s), width / columns / 4)) // in the narrowest columns
                     .border(s.border ? 0.75 : 0.0, BLACK).headerBackground(null).rtl(s.rtl);
+            table.work = work;
             for (BuiltRow row : found.built()) {
+                int missing = row.free() + columns - row.known();
+                work.add(100L * missing);
                 List<Object> cells = new ArrayList<>(row.cells());
-                for (int i = row.free() + columns - row.known(); i > 0; i--) {
-                    cells.add(new Cell(""));
-                }
+                cells.addAll(Collections.nCopies(missing, new Cell("")));
                 if (row.header()) {
                     table.addHeaderRow(cells, row.background());
                 } else {

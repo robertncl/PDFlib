@@ -4,9 +4,12 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTimeout;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.nio.file.Path;
 import java.security.MessageDigest;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HexFormat;
@@ -208,5 +211,64 @@ class TableSplitTest {
         List<String> texts = pageTexts(doc.toBytes());
         assertTrue(texts.size() > 1);
         assertEquals(words, String.join(" ", texts).strip().replaceAll("\\s+", " "));
+    }
+
+    private static List<List<String>> pageWords(Document doc) {
+        return pageTexts(doc.toBytes()).stream().map(t -> List.of(t.strip().split("\\s+"))).toList();
+    }
+
+    @Test
+    void aCellGoesOnInAnotherDocument() throws Exception {
+        // Every document has the characters of what it shows, wherever a cell began.
+        TrueTypeFont font = TrueTypeFont.open(Path.of("..", "testdata", "font.ttf"));
+        Table t = new Table(1, 1).font(font).size(20);
+        t.addRow(new Cell("Hello\nworld").rowspan(3), "ПриветHello\nПривет,\nHello\nworld");
+        t.addRow("world");
+        t.addRow("Hello\nПривет");
+        Document first = new Document();
+        Document second = new Document();
+        Document third = new Document();
+        TableResult a = first.addPage(300, 100).drawTable(t, 10, 90, 280, 10, null, true);
+        TableResult b = second.addPage(300, 100).drawTable(t, 10, 90, 280, 10, a, true);
+        TableResult c = second.addPage(300, 100).drawTable(t, 10, 90, 280, 10, b, true);
+        first.addPage(300, 200).drawTable(t, 10, 190, 280, 10, c, true);
+        first.addPage(300, 200).drawTable(t, 10, 190, 280, 10, b, true);
+        third.addPage(300, 200).drawTable(t, 10, 190, 280, 10, a, true);
+        assertEquals(List.of(0, 1, 2), List.of(a.nextRow(), b.nextRow(), c.nextRow()));
+        assertEquals(List.of(List.of("Hello", "ПриветHell", "world", "o", "Привет,"), List.of("Привет"),
+                List.of("world", "Hello", "Привет")), pageWords(first));
+        assertEquals(List.of(List.of("Hello", "world"), List.of("world", "Hello")), pageWords(second));
+        assertEquals(List.of(List.of("Hello", "world", "world", "Hello", "Привет")), pageWords(third));
+    }
+
+    @Test
+    void workBeyondTheCells() {
+        // What a table draws again is counted, the same way in the Python and .NET suites.
+        Table t = Table.columns(3).size(10);
+        t.addHeaderRow("Part", new Cell("two words").colspan(2));
+        t.addRow(new Cell("tall").rowspan(40), lines("line", 90), "");
+        for (int i = 0; i < 39; i++) {
+            t.addRow("row " + i, "");
+        }
+        t.work = new Table.Work();
+        Document doc = new Document();
+        doc.addTable(t, 20, 280, 260, 20, doc.addPage(300, 300), null);
+        assertEquals(8, doc.getPages().size());
+        assertEquals(4230, t.work.steps);
+        t.work.steps = Table.MAX_WORK - 4229;
+        Exception e = assertThrows(IllegalArgumentException.class,
+                () -> doc.addTable(t, 20, 280, 260, 20, doc.addPage(300, 300), null));
+        assertTrue(e.getMessage().contains("steps beyond their cells"), e.getMessage());
+        t.work = null; // no limit for tables made in code
+        doc.addTable(t, 20, 280, 260, 20, doc.addPage(300, 300), null);
+    }
+
+    @Test
+    void longCellsAreQuick() throws Exception {
+        Table t = Table.columns(1).font(TrueTypeFont.open(Path.of("..", "testdata", "font.ttf"))).size(10);
+        t.addRow("Hello world ".repeat(80000));
+        Document doc = new Document();
+        assertTimeout(Duration.ofSeconds(15), () -> doc.addTable(t, 50, 800, 495, 50, null, null, true));
+        assertTrue(doc.getPages().size() > 100);
     }
 }

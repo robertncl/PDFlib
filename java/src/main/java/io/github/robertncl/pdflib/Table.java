@@ -3,9 +3,11 @@ package io.github.robertncl.pdflib;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * A table to draw with {@link Page#drawTable} or {@link Document#addTable}: rows of cells with
@@ -23,6 +25,30 @@ import java.util.Map;
  * the header font and background. Setters return this table, so calls can be chained.
  */
 public final class Table {
+
+    /**
+     * The most work the tables of an HTML document may take beyond the cells it has, in steps. A cell
+     * that fills up a row, or is drawn again on another page, takes 100; each column but the first that a
+     * cell adds takes 50; a character of a header row drawn again, and a row that a cell of a row above
+     * reaches into, 10; and a column of a row 2. Each cell the document has makes it 200 more.
+     */
+    static final long MAX_WORK = 100_000_000;
+
+    /**
+     * Counts the steps that tables take beyond the cells they are made from, up to {@link #MAX_WORK}: a
+     * few bytes of HTML can ask for any number of columns, and header rows are drawn again on every page.
+     */
+    static final class Work {
+        long steps;
+
+        void add(long more) {
+            steps += more;
+            if (steps > MAX_WORK) {
+                throw new IllegalArgumentException(
+                        "the HTML's tables would take more than " + MAX_WORK + " steps beyond their cells");
+            }
+        }
+    }
 
     /** A row: {@code columns} are the first column of each cell, and {@code above} the cells of rows
      *  above that reach into it. */
@@ -66,6 +92,10 @@ public final class Table {
     private double keptX;
     private double[] keptWidths;
     private Map<Integer, List<Placed>> kept = Map.of();
+    // The document that has the cells that go on, and so all their characters, and these cells.
+    private PageOwner notedDocument;
+    private Set<Key> noted = Set.of();
+    Work work; // what counts its work, if there is a limit
 
     /** A table whose columns have these relative widths. */
     public Table(double... widths) {
@@ -340,31 +370,6 @@ public final class Table {
         return height;
     }
 
-    private List<Placed> layout(Row row, double x, double[] widths) {
-        List<Placed> placed = new ArrayList<>();
-        for (int index = 0; index < row.cells().size(); index++) {
-            Cell cell = row.cells().get(index);
-            int column = row.columns()[index];
-            double left = x;
-            for (int i = rtl ? column + cell.colspan : 0; i < (rtl ? widths.length : column); i++) {
-                left += widths[i];
-            }
-            double width = 0.0;
-            for (int i = column; i < column + cell.colspan; i++) {
-                width += widths[i];
-            }
-            double inner = width - 2 * padding;
-            if (inner <= 0) {
-                throw new IllegalArgumentException("a column is too narrow for the padding");
-            }
-            Font f = cell.font != null ? cell.font : row.header() ? headerFont : font;
-            double s = cell.size != null ? cell.size : size;
-            double lead = leading != null ? leading : s * 1.2;
-            placed.add(new Placed(cell, left, width, f, s, lead, f.wrapLines(cell.text, s, inner, cell.base)));
-        }
-        return placed;
-    }
-
     /** The header rows or the body rows of the table, laid out as they are needed. */
     private final class Section {
         final List<Row> rows;
@@ -372,6 +377,9 @@ public final class Table {
         final double[] widths;
         final Map<Key, Integer> done; // lines drawn on earlier pages, of cells that go on
         final Map<Integer, List<Placed>> placed = new HashMap<>();
+        // Where the cells begin whose left neighbors are the columns from this one on, in a right-to-left table.
+        private final Map<Integer, Double> lefts = new HashMap<>();
+        private double[] evenLefts; // the same, if the columns are all as wide
 
         Section(List<Row> rows, double x, double[] widths, Map<Key, Integer> done) {
             this.rows = rows;
@@ -380,10 +388,81 @@ public final class Table {
             this.done = done;
         }
 
+        private List<Placed> layout(Row row) {
+            List<Placed> placed = new ArrayList<>(row.cells().size());
+            double edge = x; // the left edge of a column: that of the last cell, moved on
+            int edgeColumn = 0;
+            Placed blank = null; // the empty cell before, for the next ones
+            double blankInner = 0.0;
+            for (int index = 0; index < row.cells().size(); index++) {
+                Cell cell = row.cells().get(index);
+                int column = row.columns()[index];
+                double left;
+                if (rtl) {
+                    left = left(column + cell.colspan);
+                } else {
+                    while (edgeColumn < column) {
+                        edge += widths[edgeColumn++];
+                    }
+                    left = edge;
+                }
+                double width = 0.0;
+                for (int i = column; i < column + cell.colspan; i++) {
+                    width += widths[i];
+                }
+                double inner = width - 2 * padding;
+                if (inner <= 0) {
+                    throw new IllegalArgumentException("a column is too narrow for the padding");
+                }
+                Font f = cell.font != null ? cell.font : row.header() ? headerFont : font;
+                double s = cell.size != null ? cell.size : size;
+                double lead = leading != null ? leading : s * 1.2;
+                List<TextLine> lines = cell.text.isEmpty() && blank != null && blank.font() == f && blank.size() == s
+                        && blankInner == inner && blank.cell().base == cell.base ? blank.lines()
+                                : f.wrapLines(cell.text, s, inner, cell.base);
+                Placed made = new Placed(cell, left, width, f, s, lead, lines);
+                placed.add(made);
+                if (cell.text.isEmpty()) {
+                    blank = made;
+                    blankInner = inner;
+                }
+            }
+            return placed;
+        }
+
+        /**
+         * The left edge of a cell with the columns from {@code column} on at its left: their widths are
+         * added in that order. If all are as wide, that is the edge of the column before, and one width more.
+         */
+        private double left(int column) {
+            if (evenLefts == null) {
+                boolean even = true;
+                for (double w : widths) {
+                    even &= w == widths[0];
+                }
+                evenLefts = new double[even ? widths.length + 1 : 0];
+                double left = x;
+                for (int i = widths.length; even && i >= 0; i--) {
+                    evenLefts[i] = left;
+                    left += i > 0 ? widths[i - 1] : 0.0;
+                }
+            }
+            if (evenLefts.length > 0) {
+                return evenLefts[column];
+            }
+            return lefts.computeIfAbsent(column, from -> {
+                double left = x;
+                for (int i = from; i < widths.length; i++) {
+                    left += widths[i];
+                }
+                return left;
+            });
+        }
+
         List<Placed> layout(int number) {
             List<Placed> found = placed.get(number);
             if (found == null) {
-                found = Table.this.layout(rows.get(number), x, widths);
+                found = layout(rows.get(number));
                 placed.put(number, found);
             }
             return found;
@@ -472,11 +551,11 @@ public final class Table {
             return Map.of();
         }
         Map<Key, Integer> found = new HashMap<>();
+        Set<Key> above = new HashSet<>(body.get(start).above());
         int own = 0;
         for (TableResult.Done d : done) {
             Key key = new Key(d.row(), d.index());
-            if (d.row() == start ? d.index() >= body.get(start).cells().size()
-                    : !body.get(start).above().contains(key)) {
+            if (d.row() == start ? d.index() >= body.get(start).cells().size() : !above.contains(key)) {
                 return Map.of();
             }
             own += d.row() == start ? 1 : 0;
@@ -535,11 +614,26 @@ public final class Table {
             active = section.above(start, y);
         }
         List<Shown> first = active;
+        if (work != null && (start > 0 || !done.isEmpty())) { // what is drawn again: the headers, and the cells that go on
+            for (Drawn row : drawn) {
+                for (Shown shown : row.cells()) {
+                    long codes = 0;
+                    for (TextLine line : shown.placed.lines()) {
+                        codes += line.codes.length;
+                    }
+                    work.add(100 + 10 * codes);
+                }
+            }
+            work.add(100L * done.size());
+        }
         while (index < body.size()) {
             if ((index == start || body.get(index).above().isEmpty()) // rows that cells join stay together,
                     && !section.fits(index, y, bottom) && !split // if they fit on a page
                     && (fresh == null || section.fits(index, fresh, bottom))) {
                 break;
+            }
+            if (work != null) {
+                work.add(10L * active.size());
             }
             List<Shown> own = section.own(index, y);
             double height = rowHeight(own, active, index, y);
@@ -604,9 +698,16 @@ public final class Table {
             for (Shown shown : row.cells()) {
                 Placed p = shown.placed;
                 if (!p.cell().text.isEmpty()) {
-                    shown.resource = page.fontResource(p.font(), p.cell().text, shown.lines());
+                    boolean known = row.number() >= 0 && done.containsKey(shown.key) && notedDocument == page.owner()
+                            && noted.contains(shown.key);
+                    shown.resource = page.fontResource(p.font(), known ? "" : p.cell().text, shown.lines());
                 }
             }
+        }
+        notedDocument = page.owner();
+        noted = new HashSet<>();
+        for (Shown shown : going) {
+            noted.add(shown.key);
         }
         // In a tagged document the table is a Table element of TR rows of TH and TD cells. A table
         // drawn on several pages is one element; its header rows on the later pages are artifacts.

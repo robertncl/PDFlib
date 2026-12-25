@@ -1,11 +1,16 @@
 """Table rows split between pages."""
 
 import hashlib
+import time
+from pathlib import Path
 
 import pytest
 
-from pdflib import Cell, Document, PdfReader, Table
+from pdflib import Cell, Document, PdfReader, Table, TrueTypeFont
+from pdflib.tables import MAX_TABLE_WORK, _Work
 from test_structure import tree
+
+DATA = Path(__file__).resolve().parents[2] / "testdata"
 
 # Built the same way in the Java and .NET suites.
 SPLIT_SHA256 = "08e84b691bf69b0384e00d66a306a24e0207b159f9ed427fc9c174c66a44a408"
@@ -159,3 +164,53 @@ def test_html_rows_taller_than_a_page():
     texts = page_texts(doc.to_bytes())
     assert len(texts) > 1
     assert " ".join(t for text in texts for t in text.split()) == words
+
+
+def test_a_cell_goes_on_in_another_document():
+    # Every document has the characters of what it shows, wherever a cell began.
+    font = TrueTypeFont.open(DATA / "font.ttf")
+    t = Table([1, 1], font=font, size=20)
+    t.add_row([Cell("Hello\nworld", rowspan=3), "ПриветHello\nПривет,\nHello\nworld"])
+    t.add_row(["world"])
+    t.add_row(["Hello\nПривет"])
+    first, second = Document(), Document()
+    a = first.add_page(300, 100).draw_table(t, 10, 90, 280, 10, split=True)
+    b = second.add_page(300, 100).draw_table(t, 10, 90, 280, 10, start=a, split=True)
+    c = second.add_page(300, 100).draw_table(t, 10, 90, 280, 10, start=b, split=True)
+    first.add_page(300, 200).draw_table(t, 10, 190, 280, 10, start=c, split=True)
+    first.add_page(300, 200).draw_table(t, 10, 190, 280, 10, start=b, split=True)
+    third = Document()
+    third.add_page(300, 200).draw_table(t, 10, 190, 280, 10, start=a, split=True)
+    assert (a.next_row, a.split, b.next_row, b.split, c.next_row, c.split) == (0, True, 1, False, 2, True)
+    assert [text.split() for text in page_texts(first.to_bytes())] == [
+        ["Hello", "ПриветHell", "world", "o", "Привет,"], ["Привет"], ["world", "Hello", "Привет"]]
+    assert [text.split() for text in page_texts(second.to_bytes())] == [["Hello", "world"], ["world", "Hello"]]
+    assert [text.split() for text in page_texts(third.to_bytes())] == [["Hello", "world", "world", "Hello", "Привет"]]
+
+
+def test_work_beyond_the_cells():
+    # What a table draws again is counted, the same way in the Java and .NET suites.
+    t = Table(3, size=10)
+    t.add_header_row(["Part", Cell("two words", colspan=2)])
+    t.add_row([Cell("tall", rowspan=40), lines("line", 90), ""])
+    for i in range(39):
+        t.add_row([f"row {i}", ""])
+    t._work = work = _Work()
+    doc = Document()
+    doc.add_table(t, 20, 280, 260, bottom=20, page=doc.add_page(300, 300))
+    assert (len(doc.pages), work.steps) == (8, 4230)
+    work.steps = MAX_TABLE_WORK - 4229
+    with pytest.raises(ValueError, match="steps beyond their cells"):
+        doc.add_table(t, 20, 280, 260, bottom=20, page=doc.add_page(300, 300))
+    t._work = None  # no limit for tables made in code
+    doc.add_table(t, 20, 280, 260, bottom=20, page=doc.add_page(300, 300))
+
+
+def test_long_cells_are_quick():
+    font = TrueTypeFont.open(DATA / "font.ttf")
+    t = Table(1, font=font, size=10)
+    t.add_row(["Hello world " * 80000])
+    doc = Document()
+    begun = time.perf_counter()
+    doc.add_table(t, 50, 800, 495, bottom=50, split_rows=True)
+    assert len(doc.pages) > 100 and time.perf_counter() - begun < 15

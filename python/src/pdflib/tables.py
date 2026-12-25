@@ -29,6 +29,24 @@ if TYPE_CHECKING:
 Color = tuple[float, float, float]
 _ALIGNS = ("left", "center", "right")
 _VALIGNS = ("top", "middle", "bottom")
+#: The most work the tables of an HTML document may take beyond the cells it has, in steps. A cell that fills up a
+#: row, or is drawn again on another page, takes 100; each column but the first that a cell adds takes 50; a
+#: character of a header row drawn again, and a row that a cell of a row above reaches into, 10; and a column of a
+#: row 2. Each cell the document has makes it 200 more.
+MAX_TABLE_WORK = 100_000_000
+
+
+class _Work:
+    """Counts the steps that tables take beyond the cells they are made from, up to :data:`MAX_TABLE_WORK`: a few
+    bytes of HTML can ask for any number of columns, and header rows are drawn again on every page."""
+
+    def __init__(self) -> None:
+        self.steps = 0
+
+    def add(self, steps: int) -> None:
+        self.steps += steps
+        if self.steps > MAX_TABLE_WORK:
+            raise ValueError(f"the HTML's tables would take more than {MAX_TABLE_WORK} steps beyond their cells")
 
 
 def _color(color: Sequence[float] | None, name: str) -> Color | None:
@@ -164,6 +182,9 @@ class Table:
         # The layout of rows with cells that go on: (x, widths, cells by row), so that a very tall
         # cell is wrapped once, not again on every page it goes on.
         self._kept: tuple[float, list[float], dict[int, list[_Placed]]] | None = None
+        # And the document that has these cells, and so all their characters, with their rows and indexes there.
+        self._noted: tuple[object, set[tuple[int, int]]] | None = None
+        self._work: _Work | None = None  # what counts its work, if there is a limit
 
     @property
     def header_rows(self) -> int:
@@ -289,28 +310,6 @@ def _row_height(table: Table, own: list[_Shown], above: list[_Shown], number: in
     return height
 
 
-def _layout(table: Table, row: _Row, x: float, widths: list[float]) -> list[_Placed]:
-    from .document import wrap_lines
-
-    placed = []
-    for cell, column in zip(row.cells, row.columns):
-        left = x
-        for w in widths[column + cell.colspan:] if table.rtl else widths[:column]:
-            left += w
-        width = 0.0
-        for w in widths[column:column + cell.colspan]:
-            width += w
-        inner = width - 2 * table.padding
-        if inner <= 0:
-            raise ValueError("a column is too narrow for the padding")
-        font = cell.font or (table.header_font if row.header else table.font)
-        size = cell.size or table.size
-        leading = table.leading if table.leading is not None else size * 1.2
-        lines = wrap_lines(font, cell.text, size, inner, cell._base)
-        placed.append(_Placed(cell, left, width, font, size, leading, lines))
-    return placed
-
-
 class _Section:
     """The header rows or the body rows of a table, laid out as they are needed."""
 
@@ -322,12 +321,68 @@ class _Section:
         self.widths = widths
         self.done = done  # lines drawn on earlier pages, of cells that go on
         self.placed: dict[int, list[_Placed]] = {}
+        # Where the cells begin whose left neighbors are the columns from this one on, in a right-to-left table.
+        self.lefts: dict[int, float] = {}
+        self.even = bool(widths) and widths.count(widths[0]) == len(widths)  # its columns are all as wide
 
     def layout(self, number: int) -> list[_Placed]:
         found = self.placed.get(number)
         if found is None:
-            found = self.placed[number] = _layout(self.table, self.rows[number], self.x, self.widths)
+            found = self.placed[number] = self._layout(self.rows[number])
         return found
+
+    def _layout(self, row: _Row) -> list[_Placed]:
+        from .document import wrap_lines
+
+        table, widths = self.table, self.widths
+        placed: list[_Placed] = []
+        edge, edge_column = self.x, 0  # the left edge of a column: that of the last cell, moved on
+        blank: tuple[tuple, list[TextLine]] | None = None  # the layout of the empty cell before, for the next ones
+        for cell, column in zip(row.cells, row.columns):
+            if table.rtl:
+                left = self._left(column + cell.colspan)
+            else:
+                while edge_column < column:
+                    edge += widths[edge_column]
+                    edge_column += 1
+                left = edge
+            width = 0.0
+            for w in widths[column:column + cell.colspan]:
+                width += w
+            inner = width - 2 * table.padding
+            if inner <= 0:
+                raise ValueError("a column is too narrow for the padding")
+            font = cell.font or (table.header_font if row.header else table.font)
+            size = cell.size or table.size
+            leading = table.leading if table.leading is not None else size * 1.2
+            key = (font, size, inner, cell._base)
+            if cell.text:
+                lines = wrap_lines(font, cell.text, size, inner, cell._base)
+            elif blank is not None and blank[0] == key:
+                lines = blank[1]
+            else:
+                lines = wrap_lines(font, "", size, inner, cell._base)
+                blank = (key, lines)
+            placed.append(_Placed(cell, left, width, font, size, leading, lines))
+        return placed
+
+    def _left(self, column: int) -> float:
+        """The left edge of a cell with the columns from ``column`` on at its left: their widths are added
+        in that order. If all are as wide, that is the edge of the column before, and one width more."""
+        left = self.lefts.get(column)
+        if left is None:
+            if self.even:
+                left = self.x
+                self.lefts[len(self.widths)] = left
+                for i in range(len(self.widths) - 1, -1, -1):
+                    left += self.widths[i]
+                    self.lefts[i] = left
+                return self.lefts[column]
+            left = self.x
+            for w in self.widths[column:]:
+                left += w
+            self.lefts[column] = left
+        return left
 
     def _shown(self, number: int, index: int, y: float) -> _Shown:
         placed = self.layout(number)[index]
@@ -382,7 +437,8 @@ def _known(body: list[_Row], start: int, done: Sequence[tuple[int, int, int]]) -
     own = [index for row, index in found if row == start]
     if own and sorted(own) != list(range(len(body[start].cells))):
         return {}
-    return found if all(key[0] == start or key in body[start].above for key in found) else {}
+    above = set(body[start].above)
+    return found if all(key[0] == start or key in above for key in found) else {}
 
 
 def draw_table(page: "Page", table: Table, x: float, top: float, width: float, bottom: float,
@@ -422,16 +478,25 @@ def draw_table(page: "Page", table: Table, x: float, top: float, width: float, b
     section = _Section(table, body, x, widths, done)
     if table._kept is not None and table._kept[0] == x and table._kept[1] == widths:
         section.placed.update(table._kept[2])
+    noted = table._noted[1] if table._noted is not None and table._noted[0] is page.document else set()
     index = start
     going: list[_Shown] = []  # the cells that go on on another page
     if start < len(body):
         active = section.above(start, y)
     first = active
+    work = table._work
+    if work is not None and (start or done):  # what is drawn again: the header rows, and the cells that go on
+        for _, _, cells, _, _ in drawn:
+            for shown in cells:
+                work.add(100 + 10 * sum(len(line.codes) for line in shown.placed.lines))
+        work.add(100 * len(done))
     while index < len(body):
         if index == start or not body[index].above:  # rows that cells join stay together, if they fit on a page
             if not section.fits(index, y, bottom) and not split \
                     and (fresh is None or section.fits(index, fresh, bottom)):
                 break
+        if work is not None:
+            work.add(10 * len(active))
         own = section.own(index, y)
         height = _row_height(table, own, active, index, y)
         if y - height >= bottom:
@@ -470,11 +535,14 @@ def draw_table(page: "Page", table: Table, x: float, top: float, width: float, b
     for shown in going:
         shown.part = True
     table._kept = (x, widths, {s.key[0]: section.layout(s.key[0]) for s in going}) if going else None
-    for _, _, cells, _, _ in drawn:  # every font is checked before anything is drawn
+    for number, _, cells, _, _ in drawn:  # every font is checked before anything is drawn
         for shown in cells:
             p = shown.placed
             if p.cell.text:
-                shown.resource = page._use_font(p.font, p.cell.text, p.lines[shown.first:shown.first + shown.count])
+                known = number >= 0 and shown.key in done and shown.key in noted
+                shown.resource = page._use_font(p.font, "" if known else p.cell.text,
+                                                p.lines[shown.first:shown.first + shown.count])
+    table._noted = (page.document, {s.key for s in going}) if going else None
     # In a tagged document the table is a Table element of TR rows of TH and TD cells. A table
     # drawn on several pages is one element; its header rows on the later pages are artifacts.
     element = None

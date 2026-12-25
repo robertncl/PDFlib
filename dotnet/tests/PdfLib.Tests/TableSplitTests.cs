@@ -1,4 +1,5 @@
 using System.Security.Cryptography;
+using static PdfLib.Tests.TestUtil;
 
 namespace PdfLib.Tests;
 
@@ -208,5 +209,68 @@ public class TableSplitTests
         List<string> texts = PageTexts(doc.ToBytes());
         Assert.True(texts.Count > 1);
         Assert.Equal(words, string.Join(" ", texts.SelectMany(Words)));
+    }
+
+    private static List<string> PageWords(Document doc) => PageTexts(doc.ToBytes()).Select(t => string.Join(" ", Words(t))).ToList();
+
+    [Fact]
+    public void ACellGoesOnInAnotherDocument()
+    {
+        // Every document has the characters of what it shows, wherever a cell began.
+        TrueTypeFont font = TrueTypeFont.Open(TestData("font.ttf"));
+        var t = new Table(1, 1) { Font = font, Size = 20 };
+        t.AddRow(new Cell("Hello\nworld") { Rowspan = 3 }, "ПриветHello\nПривет,\nHello\nworld");
+        t.AddRow("world");
+        t.AddRow("Hello\nПривет");
+        var first = new Document();
+        var second = new Document();
+        var third = new Document();
+        TableResult a = first.AddPage(300, 100).DrawTable(t, 10, 90, 280, 10, null, true);
+        TableResult b = second.AddPage(300, 100).DrawTable(t, 10, 90, 280, 10, a, true);
+        TableResult c = second.AddPage(300, 100).DrawTable(t, 10, 90, 280, 10, b, true);
+        first.AddPage(300, 200).DrawTable(t, 10, 190, 280, 10, c, true);
+        first.AddPage(300, 200).DrawTable(t, 10, 190, 280, 10, b, true);
+        third.AddPage(300, 200).DrawTable(t, 10, 190, 280, 10, a, true);
+        Assert.Equal(new[] { 0, 1, 2 }, new[] { a.NextRow, b.NextRow, c.NextRow });
+        Assert.Equal(new[] { "Hello ПриветHell world o Привет,", "Привет", "world Hello Привет" }, PageWords(first));
+        Assert.Equal(new[] { "Hello world", "world Hello" }, PageWords(second));
+        Assert.Equal(new[] { "Hello world world Hello Привет" }, PageWords(third));
+    }
+
+    [Fact]
+    public void WorkBeyondTheCells()
+    {
+        // What a table draws again is counted, the same way in the Python and Java suites.
+        Table t = Table.Columns(3);
+        t.Size = 10;
+        t.AddHeaderRow("Part", new Cell("two words") { Colspan = 2 });
+        t.AddRow(new Cell("tall") { Rowspan = 40 }, Lines("line", 90), "");
+        for (int i = 0; i < 39; i++)
+        {
+            t.AddRow($"row {i}", "");
+        }
+        t.Counted = new Table.Work();
+        var doc = new Document();
+        doc.AddTable(t, 20, 280, 260, 20, doc.AddPage(300, 300));
+        Assert.Equal((8, 4230L), (doc.Pages.Count, t.Counted.Steps));
+        t.Counted.Add(Table.MaxWork - 4229 - 4230);
+        var e = Assert.Throws<ArgumentException>(() => doc.AddTable(t, 20, 280, 260, 20, doc.AddPage(300, 300)));
+        Assert.Contains("steps beyond their cells", e.Message);
+        t.Counted = null; // no limit for tables made in code
+        doc.AddTable(t, 20, 280, 260, 20, doc.AddPage(300, 300));
+    }
+
+    [Fact]
+    public void LongCellsAreQuick()
+    {
+        Table t = Table.Columns(1);
+        t.Font = TrueTypeFont.Open(TestData("font.ttf"));
+        t.Size = 10;
+        t.AddRow(string.Concat(Enumerable.Repeat("Hello world ", 80000)));
+        var doc = new Document();
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        doc.AddTable(t, 50, 800, 495, 50, splitRows: true);
+        Assert.True(doc.Pages.Count > 100);
+        Assert.True(clock.Elapsed.TotalSeconds < 15, clock.Elapsed.ToString());
     }
 }

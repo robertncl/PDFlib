@@ -1811,6 +1811,7 @@ internal static class Html
         // For each row of columns, what was drawn before on the pages that it is on.
         private readonly List<Dictionary<int, ContentBuilder>> _captures = new();
         private double _fill; // how high the next box is at least
+        private readonly Table.Work _work; // what its tables take, with those that are only measured
 
         /// <summary>A layout that draws in a document of its own, to see how high something in <paramref name="of"/> is.</summary>
         private Layout(Layout of)
@@ -1839,6 +1840,7 @@ internal static class Html
             _widths = of._widths;
             _heights = of._heights;
             _items = of._items;
+            _work = of._work;
             _pages.Add(Page);
             _lists.AddRange(of._lists.Select(list => new ListState(list.Ordered, list.Counter)));
         }
@@ -1852,6 +1854,7 @@ internal static class Html
             _widths = new();
             _heights = new();
             _items = new();
+            _work = new();
             _rules = rules;
             _doc = doc;
             _pageWidth = o.PageSize.Width;
@@ -3759,6 +3762,11 @@ internal static class Html
                         }
                     }
                     int height = entry.Span(k);
+                    int grown = column + span - covers.Count;
+                    if (grown > 1) // more columns than cells
+                    {
+                        _work.Add(50L * (grown - 1));
+                    }
                     for (int i = column; i < column + span; i++)
                     {
                         if (i < covers.Count)
@@ -3778,6 +3786,7 @@ internal static class Html
                         BaseLevel = cs.Bidi == "plaintext" ? -1 : cs.Rtl ? 1 : 0,
                     });
                 }
+                _work.Add(2L * covers.Count - 200L * cells.Count);
                 built.Add(new BuiltRow(cells, entry.Style.Background, r < header.Count, covers.Count,
                     covers.Count(end => end <= r)));
             }
@@ -3847,13 +3856,13 @@ internal static class Html
             table.BorderColor = Color.Black;
             table.HeaderBackground = null;
             table.Rtl = s.Rtl;
+            table.Counted = _work;
             foreach (BuiltRow row in found.Built)
             {
+                int missing = row.Free + columns - row.Known;
+                _work.Add(100L * missing);
                 var cells = new List<object>(row.Cells);
-                for (int i = row.Free + columns - row.Known; i > 0; i--)
-                {
-                    cells.Add(new Cell(""));
-                }
+                cells.AddRange(Enumerable.Repeat(new Cell(""), missing));
                 if (row.Header)
                 {
                     table.AddHeaderRow(cells, row.Background);
