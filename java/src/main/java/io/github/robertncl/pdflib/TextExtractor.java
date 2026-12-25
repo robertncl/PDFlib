@@ -1171,17 +1171,7 @@ public final class TextExtractor {
             if (formStack.contains(key) || formStack.size() >= MAX_FORM_DEPTH) {
                 return; // a form that draws itself, or nesting too deep
             }
-            double[] matrix = null;
-            if (reader.resolve(form.getDictionary().get("Matrix")) instanceof PdfArray array) {
-                List<PdfObject> values = new ArrayList<>();
-                for (PdfObject value : array) {
-                    values.add(reader.resolve(value));
-                }
-                matrix = matrix(values);
-            }
-            if (matrix == null) {
-                matrix = IDENTITY;
-            }
+            double[] matrix = formMatrix(reader, form);
             PdfObject own = reader.resolve(form.getDictionary().get("Resources"));
             byte[] data = decoded(form);
             if (data == null) {
@@ -1311,6 +1301,13 @@ public final class TextExtractor {
 
     static Extractor extract(PdfReader reader, PdfDictionary page) {
         PdfObject resources = inherited(reader, page, "Resources");
+        Extractor extractor = new Extractor(reader);
+        extractor.run(pageContent(reader, page), resources instanceof PdfDictionary dict ? dict : null, IDENTITY);
+        return extractor;
+    }
+
+    /** A page's content streams as one (7.8.2). */
+    static byte[] pageContent(PdfReader reader, PdfDictionary page) {
         PdfObject contents = reader.resolve(page.get("Contents"));
         List<PdfObject> streams = new ArrayList<>();
         if (contents instanceof PdfArray array) {
@@ -1335,12 +1332,19 @@ public final class TextExtractor {
                     throw new PdfSyntaxException("page content runs more than " + maxContentBytes + " bytes");
                 }
                 data.add(part, 0, part.length);
-                data.add('\n'); // streams split at token boundaries (7.8.2)
+                data.add('\n'); // streams split at token boundaries
             }
         }
-        Extractor extractor = new Extractor(reader);
-        extractor.run(data.toArray(), resources instanceof PdfDictionary dict ? dict : null, IDENTITY);
-        return extractor;
+        return data.toArray();
+    }
+
+    /** A form's matrix: the first six numbers of its {@code Matrix} array (8.10.2). */
+    static double[] formMatrix(PdfReader reader, PdfStream form) {
+        double[] matrix = null;
+        if (reader.resolve(form.getDictionary().get("Matrix")) instanceof PdfArray array && array.size() >= 6) {
+            matrix = matrix(array.items().subList(0, 6).stream().map(reader::resolve).toList());
+        }
+        return matrix != null ? matrix : IDENTITY;
     }
 
     /** The text on a page, in reading order, one line per line of text. */

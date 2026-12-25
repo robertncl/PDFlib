@@ -31,7 +31,7 @@ class SharedObjectsTest {
     private static final String IMAGE = "/Subtype/Image/Width 1/Height 1/BitsPerComponent 8/ColorSpace/DeviceGray";
 
     /** The objects of a file, by number: a catalog (1), a page tree node (2) with its pages (from 10), and more. */
-    private static final class Pdf {
+    static final class Pdf {
         final TreeMap<Integer, String> parts = new TreeMap<>();
         String catalog = "";
         String page = "";
@@ -159,7 +159,7 @@ class SharedObjectsTest {
         assertEquals(10_001, new PdfReader(editor.toBytes()).getAnnotations(1999).size());
         editor.flattenFields();
         Exception e = assertThrows(PdfSyntaxException.class, editor::toBytes); // each page would get a copy of its own
-        assertTrue(e.getMessage().contains("list more than 10000000 annotations, resources and content streams"));
+        assertTrue(e.getMessage().contains("copies more than 10000000 entries"));
         Editor all = new Editor(reader);
         for (int index = 0; index < 1000; index++) {
             all.page(index).drawText("a", 9, 9);

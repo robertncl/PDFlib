@@ -140,12 +140,12 @@ public class RedactionTests
         looping.Dictionary.Set("Resources", resources);
         var areas = new List<double[]> { new double[] { 0, 0, 50, 50 } };
         double[] identity = { 1, 0, 0, 1, 0, 0 };
-        Redactor.Result result = new Redactor(reader, areas, Add).Run(Encoding.ASCII.GetBytes("/Me Do"), resources, identity);
+        Redactor.Result result = new Redactor(reader, areas, Add, _ => { }).Run(Encoding.ASCII.GetBytes("/Me Do"), resources, identity);
         Assert.NotNull(result.Resources);
         Assert.True(added.Count <= 20);
         foreach (string junk in new[] { "BT ) Tj ET", "1 2 3 re f [ (a) TJ", "BI /W 1 ID \0", string.Concat(Enumerable.Repeat("q ", 1000)) + "QQQQQ" })
         {
-            new Redactor(reader, areas, Add).Run(Encoding.Latin1.GetBytes(junk), new PdfDictionary(), identity);
+            new Redactor(reader, areas, Add, _ => { }).Run(Encoding.Latin1.GetBytes(junk), new PdfDictionary(), identity);
         }
     }
 

@@ -82,9 +82,14 @@ class _Lookups:
         self.names = 0
 
     def decode(self, reader: "PdfReader", stream: PdfStream, bits: int = 8) -> bytes:
+        """The data of a stream; ``bits`` is what a sample has if the last filter decodes a sample at a time."""
         data = reader.decode_stream(stream)
-        self.decoded += len(data) * 8 // bits  # JBIG2 is decoded a bit at a time
+        self.decoded += len(data) * 8 // bits
         return data
+
+    def check(self) -> None:
+        if self.decoded > MAX_PAGE_BYTES:
+            raise PdfSyntaxError(f"the images of a page decode to more than {MAX_PAGE_BYTES} bytes")
 
     def table(self, reader: "PdfReader", stream: PdfStream) -> bytes:
         if id(stream) not in self.tables:
@@ -118,8 +123,7 @@ def _walk(reader: "PdfReader", resources: PdfObject | None, prefix: str, prefix_
             return
         if subtype == PdfName("Image"):
             out.append(_image(reader, prefix + name, stream, lookups, decode))
-            if lookups.decoded > MAX_PAGE_BYTES:
-                raise PdfSyntaxError(f"the images of a page decode to more than {MAX_PAGE_BYTES} bytes")
+            lookups.check()
         else:
             _walk(reader, stream.dictionary.get("Resources"), f"{prefix}{name}/", size, seen, depth + 1, out, lookups,
                   decode)

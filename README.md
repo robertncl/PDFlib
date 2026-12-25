@@ -94,9 +94,9 @@ Many objects can also share one array, dictionary or name, which would let a sma
 ask for a great deal of work, so this is limited too. An array of kids that several nodes of
 a tree name is read once, and so are the options and values that form fields share. A form gives
 its fields up to 500,000 kids and 64 MiB of full names in all. A stream may have 32 filters
-(`MAX_FILTERS`). The images of one page may decode to 1 GiB in all, and the pages changed in
-one edit may list 10 million annotations, resources and content streams; more raises
-`PdfSyntaxError`. Pages that inherit their resources from a node of the page tree
+(`MAX_FILTERS`). The images of one page may decode to 1 GiB in all, and one edit may copy
+10 million entries of the file's dictionaries and arrays, as each page it changes or redacts gets
+its own; more raises `PdfSyntaxError`. Pages that inherit their resources from a node of the page tree
 share one copy of them when they are merged.
 The whole file is still read into memory, so cap the size of files you accept.
 
@@ -1279,10 +1279,14 @@ password needs the *modify* permission.
 
 Content is read with the same limits as text extraction, and the image copies
 count against them, so hostile content cannot make the work or the output run
-away. Not changed: text in other places that says the same thing, such as
+away. What is so far out, or so large, that numbers cannot say where it lies
+counts as under the areas.
+
+Not changed: text in other places that says the same thing, such as
 bookmarks, the document's own attached files (also when a page lists one as an
-associated file), its metadata and information, or form field values elsewhere. Check those yourself. All three languages write the same
-bytes for the same redaction.
+associated file), its metadata and information, or form field values elsewhere;
+and what tiling patterns and the soft masks of graphics states draw. Check
+those yourself. All three languages write the same bytes for the same redaction.
 
 ## Digital signatures
 

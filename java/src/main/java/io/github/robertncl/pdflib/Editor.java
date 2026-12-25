@@ -57,11 +57,6 @@ public final class Editor implements PageOwner {
 
     private static final int MAX_INHERIT_DEPTH = 64;
 
-    /**
-     * The most annotations, resources and content streams that the changed pages may list, all together: each page
-     * gets a list of its own, though the file can have one for all of them.
-     */
-    static final int MAX_LISTED = 10_000_000;
     private static final int FLATTENED = 50; // what one annotation of a page being flattened counts for
     private static final double[] DEFAULT_BOX = {0, 0, 612, 792}; // US Letter, for a page without a MediaBox
 
@@ -502,15 +497,6 @@ public final class Editor implements PageOwner {
     private record Replaced(PdfReference ref, PdfObject obj) {
     }
 
-    /** {@code listed} and {@code more} of what the changed pages list, if that is not too many. */
-    private static long listed(long listed, long more) {
-        if (listed + more > MAX_LISTED) {
-            throw new PdfSyntaxException("the changed pages list more than " + MAX_LISTED
-                    + " annotations, resources and content streams");
-        }
-        return listed + more;
-    }
-
     /** The objects to write; see {@link #changes}. */
     /** Adds the new layers to the catalog's OCProperties, keeping the file's own. */
     private void writeLayers(Changes c, Map<Layer, PdfReference> refs, PdfReference catalogRef,
@@ -597,7 +583,8 @@ public final class Editor implements PageOwner {
      * annotations taken out in {@code removed}.
      */
     private List<PdfObject> redact(EditPage page, PdfDictionary d, List<PdfObject> annots, Changes c,
-            Function<PdfObject, PdfObject> current, Map<Integer, Redactor> redactors, Set<Integer> removed) {
+            Function<PdfObject, PdfObject> current, Copies copies, Map<Integer, Redactor.Traces> redactors,
+            Set<Integer> removed) {
         List<double[]> areas = page.redactions;
         List<PdfObject> kept = new ArrayList<>();
         for (PdfObject entry : annots) {
@@ -643,27 +630,9 @@ public final class Editor implements PageOwner {
             out.add(entry);
         }
         PdfDictionary resources = inherited(reader, d, "Resources") instanceof PdfDictionary r ? r : null;
-        PdfObject contents = reader.resolve(d.get("Contents"));
-        List<PdfObject> streams = new ArrayList<>();
-        if (contents instanceof PdfArray array) {
-            array.forEach(item -> streams.add(reader.resolve(item)));
-        } else {
-            streams.add(contents);
-        }
-        java.io.ByteArrayOutputStream data = new java.io.ByteArrayOutputStream();
-        boolean first = true;
-        for (PdfObject stream : streams) {
-            if (stream instanceof PdfStream s) {
-                if (!first) {
-                    data.write('\n');
-                }
-                data.writeBytes(reader.decodeStream(s));
-                first = false;
-            }
-        }
-        Redactor redactor = new Redactor(reader, areas, c::add);
-        redactors.put(page.ref().getNumber(), redactor);
-        Redactor.Result result = redactor.run(data.toByteArray(), resources, TextExtractor.IDENTITY);
+        Redactor redactor = new Redactor(reader, areas, c::add, copies::count);
+        Redactor.Result result = redactor.run(TextExtractor.pageContent(reader, d), resources, TextExtractor.IDENTITY);
+        redactors.put(page.ref().getNumber(), redactor.traces); // its decoded images and fonts are not kept
         d.put("Contents", c.add(new PdfStream(Filters.flateEncode(result.content()),
                 new PdfDictionary().put("Filter", new PdfName("FlateDecode")))));
         if (result.resources() != null) {
@@ -831,14 +800,14 @@ public final class Editor implements PageOwner {
             }
         }
         Structure.AnnotationKeys keys = structure != null ? structure.keys : new Structure.AnnotationKeys(0);
-        Map<Integer, Redactor> redactors = new LinkedHashMap<>(); // of the redacted pages, by object number
+        Map<Integer, Redactor.Traces> redactors = new LinkedHashMap<>(); // of the redacted pages, by object number
         Set<Integer> removed = new HashSet<>(); // the annotations removed from them
-        long listed = 0;
+        Copies copies = new Copies();
         for (EditPage page : changed) {
             PdfDictionary d = new PdfDictionary(page.dictionary().entries());
             List<PdfObject> annots = new ArrayList<>();
             if (reader.resolve(d.get("Annots")) instanceof PdfArray existing) {
-                listed = listed(listed, (long) existing.size() * (page.flatten ? FLATTENED : 1));
+                copies.count(existing, page.flatten ? (long) existing.size() * FLATTENED : 0);
                 existing.forEach(annots::add);
             }
             List<Forms.Draw> draws = new ArrayList<>();
@@ -846,7 +815,7 @@ public final class Editor implements PageOwner {
                 annots = Forms.flattenPage(current, annots, c::add, draws);
             }
             if (!page.redactions.isEmpty()) {
-                annots = redact(page, d, annots, c, current, redactors, removed);
+                annots = redact(page, d, annots, c, current, copies, redactors, removed);
             }
             List<Page> layers = new ArrayList<>();
             List<String> prefixes = new ArrayList<>();
@@ -863,7 +832,8 @@ public final class Editor implements PageOwner {
                         ? r : new PdfDictionary();
                 PdfDictionary xobjects = reader.resolve(resources.get("XObject")) instanceof PdfDictionary x
                         ? x : new PdfDictionary();
-                listed = listed(listed, (long) resources.entries().size() + xobjects.entries().size());
+                copies.count(resources);
+                copies.count(xobjects);
                 resources = new PdfDictionary(resources.entries());
                 xobjects = new PdfDictionary(xobjects.entries());
                 Map<String, String> names = new HashMap<>();
@@ -933,7 +903,7 @@ public final class Editor implements PageOwner {
                 PdfObject resolved = current.apply(contents);
                 List<PdfObject> items = new ArrayList<>();
                 if (resolved instanceof PdfArray array) {
-                    listed = listed(listed, array.size());
+                    copies.count(array);
                     for (PdfObject item : array) {
                         items.add(item);
                     }
@@ -1004,7 +974,7 @@ public final class Editor implements PageOwner {
         }
 
         if (!redactors.isEmpty()) {
-            PdfDictionary treeRoot = StructureRedactor.redact(reader, redactors, removed,
+            PdfDictionary treeRoot = StructureRedactor.redact(reader, redactors, removed, copies::count,
                     (ref, obj) -> c.replaced.put(ref.getNumber(), new Replaced(ref, obj)));
             if (treeRoot != null) {
                 PdfDictionary root = new PdfDictionary(((PdfDictionary) current.apply(catalogRef)).entries());

@@ -1260,12 +1260,7 @@ public static class TextExtractor
             {
                 return; // a form that draws itself, or nesting too deep
             }
-            double[]? matrix = null;
-            if (_reader.Resolve(form.Dictionary.Get("Matrix")) is PdfArray array)
-            {
-                matrix = Numbers(array.Select(_reader.Resolve).ToList(), 6);
-            }
-            matrix ??= Identity;
+            double[] matrix = FormMatrix(_reader, form);
             PdfObject own = _reader.Resolve(form.Dictionary.Get("Resources"));
             byte[]? data = Decoded(form);
             if (data is null)
@@ -1412,6 +1407,14 @@ public static class TextExtractor
     internal static Extractor Extract(PdfReader reader, PdfDictionary page)
     {
         PdfObject? resources = Inherited(reader, page, "Resources");
+        var extractor = new Extractor(reader);
+        extractor.Run(PageContent(reader, page), resources as PdfDictionary, Identity);
+        return extractor;
+    }
+
+    /// <summary>A page's content streams as one (7.8.2).</summary>
+    internal static byte[] PageContent(PdfReader reader, PdfDictionary page)
+    {
         PdfObject contents = reader.Resolve(page.Get("Contents"));
         IEnumerable<PdfObject> streams = contents is PdfArray array ? array : new[] { contents };
         using var data = new MemoryStream();
@@ -1430,13 +1433,16 @@ public static class TextExtractor
                     throw new PdfSyntaxException($"page content runs more than {ContentByteLimit} bytes");
                 }
                 data.Write(part);
-                data.WriteByte((byte)'\n'); // streams split at token boundaries (7.8.2)
+                data.WriteByte((byte)'\n'); // streams split at token boundaries
             }
         }
-        var extractor = new Extractor(reader);
-        extractor.Run(data.ToArray(), resources as PdfDictionary, Identity);
-        return extractor;
+        return data.ToArray();
     }
+
+    /// <summary>A form's matrix: the first six numbers of its <c>Matrix</c> array (8.10.2).</summary>
+    internal static double[] FormMatrix(PdfReader reader, PdfStream form) =>
+        reader.Resolve(form.Dictionary.Get("Matrix")) is PdfArray { Count: >= 6 } array
+            ? Numbers(array.Take(6).Select(reader.Resolve).ToList(), 6) ?? Identity : Identity;
 
     /// <summary>The text on a page, in reading order, one line per line of text.</summary>
     public static string ExtractText(PdfReader reader, PdfDictionary page) =>

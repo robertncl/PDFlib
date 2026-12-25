@@ -9,6 +9,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.function.BiConsumer;
+import java.util.function.Consumer;
 
 /**
  * Takes out of the structure tree what repeats page content that a {@link Redactor} removed: the
@@ -38,30 +39,39 @@ final class StructureRedactor {
     }
 
     private final PdfReader reader;
-    private final Map<Integer, Redactor> pages;
+    private final Map<Integer, Redactor.Traces> pages;
+    private final Redactor.Traces anywhere = new Redactor.Traces(); // those of all the pages
     private final Set<Integer> removed;
+    private final Consumer<PdfObject> copied;
     private final Set<Integer> seen = new HashSet<>();
     private final List<Element> elements = new ArrayList<>();
     private int nodes;
 
-    private StructureRedactor(PdfReader reader, Map<Integer, Redactor> pages, Set<Integer> removed) {
+    private StructureRedactor(PdfReader reader, Map<Integer, Redactor.Traces> pages, Set<Integer> removed,
+            Consumer<PdfObject> copied) {
         this.reader = reader;
         this.pages = pages;
         this.removed = removed;
+        this.copied = copied;
+        for (Redactor.Traces traces : pages.values()) {
+            anywhere.hitMarks.addAll(traces.hitMarks);
+            traces.replaced.forEach(anywhere.replaced::putIfAbsent);
+        }
     }
 
     /**
      * {@code pages} are the redacted pages, by object number, and {@code removed} the object numbers
-     * of the annotations taken off them. Changed objects go to {@code replace}; returns a changed
-     * tree root that is no object of its own, else null.
+     * of the annotations taken off them. {@code copied} counts what is copied of the file's objects.
+     * Changed objects go to {@code replace}; returns a changed tree root that is no object of its
+     * own, else null.
      */
-    static PdfDictionary redact(PdfReader reader, Map<Integer, Redactor> pages, Set<Integer> removed,
-            BiConsumer<PdfReference, PdfDictionary> replace) {
+    static PdfDictionary redact(PdfReader reader, Map<Integer, Redactor.Traces> pages, Set<Integer> removed,
+            Consumer<PdfObject> copied, BiConsumer<PdfReference, PdfDictionary> replace) {
         PdfObject rootRef = reader.getCatalog().get("StructTreeRoot");
         if (!(reader.resolve(rootRef) instanceof PdfDictionary root)) {
             return null;
         }
-        StructureRedactor tree = new StructureRedactor(reader, pages, removed);
+        StructureRedactor tree = new StructureRedactor(reader, pages, removed, copied);
         PdfReference ref = rootRef instanceof PdfReference r ? r : null;
         if (ref != null) {
             tree.seen.add(ref.getNumber());
@@ -81,12 +91,9 @@ final class StructureRedactor {
         return obj instanceof PdfReference ref ? (Integer) ref.getNumber() : otherwise;
     }
 
-    /** The redacted pages that content on {@code page} may be on: any, if it does not say. */
-    private java.util.Collection<Redactor> on(Integer page) {
-        if (page == null) {
-            return pages.values();
-        }
-        return pages.containsKey(page) ? List.of(pages.get(page)) : List.of();
+    /** What redacting {@code page} left, or null; content that does not say its page may be on any. */
+    private Redactor.Traces on(Integer page) {
+        return page == null ? anywhere : pages.get(page);
     }
 
     private void visit(Element top) {
@@ -104,6 +111,9 @@ final class StructureRedactor {
                 PdfObject obj = reader.resolve(item);
                 boolean hit = false;
                 Object kid = item;
+                if (obj instanceof PdfDictionary && !(item instanceof PdfReference)) {
+                    copied.accept(obj); // an array that elements share is written with each of them
+                }
                 if (obj instanceof PdfInteger mcid) {
                     hit = isHit(on(element.page), 0, mcid.getValue());
                 } else if (obj instanceof PdfDictionary d) {
@@ -112,17 +122,11 @@ final class StructureRedactor {
                         boolean marked = type.equals("MCR");
                         String entry = marked ? "Stm" : "Obj";
                         int target = number(d.get(entry), 0);
-                        var redactors = on(number(d.get("Pg"), element.page));
+                        Redactor.Traces traces = on(number(d.get("Pg"), element.page));
                         if (marked && reader.resolve(d.get("MCID")) instanceof PdfInteger mcid) {
-                            hit = isHit(redactors, target, mcid.getValue());
+                            hit = isHit(traces, target, mcid.getValue());
                         }
-                        Optional<PdfReference> copy = null;
-                        for (Redactor page : redactors) {
-                            copy = page.replaced.get(target);
-                            if (copy != null) {
-                                break;
-                            }
-                        }
+                        Optional<PdfReference> copy = traces != null ? traces.replaced.get(target) : null;
                         boolean gone = !marked && removed.contains(target);
                         if (!marked && (gone || copy != null)) {
                             hit = true;
@@ -154,19 +158,15 @@ final class StructureRedactor {
         }
     }
 
-    private static boolean isHit(java.util.Collection<Redactor> redactors, int form, long mcid) {
-        for (Redactor page : redactors) {
-            if (page.hitMarks.contains(new TextExtractor.Mark(form, mcid))) {
-                return true;
-            }
-        }
-        return false;
+    private static boolean isHit(Redactor.Traces traces, int form, long mcid) {
+        return traces != null && traces.hitMarks.contains(new TextExtractor.Mark(form, mcid));
     }
 
     /** Looks at elements the tree has lost, that the parent tree still leads to. */
     private void visitLost(PdfObject parentTree) {
         Deque<PdfObject> trees = new ArrayDeque<>();
         List<PdfReference> lost = new ArrayList<>();
+        Set<Integer> arrays = new HashSet<>(); // of those, by object number
         if (parentTree != null) {
             trees.push(parentTree);
         }
@@ -189,6 +189,9 @@ final class StructureRedactor {
                 for (PdfObject item : nums) {
                     count();
                     if (reader.resolve(item) instanceof PdfArray owners) {
+                        if (item instanceof PdfReference ref && !arrays.add(ref.getNumber())) {
+                            continue;
+                        }
                         owners.forEach(owner -> {
                             if (owner instanceof PdfReference ref) {
                                 lost.add(ref);
@@ -219,6 +222,7 @@ final class StructureRedactor {
             PdfDictionary d = element.touched ? Redactor.withoutWords(element.dictionary)
                     : new PdfDictionary(element.dictionary.entries());
             if (element.touched && d.containsKey("A")) {
+                copied.accept(reader.resolve(d.get("A")));
                 PdfObject attributes = withoutDescribed(d.get("A"));
                 if (attributes == null) {
                     d.remove("A");

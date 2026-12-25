@@ -36,34 +36,46 @@ internal sealed class StructureRedactor
     }
 
     private readonly PdfReader _reader;
-    private readonly Dictionary<int, Redactor> _pages;
+    private readonly Dictionary<int, Redactor.Traces> _pages;
+    private readonly Redactor.Traces _anywhere = new(); // those of all the pages
     private readonly HashSet<int> _removed;
+    private readonly Action<PdfObject> _copied;
     private readonly HashSet<int> _seen = new();
     private readonly List<Element> _elements = new();
     private int _nodes;
 
-    private StructureRedactor(PdfReader reader, Dictionary<int, Redactor> pages, HashSet<int> removed)
+    private StructureRedactor(PdfReader reader, Dictionary<int, Redactor.Traces> pages, HashSet<int> removed,
+        Action<PdfObject> copied)
     {
         _reader = reader;
         _pages = pages;
         _removed = removed;
+        _copied = copied;
+        foreach (Redactor.Traces traces in pages.Values)
+        {
+            _anywhere.HitMarks.UnionWith(traces.HitMarks);
+            foreach (var (target, copy) in traces.Replaced)
+            {
+                _anywhere.Replaced.TryAdd(target, copy);
+            }
+        }
     }
 
     /// <summary>
     /// <paramref name="pages"/> are the redacted pages, by object number, and
-    /// <paramref name="removed"/> the object numbers of the annotations taken off them. Changed
-    /// objects go to <paramref name="replace"/>; returns a changed tree root that is no object of its
-    /// own, else null.
+    /// <paramref name="removed"/> the object numbers of the annotations taken off them.
+    /// <paramref name="copied"/> counts what is copied of the file's objects. Changed objects go to
+    /// <paramref name="replace"/>; returns a changed tree root that is no object of its own, else null.
     /// </summary>
-    internal static PdfDictionary? Redact(PdfReader reader, Dictionary<int, Redactor> pages, HashSet<int> removed,
-        Action<PdfReference, PdfDictionary> replace)
+    internal static PdfDictionary? Redact(PdfReader reader, Dictionary<int, Redactor.Traces> pages, HashSet<int> removed,
+        Action<PdfObject> copied, Action<PdfReference, PdfDictionary> replace)
     {
         PdfObject? rootReference = reader.Catalog.Get("StructTreeRoot");
         if (reader.Resolve(rootReference) is not PdfDictionary root)
         {
             return null;
         }
-        var tree = new StructureRedactor(reader, pages, removed);
+        var tree = new StructureRedactor(reader, pages, removed, copied);
         var reference = rootReference as PdfReference;
         if (reference is not null)
         {
@@ -84,9 +96,8 @@ internal sealed class StructureRedactor
 
     private static int? Number(PdfObject? obj, int? otherwise) => obj is PdfReference reference ? reference.Number : otherwise;
 
-    /// <summary>The redacted pages that content on <paramref name="page"/> may be on: any, if it does not say.</summary>
-    private IEnumerable<Redactor> On(int? page) => page is not int number ? _pages.Values
-        : _pages.TryGetValue(number, out Redactor? found) ? new[] { found } : Array.Empty<Redactor>();
+    /// <summary>What redacting <paramref name="page"/> left, or null; content that does not say its page may be on any.</summary>
+    private Redactor.Traces? On(int? page) => page is int number ? _pages.GetValueOrDefault(number) : _anywhere;
 
     private void Visit(Element top)
     {
@@ -108,9 +119,13 @@ internal sealed class StructureRedactor
                 bool hit = false;
                 object? kid = item;
                 PdfObject obj = _reader.Resolve(item);
+                if (obj is PdfDictionary && item is not PdfReference)
+                {
+                    _copied(obj); // an array that elements share is written with each of them
+                }
                 if (obj is PdfInteger number)
                 {
-                    hit = On(element.Page).Any(p => p.HitMarks.Contains((0, number.Value)));
+                    hit = On(element.Page)?.HitMarks.Contains((0, number.Value)) ?? false;
                 }
                 else if (obj is PdfDictionary d)
                 {
@@ -120,22 +135,22 @@ internal sealed class StructureRedactor
                         bool marked = type == "MCR";
                         string entry = marked ? "Stm" : "Obj";
                         int target = Number(d.Get(entry), 0)!.Value;
-                        List<Redactor> redactors = On(Number(d.Get("Pg"), element.Page)).ToList();
+                        Redactor.Traces? traces = On(Number(d.Get("Pg"), element.Page));
                         if (marked && _reader.Resolve(d.Get("MCID")) is PdfInteger mcid)
                         {
-                            hit = redactors.Exists(p => p.HitMarks.Contains((target, mcid.Value)));
+                            hit = traces?.HitMarks.Contains((target, mcid.Value)) ?? false;
                         }
-                        Redactor? copier = redactors.Find(p => p.Replaced.ContainsKey(target));
+                        PdfReference? copy = null;
+                        bool replaced = traces?.Replaced.TryGetValue(target, out copy) ?? false;
                         bool gone = !marked && _removed.Contains(target);
-                        if (!marked && (gone || copier is not null))
+                        if (!marked && (gone || replaced))
                         {
                             hit = true;
                         }
-                        if (copier is not null || gone)
+                        if (replaced || gone)
                         {
                             element.Changed = true;
-                            kid = copier?.Replaced[target] is { } copy
-                                ? Redactor.Without(d, Array.Empty<string>()).Set(entry, copy) : null;
+                            kid = copy is not null ? Redactor.Without(d, Array.Empty<string>()).Set(entry, copy) : null;
                         }
                     }
                     else
@@ -170,6 +185,7 @@ internal sealed class StructureRedactor
     {
         var trees = new Stack<PdfObject>();
         var lost = new List<PdfReference>();
+        var arrays = new HashSet<int>(); // of those, by object number
         if (parentTree is not null)
         {
             trees.Push(parentTree);
@@ -201,7 +217,10 @@ internal sealed class StructureRedactor
                     Count();
                     if (_reader.Resolve(item) is PdfArray owners)
                     {
-                        lost.AddRange(owners.OfType<PdfReference>());
+                        if (item is not PdfReference shared || arrays.Add(shared.Number))
+                        {
+                            lost.AddRange(owners.OfType<PdfReference>());
+                        }
                     }
                     else if (item is PdfReference owner)
                     {
@@ -234,6 +253,7 @@ internal sealed class StructureRedactor
             PdfDictionary d = Redactor.Without(element.Dictionary, element.Touched ? Redactor.Words : Array.Empty<string>());
             if (element.Touched && d.Get("A") is { } a)
             {
+                _copied(_reader.Resolve(a));
                 if (WithoutDescribed(a) is { } attributes)
                 {
                     d.Set("A", attributes);

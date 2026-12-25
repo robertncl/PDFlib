@@ -26,11 +26,12 @@ its structure elements and those around them (:func:`redact_structure`).
 
 from __future__ import annotations
 
+import itertools
 import math
-from typing import TYPE_CHECKING, Callable
+from typing import TYPE_CHECKING, Callable, Sequence
 
 from .content import _num
-from .errors import PdfSyntaxError
+from .errors import PdfError, PdfSyntaxError
 from .filters import flate_encode
 from .objects import (
     PdfArray,
@@ -44,7 +45,7 @@ from .objects import (
     PdfStream,
     PdfString,
 )
-from .page_images import SPACES, jpx_size, sized
+from .page_images import SPACES, _Lookups, _names, jpx_size, sized
 from .text import (
     MAX_OPERATIONS,
     Matrix,
@@ -56,6 +57,7 @@ from .text import (
     _numbers,
     _TextState,
     content_operations,
+    form_matrix,
 )
 
 if TYPE_CHECKING:
@@ -73,12 +75,21 @@ def _apply(m: Matrix, x: float, y: float) -> tuple[float, float]:
     return x * a + y * c + e, x * b + y * d + f
 
 
+_EVERYWHERE = (-math.inf, -math.inf, math.inf, math.inf)
+
+
+def _bounds(xs: Sequence[float], ys: Sequence[float]) -> Area:
+    """The bounding box of some points: everywhere if one of them is too far out for a number."""
+    if not (all(map(math.isfinite, xs)) and all(map(math.isfinite, ys))):
+        return _EVERYWHERE
+    return min(xs), min(ys), max(xs), max(ys)
+
+
 def _box(m: Matrix, x0: float, y0: float, x1: float, y1: float) -> Area:
     """The bounding box of a rectangle mapped by ``m``."""
-    points = [_apply(m, x, y) for x, y in ((x0, y0), (x1, y0), (x0, y1), (x1, y1))]
-    xs = [p[0] for p in points]
-    ys = [p[1] for p in points]
-    return min(xs), min(ys), max(xs), max(ys)
+    a, b, c, d, e, f = m
+    return _bounds((x0 * a + y0 * c + e, x1 * a + y0 * c + e, x0 * a + y1 * c + e, x1 * a + y1 * c + e),
+                   (x0 * b + y0 * d + f, x1 * b + y0 * d + f, x0 * b + y1 * d + f, x1 * b + y1 * d + f))
 
 
 def _hits(box: Area, areas: list[Area]) -> bool:
@@ -90,7 +101,8 @@ def _invert(m: Matrix) -> Matrix | None:
     det = a * d - b * c
     if abs(det) < 1e-12:
         return None
-    return d / det, -b / det, -c / det, a / det, (c * f - d * e) / det, (b * e - a * f) / det
+    inverse = d / det, -b / det, -c / det, a / det, (c * f - d * e) / det, (b * e - a * f) / det
+    return inverse if math.isfinite(det) and all(map(math.isfinite, inverse)) else None
 
 
 def _subtract(rect: Area, areas: list[Area]) -> list[Area]:
@@ -153,14 +165,95 @@ class _Subpath:
         self.ctm = ctm
 
 
-class Redactor:
-    """Rewrites content streams without what lies in ``areas``."""
+class _Names:
+    """The names of the XObjects that a content stream draws in place of its own."""
 
-    def __init__(self, reader: "PdfReader", areas: list[Area], add: Callable[[PdfObject], PdfReference]) -> None:
+    def __init__(self, taken: PdfObject) -> None:
+        self._taken = taken if isinstance(taken, PdfDictionary) else PdfDictionary()
+        self.added: dict[str, PdfReference] = {}
+        self._names: dict[int, str] = {}  # by object number
+        self._last: dict[str, int] = {}  # the last number given to each of the content's own names
+
+    def new(self, name: str, ref: PdfReference) -> str:
+        """The name of ``ref``, which is drawn in place of ``name``."""
+        if ref.number not in self._names:
+            number = self._last.get(name, 0) + 1
+            while f"{name}R{number}" in self._taken or f"{name}R{number}" in self.added:
+                number += 1
+            self._last[name] = number
+            self._names[ref.number] = f"{name}R{number}"
+            self.added[f"{name}R{number}"] = ref
+        return self._names[ref.number]
+
+
+class _Raster:
+    """The samples of an image or a mask that can be blanked: components of 8 bits, or one of 1 bit."""
+
+    __slots__ = ("stream", "width", "height", "components", "bits", "codec")
+
+    def __init__(self, stream: PdfStream, width: int, height: int, components: int, bits: int, codec: bool) -> None:
+        self.stream = stream
+        self.width = width
+        self.height = height
+        self.components = components
+        self.bits = bits
+        self.codec = codec  # whether its last filter decodes a sample at a time
+
+    @property
+    def size(self) -> int:
+        return self.width * self.height * self.components if self.bits == 8 else (self.width + 7) // 8 * self.height
+
+    def blank(self, samples: bytearray, u0: float, v0: float, u1: float, v1: float) -> None:
+        """Zero the samples in a part of the image's unit square."""
+        if self.bits == 8:
+            _blank(samples, self.width, self.height, self.components, u0, v0, u1, v1)
+        else:
+            _blank_bits(samples, self.width, self.height, u0, v0, u1, v1)
+
+
+class _Picture:
+    """An image that can be blanked, wherever it is drawn, and its masks."""
+
+    __slots__ = ("image", "smask", "stencil", "jpx")
+
+    def __init__(self, image: _Raster, jpx: bool) -> None:
+        self.image = image
+        self.smask: _Raster | None = None
+        self.stencil: _Raster | None = None
+        self.jpx = jpx
+
+
+class Traces:
+    """What redacting a page leaves to do in the structure tree."""
+
+    __slots__ = ("hit_marks", "replaced")
+
+    def __init__(self) -> None:
+        #: The marked content something was removed from: the form's object number (0 for the page) and MCID.
+        self.hit_marks: set[tuple[int, int]] = set()
+        #: What images and forms the page drew are now, by object number: a copy, or None for no more.
+        self.replaced: dict[int, PdfReference | None] = {}
+
+
+class Redactor:
+    """Rewrites content streams without what lies in ``areas``.
+
+    ``add`` makes an object of the new file, and ``copied`` counts what is copied from the old one:
+    many copies can be made of one big object."""
+
+    def __init__(self, reader: "PdfReader", areas: list[Area], add: Callable[[PdfObject], PdfReference],
+                 copied: Callable[[PdfObject], None]) -> None:
         self.reader = reader
         self.areas = areas
         self.add = add
-        self.extractor = _Extractor(reader)  # fonts, decoded streams and the limits on work
+        self.copied = copied
+        self.traces = Traces()
+        self.extractor = _Extractor(reader)  # fonts, decoded forms and the limits on work
+        # The images seen, by id (kept, so the id stays its own): None if they cannot be blanked.
+        self._pictures: dict[int, tuple[PdfStream, _Picture | None]] = {}
+        # The samples of the last image, soft mask and stencil mask; and how much they all decoded to.
+        self._last: list[tuple[PdfStream, bytes | None] | None] = [None, None, None]
+        self._lookups = _Lookups()
         self._forms: list[int] = []
         # Copies made, by stream and matrix: an image or form drawn again the same way is copied
         # once (None: drawn no more).
@@ -168,14 +261,6 @@ class Redactor:
         self._marks: list[_Mark] = []  # the marked content open now, through the forms being rewritten
         self._removals = 0  # how often something was removed
         self._emptied: set[tuple[int, tuple[float, ...]]] = set()  # the copies that something was removed from
-        #: The marked content something was removed from: the form's object number (0 for the page) and MCID.
-        self.hit_marks: set[tuple[int, int]] = set()
-        #: What images and forms the page drew are now, by object number: a copy, or None for no more.
-        self.replaced: dict[int, PdfReference | None] = {}
-        self.removed_glyphs = 0
-        self.removed_images = 0
-        self.changed_images = 0
-        self.removed_paths = 0
 
     def _removed(self) -> None:
         """Notes that something was removed from the marked content open now."""
@@ -185,7 +270,7 @@ class Redactor:
                 break  # and so are those around it
             mark.hit = True
             if mark.key is not None:
-                self.hit_marks.add(mark.key)
+                self.traces.hit_marks.add(mark.key)
 
     def _mark(self, op: str, args: list[PdfObject], resources: PdfDictionary | None, start: int, end: int) -> _Mark:
         r = self.reader.resolve
@@ -208,7 +293,7 @@ class Redactor:
         they are ``resources`` unchanged, else a new dictionary."""
         r = self.reader.resolve
         out = bytearray()
-        new_xobjects: dict[str, PdfObject] = {}
+        names = _Names(r(resources.get("XObject")) if resources is not None else PdfNull())
         kept_names: set[str] = set()  # XObjects still drawn as they are
         dropped_names: set[str] = set()  # XObjects drawn no more, or replaced by copies
         stack: list[tuple[Matrix, _TextState, float]] = []
@@ -322,7 +407,7 @@ class Redactor:
             elif op == "Do":
                 if args and isinstance(args[-1], PdfName):
                     name = args[-1].value
-                    kept = self._xobject(resources, name, ctm, new_xobjects)
+                    kept = self._xobject(resources, name, ctm, names)
                     if kept == name:
                         kept_names.add(name)
                     else:
@@ -331,9 +416,7 @@ class Redactor:
                         out += PdfName(kept).to_bytes() + b" Do\n"
                 continue
             elif op == "BI":
-                image_box = _box(ctm, 0, 0, 1, 1)
-                if _hits(image_box, self.areas):
-                    self.removed_images += 1
+                if _hits(_box(ctm, 0, 0, 1, 1), self.areas):
                     self._removed()
                     continue
             elif op in ("BMC", "BDC"):
@@ -350,27 +433,31 @@ class Redactor:
         del self._marks[base:]
         content, new_lists = self._strip_marks(out, marks, kept_lists, resources)
         dropped_names -= kept_names
-        if not new_xobjects and not dropped_names and not new_lists:
+        if not names.added and not dropped_names and not new_lists:
             return content, None
         # What is drawn no more leaves the resources, so that it leaves the file too
         # (unless something else still uses it).
-        changed = PdfDictionary(resources) if resources is not None else PdfDictionary()
-        if new_xobjects or dropped_names:
+        changed = self._copy(resources) if resources is not None else PdfDictionary()
+        if names.added or dropped_names:
             xobjects = r(changed.get("XObject"))
-            xobjects = PdfDictionary(xobjects) if isinstance(xobjects, PdfDictionary) else PdfDictionary()
+            xobjects = self._copy(xobjects) if isinstance(xobjects, PdfDictionary) else PdfDictionary()
             for name in dropped_names:
                 xobjects.pop(name, None)
-            for name, obj in new_xobjects.items():
-                xobjects[name] = obj
+            for name, ref in names.added.items():
+                xobjects[name] = ref
             changed["XObject"] = xobjects
         if new_lists:
-            lists = PdfDictionary(r(changed["Properties"]))  # type: ignore[arg-type]
+            lists = self._copy(r(changed["Properties"]))  # type: ignore[arg-type]
             for name, (new_name, properties) in new_lists.items():
                 if name not in kept_lists:
                     lists.pop(name, None)
                 lists[new_name] = properties
             changed["Properties"] = lists
         return content, changed
+
+    def _copy(self, d: PdfDictionary) -> PdfDictionary:
+        self.copied(d)
+        return PdfDictionary(d)
 
     def _strip_marks(self, out: bytearray, marks: list[_Mark], kept: set[str], resources: PdfDictionary | None
                      ) -> tuple[bytes, dict[str, tuple[str, PdfDictionary]]]:
@@ -396,6 +483,7 @@ class Redactor:
                 number = 1
                 while f"{mark.name}R{number}" in taken:  # type: ignore[operator]
                     number += 1
+                self.copied(mark.properties)
                 copies[mark.name] = (f"{mark.name}R{number}", _without_words(mark.properties))
             stripped += PdfName(copies[mark.name][0]).to_bytes() + b" BDC"
         return bytes(stripped + out[at:]), copies
@@ -415,23 +503,19 @@ class Redactor:
             if not sub.points:
                 kept.extend(sub.raw)
                 continue
-            xs = [p[0] for p in sub.points]
-            ys = [p[1] for p in sub.points]
+            x0, y0, x1, y1 = bounds = _bounds([p[0] for p in sub.points], [p[1] for p in sub.points])
             margin = 0.0
             if stroke:
                 a, b, c, d, _, _ = sub.ctm
                 margin = line_width / 2 * max(math.hypot(a, b), math.hypot(c, d), 1e-9)
-            box = (min(xs) - margin, min(ys) - margin, max(xs) + margin, max(ys) + margin)
-            if not _hits(box, self.areas):
+            if math.isfinite(margin) and not _hits((x0 - margin, y0 - margin, x1 + margin, y1 + margin), self.areas):
                 kept.extend(sub.raw)
                 continue
             changed = True
-            self.removed_paths += 1
             self._removed()
             a, b, c, d, e, f = sub.ctm
-            if fill_only and sub.rect is not None and abs(b) < 1e-9 and abs(c) < 1e-9 and a and d:
-                pieces = _subtract((min(xs), min(ys), max(xs), max(ys)), self.areas)
-                for x0, y0, x1, y1 in pieces:  # back to the path's own space
+            if fill_only and sub.rect and abs(b) < 1e-9 and abs(c) < 1e-9 and a and d and bounds != _EVERYWHERE:
+                for x0, y0, x1, y1 in _subtract(bounds, self.areas):  # back to the path's own space
                     ux0, ux1 = sorted(((x0 - e) / a, (x1 - e) / a))
                     uy0, uy1 = sorted(((y0 - f) / d, (y1 - f) / d))
                     kept.append(b" ".join(_num(v) for v in (ux0, uy0, ux1 - ux0, uy1 - uy0)) + b" re")
@@ -467,7 +551,6 @@ class Redactor:
                 box = _box(_multiply(_multiply(size_matrix, tm), ctm), 0, _GLYPH_BOTTOM, width, _GLYPH_TOP)
                 if _hits(box, self.areas):
                     changed = True
-                    self.removed_glyphs += len(data)
                     self._removed()
                     continue
                 parts.append(data)
@@ -480,12 +563,12 @@ class Redactor:
                 box = _box(_multiply(_multiply(size_matrix, tm), ctm), 0, _GLYPH_BOTTOM, max(width, 0.0), _GLYPH_TOP)
                 if _hits(box, self.areas):
                     changed = True
-                    self.removed_glyphs += 1
                     self._removed()
                     if run:
                         parts.append(bytes(run))
                         run = bytearray()
-                    parts.append(-tx * 1000 / (size * scale) if size * scale else 0.0)
+                    adjust = -tx * 1000 / (size * scale) if size * scale else 0.0
+                    parts.append(adjust if math.isfinite(adjust) else 0.0)
                 else:
                     run += data[pos:pos + length]
                 tm = _multiply((1.0, 0.0, 0.0, 1.0, tx, 0.0), tm)
@@ -494,21 +577,20 @@ class Redactor:
                 parts.append(bytes(run))
         if not changed:
             return tm, None
-        merged: list[bytes | float] = []
-        for part in parts:
-            if merged and isinstance(part, float) and isinstance(merged[-1], float):
-                merged[-1] += part
-            elif merged and isinstance(part, bytes) and isinstance(merged[-1], bytes):
-                merged[-1] += part
+        body: list[bytes] = []
+        for text, group in itertools.groupby(parts, lambda part: isinstance(part, bytes)):  # neighbors are joined
+            if text:
+                body.append(_hex(b"".join(group)))  # type: ignore[arg-type]
             else:
-                merged.append(part if isinstance(part, bytes) else float(part))
-        body = b" ".join(_hex(p) if isinstance(p, bytes) else _num(p) for p in merged)
-        return tm, b"[" + body + b"] TJ"
+                total = float(next(group))
+                for adjust in group:
+                    total += adjust  # type: ignore[operator]
+                body.append(_num(total))
+        return tm, b"[" + b" ".join(body) + b"] TJ"
 
     # -- XObjects ------------------------------------------------------------------
 
-    def _xobject(self, resources: PdfDictionary | None, name: str, ctm: Matrix,
-                 new: dict[str, PdfObject]) -> str | None:
+    def _xobject(self, resources: PdfDictionary | None, name: str, ctm: Matrix, names: _Names) -> str | None:
         """The name to draw in place of ``name``: itself, a redacted copy, or None to draw nothing."""
         r = self.reader.resolve
         xobjects = r(resources.get("XObject")) if resources is not None else None
@@ -524,32 +606,25 @@ class Redactor:
             if key is None or key not in self._copies:
                 blanked = self._blank_image(stream, ctm)
                 copy = self.add(blanked) if blanked is not None else None
-                if blanked is None:
-                    self.removed_images += 1
-                else:
-                    self.changed_images += 1
                 if key is not None:
                     self._copies[key] = copy
             else:
                 copy = self._copies[key]
             self._removed()
             if isinstance(ref, PdfReference):
-                self.replaced.setdefault(ref.number, copy)
-            return self._new_name(xobjects, name, new, copy) if copy is not None else None
+                self.traces.replaced.setdefault(ref.number, copy)
+            return names.new(name, copy) if copy is not None else None
         if subtype != PdfName("Form"):
             return name
-        matrix_array = r(stream.dictionary.get("Matrix"))
-        matrix = (_matrix([r(x) for x in matrix_array]) if isinstance(matrix_array, PdfArray) else None) or _IDENTITY
-        form_ctm = _multiply(matrix, ctm)
+        form_ctm = _multiply(form_matrix(self.reader, stream), ctm)
         bbox = r(stream.dictionary.get("BBox"))
-        nums = [_number(r(v)) for v in bbox] if isinstance(bbox, PdfArray) else []
+        nums = [_number(r(v)) for v in bbox] if isinstance(bbox, PdfArray) and len(bbox) == 4 else []
         if len(nums) == 4 and all(v is not None for v in nums):
             x0, y0, x1, y1 = nums  # type: ignore[misc]
             if not _hits(_box(form_ctm, min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1)), self.areas):
                 return name
         key = ref.number if isinstance(ref, PdfReference) else -1
         if key in self._forms or len(self._forms) >= _MAX_FORM_DEPTH:
-            self.removed_images += 1
             self._removed()
             return None  # a form that draws itself, or nested too deep: drawn no more
         own = r(stream.dictionary.get("Resources"))
@@ -558,7 +633,7 @@ class Redactor:
             copy = self._copies[copy_key]
             if copy_key in self._emptied:
                 self._removed()
-            return self._new_name(xobjects, name, new, copy) if copy is not None else None
+            return names.new(name, copy) if copy is not None else None
         before = self._removals
         drawn = self._form(stream, key, own, resources, form_ctm)
         if self._removals > before:
@@ -568,15 +643,14 @@ class Redactor:
         if copy_key is not None:
             self._copies[copy_key] = drawn
         if isinstance(ref, PdfReference):
-            self.replaced.setdefault(ref.number, drawn)
-        return self._new_name(xobjects, name, new, drawn) if drawn is not None else None
+            self.traces.replaced.setdefault(ref.number, drawn)
+        return names.new(name, drawn) if drawn is not None else None
 
     def _form(self, stream: PdfStream, key: int, own: PdfObject, resources: PdfDictionary | None,
               form_ctm: Matrix) -> PdfReference | None:
         """A redacted copy of a form; None if it cannot be read."""
         data = self.extractor.decoded(stream)
         if data is None:
-            self.removed_images += 1
             self._removed()
             return None
         self._forms.append(key)
@@ -584,13 +658,18 @@ class Redactor:
             content, changed = self.run(data, own if isinstance(own, PdfDictionary) else resources, form_ctm)
         finally:
             self._forms.pop()
-        d = PdfDictionary(stream.dictionary)
-        for entry in _STALE:
-            d.pop(entry, None)
+        d = self._fresh(stream)
         if changed is not None:
             d["Resources"] = changed
-        d["Filter"] = PdfName("FlateDecode")
         return self.add(PdfStream(flate_encode(content), d))
+
+    def _fresh(self, stream: PdfStream) -> PdfDictionary:
+        """The dictionary of a copy of ``stream`` with other data, compressed."""
+        d = self._copy(stream.dictionary)
+        for entry in _STALE:
+            d.pop(entry, None)
+        d["Filter"] = PdfName("FlateDecode")
+        return d
 
     @staticmethod
     def _copy_key(stream: PdfStream, ctm: Matrix) -> tuple[int, tuple[float, ...]] | None:
@@ -598,21 +677,13 @@ class Redactor:
             return None
         return id(stream), tuple(v + 0.0 for v in ctm)  # + 0.0: -0.0 and 0.0 are the same
 
-    @staticmethod
-    def _new_name(xobjects: PdfObject, name: str, new: dict[str, PdfObject], ref: PdfReference) -> str:
-        for existing, value in new.items():
-            if value is ref:
-                return existing
-        taken = set(xobjects.keys()) if isinstance(xobjects, PdfDictionary) else set()
-        number = 1
-        while f"{name}R{number}" in taken or f"{name}R{number}" in new:
-            number += 1
-        new[f"{name}R{number}"] = ref
-        return f"{name}R{number}"
+    def _picture(self, stream: PdfStream) -> _Picture | None:
+        """What an image's samples are; None if it cannot be blanked."""
+        if id(stream) not in self._pictures:
+            self._pictures[id(stream)] = (stream, self._look(stream))
+        return self._pictures[id(stream)][1]
 
-    def _blank_image(self, stream: PdfStream, ctm: Matrix) -> PdfStream | None:
-        """A copy of an image with the pixels under the areas set to zero; None if the
-        image cannot be decoded and changed that way."""
+    def _look(self, stream: PdfStream) -> _Picture | None:
         r = self.reader.resolve
         d = stream.dictionary
         width, height, bits = r(d.get("Width")), r(d.get("Height")), r(d.get("BitsPerComponent"))
@@ -626,82 +697,90 @@ class Redactor:
                 n = jpx[2] if jpx[2] in SPACES else None
         if not (isinstance(width, PdfInteger) and isinstance(height, PdfInteger) and isinstance(bits, PdfInteger)):
             return None
-        if not (bits.value == 8 or bits.value == 1 and n == 1):
+        if n is None or not (bits.value == 8 or bits.value == 1 and n == 1):
             return None
-        inverse = _invert(ctm)
-        w, h = width.value, height.value
-        if n is None or inverse is None or w <= 0 or h <= 0:
+        image = self._raster(stream, width, height, n, bits.value)
+        if image is None:
             return None
-        # Samples of another size than the PDF says would be blanked in the wrong places.
-        if not sized(self.reader, stream, w, h, n, bits.value):
-            return None
-        size = w * h * n if bits.value == 8 else (w + 7) // 8 * h
-        samples = self.extractor.decoded(stream)
-        if samples is None or len(samples) < size:
-            return None
-        self.extractor.count_bytes(size)  # copies count against the limit on work
-        pixels = bytearray(samples[:size])
+        picture = _Picture(image, jpx is not None)
         smask = r(d.get("SMask"))
-        mask_pixels = None
-        if isinstance(smask, PdfStream):
-            mw, mh = r(smask.dictionary.get("Width")), r(smask.dictionary.get("Height"))
-            mbits = r(smask.dictionary.get("BitsPerComponent"))
-            mask_data = self.extractor.decoded(smask)
-            if (isinstance(mw, PdfInteger) and isinstance(mh, PdfInteger) and isinstance(mbits, PdfInteger)
-                    and mbits.value == 8 and mask_data is not None and len(mask_data) >= mw.value * mh.value
-                    and mw.value > 0 and mh.value > 0 and sized(self.reader, smask, mw.value, mh.value, 1, 8)):
-                mask_pixels = (bytearray(mask_data[: mw.value * mh.value]), mw.value, mh.value)
+        if isinstance(smask, PdfStream) and r(smask.dictionary.get("BitsPerComponent")) == PdfInteger(8):
+            picture.smask = self._raster(smask, r(smask.dictionary.get("Width")), r(smask.dictionary.get("Height")), 1, 8)
         # An explicit mask (8.9.6.3) can hold the shapes of what the image shows, such as scanned text.
         stencil = r(d.get("Mask"))
-        stencil_bits = None
         if isinstance(stencil, PdfStream):
-            sw, sh = r(stencil.dictionary.get("Width")), r(stencil.dictionary.get("Height"))
-            stencil_data = self.extractor.decoded(stencil)
-            if not (isinstance(sw, PdfInteger) and isinstance(sh, PdfInteger) and stencil_data is not None
-                    and sw.value > 0 and sh.value > 0 and len(stencil_data) >= (sw.value + 7) // 8 * sh.value
-                    and sized(self.reader, stencil, sw.value, sh.value, 1, 1)):
+            picture.stencil = self._raster(stencil, r(stencil.dictionary.get("Width")),
+                                           r(stencil.dictionary.get("Height")), 1, 1)
+            if picture.stencil is None:
                 return None
-            stencil_bits = (bytearray(stencil_data[: (sw.value + 7) // 8 * sh.value]), sw.value, sh.value)
-        for area in self.areas:
-            u0, v0, u1, v1 = _box(inverse, *area)  # the area in the image's unit square
-            if bits.value == 1:
-                _blank_bits(pixels, w, h, u0, v0, u1, v1)
+        return picture
+
+    def _raster(self, stream: PdfStream, width: PdfObject, height: PdfObject, components: int, bits: int
+                ) -> _Raster | None:
+        """An image or mask of this size, or None if its own data has another: it would be blanked in the wrong places."""
+        if not (isinstance(width, PdfInteger) and isinstance(height, PdfInteger)
+                and 0 < width.value < 2**31 and 0 < height.value < 2**31
+                and sized(self.reader, stream, width.value, height.value, components, bits)):
+            return None
+        codec = _names(self.reader, stream.dictionary)[-1:] in (["JBIG2Decode"], ["JPXDecode"])
+        raster = _Raster(stream, width.value, height.value, components, bits, codec)
+        return raster if raster.size < 2**31 else None
+
+    def _samples(self, place: int, raster: _Raster) -> bytearray | None:
+        """A copy of the samples of an image (place 0), soft mask (1) or stencil mask (2); None if
+        they cannot be decoded, or are too few."""
+        kept = self._last[place]
+        if kept is None or kept[0] is not raster.stream:
+            self._last[place] = None  # before the next one takes its room
+            try:
+                data = self._lookups.decode(self.reader, raster.stream, raster.bits if raster.codec else 8)
+            except PdfError:
+                kept = (raster.stream, None)
             else:
-                _blank(pixels, w, h, n, u0, v0, u1, v1)
-            if mask_pixels is not None:
-                _blank(*mask_pixels, 1, u0, v0, u1, v1)
-            if stencil_bits is not None:
-                _blank_bits(*stencil_bits, u0, v0, u1, v1)
-        copy = PdfDictionary(d)
-        for entry in (*_STALE, "SMask", "Alternates", "OPI"):
+                self._lookups.check()
+                kept = (raster.stream, data)
+            self._last[place] = kept
+        if kept[1] is None or len(kept[1]) < raster.size:
+            return None
+        self.extractor.count_bytes(raster.size)  # copies count against the limit on work
+        return bytearray(memoryview(kept[1])[:raster.size])
+
+    def _blank_image(self, stream: PdfStream, ctm: Matrix) -> PdfStream | None:
+        """A copy of an image with the pixels under the areas set to zero; None if the
+        image cannot be decoded and changed that way."""
+        picture, inverse = self._picture(stream), _invert(ctm)
+        if picture is None or inverse is None:
+            return None
+        found: list[tuple[str, _Raster, bytearray]] = []  # with the entry of the image each mask is in
+        for place, (entry, raster) in enumerate((("", picture.image), ("SMask", picture.smask), ("Mask", picture.stencil))):
+            samples = self._samples(place, raster) if raster is not None else None
+            if samples is not None and raster is not None:
+                found.append((entry, raster, samples))
+            elif raster is not None and entry != "SMask":
+                self._pictures[id(stream)] = (stream, None)  # it cannot be blanked anywhere else either
+                return None
+        for area in self.areas:
+            unit = _box(inverse, *area)  # the area in the image's unit square
+            for _, raster, samples in found:
+                raster.blank(samples, *unit)
+        copy = self._fresh(stream)
+        for entry in ("SMask", "Alternates", "OPI"):
             copy.pop(entry, None)
-        copy["Filter"] = PdfName("FlateDecode")
-        if jpx is not None:
+        if picture.jpx:
             copy.pop("SMaskInData", None)
-            copy["BitsPerComponent"] = bits
-            if r(d.get("ColorSpace")) == PdfNull():
-                copy["ColorSpace"] = PdfName(SPACES[n])
-        if mask_pixels is not None:
-            assert isinstance(smask, PdfStream)
-            mask_dict = PdfDictionary(smask.dictionary)
-            for entry in _STALE:
-                mask_dict.pop(entry, None)
-            mask_dict["Filter"] = PdfName("FlateDecode")
-            copy["SMask"] = self.add(PdfStream(flate_encode(bytes(mask_pixels[0])), mask_dict))
-        if stencil_bits is not None:
-            assert isinstance(stencil, PdfStream)
-            stencil_dict = PdfDictionary(stencil.dictionary)
-            for entry in _STALE:
-                stencil_dict.pop(entry, None)
-            stencil_dict["Filter"] = PdfName("FlateDecode")
-            copy["Mask"] = self.add(PdfStream(flate_encode(bytes(stencil_bits[0])), stencil_dict))
-        return PdfStream(flate_encode(bytes(pixels)), copy)
+            copy["BitsPerComponent"] = PdfInteger(picture.image.bits)
+            if self.reader.resolve(stream.dictionary.get("ColorSpace")) == PdfNull():
+                copy["ColorSpace"] = PdfName(SPACES[picture.image.components])
+        for entry, raster, samples in found[1:]:
+            copy[entry] = self.add(PdfStream(flate_encode(bytes(samples)), self._fresh(raster.stream)))
+        return PdfStream(flate_encode(bytes(found[0][2])), copy)
 
 
 def _covered(width: int, height: int, u0: float, v0: float, u1: float, v1: float) -> tuple[int, int, range]:
     """The columns and rows of an image that a part of its unit square touches."""
-    return (max(0, math.floor(u0 * width)), min(width, math.ceil(u1 * width)),
-            range(max(0, math.floor((1 - v1) * height)), min(height, math.ceil((1 - v0) * height))))
+    u0, v0, u1, v1 = (min(max(v, 0.0), 1.0) for v in (u0, v0, u1, v1))
+    return (math.floor(u0 * width), math.ceil(u1 * width),
+            range(math.floor((1 - v1) * height), math.ceil((1 - v0) * height)))
 
 
 def _blank(buffer: bytearray, width: int, height: int, step: int, u0: float, v0: float, u1: float, v1: float) -> None:
@@ -748,10 +827,12 @@ def _components(reader: "PdfReader", value: PdfObject | None) -> int | None:
 
 
 def redact_page(reader: "PdfReader", data: bytes, resources: PdfDictionary | None, areas: list[Area],
-                add: Callable[[PdfObject], PdfReference]) -> tuple[bytes, PdfDictionary | None, Redactor]:
-    """A page's content without what lies in ``areas``; see :class:`Redactor`."""
-    redactor = Redactor(reader, areas, add)
-    return *redactor.run(data, resources, _IDENTITY), redactor
+                add: Callable[[PdfObject], PdfReference], copied: Callable[[PdfObject], None]
+                ) -> tuple[bytes, PdfDictionary | None, Traces]:
+    """A page's content without what lies in ``areas``; see :class:`Redactor`, whose decoded
+    images and fonts are not kept for the next page."""
+    redactor = Redactor(reader, areas, add, copied)
+    return *redactor.run(data, resources, _IDENTITY), redactor.traces
 
 
 class _Element:
@@ -770,8 +851,8 @@ class _Element:
         self.changed = False  # whether its kids changed
 
 
-def redact_structure(reader: "PdfReader", pages: dict[int, Redactor], removed: set[int],
-                     replaced: dict[int, tuple[PdfReference, PdfObject]]) -> None:
+def redact_structure(reader: "PdfReader", pages: dict[int, Traces], removed: set[int],
+                     replaced: dict[int, tuple[PdfReference, PdfObject]], copied: Callable[[PdfObject], None]) -> None:
     """Takes out of the structure tree what repeats the content that was removed:
     the words (:data:`_WORDS`) of the elements it was in, and of those around
     them; the removed annotations; and the originals of redacted forms.
@@ -784,6 +865,11 @@ def redact_structure(reader: "PdfReader", pages: dict[int, Redactor], removed: s
         return
     seen: set[int] = set()
     nodes = 0
+    anywhere = Traces()  # those of all the pages
+    for traces in pages.values():
+        anywhere.hit_marks |= traces.hit_marks
+        for target, copy in traces.replaced.items():
+            anywhere.replaced.setdefault(target, copy)
 
     def count() -> None:
         nonlocal nodes
@@ -794,9 +880,8 @@ def redact_structure(reader: "PdfReader", pages: dict[int, Redactor], removed: s
     def number(obj: PdfObject | None, default: int | None) -> int | None:
         return obj.number if isinstance(obj, PdfReference) else default
 
-    def on(page: int | None) -> list[Redactor]:
-        # content that does not say what page it is on may be on any
-        return list(pages.values()) if page is None else [pages[page]] if page in pages else []
+    def on(page: int | None) -> Traces | None:
+        return anywhere if page is None else pages.get(page)  # content that does not say its page may be on any
 
     def visit(top: _Element) -> list[_Element]:
         found = [top]
@@ -810,22 +895,25 @@ def redact_structure(reader: "PdfReader", pages: dict[int, Redactor], removed: s
                 count()
                 obj = r(item)
                 hit = False
+                if isinstance(obj, PdfDictionary) and not isinstance(item, PdfReference):
+                    copied(obj)  # an array that elements share is written with each of them
                 if isinstance(obj, PdfInteger):
-                    hit = any((0, obj.value) in p.hit_marks for p in on(element.page))
+                    traces = on(element.page)
+                    hit = traces is not None and (0, obj.value) in traces.hit_marks
                 elif isinstance(obj, PdfDictionary) and r(obj.get("Type")) in (PdfName("MCR"), PdfName("OBJR")):
                     marked = r(obj.get("Type")) == PdfName("MCR")
                     entry = "Stm" if marked else "Obj"
                     target = number(obj.get(entry), 0)
-                    redactors = on(number(obj.get("Pg"), element.page))
+                    traces = on(number(obj.get("Pg"), element.page))
                     mcid = r(obj.get("MCID"))
                     if marked and isinstance(mcid, PdfInteger):
-                        hit = any((target, mcid.value) in p.hit_marks for p in redactors)
-                    copies = next((p.replaced for p in redactors if target in p.replaced), None)
-                    if not marked and (target in removed or copies is not None):
+                        hit = traces is not None and (target, mcid.value) in traces.hit_marks
+                    gone = traces is not None and target in traces.replaced
+                    if not marked and (target in removed or gone):
                         hit = True
-                    if copies is not None or (not marked and target in removed):
+                    if gone or (not marked and target in removed):
                         element.changed = True
-                        copy = copies[target] if copies is not None else None  # type: ignore[index]
+                        copy = traces.replaced[target] if gone else None  # type: ignore[union-attr, index]
                         item = PdfDictionary(obj) if copy is not None else None
                         if copy is not None:
                             item[entry] = copy  # type: ignore[index]
@@ -854,6 +942,7 @@ def redact_structure(reader: "PdfReader", pages: dict[int, Redactor], removed: s
     # Elements the tree has lost, that the parent tree still leads to.
     trees = [root.get("ParentTree")]
     lost: list[PdfReference] = []
+    arrays: set[int] = set()  # of those, by object number
     while trees:
         entry = trees.pop()
         count()
@@ -869,6 +958,9 @@ def redact_structure(reader: "PdfReader", pages: dict[int, Redactor], removed: s
             for item in items if isinstance(items, PdfArray) else ():
                 count()
                 if key == "Nums" and isinstance(item, PdfReference) and isinstance(r(item), PdfArray):
+                    if item.number in arrays:
+                        continue
+                    arrays.add(item.number)
                     item = r(item)
                 for inner in item if key == "Nums" and isinstance(item, PdfArray) else [item]:
                     if isinstance(inner, PdfReference) or key == "Kids":
@@ -880,12 +972,17 @@ def redact_structure(reader: "PdfReader", pages: dict[int, Redactor], removed: s
             seen.add(ref.number)
             elements += visit(_Element(obj, ref, None, None))
 
+    described: dict[int, tuple[PdfObject, PdfObject | None]] = {}  # by id of the attributes, which elements can share
     for element in reversed(elements):  # kids before the elements they are in
         if not element.touched and not element.changed:
             continue
         d = _without_words(element.dictionary) if element.touched else PdfDictionary(element.dictionary)
         if element.touched and "A" in d:
-            attributes = _without_described(reader, d["A"])
+            value = r(d["A"])
+            copied(value)
+            if id(value) not in described:
+                described[id(value)] = (value, _without_described(reader, d["A"]))
+            attributes = described[id(value)][1]
             if attributes is None:
                 del d["A"]
             else:
@@ -909,7 +1006,11 @@ def redact_structure(reader: "PdfReader", pages: dict[int, Redactor], removed: s
 
 
 def _without_words(d: PdfDictionary) -> PdfDictionary:
-    return PdfDictionary({key: value for key, value in d.items() if key not in _WORDS})
+    copy = PdfDictionary(d)
+    for key in _WORDS:
+        if key in copy:
+            del copy[key]
+    return copy
 
 
 def _without_described(reader: "PdfReader", a: PdfObject) -> PdfObject | None:

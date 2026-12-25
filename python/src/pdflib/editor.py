@@ -59,28 +59,75 @@ from .images import Image
 from . import layers as _layers
 from .layers import Layer
 from .objects import (
-    NULL, PdfArray, PdfDictionary, PdfInteger, PdfName, PdfObject, PdfReal, PdfReference, PdfStream, PdfString, to_pdf,
+    NULL, PdfArray, PdfBoolean, PdfDictionary, PdfInteger, PdfName, PdfNull, PdfObject, PdfReal, PdfReference, PdfStream,
+    PdfString, to_pdf,
 )
 from .content import _num
 from .structure import StructureEdit, Tagging, _Element, _Place, check_open, file_roles, place
 from .reader import _MAX_OBJECT_NUMBER, PdfReader
 from .security import Permission
+from .text import page_content
 from .signatures import (
     Certification, CertificateInfo, Signer, TimestampAuthority, appearance, appearance_lines, finish, finish_timestamp,
     read_certification, signature_dictionary, timestamp_dictionary,
 )
 
 if TYPE_CHECKING:
-    from .redaction import Redactor
+    from .redaction import Traces
 
 __all__ = ["Editor", "EditPage"]
 
 _MAX_INHERIT_DEPTH = 64
-#: The most annotations, resources and content streams that the changed pages may list, all together: each page
-#: gets a list of its own, though the file can have one for all of them.
-MAX_LISTED = 10_000_000
+#: The most entries of the file's arrays and dictionaries that an edit may copy: each changed page gets its own
+#: annotations, resources and contents, though the file can have one list of them for all.
+MAX_COPIED = 10_000_000
 _FLATTENED = 50  # what one annotation of a page being flattened counts for
 _DEFAULT_BOX = (0.0, 0.0, 612.0, 792.0)  # US Letter, for a page without a MediaBox
+
+
+class _Copies:
+    """Counts the entries that an edit copies of the file's arrays and dictionaries."""
+
+    def __init__(self) -> None:
+        self._total = 0
+        self._weights: dict[int, tuple[PdfObject, int]] = {}  # of big ones, by id (kept, so the id stays its own)
+
+    def count(self, obj: PdfObject, more: int = 0) -> None:
+        """Counts a copy of ``obj``, with the arrays and dictionaries in it, and 100 bytes
+        of a string or name as an entry; and ``more``."""
+        entry = self._weights.get(id(obj)) or (obj, _weight(obj))
+        if entry[1] > 100:
+            self._weights[id(obj)] = entry
+        self._total += entry[1] + more
+        if self._total > MAX_COPIED:
+            raise PdfSyntaxError(f"the edit copies more than {MAX_COPIED} entries of the file's arrays and dictionaries")
+
+
+def _weight(obj: PdfObject) -> int:
+    total = 0
+    stack = [obj]
+    while stack and total <= MAX_COPIED:
+        item = stack.pop()
+        if isinstance(item, PdfArray):
+            total += len(item)
+            stack += [value for value in item if type(value) not in _PLAIN]
+        elif isinstance(item, PdfDictionary):
+            total += len(item)
+            if max(map(len, item), default=0) >= 25:
+                total += sum(_hundreds(key) for key in item)
+            stack += [value for value in item.values() if type(value) not in _PLAIN]
+        elif isinstance(item, PdfString):
+            total += len(item.value) // 100
+        elif isinstance(item, PdfName):
+            total += _hundreds(item.value)
+    return total
+
+
+_PLAIN = frozenset((PdfInteger, PdfReal, PdfReference, PdfBoolean, PdfNull))  # these hold nothing else
+
+
+def _hundreds(name: str) -> int:
+    return len(name.encode("utf-8")) // 100 if len(name) >= 25 else 0
 
 
 def _inherited(reader: PdfReader, page: PdfDictionary, key: str) -> PdfObject:
@@ -247,8 +294,8 @@ class Editor(Tagging):
                 raise PdfUnsupportedError("the page is not an indirect object, so it cannot be replaced")
             dictionary = self.reader._page_dicts()[index]
             box = _inherited(self.reader, dictionary, "MediaBox")
-            values = [_number(self.reader.resolve(v)) for v in box] if isinstance(box, PdfArray) else []
-            if len(values) == 4 and all(v is not None for v in values):
+            values = [_number(self.reader.resolve(v)) for v in box] if isinstance(box, PdfArray) and len(box) == 4 else []
+            if values and all(v is not None for v in values):
                 x1, y1, x2, y2 = values  # type: ignore[misc]
                 corners = (min(x1, x2), min(y1, y2), max(x1, x2), max(y1, y2))
             else:
@@ -558,28 +605,20 @@ class Editor(Tagging):
                         structure.key(layer)
         keys = structure.keys if structure is not None else None
         form_fields: list[PdfReference] = []
-        redactors: dict[int, Redactor] = {}  # of the redacted pages, by object number
+        redactors: dict[int, Traces] = {}  # of the redacted pages, by object number
         removed: set[int] = set()  # the annotations removed from them
-        listed = 0
-
-        def count(items: int) -> None:
-            nonlocal listed
-            listed += items
-            if listed > MAX_LISTED:
-                raise PdfSyntaxError(f"the changed pages list more than {MAX_LISTED} annotations, "
-                                     "resources and content streams")
-
+        copies = _Copies()
         for page in pages:
             d = PdfDictionary(page._dictionary)
             existing = reader.resolve(d.get("Annots"))
             if isinstance(existing, PdfArray):
-                count(len(existing) * (_FLATTENED if page._flatten else 1))
+                copies.count(existing, len(existing) * _FLATTENED if page._flatten else 0)
             annots = list(existing) if isinstance(existing, PdfArray) else []
             draws: list[tuple[PdfReference, list[float]]] = []
             if page._flatten:
                 annots, draws = flatten_page(current, annots, add)
             if page._redactions:
-                annots = self._redact(page, d, annots, add, current, redactors, removed)
+                annots = self._redact(page, d, annots, add, current, copies.count, redactors, removed)
             layers = [(layer, prefix) for layer, prefix in ((page.under, "Under"), (page, "Over"))
                       if layer.content.data]
             if layers or draws:
@@ -587,7 +626,8 @@ class Editor(Tagging):
                 resources = resources if isinstance(resources, PdfDictionary) else PdfDictionary()
                 xobjects = reader.resolve(resources.get("XObject"))
                 xobjects = xobjects if isinstance(xobjects, PdfDictionary) else PdfDictionary()
-                count(len(resources) + len(xobjects))
+                copies.count(resources)
+                copies.count(xobjects)
                 resources = PdfDictionary(resources)
                 xobjects = PdfDictionary(xobjects)
                 names = {}
@@ -632,7 +672,7 @@ class Editor(Tagging):
                 contents = d.get("Contents")
                 resolved = current(contents)
                 if isinstance(resolved, PdfArray):
-                    count(len(resolved))
+                    copies.count(resolved)
                     items = list(resolved)
                 elif isinstance(resolved, PdfStream):
                     # Content streams are indirect objects (7.7.3.3); a direct one becomes one.
@@ -679,7 +719,7 @@ class Editor(Tagging):
         if redactors:
             from .redaction import redact_structure
 
-            redact_structure(reader, redactors, removed, replaced)
+            redact_structure(reader, redactors, removed, replaced, copies.count)
             for number in removed:  # whatever else refers to them, such as replies
                 replaced[number] = (PdfReference(number), NULL)
 
@@ -810,7 +850,8 @@ class Editor(Tagging):
 
     def _redact(self, page: EditPage, d: PdfDictionary, annots: list[PdfObject],
                 add: Callable[[object], PdfReference], current: Callable[[PdfObject | None], PdfObject],
-                redactors: "dict[int, Redactor]", removed: set[int]) -> list[PdfObject]:
+                copied: Callable[[PdfObject], None], redactors: "dict[int, Traces]", removed: set[int]
+                ) -> list[PdfObject]:
         """Rewrite a page's content without what lies in its redaction areas, into ``d``;
         the page's annotations without those in the areas. Notes the page in ``redactors``
         and the annotations taken out in ``removed``."""
@@ -825,8 +866,8 @@ class Editor(Tagging):
                 kept.append(entry)
                 continue
             rect = reader.resolve(annot.get("Rect"))
-            nums = [_number(reader.resolve(v)) for v in rect] if isinstance(rect, PdfArray) else []
-            if len(nums) != 4 or any(v is None for v in nums):
+            nums = [_number(reader.resolve(v)) for v in rect] if isinstance(rect, PdfArray) and len(rect) == 4 else []
+            if not nums or any(v is None for v in nums):
                 kept.append(entry)
                 continue
             box = (min(nums[0], nums[2]), min(nums[1], nums[3]), max(nums[0], nums[2]), max(nums[1], nums[3]))  # type: ignore
@@ -850,10 +891,8 @@ class Editor(Tagging):
             annots.append(entry)
         resources = _inherited(reader, d, "Resources")
         resources = resources if isinstance(resources, PdfDictionary) else None
-        contents = reader.resolve(d.get("Contents"))
-        streams = [reader.resolve(c) for c in contents] if isinstance(contents, PdfArray) else [contents]
-        data = b"\n".join(reader.decode_stream(s) for s in streams if isinstance(s, PdfStream))
-        content, changed, redactors[page._ref.number] = redact_page(reader, data, resources, areas, add)
+        content, changed, redactors[page._ref.number] = redact_page(reader, page_content(reader, d), resources, areas,
+                                                                    add, copied)
         d["Contents"] = add(PdfStream(flate_encode(content), PdfDictionary({"Filter": PdfName("FlateDecode")})))
         if changed is not None:
             d["Resources"] = changed
