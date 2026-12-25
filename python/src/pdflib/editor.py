@@ -59,8 +59,8 @@ from .images import Image
 from . import layers as _layers
 from .layers import Layer
 from .objects import (
-    NULL, PdfArray, PdfBoolean, PdfDictionary, PdfInteger, PdfName, PdfNull, PdfObject, PdfReal, PdfReference, PdfStream,
-    PdfString, to_pdf,
+    NULL, PdfArray, PdfBoolean, PdfDictionary, PdfInteger, PdfName, PdfNull, PdfObject, PdfReal, PdfReference,
+    PdfStream, PdfString, to_pdf,
 )
 from .content import _num
 from .structure import StructureEdit, Tagging, _Element, _Place, check_open, file_roles, place
@@ -294,7 +294,8 @@ class Editor(Tagging):
                 raise PdfUnsupportedError("the page is not an indirect object, so it cannot be replaced")
             dictionary = self.reader._page_dicts()[index]
             box = _inherited(self.reader, dictionary, "MediaBox")
-            values = [_number(self.reader.resolve(v)) for v in box] if isinstance(box, PdfArray) and len(box) == 4 else []
+            box = box if isinstance(box, PdfArray) and len(box) == 4 else ()
+            values = [_number(self.reader.resolve(v)) for v in box]
             if values and all(v is not None for v in values):
                 x1, y1, x2, y2 = values  # type: ignore[misc]
                 corners = (min(x1, x2), min(y1, y2), max(x1, x2), max(y1, y2))

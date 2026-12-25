@@ -257,7 +257,7 @@ final class Redactor {
         private final PdfDictionary taken;
         final Map<String, PdfReference> added = new LinkedHashMap<>();
         private final Map<Integer, String> names = new HashMap<>(); // by object number
-        private final Map<String, Integer> last = new HashMap<>(); // the last number given to each name of the content's own
+        private final Map<String, Integer> last = new HashMap<>(); // the last number given to each of the content's own
 
         Names(PdfObject taken) {
             this.taken = taken instanceof PdfDictionary d ? d : new PdfDictionary();
@@ -1036,10 +1036,12 @@ final class Redactor {
             }
         }
         if (maskPixels != null) {
-            copy.put("SMask", add.apply(new PdfStream(Filters.flateEncode(maskPixels), fresh(picture.smask().stream()))));
+            copy.put("SMask", add.apply(new PdfStream(Filters.flateEncode(maskPixels),
+                    fresh(picture.smask().stream()))));
         }
         if (stencilBits != null) {
-            copy.put("Mask", add.apply(new PdfStream(Filters.flateEncode(stencilBits), fresh(picture.stencil().stream()))));
+            copy.put("Mask", add.apply(new PdfStream(Filters.flateEncode(stencilBits),
+                    fresh(picture.stencil().stream()))));
         }
         return new PdfStream(Filters.flateEncode(pixels), copy);
     }

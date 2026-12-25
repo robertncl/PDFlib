@@ -7,7 +7,7 @@ import zlib
 
 import pytest
 
-from pdflib import Editor, PdfName, PdfReader, PdfReference, PdfSyntaxError
+from pdflib import Editor, PdfName, PdfReader, PdfSyntaxError
 from test_shared_objects import pdf, refs, stream
 
 FORM = "/Type/XObject/Subtype/Form/BBox[0 0 200 200]"

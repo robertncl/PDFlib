@@ -705,7 +705,8 @@ class Redactor:
         picture = _Picture(image, jpx is not None)
         smask = r(d.get("SMask"))
         if isinstance(smask, PdfStream) and r(smask.dictionary.get("BitsPerComponent")) == PdfInteger(8):
-            picture.smask = self._raster(smask, r(smask.dictionary.get("Width")), r(smask.dictionary.get("Height")), 1, 8)
+            picture.smask = self._raster(smask, r(smask.dictionary.get("Width")),
+                                         r(smask.dictionary.get("Height")), 1, 8)
         # An explicit mask (8.9.6.3) can hold the shapes of what the image shows, such as scanned text.
         stencil = r(d.get("Mask"))
         if isinstance(stencil, PdfStream):
@@ -717,7 +718,7 @@ class Redactor:
 
     def _raster(self, stream: PdfStream, width: PdfObject, height: PdfObject, components: int, bits: int
                 ) -> _Raster | None:
-        """An image or mask of this size, or None if its own data has another: it would be blanked in the wrong places."""
+        """An image or mask of this size, or None if its own data has another: the wrong places would be blanked."""
         if not (isinstance(width, PdfInteger) and isinstance(height, PdfInteger)
                 and 0 < width.value < 2**31 and 0 < height.value < 2**31
                 and sized(self.reader, stream, width.value, height.value, components, bits)):
@@ -752,7 +753,8 @@ class Redactor:
         if picture is None or inverse is None:
             return None
         found: list[tuple[str, _Raster, bytearray]] = []  # with the entry of the image each mask is in
-        for place, (entry, raster) in enumerate((("", picture.image), ("SMask", picture.smask), ("Mask", picture.stencil))):
+        rasters = (("", picture.image), ("SMask", picture.smask), ("Mask", picture.stencil))
+        for place, (entry, raster) in enumerate(rasters):
             samples = self._samples(place, raster) if raster is not None else None
             if samples is not None and raster is not None:
                 found.append((entry, raster, samples))
