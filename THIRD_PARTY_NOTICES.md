@@ -22,7 +22,33 @@ tables that text extraction uses to turn character codes back into Unicode:
 - `java/src/main/java/io/github/robertncl/pdflib/EncodingData.java`
 - `dotnet/src/PdfLib/EncodingData.cs`
 
-Each generated file says that it was derived from the AFM files.
+Each generated file says that it was derived from the AFM files. Adobe's terms are:
+
+> This file and the 14 PostScript(R) AFM files it accompanies may be used, copied,
+> and distributed for any purpose and without charge, with or without modification,
+> provided that all copyright notices are retained; that the AFM files are not
+> distributed without this file; that all modifications to this file or any of the
+> AFM files are prominently noted in the modified file(s); and that this paragraph
+> is not modified. Adobe Systems has no responsibility or obligation to support the
+> use of the AFM files.
+
+The copyright notices in the AFM files are:
+
+- Courier, Courier-Oblique: Copyright (c) 1989, 1990, 1991, 1992, 1993, 1997 Adobe
+  Systems Incorporated. All Rights Reserved.
+- Courier-Bold, Courier-BoldOblique: Copyright (c) 1989, 1990, 1991, 1993, 1997 Adobe
+  Systems Incorporated. All Rights Reserved.
+- Helvetica, Helvetica-Bold, Helvetica-Oblique, Helvetica-BoldOblique: Copyright (c)
+  1985, 1987, 1989, 1990, 1997 Adobe Systems Incorporated. All Rights Reserved.
+  Helvetica is a trademark of Linotype-Hell AG and/or its subsidiaries.
+- Times-Roman, Times-Bold, Times-Italic, Times-BoldItalic: Copyright (c) 1985, 1987,
+  1989, 1990, 1993, 1997 Adobe Systems Incorporated. All Rights Reserved. Times is a
+  trademark of Linotype-Hell AG and/or its subsidiaries.
+- Symbol: Copyright (c) 1985, 1987, 1989, 1990, 1997 Adobe Systems Incorporated. All
+  rights reserved.
+- ZapfDingbats: Copyright (c) 1985, 1987, 1988, 1989, 1997 Adobe Systems Incorporated.
+  All Rights Reserved. ITC Zapf Dingbats is a registered trademark of International
+  Typeface Corporation.
 
 ## Unicode Character Database
 

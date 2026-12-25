@@ -16,4 +16,9 @@
     <InternalsVisibleTo Include="PdfLib.Tests" />
   </ItemGroup>
 
+  <ItemGroup>
+    <!-- The package has tables made from Adobe's and Unicode's data, whose terms ask for their notices. -->
+    <None Include="../../../LICENSE;../../../THIRD_PARTY_NOTICES.md" Pack="true" PackagePath="/" Visible="false" />
+  </ItemGroup>
+
 </Project>
