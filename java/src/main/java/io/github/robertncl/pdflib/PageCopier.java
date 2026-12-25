@@ -3,6 +3,7 @@ package io.github.robertncl.pdflib;
 import java.util.ArrayDeque;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -25,6 +26,8 @@ final class PageCopier {
     /** Page attributes a page can inherit from its ancestors in the page tree (7.7.3.4). */
     static final List<String> INHERITABLE = List.of("Resources", "MediaBox", "CropBox", "Rotate");
 
+    private static final int MAX_INHERIT_DEPTH = 64;
+
     private static final Set<PdfName> SKIPPED_TYPES =
             Set.of(new PdfName("Page"), new PdfName("Pages"), new PdfName("Catalog"));
 
@@ -32,6 +35,8 @@ final class PageCopier {
     private final PdfWriter writer;
     private final Map<Integer, PdfReference> map = new HashMap<>();
     private final ArrayDeque<int[]> queue = new ArrayDeque<>(); // {source number, new number}
+    // Resources in a page tree node itself: written as one object for all the pages that inherit them.
+    private final Map<PdfDictionary, PdfReference> shared = new IdentityHashMap<>();
 
     PageCopier(PdfReader reader, PdfWriter writer) {
         this.reader = reader;
@@ -53,10 +58,13 @@ final class PageCopier {
                 merged.put(entry.getKey(), entry.getValue());
             }
         }
+        PdfDictionary resources = null;
         for (String key : INHERITABLE) {
             if (!merged.containsKey(key)) {
                 PdfObject inherited = inherited(page, key);
-                if (inherited != null) {
+                if (key.equals("Resources") && inherited instanceof PdfDictionary direct) {
+                    resources = direct;
+                } else if (inherited != null) {
                     merged.put(key, inherited);
                 }
             }
@@ -66,6 +74,15 @@ final class PageCopier {
         }
         merged.put("Type", new PdfName("Page"));
         PdfDictionary copy = (PdfDictionary) copyDirect(merged);
+        if (resources != null) {
+            PdfReference ref = shared.get(resources);
+            if (ref == null) {
+                ref = writer.reserve();
+                shared.put(resources, ref);
+                writer.set(ref, copyDirect(resources));
+            }
+            copy.put("Resources", ref);
+        }
         copy.put("Parent", parent);
         writer.set(target, copy);
         drain();
@@ -74,7 +91,7 @@ final class PageCopier {
     private PdfObject inherited(PdfDictionary page, String key) {
         Set<Integer> seen = new HashSet<>();
         PdfDictionary node = page;
-        while (true) {
+        for (int i = 0; i < MAX_INHERIT_DEPTH; i++) {
             if (!(node.get("Parent") instanceof PdfReference parentRef) || !seen.add(parentRef.getNumber())) {
                 return null;
             }
@@ -86,6 +103,7 @@ final class PageCopier {
             }
             node = parent;
         }
+        return null;
     }
 
     private PdfObject copyReference(PdfReference ref) {

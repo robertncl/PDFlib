@@ -6,6 +6,7 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.Deque;
 import java.util.HashSet;
@@ -159,6 +160,7 @@ final class Navigation {
         Deque<Node> stack = new ArrayDeque<>();
         stack.push(new Node(root, 0));
         Set<Integer> visited = new HashSet<>();
+        Set<PdfArray> lists = Collections.newSetFromMap(new IdentityHashMap<>()); // those read: nodes can share one
         while (!stack.isEmpty() && out.size() < MAX_ENTRIES) {
             Node next = stack.pop();
             if (next.ref() instanceof PdfReference ref && !visited.add(ref.getNumber())) {
@@ -167,12 +169,13 @@ final class Navigation {
             if (!(reader.resolve(next.ref()) instanceof PdfDictionary node)) {
                 continue;
             }
-            if (reader.resolve(node.get(key)) instanceof PdfArray pairs) {
+            if (reader.resolve(node.get(key)) instanceof PdfArray pairs && lists.add(pairs)) {
                 for (int i = 0; i + 1 < pairs.size() && i < 2 * MAX_ENTRIES; i += 2) {
                     out.add(new Entry(reader.resolve(pairs.get(i)), pairs.get(i + 1)));
                 }
             }
-            if (reader.resolve(node.get("Kids")) instanceof PdfArray kids && next.depth() < MAX_TREE_DEPTH) {
+            if (reader.resolve(node.get("Kids")) instanceof PdfArray kids && next.depth() < MAX_TREE_DEPTH
+                    && lists.add(kids)) {
                 for (int i = kids.size() - 1; i >= 0; i--) {
                     stack.push(new Node(kids.get(i), next.depth() + 1));
                 }

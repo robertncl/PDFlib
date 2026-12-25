@@ -207,6 +207,7 @@ def _tree_entries(reader: "PdfReader", root: PdfObject | None, key: str) -> list
     out: list[tuple[PdfObject, PdfObject]] = []
     stack: list[tuple[PdfObject | None, int]] = [(root, 0)]
     visited: set[int] = set()
+    lists: dict[int, PdfArray] = {}  # the arrays read, by id: nodes can share one
     while stack and len(out) < MAX_ENTRIES:
         ref, depth = stack.pop()
         if isinstance(ref, PdfReference):
@@ -217,11 +218,13 @@ def _tree_entries(reader: "PdfReader", root: PdfObject | None, key: str) -> list
         if not isinstance(node, PdfDictionary):
             continue
         pairs = reader.resolve(node.get(key))
-        if isinstance(pairs, PdfArray):
+        if isinstance(pairs, PdfArray) and id(pairs) not in lists:
+            lists[id(pairs)] = pairs
             for i in range(0, min(len(pairs) - 1, 2 * MAX_ENTRIES), 2):
                 out.append((reader.resolve(pairs[i]), pairs[i + 1]))
         kids = reader.resolve(node.get("Kids"))
-        if isinstance(kids, PdfArray) and depth < MAX_TREE_DEPTH:
+        if isinstance(kids, PdfArray) and id(kids) not in lists and depth < MAX_TREE_DEPTH:
+            lists[id(kids)] = kids
             stack.extend((kid, depth + 1) for kid in reversed(list(kids)))
     return out[:MAX_ENTRIES]
 

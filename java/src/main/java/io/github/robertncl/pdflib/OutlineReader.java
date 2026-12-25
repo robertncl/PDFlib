@@ -2,9 +2,11 @@ package io.github.robertncl.pdflib;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -173,6 +175,7 @@ final class OutlineReader {
         Deque<TreeNode> stack = new ArrayDeque<>();
         stack.push(new TreeNode(root, 0));
         Set<Integer> visited = new HashSet<>();
+        Set<PdfArray> lists = Collections.newSetFromMap(new IdentityHashMap<>()); // those read: nodes can share one
         while (!stack.isEmpty()) {
             TreeNode next = stack.pop();
             if (next.node() instanceof PdfReference ref && !visited.add(ref.getNumber())) {
@@ -181,14 +184,15 @@ final class OutlineReader {
             if (!(reader.resolve(next.node()) instanceof PdfDictionary node)) {
                 continue;
             }
-            if (reader.resolve(node.get("Names")) instanceof PdfArray pairs) {
+            if (reader.resolve(node.get("Names")) instanceof PdfArray pairs && lists.add(pairs)) {
                 for (int i = 0; i + 1 < pairs.size(); i += 2) {
                     if (reader.resolve(pairs.get(i)) instanceof PdfString key) {
                         names.putIfAbsent(key, pairs.get(i + 1));
                     }
                 }
             }
-            if (reader.resolve(node.get("Kids")) instanceof PdfArray kids && next.depth() < MAX_NAME_TREE_DEPTH) {
+            if (reader.resolve(node.get("Kids")) instanceof PdfArray kids && next.depth() < MAX_NAME_TREE_DEPTH
+                    && lists.add(kids)) {
                 for (int i = kids.size() - 1; i >= 0; i--) {
                     stack.push(new TreeNode(kids.get(i), next.depth() + 1));
                 }

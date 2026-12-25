@@ -149,6 +149,11 @@ public sealed class EditPage : Page
 public sealed class Editor : IPageOwner
 {
     private const int MaxInheritDepth = 64;
+
+    // The most annotations, resources and content streams that the changed pages may list, all together: each page
+    // gets a list of its own, though the file can have one for all of them.
+    private const int MaxListed = 10_000_000;
+    private const int Flattened = 50; // what one annotation of a page being flattened counts for
     private static readonly double[] DefaultBox = { 0, 0, 612, 792 }; // US Letter, for a page without a MediaBox
 
     private readonly IReadOnlyList<PdfReference?> _refs;
@@ -161,6 +166,7 @@ public sealed class Editor : IPageOwner
     private bool _flatten;
     private int? _highestReference; // found when first needed
     private HashSet<string>? _fieldNames;
+    private List<string> _fullNames = new(); // of the file's fields, sorted
 
     /// <summary>Edits the document <paramref name="reader"/> has read.</summary>
     public Editor(PdfReader reader)
@@ -543,8 +549,17 @@ public sealed class Editor : IPageOwner
 
     void IPageOwner.ClaimFieldName(string name)
     {
-        _fieldNames ??= new HashSet<string>(Forms.Prefixes(FieldNodes().Keys));
-        if (!_fieldNames.Add(name))
+        if (_fieldNames is null)
+        {
+            _fieldNames = new HashSet<string>(FieldNodes().Keys);
+            _fullNames = _fieldNames.ToList();
+            _fullNames.Sort(StringComparer.Ordinal);
+        }
+        // Taken too: the name of a field that others are in, which their full names start with.
+        string inside = name + ".";
+        int at = _fullNames.BinarySearch(inside, StringComparer.Ordinal);
+        at = at < 0 ? ~at : at;
+        if (at < _fullNames.Count && _fullNames[at].StartsWith(inside, StringComparison.Ordinal) || !_fieldNames.Add(name))
         {
             throw new ArgumentException($"the document already has a field named '{name}'");
         }
@@ -850,10 +865,20 @@ public sealed class Editor : IPageOwner
             {
                 throw new InvalidOperationException("fields added in this edit cannot be flattened in it: save, then flatten");
             }
+            // Whether an array has widgets, however many pages share it.
+            var found = new Dictionary<PdfArray, bool>(ReferenceEqualityComparer.Instance);
             for (int index = 0; index < Reader.Pages.Count; index++)
             {
-                if (Reader.Resolve(Reader.Pages[index].Get("Annots")) is PdfArray pageAnnots
-                    && pageAnnots.Any(a => Reader.Resolve(a) is PdfDictionary ad && new PdfName("Widget").Equals(ad.Get("Subtype"))))
+                if (Reader.Resolve(Reader.Pages[index].Get("Annots")) is not PdfArray pageAnnots)
+                {
+                    continue;
+                }
+                if (!found.TryGetValue(pageAnnots, out bool widgets))
+                {
+                    found[pageAnnots] = widgets = pageAnnots.Any(a => Reader.Resolve(a) is PdfDictionary ad
+                        && new PdfName("Widget").Equals(ad.Get("Subtype")));
+                }
+                if (widgets)
                 {
                     Page(index).Flatten = true;
                 }
@@ -917,12 +942,23 @@ public sealed class Editor : IPageOwner
         Structure.AnnotationKeys keys = structure?.Keys ?? new Structure.AnnotationKeys(0);
         var redactors = new Dictionary<int, Redactor>(); // of the redacted pages, by object number
         var removed = new HashSet<int>(); // the annotations removed from them
+        long listed = 0;
+        void Count(long items)
+        {
+            listed += items;
+            if (listed > MaxListed)
+            {
+                throw new PdfSyntaxException($"the changed pages list more than {MaxListed} annotations, resources and content streams");
+            }
+        }
+
         foreach (EditPage page in changed)
         {
             PdfDictionary d = Copy(page.Dictionary);
             var annots = new List<PdfObject>();
             if (Reader.Resolve(d.Get("Annots")) is PdfArray existingAnnots)
             {
+                Count((long)existingAnnots.Count * (page.Flatten ? Flattened : 1));
                 annots.AddRange(existingAnnots);
             }
             var draws = new List<Forms.Draw>();
@@ -945,8 +981,11 @@ public sealed class Editor : IPageOwner
             }
             if (layers.Count > 0 || draws.Count > 0)
             {
-                PdfDictionary resources = Inherited(Reader, d, "Resources") is PdfDictionary r ? Copy(r) : new PdfDictionary();
-                PdfDictionary xobjects = Reader.Resolve(resources.Get("XObject")) is PdfDictionary x ? Copy(x) : new PdfDictionary();
+                PdfDictionary resources = Inherited(Reader, d, "Resources") as PdfDictionary ?? new PdfDictionary();
+                PdfDictionary xobjects = Reader.Resolve(resources.Get("XObject")) as PdfDictionary ?? new PdfDictionary();
+                Count((long)resources.Count + xobjects.Count);
+                resources = Copy(resources);
+                xobjects = Copy(xobjects);
                 var names = new Dictionary<string, string>();
                 foreach (var (layer, prefix) in layers)
                 {
@@ -1032,6 +1071,7 @@ public sealed class Editor : IPageOwner
                 var items = new List<PdfObject>();
                 if (resolved is PdfArray array)
                 {
+                    Count(array.Count);
                     items.AddRange(array);
                 }
                 else if (resolved is PdfStream)

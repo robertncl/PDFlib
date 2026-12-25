@@ -315,6 +315,7 @@ internal static class Navigation
         var stack = new Stack<(PdfObject? Ref, int Depth)>();
         stack.Push((root, 0));
         var visited = new HashSet<int>();
+        var lists = new HashSet<PdfArray>(ReferenceEqualityComparer.Instance); // those read: nodes can share one
         while (stack.Count > 0 && output.Count < MaxEntries)
         {
             var (reference, depth) = stack.Pop();
@@ -326,14 +327,14 @@ internal static class Navigation
             {
                 continue;
             }
-            if (reader.Resolve(node.Get(key)) is PdfArray pairs)
+            if (reader.Resolve(node.Get(key)) is PdfArray pairs && lists.Add(pairs))
             {
                 for (int i = 0; i + 1 < pairs.Count && i < 2 * MaxEntries; i += 2)
                 {
                     output.Add((reader.Resolve(pairs[i]), pairs[i + 1]));
                 }
             }
-            if (reader.Resolve(node.Get("Kids")) is PdfArray kids && depth < MaxTreeDepth)
+            if (reader.Resolve(node.Get("Kids")) is PdfArray kids && depth < MaxTreeDepth && lists.Add(kids))
             {
                 for (int i = kids.Count - 1; i >= 0; i--)
                 {

@@ -20,7 +20,8 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Callable, Sequence
+from itertools import islice
+from typing import TYPE_CHECKING, Callable, Iterable, Sequence
 
 from .annotations import _box, _finite
 from .content import ContentBuilder, _num
@@ -113,6 +114,10 @@ class FormField:
 
 _MAX_DEPTH = 64
 _MAX_NODES = 100_000
+# Fields can share what they name: an array of kids, or a parent with a long name. So these count every use.
+_MAX_KIDS = 5 * _MAX_NODES
+_MAX_NAME_BYTES = 64 * 1024 * 1024  # of all the full names together, as the file has them
+_MAX_STATES = 10 * _MAX_NODES  # of all the buttons of groups together
 _INHERITED = ("FT", "Ff", "V", "DA", "Q", "Opt", "MaxLen")
 
 
@@ -159,11 +164,12 @@ def _field_nodes(reader: "PdfReader") -> list[_Node]:
         return []
     out: list[_Node] = []
     seen: set[int] = set()
-    count = 0
-    # Iterative depth-first walk, kept in document order: (item, parent name, inherited, depth).
-    stack: list[tuple[PdfObject, str, dict[str, PdfObject], int]] = [(f, "", {}, 0) for f in reversed(list(fields))]
+    count = kid_count = name_bytes = 0
+    # Iterative depth-first walk, kept in document order: (item, parent name and its bytes, inherited, depth).
+    stack: list[tuple[PdfObject, str, int, dict[str, PdfObject], int]] = [
+        (f, "", 0, {}, 0) for f in reversed(list(fields))]
     while stack:
-        item, parent_name, inherited, depth = stack.pop()
+        item, parent_name, parent_bytes, inherited, depth = stack.pop()
         count += 1
         if count > _MAX_NODES:
             break
@@ -176,19 +182,27 @@ def _field_nodes(reader: "PdfReader") -> list[_Node]:
             continue
         partial = reader.resolve(d.get("T"))
         partial_name = partial.to_text() if isinstance(partial, PdfString) else ""
+        size = parent_bytes + (len(partial.value) if isinstance(partial, PdfString) else 0)
+        name_bytes += size
+        if name_bytes > _MAX_NAME_BYTES:
+            break
         name = f"{parent_name}.{partial_name}" if parent_name and partial_name else partial_name or parent_name
         mine = dict(inherited)
         for key in _INHERITED:
             if key in d:
                 mine[key] = reader.resolve(d[key])
         kids = reader.resolve(d.get("Kids"))
+        if isinstance(kids, PdfArray):
+            kid_count += len(kids)
+            if kid_count > _MAX_KIDS:
+                break
         kid_items = list(kids) if isinstance(kids, PdfArray) else []
         resolved = [reader.resolve(k) for k in kid_items]
         if any(isinstance(k, PdfDictionary) and "T" in k for k in resolved):
             if depth + 1 < _MAX_DEPTH:
                 for kid, value in reversed(list(zip(kid_items, resolved))):
                     if isinstance(value, PdfDictionary) and "T" in value:
-                        stack.append((kid, name, mine, depth + 1))
+                        stack.append((kid, name, size, mine, depth + 1))
             continue
         ref = item if isinstance(item, PdfReference) else None
         if kid_items:
@@ -203,10 +217,12 @@ def _field_nodes(reader: "PdfReader") -> list[_Node]:
 def _widget_pages(reader: "PdfReader") -> dict[int, int]:
     """Object number of each annotation listed by a page -> the page index."""
     pages: dict[int, int] = {}
+    seen: dict[int, PdfArray] = {}  # by id: pages can share an array, and the first one counts
     for index, page in enumerate(reader.pages):
         annots = reader.resolve(page.get("Annots"))
-        if isinstance(annots, PdfArray):
-            for item in list(annots)[:_MAX_NODES]:
+        if isinstance(annots, PdfArray) and id(annots) not in seen:
+            seen[id(annots)] = annots
+            for item in islice(annots, _MAX_NODES):
                 if isinstance(item, PdfReference):
                     pages.setdefault(item.number, index)
     return pages
@@ -221,16 +237,7 @@ def _rect_of(reader: "PdfReader", d: PdfDictionary) -> tuple[float, float, float
 
 
 def _numbers(reader: "PdfReader", obj: PdfObject | None) -> list[float] | None:
-    array = reader.resolve(obj)
-    if not isinstance(array, PdfArray):
-        return None
-    out = []
-    for item in array:
-        value = reader.resolve(item)
-        if not isinstance(value, (PdfInteger, PdfReal)):
-            return None
-        out.append(float(value.value))
-    return out
+    return _numbers_with(reader.resolve, obj)
 
 
 def _value_text(obj: PdfObject | None) -> str | None:
@@ -241,16 +248,24 @@ def _value_text(obj: PdfObject | None) -> str | None:
     return None
 
 
+def _looks(reader: "PdfReader", widget: PdfDictionary) -> PdfDictionary | None:
+    """The normal appearances of a button's widget, by state."""
+    ap = reader.resolve(widget.get("AP"))
+    normal = reader.resolve(ap.get("N")) if isinstance(ap, PdfDictionary) else None
+    return normal if isinstance(normal, PdfDictionary) and not isinstance(normal, PdfStream) else None
+
+
 def _on_states(reader: "PdfReader", widgets: list[tuple[PdfReference | None, PdfDictionary]]) -> list[str]:
-    states: list[str] = []
+    states: dict[str, None] = {}
+    seen: set[int] = set()  # by id: widgets can share their appearances
     for _, widget in widgets:
-        ap = reader.resolve(widget.get("AP"))
-        normal = reader.resolve(ap.get("N")) if isinstance(ap, PdfDictionary) else None
-        if isinstance(normal, PdfDictionary) and not isinstance(normal, PdfStream):
-            for key in normal:
-                if key != "Off" and key not in states:
-                    states.append(key)
-    return states
+        looks = _looks(reader, widget)
+        if looks is not None and id(looks) not in seen:
+            seen.add(id(looks))
+            for key in looks:
+                if key != "Off":
+                    states.setdefault(key)
+    return list(states)
 
 
 def _choice_options(reader: "PdfReader", opt: PdfObject | None) -> list[tuple[str, str]]:
@@ -258,7 +273,7 @@ def _choice_options(reader: "PdfReader", opt: PdfObject | None) -> list[tuple[st
     out: list[tuple[str, str]] = []
     if not isinstance(opt, PdfArray):
         return out
-    for item in list(opt)[:_MAX_NODES]:
+    for item in islice(opt, _MAX_NODES):
         item = reader.resolve(item)
         if isinstance(item, PdfString):
             out.append((item.to_text(), item.to_text()))
@@ -272,19 +287,36 @@ def _choice_options(reader: "PdfReader", opt: PdfObject | None) -> list[tuple[st
 def read_fields(reader: "PdfReader") -> list[FormField]:
     pages = _widget_pages(reader)
     out = []
+    kept: dict[tuple[str, int], tuple[PdfObject, tuple[str, ...]]] = {}
+
+    def once(key: str, obj: PdfObject, read: Callable[[], Iterable[str]]) -> tuple[str, ...]:
+        """What an array or dictionary holds, read once however many fields share it."""
+        found = kept.get((key, id(obj)))
+        if found is None:
+            found = kept[key, id(obj)] = (obj, tuple(read()))
+        return found[1]
+
+    states = 0
     for node in _field_nodes(reader):
         kind = node.kind(reader)
         v = node.inherited.get("V")
         if isinstance(v, PdfArray):
-            values = tuple(t for t in (_value_text(reader.resolve(i)) for i in v) if t is not None)
+            values = once("V", v, lambda: (t for t in (_value_text(reader.resolve(i)) for i in v) if t is not None))
             value = values[0] if values else None
         else:
             value = _value_text(v)
             values = (value,) if value is not None else ()
+        opt = node.inherited.get("Opt")
+        options: tuple[str, ...] = ()
         if kind in ("checkbox", "radio"):
-            options = tuple(_on_states(reader, node.widgets))
-        else:
-            options = tuple(export for export, _ in _choice_options(reader, node.inherited.get("Opt")))
+            looks = _looks(reader, node.widgets[0][1]) if len(node.widgets) == 1 else None
+            if looks is not None:
+                options = once("N", looks, lambda: _on_states(reader, node.widgets))
+            elif states < _MAX_STATES:
+                options = tuple(_on_states(reader, node.widgets))
+                states += len(options)
+        elif isinstance(opt, PdfArray):
+            options = once("Opt", opt, lambda: (export for export, _ in _choice_options(reader, opt)))
         widgets = tuple(FieldWidget(pages.get(ref.number) if ref is not None else None, _rect_of(reader, w))
                         for ref, w in node.widgets)
         out.append(FormField(node.name, kind, value, values, options, _flags(node.inherited.get("Ff")), widgets,
@@ -959,8 +991,8 @@ def plan_fill(reader: "PdfReader", node: _Node, value: str | bool, embedded: Tru
             raise ValueError("a check box or radio button takes True, False or the name of a state")
         widget_states = []
         for _, widget in node.widgets:
-            own = _on_states(reader, [(None, widget)])
-            widget_states.append(PdfName(state if state in own else "Off"))
+            looks = _looks(reader, widget)
+            widget_states.append(PdfName(state if looks is not None and state in looks else "Off"))
         return _Fill(node, PdfName(state), widget_states, None, None, None, None)
     if kind not in ("text", "combo", "list"):
         raise ValueError(f"field {node.name!r} is a {kind or 'field of unknown type'}, which cannot be filled in")
@@ -1117,8 +1149,9 @@ def flatten_page(resolve: Callable[[PdfObject | None], PdfObject], annots: Seque
 
 
 def _numbers_with(resolve: Callable[[PdfObject | None], PdfObject], obj: PdfObject | None) -> list[float] | None:
+    """The numbers of an array: a color, a rectangle or a matrix, so never more than six."""
     array = resolve(obj)
-    if not isinstance(array, PdfArray):
+    if not isinstance(array, PdfArray) or len(array) > 6:
         return None
     out = []
     for item in array:

@@ -28,6 +28,9 @@ public final class Filters {
      */
     public static final int MAX_DECODED_SIZE = 256 * 1024 * 1024;
 
+    /** The most filters a stream may have. Files use one or two; many streams can share an array of thousands. */
+    public static final int MAX_FILTERS = 32;
+
     // Full names and the abbreviations allowed in inline images (8.9.7).
     private static final Map<String, String> ALIASES = Map.of(
             "Fl", "FlateDecode",
@@ -59,6 +62,9 @@ public final class Filters {
      */
     public static byte[] decode(byte[] data, PdfObject filters, PdfObject parms, int maxSize) {
         List<PdfObject> names = asList(filters);
+        if (names.size() > MAX_FILTERS) {
+            throw new PdfSyntaxException("a stream has more than " + MAX_FILTERS + " filters");
+        }
         List<PdfObject> parmList = asList(parms);
         for (int i = 0; i < names.size(); i++) {
             if (!(names.get(i) instanceof PdfName)) {

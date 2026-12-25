@@ -56,8 +56,11 @@ public final class PdfReader {
         }
     }
 
-    /** A decoded object stream; {@code bounds} are where its objects start, then its length. */
-    private record ObjectStream(byte[] data, List<long[]> offsets, long[] bounds) {
+    /**
+     * A decoded object stream: the number and offset of each object in it; {@code bounds}, where its objects start,
+     * then its length; and the offsets by number, filled in when they are needed.
+     */
+    private record ObjectStream(byte[] data, List<long[]> offsets, long[] bounds, Map<Long, Long> positions) {
     }
 
     private final byte[] data;
@@ -490,6 +493,7 @@ public final class PdfReader {
     private List<PageEntry> findPages() {
         List<PageEntry> pages = new ArrayList<>();
         Set<Integer> visited = new HashSet<>();
+        Set<PdfObject> lists = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>()); // nodes can share one
         Deque<PdfObject> stack = new ArrayDeque<>();
         PdfObject top = getCatalog().get("Pages");
         stack.push(top == null ? PdfNull.INSTANCE : top);
@@ -507,7 +511,7 @@ public final class PdfReader {
             PdfObject type = dict.get("Type");
             PdfObject kids = resolve(dict.get("Kids"));
             if (pagesType.equals(type) || (type == null && kids instanceof PdfArray)) {
-                if (kids instanceof PdfArray) {
+                if (kids instanceof PdfArray && lists.add(kids)) {
                     List<PdfObject> items = ((PdfArray) kids).items();
                     for (int i = items.size() - 1; i >= 0; i--) {
                         stack.push(items.get(i));
@@ -568,12 +572,12 @@ public final class PdfReader {
         if (index < stream.offsets().size() && stream.offsets().get(index)[0] == number) {
             position = stream.offsets().get(index)[1];
         } else { // the index was wrong; look the object up by number
-            for (long[] pair : stream.offsets()) {
-                if (pair[0] == number) {
-                    position = pair[1];
-                    break;
+            if (stream.positions().isEmpty()) {
+                for (long[] pair : stream.offsets()) {
+                    stream.positions().putIfAbsent(pair[0], pair[1]);
                 }
             }
+            position = stream.positions().get((long) number);
         }
         if (position == null) {
             return PdfNull.INSTANCE;
@@ -617,7 +621,8 @@ public final class PdfReader {
             starts.add(pair[1]);
         }
         starts.add((long) decoded.length);
-        ObjectStream result = new ObjectStream(decoded, offsets, sortedBounds(starts, decoded.length));
+        ObjectStream result = new ObjectStream(decoded, offsets, sortedBounds(starts, decoded.length),
+                new HashMap<>());
         // Keep decoded streams for the objects still to be read from them, but not without limit:
         // each can be hundreds of megabytes, and a hostile file can have many.
         if (objectStreamBytes + decoded.length > OBJECT_STREAM_CACHE) {

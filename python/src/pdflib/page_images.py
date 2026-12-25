@@ -27,10 +27,11 @@ import math
 import struct
 import zlib
 from dataclasses import dataclass
+from itertools import islice
 from typing import TYPE_CHECKING
 
 from . import _jbig2, _jpeg, _jpx, filters
-from .errors import PdfError
+from .errors import PdfError, PdfSyntaxError
 from .objects import PdfArray, PdfBoolean, PdfDictionary, PdfInteger, PdfName, PdfNull, PdfObject, PdfReal, PdfReference, \
     PdfStream, PdfString
 
@@ -41,6 +42,9 @@ __all__ = ["PageImage"]
 
 _CODECS = {"DCTDecode": "jpg", "JPXDecode": "jp2", "JBIG2Decode": "raw"}
 _MAX_DEPTH = 16
+#: The most bytes that the images of one page may decode to, all together.
+MAX_PAGE_BYTES = 4 * filters.MAX_DECODED_SIZE
+_MAX_NAME_BYTES = 64 * 1024 * 1024  # of all the images' names: many images can be in a form with a long one
 
 
 @dataclass(frozen=True)
@@ -63,22 +67,40 @@ class PageImage:
 
 def page_images(reader: "PdfReader", resources: PdfObject | None, decode: bool = False) -> list[PageImage]:
     out: list[PageImage] = []
-    _walk(reader, resources, "", set(), 0, out, {}, decode)
+    _walk(reader, resources, "", 0, set(), 0, out, _Lookups(), decode)
     return out
 
 
-# Decoded color tables, by id of their stream (kept with it, so the id stays its own).
-_Lookups = dict[int, tuple[PdfStream, bytes]]
+class _Lookups:
+    """Decoded color tables, and how much the images of the page have come to."""
+
+    def __init__(self) -> None:
+        self.tables: dict[int, tuple[PdfStream, bytes]] = {}  # by id of their stream (kept, so the id stays its own)
+        # The XObject dictionaries looked at, by id: forms can share one, with each other or the page.
+        self.listed: dict[int, PdfDictionary] = {}
+        self.decoded = 0
+        self.names = 0
+
+    def decode(self, reader: "PdfReader", stream: PdfStream, bits: int = 8) -> bytes:
+        data = reader.decode_stream(stream)
+        self.decoded += len(data) * 8 // bits  # JBIG2 is decoded a bit at a time
+        return data
+
+    def table(self, reader: "PdfReader", stream: PdfStream) -> bytes:
+        if id(stream) not in self.tables:
+            self.tables[id(stream)] = (stream, self.decode(reader, stream))
+        return self.tables[id(stream)][1]
 
 
-def _walk(reader: "PdfReader", resources: PdfObject | None, prefix: str, seen: set[int], depth: int,
+def _walk(reader: "PdfReader", resources: PdfObject | None, prefix: str, prefix_bytes: int, seen: set[int], depth: int,
           out: list[PageImage], lookups: _Lookups, decode: bool) -> None:
     resources = reader.resolve(resources)
     if not isinstance(resources, PdfDictionary) or depth > _MAX_DEPTH:
         return
     xobjects = reader.resolve(resources.get("XObject"))
-    if not isinstance(xobjects, PdfDictionary):
+    if not isinstance(xobjects, PdfDictionary) or id(xobjects) in lookups.listed:
         return
+    lookups.listed[id(xobjects)] = xobjects
     for name, value in xobjects.items():
         if isinstance(value, PdfReference):
             if value.number in seen:
@@ -88,10 +110,19 @@ def _walk(reader: "PdfReader", resources: PdfObject | None, prefix: str, seen: s
         if not isinstance(stream, PdfStream):
             continue
         subtype = stream.dictionary.get("Subtype")
+        if subtype != PdfName("Image") and subtype != PdfName("Form"):
+            continue
+        size = prefix_bytes + len(name.encode("utf-8"))
+        lookups.names += size
+        if lookups.names > _MAX_NAME_BYTES:
+            return
         if subtype == PdfName("Image"):
             out.append(_image(reader, prefix + name, stream, lookups, decode))
-        elif subtype == PdfName("Form"):
-            _walk(reader, stream.dictionary.get("Resources"), f"{prefix}{name}/", seen, depth + 1, out, lookups, decode)
+            if lookups.decoded > MAX_PAGE_BYTES:
+                raise PdfSyntaxError(f"the images of a page decode to more than {MAX_PAGE_BYTES} bytes")
+        else:
+            _walk(reader, stream.dictionary.get("Resources"), f"{prefix}{name}/", size, seen, depth + 1, out, lookups,
+                  decode)
 
 
 def _int(reader: "PdfReader", d: PdfDictionary, key: str, default: int) -> int:
@@ -102,8 +133,10 @@ def _int(reader: "PdfReader", d: PdfDictionary, key: str, default: int) -> int:
 
 
 def _names(reader: "PdfReader", d: PdfDictionary) -> list[str]:
-    """The full names of the filters."""
+    """The full names of the filters; none if there are too many to decode."""
     entry = reader.resolve(d.get("Filter"))
+    if isinstance(entry, PdfArray) and len(entry) > filters.MAX_FILTERS:
+        return []
     names = [f.value for f in (entry if isinstance(entry, PdfArray) else [entry]) if isinstance(f, PdfName)]
     return [filters._ALIASES.get(n, n) for n in names]
 
@@ -185,13 +218,13 @@ def _image(reader: "PdfReader", name: str, stream: PdfStream, lookups: _Lookups,
                             d["ColorSpace"] = PdfName(SPACES[jpx[2]])
                     found = _components(reader, d.get("ColorSpace"))
                     if sized(reader, stream, width, height, found[1] if found is not None else 1, sample):
-                        png = _png(reader, d, width, height, sample, mask, reader.decode_stream(stream), lookups)
+                        png = _png(reader, d, width, height, sample, mask, lookups.decode(reader, stream, sample), lookups)
                         if png is not None:
                             return image("png", png)
                 except PdfError:
                     pass  # as it is
             return image(_CODECS[last], _before_codec(reader, stream, names))
-        samples = reader.decode_stream(stream)
+        samples = lookups.decode(reader, stream)
         png = _png(reader, d, width, height, bits, mask, samples, lookups)
     except PdfError:
         return image("raw", stream.data)
@@ -238,9 +271,7 @@ def _png(reader: "PdfReader", d: PdfDictionary, width: int, height: int, bits: i
         if base is None or not isinstance(hival, PdfInteger) or bits > 8:
             return None
         if isinstance(lookup, PdfStream):
-            if id(lookup) not in lookups:
-                lookups[id(lookup)] = (lookup, reader.decode_stream(lookup))
-            table = lookups[id(lookup)][1]
+            table = lookups.table(reader, lookup)
         else:
             table = lookup.value if isinstance(lookup, PdfString) else b""
         count = min(max(hival.value, 0) + 1, 1 << bits)
@@ -260,9 +291,9 @@ def _png(reader: "PdfReader", d: PdfDictionary, width: int, height: int, bits: i
 
     maximum = (1 << bits) - 1
     decode = reader.resolve(d.get("Decode"))
-    ranges = [reader.resolve(v) for v in decode] if isinstance(decode, PdfArray) else []
-    if len(ranges) >= 2 * n and all(isinstance(v, (PdfInteger, PdfReal)) for v in ranges[:2 * n]):
-        values = [float(v.value) for v in ranges[:2 * n]]  # type: ignore[union-attr]
+    ranges = [reader.resolve(v) for v in islice(decode, 2 * n)] if isinstance(decode, PdfArray) else []
+    if len(ranges) == 2 * n and all(isinstance(v, (PdfInteger, PdfReal)) for v in ranges):
+        values = [float(v.value) for v in ranges]  # type: ignore[union-attr]
         if kind == "indexed":  # Decode maps to an index (8.9.5.2)
             if values != [0.0, float(maximum)]:
                 low, high = values

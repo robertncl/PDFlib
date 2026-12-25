@@ -19,6 +19,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.TreeSet;
 import java.util.function.Function;
 
 /**
@@ -55,6 +56,13 @@ import java.util.function.Function;
 public final class Editor implements PageOwner {
 
     private static final int MAX_INHERIT_DEPTH = 64;
+
+    /**
+     * The most annotations, resources and content streams that the changed pages may list, all together: each page
+     * gets a list of its own, though the file can have one for all of them.
+     */
+    static final int MAX_LISTED = 10_000_000;
+    private static final int FLATTENED = 50; // what one annotation of a page being flattened counts for
     private static final double[] DEFAULT_BOX = {0, 0, 612, 792}; // US Letter, for a page without a MediaBox
 
     private final PdfReader reader;
@@ -69,6 +77,7 @@ public final class Editor implements PageOwner {
     private final Map<String, Forms.Fill> fills = new LinkedHashMap<>(); // values set, in the order first set
     private boolean flatten;
     private Set<String> fieldNames;
+    private TreeSet<String> fullNames; // of the file's fields
     private Signing signing;
     private final List<Layer> layers = new ArrayList<>();
     private final List<List<Layer>> radioGroups = new ArrayList<>();
@@ -471,9 +480,12 @@ public final class Editor implements PageOwner {
     @Override
     public void claimFieldName(String name) {
         if (fieldNames == null) {
-            fieldNames = new HashSet<>(Forms.prefixes(fields().keySet()));
+            fieldNames = new HashSet<>(fields().keySet());
+            fullNames = new TreeSet<>(fieldNames);
         }
-        if (!fieldNames.add(name)) {
+        // Taken too: the name of a field that others are in, which their full names start with.
+        String inside = fullNames.ceiling(name + ".");
+        if (inside != null && inside.startsWith(name + ".") || !fieldNames.add(name)) {
             throw new IllegalArgumentException("the document already has a field named '" + name + "'");
         }
     }
@@ -488,6 +500,15 @@ public final class Editor implements PageOwner {
     // -- the changes ------------------------------------------------------------
 
     private record Replaced(PdfReference ref, PdfObject obj) {
+    }
+
+    /** {@code listed} and {@code more} of what the changed pages list, if that is not too many. */
+    private static long listed(long listed, long more) {
+        if (listed + more > MAX_LISTED) {
+            throw new PdfSyntaxException("the changed pages list more than " + MAX_LISTED
+                    + " annotations, resources and content streams");
+        }
+        return listed + more;
     }
 
     /** The objects to write; see {@link #changes}. */
@@ -725,14 +746,17 @@ public final class Editor implements PageOwner {
                 }
             }
             List<PdfDictionary> all = reader.pageList();
+            Map<PdfArray, Boolean> found = new IdentityHashMap<>(); // whether an array has widgets, however many share it
             for (int index = 0; index < all.size(); index++) {
                 if (reader.resolve(all.get(index).get("Annots")) instanceof PdfArray annots) {
-                    for (PdfObject item : annots) {
-                        if (reader.resolve(item) instanceof PdfDictionary d
-                                && new PdfName("Widget").equals(d.get("Subtype"))) {
-                            page(index).flatten = true;
-                            break;
-                        }
+                    Boolean widgets = found.get(annots);
+                    if (widgets == null) {
+                        widgets = annots.items().stream().anyMatch(item -> reader.resolve(item) instanceof PdfDictionary d
+                                && new PdfName("Widget").equals(d.get("Subtype")));
+                        found.put(annots, widgets);
+                    }
+                    if (widgets) {
+                        page(index).flatten = true;
                     }
                 }
             }
@@ -809,10 +833,12 @@ public final class Editor implements PageOwner {
         Structure.AnnotationKeys keys = structure != null ? structure.keys : new Structure.AnnotationKeys(0);
         Map<Integer, Redactor> redactors = new LinkedHashMap<>(); // of the redacted pages, by object number
         Set<Integer> removed = new HashSet<>(); // the annotations removed from them
+        long listed = 0;
         for (EditPage page : changed) {
             PdfDictionary d = new PdfDictionary(page.dictionary().entries());
             List<PdfObject> annots = new ArrayList<>();
             if (reader.resolve(d.get("Annots")) instanceof PdfArray existing) {
+                listed = listed(listed, (long) existing.size() * (page.flatten ? FLATTENED : 1));
                 existing.forEach(annots::add);
             }
             List<Forms.Draw> draws = new ArrayList<>();
@@ -834,9 +860,12 @@ public final class Editor implements PageOwner {
             }
             if (!layers.isEmpty() || !draws.isEmpty()) {
                 PdfDictionary resources = inherited(reader, d, "Resources") instanceof PdfDictionary r
-                        ? new PdfDictionary(r.entries()) : new PdfDictionary();
+                        ? r : new PdfDictionary();
                 PdfDictionary xobjects = reader.resolve(resources.get("XObject")) instanceof PdfDictionary x
-                        ? new PdfDictionary(x.entries()) : new PdfDictionary();
+                        ? x : new PdfDictionary();
+                listed = listed(listed, (long) resources.entries().size() + xobjects.entries().size());
+                resources = new PdfDictionary(resources.entries());
+                xobjects = new PdfDictionary(xobjects.entries());
                 Map<String, String> names = new HashMap<>();
                 for (int i = 0; i < layers.size(); i++) {
                     Page layer = layers.get(i);
@@ -904,6 +933,7 @@ public final class Editor implements PageOwner {
                 PdfObject resolved = current.apply(contents);
                 List<PdfObject> items = new ArrayList<>();
                 if (resolved instanceof PdfArray array) {
+                    listed = listed(listed, array.size());
                     for (PdfObject item : array) {
                         items.add(item);
                     }

@@ -27,6 +27,10 @@ internal static class Forms
     private const double Kappa = 0.5522847498;
     private const int MaxDepth = 64;
     private const int MaxNodes = 100_000;
+    // Fields can share what they name: an array of kids, or a parent with a long name. So these count every use.
+    private const int MaxKids = 5 * MaxNodes;
+    private const long MaxNameBytes = 64 * 1024 * 1024; // of all the full names together, as the file has them
+    private const int MaxStates = 10 * MaxNodes; // of all the buttons of groups together
     private static readonly string[] InheritedKeys = { "FT", "Ff", "V", "DA", "Q", "Opt", "MaxLen" };
     // A number as content streams write them (7.3.3): no exponents, no "Infinity" or "NaN".
     private static readonly Regex Number = new(@"^[+-]?(?:[0-9]+\.?[0-9]*|\.[0-9]+)$", RegexOptions.CultureInvariant);
@@ -96,15 +100,17 @@ internal static class Forms
             return output;
         }
         var seen = new HashSet<int>();
-        var stack = new Stack<(PdfObject Item, string ParentName, Dictionary<string, PdfObject> Inherited, int Depth)>();
+        var stack = new Stack<(PdfObject Item, string ParentName, long ParentBytes, Dictionary<string, PdfObject> Inherited, int Depth)>();
         for (int i = fields.Count - 1; i >= 0; i--)
         {
-            stack.Push((fields[i], "", new Dictionary<string, PdfObject>(), 0));
+            stack.Push((fields[i], "", 0, new Dictionary<string, PdfObject>(), 0));
         }
         int count = 0;
+        long kidCount = 0;
+        long nameBytes = 0;
         while (stack.Count > 0)
         {
-            var (item, parentName, inherited, depth) = stack.Pop();
+            var (item, parentName, parentBytes, inherited, depth) = stack.Pop();
             if (++count > MaxNodes)
             {
                 break;
@@ -117,7 +123,14 @@ internal static class Forms
             {
                 continue;
             }
-            string partial = reader.Resolve(d.Get("T")) is PdfString t ? t.ToText() : "";
+            var given = reader.Resolve(d.Get("T")) as PdfString;
+            string partial = given?.ToText() ?? "";
+            long size = parentBytes + (given?.Value.Length ?? 0);
+            nameBytes += size;
+            if (nameBytes > MaxNameBytes)
+            {
+                break;
+            }
             string name = parentName.Length > 0 && partial.Length > 0 ? parentName + "." + partial
                 : partial.Length == 0 ? parentName : partial;
             var mine = new Dictionary<string, PdfObject>(inherited);
@@ -128,7 +141,13 @@ internal static class Forms
                     mine[key] = reader.Resolve(d.Get(key));
                 }
             }
-            List<PdfObject> kidItems = reader.Resolve(d.Get("Kids")) is PdfArray kids ? kids.ToList() : new List<PdfObject>();
+            var kids = reader.Resolve(d.Get("Kids")) as PdfArray;
+            kidCount += kids?.Count ?? 0;
+            if (kidCount > MaxKids)
+            {
+                break;
+            }
+            List<PdfObject> kidItems = kids?.ToList() ?? new List<PdfObject>();
             List<PdfObject> resolved = kidItems.Select(k => reader.Resolve(k)).ToList();
             if (resolved.Any(k => k is PdfDictionary kd && kd.ContainsKey("T")))
             {
@@ -138,7 +157,7 @@ internal static class Forms
                     {
                         if (resolved[i] is PdfDictionary kd && kd.ContainsKey("T"))
                         {
-                            stack.Push((kidItems[i], name, mine, depth + 1));
+                            stack.Push((kidItems[i], name, size, mine, depth + 1));
                         }
                     }
                 }
@@ -169,9 +188,10 @@ internal static class Forms
     private static Dictionary<int, int> WidgetPages(PdfReader reader)
     {
         var pages = new Dictionary<int, int>();
+        var seen = new HashSet<PdfArray>(ReferenceEqualityComparer.Instance); // pages can share one: the first counts
         for (int index = 0; index < reader.Pages.Count; index++)
         {
-            if (reader.Resolve(reader.Pages[index].Get("Annots")) is PdfArray annots)
+            if (reader.Resolve(reader.Pages[index].Get("Annots")) is PdfArray annots && seen.Add(annots))
             {
                 foreach (PdfObject item in annots.Take(MaxNodes))
                 {
@@ -185,9 +205,10 @@ internal static class Forms
         return pages;
     }
 
+    /// <summary>The numbers of an array: a color, a rectangle or a matrix, so never more than six.</summary>
     internal static double[]? Numbers(Func<PdfObject?, PdfObject> resolve, PdfObject? obj)
     {
-        if (resolve(obj) is not PdfArray array)
+        if (resolve(obj) is not PdfArray { Count: <= 6 } array)
         {
             return null;
         }
@@ -226,21 +247,20 @@ internal static class Forms
         _ => null,
     };
 
+    /// <summary>The normal appearances of a button's widget, by state.</summary>
+    private static PdfDictionary? Looks(PdfReader reader, Widget widget) =>
+        reader.Resolve(widget.Dictionary.Get("AP")) is PdfDictionary ap ? reader.Resolve(ap.Get("N")) as PdfDictionary : null;
+
     internal static List<string> OnStates(PdfReader reader, IEnumerable<Widget> widgets)
     {
         var states = new List<string>();
+        var known = new HashSet<string> { "Off" };
+        var seen = new HashSet<PdfDictionary>(ReferenceEqualityComparer.Instance); // widgets can share theirs
         foreach (Widget widget in widgets)
         {
-            if (reader.Resolve(widget.Dictionary.Get("AP")) is PdfDictionary ap
-                && reader.Resolve(ap.Get("N")) is PdfDictionary normal)
+            if (Looks(reader, widget) is PdfDictionary looks && seen.Add(looks))
             {
-                foreach (string key in normal.Keys)
-                {
-                    if (key != "Off" && !states.Contains(key))
-                    {
-                        states.Add(key);
-                    }
-                }
+                states.AddRange(looks.Keys.Where(known.Add));
             }
         }
         return states;
@@ -274,38 +294,54 @@ internal static class Forms
     {
         Dictionary<int, int> pages = WidgetPages(reader);
         var output = new List<FormField>();
+        // What an array or dictionary holds is read once, however many fields share it.
+        var valuesOf = new Dictionary<PdfArray, List<string>>(ReferenceEqualityComparer.Instance);
+        var optionsOf = new Dictionary<PdfArray, List<string>>(ReferenceEqualityComparer.Instance);
+        var statesOf = new Dictionary<PdfDictionary, List<string>>(ReferenceEqualityComparer.Instance);
+        int states = 0;
         foreach (Node node in FieldNodes(reader))
         {
             string kind = node.Kind();
             PdfObject? v = node.Get("V");
             string? value;
-            var values = new List<string>();
+            List<string>? values;
             if (v is PdfArray array)
             {
-                foreach (PdfObject item in array)
+                if (!valuesOf.TryGetValue(array, out values))
                 {
-                    if (ValueText(reader.Resolve(item)) is string text)
-                    {
-                        values.Add(text);
-                    }
+                    valuesOf[array] = values = array.Select(item => ValueText(reader.Resolve(item))).OfType<string>().ToList();
                 }
                 value = values.Count > 0 ? values[0] : null;
             }
             else
             {
                 value = ValueText(v);
-                if (value is not null)
+                values = value is not null ? new List<string> { value } : new List<string>();
+            }
+            List<string>? options = null;
+            if (kind is "checkbox" or "radio")
+            {
+                if (node.Widgets.Count == 1 && Looks(reader, node.Widgets[0]) is PdfDictionary looks)
                 {
-                    values.Add(value);
+                    if (!statesOf.TryGetValue(looks, out options))
+                    {
+                        statesOf[looks] = options = OnStates(reader, node.Widgets);
+                    }
+                }
+                else if (states < MaxStates)
+                {
+                    options = OnStates(reader, node.Widgets);
+                    states += options.Count;
                 }
             }
-            List<string> options = kind is "checkbox" or "radio"
-                ? OnStates(reader, node.Widgets)
-                : ChoiceOptions(reader, node.Get("Opt")).Select(o => o.Export).ToList();
+            else if (node.Get("Opt") is PdfArray opt && !optionsOf.TryGetValue(opt, out options))
+            {
+                optionsOf[opt] = options = ChoiceOptions(reader, opt).Select(o => o.Export).ToList();
+            }
             var widgets = node.Widgets.Select(w => new FieldWidget(
                 w.Reference is not null && pages.TryGetValue(w.Reference.Number, out int page) ? page : null,
                 RectOf(reader, w.Dictionary))).ToList();
-            output.Add(new FormField(node.Name, kind, value, values, options, Flags(node.Get("Ff")), widgets,
+            output.Add(new FormField(node.Name, kind, value, values, options ?? new List<string>(), Flags(node.Get("Ff")), widgets,
                 node.Dictionary));
         }
         return output;
@@ -1189,7 +1225,7 @@ internal static class Forms
                 }
             }
             var widgetStates = node.Widgets
-                .Select(w => new PdfName(OnStates(reader, new[] { w }).Contains(state) ? state : "Off")).ToList();
+                .Select(w => new PdfName(Looks(reader, w) is PdfDictionary looks && looks.ContainsKey(state) ? state : "Off")).ToList();
             return new Fill(node, new PdfName(state), widgetStates, null, null, null, -1);
         }
         if (kind is not ("text" or "combo" or "list"))
@@ -1398,18 +1434,5 @@ internal static class Forms
             draws.Add(new Draw(form, cm));
         }
         return keep;
-    }
-
-    /// <summary>Every full name and the names of its parents: "a.b.c" gives "a", "a.b" and "a.b.c".</summary>
-    internal static IEnumerable<string> Prefixes(IEnumerable<string> names)
-    {
-        foreach (string full in names)
-        {
-            string[] parts = full.Split('.');
-            for (int i = 1; i <= parts.Length; i++)
-            {
-                yield return string.Join(".", parts.Take(i));
-            }
-        }
     }
 }

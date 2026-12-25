@@ -17,12 +17,16 @@ internal sealed class PageCopier
     /// <summary>Page attributes a page can inherit from its ancestors in the page tree (7.7.3.4).</summary>
     internal static readonly string[] Inheritable = { "Resources", "MediaBox", "CropBox", "Rotate" };
 
+    private const int MaxInheritDepth = 64;
+
     private static readonly HashSet<PdfName> SkippedTypes = new() { new("Page"), new("Pages"), new("Catalog") };
 
     private readonly PdfReader _reader;
     private readonly PdfWriter _writer;
     private readonly Dictionary<int, PdfReference> _map = new();
     private readonly Queue<(int Source, PdfReference Target)> _queue = new();
+    // Resources in a page tree node itself: written as one object for all the pages that inherit them.
+    private readonly Dictionary<PdfDictionary, PdfReference> _shared = new(ReferenceEqualityComparer.Instance);
 
     internal PageCopier(PdfReader reader, PdfWriter writer)
     {
@@ -50,11 +54,19 @@ internal sealed class PageCopier
                 merged.Set(key, value);
             }
         }
+        PdfDictionary? resources = null;
         foreach (string key in Inheritable)
         {
             if (!merged.ContainsKey(key) && Inherited(page, key) is PdfObject inherited)
             {
-                merged.Set(key, inherited);
+                if (key == "Resources" && inherited is PdfDictionary direct)
+                {
+                    resources = direct;
+                }
+                else
+                {
+                    merged.Set(key, inherited);
+                }
             }
         }
         if (!merged.ContainsKey("MediaBox"))
@@ -63,6 +75,15 @@ internal sealed class PageCopier
         }
         merged.Set("Type", new PdfName("Page"));
         var copy = (PdfDictionary)CopyDirect(merged);
+        if (resources is not null)
+        {
+            if (!_shared.TryGetValue(resources, out PdfReference? shared))
+            {
+                _shared[resources] = shared = _writer.Reserve();
+                _writer.Set(shared, CopyDirect(resources));
+            }
+            copy.Set("Resources", shared);
+        }
         copy.Set("Parent", parent);
         _writer.Set(target, copy);
         Drain();
@@ -72,7 +93,7 @@ internal sealed class PageCopier
     {
         var seen = new HashSet<int>();
         PdfDictionary node = page;
-        while (true)
+        for (int i = 0; i < MaxInheritDepth; i++)
         {
             if (node.Get("Parent") is not PdfReference parentRef || !seen.Add(parentRef.Number))
             {
@@ -88,6 +109,7 @@ internal sealed class PageCopier
             }
             node = parent;
         }
+        return null;
     }
 
     private PdfObject CopyReference(PdfReference reference)

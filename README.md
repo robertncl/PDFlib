@@ -69,9 +69,9 @@ The reader handles cross-reference tables and streams, object streams,
 incremental updates and hybrid files. When a file's cross-reference information
 is damaged or missing, it rebuilds it by scanning the file (`reader.repaired`
 tells you this happened). Supported stream filters: FlateDecode and LZWDecode
-(both with PNG and TIFF predictors), ASCIIHexDecode, ASCII85Decode and
-RunLengthDecode. Image codecs raise `PdfUnsupportedError` for now. Encrypted files are
-covered below.
+(both with PNG and TIFF predictors), ASCIIHexDecode, ASCII85Decode,
+RunLengthDecode, and the image codecs CCITTFaxDecode, DCTDecode, JBIG2Decode and
+JPXDecode. Encrypted files are covered below.
 
 Limits for untrusted files: no filter may produce more than 256 MiB
 (`pdflib.filters.MAX_DECODED_SIZE`; pass `max_size` to `decode_filters`, or `maxSize` in Java
@@ -89,6 +89,15 @@ or repairing a file takes time linear in its size. Malformed input raises
 `PdfSyntaxError` (`PdfSyntaxException`), including names containing `#00` and
 numbers too large for a double. A string that many objects share (an outline
 title, a field value) is turned into text once, so every use shares one copy.
+
+Many objects can also share one array, dictionary or name, which would let a small file
+ask for a great deal of work, so this is limited too. An array of kids that several nodes of
+a tree name is read once, and so are the options and values that form fields share. A form gives
+its fields up to 500,000 kids and 64 MiB of full names in all. A stream may have 32 filters
+(`MAX_FILTERS`). The images of one page may decode to 1 GiB in all, and the pages changed in
+one edit may list 10 million annotations, resources and content streams; more raises
+`PdfSyntaxError`. Pages that inherit their resources from a node of the page tree
+share one copy of them when they are merged.
 The whole file is still read into memory, so cap the size of files you accept.
 
 The shared test files in `testdata/` are built byte by byte by

@@ -176,6 +176,7 @@ internal sealed class OutlineReader
         var stack = new Stack<(PdfObject? Node, int Depth)>();
         stack.Push((root, 0));
         var visited = new HashSet<int>();
+        var lists = new HashSet<PdfArray>(ReferenceEqualityComparer.Instance); // those read: nodes can share one
         while (stack.Count > 0)
         {
             var (next, depth) = stack.Pop();
@@ -187,7 +188,7 @@ internal sealed class OutlineReader
             {
                 continue;
             }
-            if (_reader.Resolve(node.Get("Names")) is PdfArray pairs)
+            if (_reader.Resolve(node.Get("Names")) is PdfArray pairs && lists.Add(pairs))
             {
                 for (int i = 0; i + 1 < pairs.Count; i += 2)
                 {
@@ -197,7 +198,7 @@ internal sealed class OutlineReader
                     }
                 }
             }
-            if (_reader.Resolve(node.Get("Kids")) is PdfArray kids && depth < MaxNameTreeDepth)
+            if (_reader.Resolve(node.Get("Kids")) is PdfArray kids && depth < MaxNameTreeDepth && lists.Add(kids))
             {
                 for (int i = kids.Count - 1; i >= 0; i--)
                 {
