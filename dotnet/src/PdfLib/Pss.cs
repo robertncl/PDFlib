@@ -97,7 +97,7 @@ internal static class Pss
     /// <summary>Checks a signature (RFC 8017, 8.1.2 and 9.1.2).</summary>
     internal static bool Verify(BigInteger n, BigInteger e, Parameters p, byte[] message, byte[] signature)
     {
-        if (n.Sign <= 0 || n.GetBitLength() > MaxRsaBits || e.GetBitLength() > MaxRsaBits || e < 3)
+        if (!Signatures.RsaSupported(n, e))
         {
             return false;
         }

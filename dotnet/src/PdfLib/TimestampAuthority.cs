@@ -77,7 +77,7 @@ public sealed class TimestampAuthority
         {
             throw new InvalidOperationException("the time stamp authority's answer cannot be read");
         }
-        TimestampInfo checkedToken = Signatures.CheckToken(token, data);
+        TimestampInfo checkedToken = new Signatures.Token(token).Check(Signatures.Signed.All(data));
         if (!checkedToken.Valid)
         {
             throw new InvalidOperationException("the time stamp authority's answer cannot be used: " + checkedToken.Problem);

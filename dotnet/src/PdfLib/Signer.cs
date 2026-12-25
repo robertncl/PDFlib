@@ -275,9 +275,12 @@ public sealed class Signer
         return key;
     }
 
+    internal static IncrementalHash CreateHash(string digest) =>
+        IncrementalHash.CreateHash(new HashAlgorithmName(digest.Replace("-", "")));
+
     internal static byte[] Hash(string digest, params byte[][] parts)
     {
-        using IncrementalHash hash = IncrementalHash.CreateHash(new HashAlgorithmName(digest.Replace("-", "")));
+        using IncrementalHash hash = CreateHash(digest);
         foreach (byte[] part in parts)
         {
             hash.AppendData(part);

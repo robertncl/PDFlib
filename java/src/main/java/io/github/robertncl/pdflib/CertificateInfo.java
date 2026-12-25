@@ -86,7 +86,7 @@ public final class CertificateInfo {
             if (keyAlgorithm.equals(Ec.EC_PUBLIC_KEY)) {
                 try {
                     Ec.Curve named = Ec.curveOf(spki.child(0, Asn1.SEQUENCE).child(1));
-                    byte[] bits = spki.child(1, Asn1.BIT_STRING).content;
+                    byte[] bits = spki.child(1, Asn1.BIT_STRING).content();
                     if (bits.length == 0 || bits[0] != 0) {
                         throw new Asn1.Asn1Exception("bad public key");
                     }
@@ -97,7 +97,7 @@ public final class CertificateInfo {
                 }
             }
             if (keyAlgorithm.equals(RSA) || keyAlgorithm.equals(RSASSA_PSS)) {
-                byte[] bits = spki.child(1, Asn1.BIT_STRING).content;
+                byte[] bits = spki.child(1, Asn1.BIT_STRING).content();
                 if (bits.length == 0 || bits[0] != 0) {
                     throw new Asn1.Asn1Exception("bad public key");
                 }
@@ -132,13 +132,13 @@ public final class CertificateInfo {
                     }
                 }
             }
-            byte[] keyBits = spki.child(1, Asn1.BIT_STRING).content;
+            byte[] keyBits = spki.child(1, Asn1.BIT_STRING).content();
             keyBits = java.util.Arrays.copyOfRange(keyBits, Math.min(1, keyBits.length), keyBits.length);
             String[] subjectName = name(subject);
             String[] issuerName = name(issuer);
-            CertificateInfo info = new CertificateInfo(cert.raw, subjectName[0], issuerName[0], subjectName[1],
-                    serial.toBigInteger(), issuer.raw, serial.raw, modulus, exponent, curve, point, keyId,
-                    subject.raw, keyBits, ocsp, crls, issuers);
+            CertificateInfo info = new CertificateInfo(cert.raw(), subjectName[0], issuerName[0], subjectName[1],
+                    serial.toBigInteger(), issuer.raw(), serial.raw(), modulus, exponent, curve, point, keyId,
+                    subject.raw(), keyBits, ocsp, crls, issuers);
             if (keyAlgorithm.equals(RSASSA_PSS)) {
                 List<Asn1.Node> given = spki.child(0, Asn1.SEQUENCE).children();
                 info.pssOnly = true;
@@ -154,7 +154,7 @@ public final class CertificateInfo {
     /** The URIs (GeneralName uniformResourceIdentifier, [6]) anywhere in {@code node}. */
     private static void uris(Asn1.Node node, List<String> out) {
         if (node.tag == 0x86) {
-            out.add(new String(node.content, StandardCharsets.ISO_8859_1));
+            out.add(new String(node.content(), StandardCharsets.ISO_8859_1));
         } else if ((node.tag & 0x20) != 0) {
             for (Asn1.Node child : node.children()) {
                 uris(child, out);
@@ -268,7 +268,7 @@ public final class CertificateInfo {
             case 0x1C -> Charset.forName("UTF-32BE");
             default -> null;
         };
-        return codec == null ? "#" + HexFormat.of().formatHex(node.raw) : new String(node.content, codec);
+        return codec == null ? "#" + HexFormat.of().formatHex(node.raw()) : new String(node.content(), codec);
     }
 
     /** A name's attribute value, escaped as RFC 4514 asks. */

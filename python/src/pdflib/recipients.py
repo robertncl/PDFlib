@@ -15,7 +15,7 @@ key wrap, RFC 3394).
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 
 from . import _asn1 as asn1
 from . import _ec
@@ -23,7 +23,8 @@ from . import security
 from ._aes import cbc_decrypt, cbc_encrypt
 from ._asn1 import Asn1Error
 from .signatures import (
-    _DIGESTS, _MGF1, CertificateInfo, _certificates, _digest_by_oid, _hash, _mgf1, _private_key, _RsaKey, _xor,
+    _DIGESTS, _MGF1, CertificateInfo, _certificates, _digest_by_oid, _hash, _mgf1, _private_key, _RsaKey,
+    _rsa_supported, _xor,
 )
 
 _DATA = "1.2.840.113549.1.7.1"
@@ -42,6 +43,9 @@ _ECDH_FOR = {"P-256": ("1.3.132.1.11.1", "SHA-256"), "P-384": ("1.3.132.1.11.2",
              "P-521": ("1.3.132.1.11.3", "SHA-512")}
 _AES_CBC = {"2.16.840.1.101.3.4.1.2": 16, "2.16.840.1.101.3.4.1.22": 24, "2.16.840.1.101.3.4.1.42": 32}
 _AES_256_CBC = "2.16.840.1.101.3.4.1.42"
+#: How often a document can have the private key used: once is enough, but any file can name a certificate.
+_MAX_TRIES = 64
+_MAX_CONTENT = 4096  # bytes in an envelope, which holds 24 and padding
 
 
 class CertificateKey:
@@ -49,7 +53,8 @@ class CertificateKey:
     certificate: ``PdfReader(data, CertificateKey(key, certificate))``.
 
     ``key`` is an RSA private key (PKCS #1 or unencrypted PKCS #8) or an EC one
-    on P-256, P-384 or P-521 (SEC 1 or unencrypted PKCS #8), PEM text or DER bytes; ``certificate`` is its certificate, PEM text, DER bytes or a
+    on P-256, P-384 or P-521 (SEC 1 or unencrypted PKCS #8), PEM text or DER
+    bytes; ``certificate`` is its certificate, PEM text, DER bytes or a
     :class:`CertificateInfo`.
     """
 
@@ -81,29 +86,33 @@ class CertificateKey:
             return cert._key_id is not None and rid.child(0).to_octets() == cert._key_id
         return rid.tag == 0x80 and cert._key_id is not None and rid.content == cert._key_id  # [0] subjectKeyIdentifier
 
-    def _content_key(self, recipient: asn1.Node) -> bytes | None:
-        """The envelope's key from a RecipientInfo; None if it is not for this
-        key, or made in a way that is not supported."""
+    def _encrypted_key(self, recipient: asn1.Node) -> bytes | None:
+        """The envelope's key as a RecipientInfo has it for this key; None if it is for others."""
         if isinstance(self._key, _RsaKey):
             if recipient.tag != asn1.SEQUENCE or not self._is_for(recipient.child(1)):  # KeyTransRecipientInfo
                 return None
+            return recipient.child(3).to_octets()
+        if recipient.tag != 0xA1:  # [1] KeyAgreeRecipientInfo
+            return None
+        keys = recipient.children()[-1]
+        return next((k.child(1).to_octets() for k in keys.children() if self._is_for(k.child(0))), None)
+
+    def _content_key(self, recipient: asn1.Node, encrypted: bytes) -> bytes | None:
+        """The envelope's key, decrypted; None if it was made in a way that is not supported."""
+        if isinstance(self._key, _RsaKey):
             algorithm = recipient.child(2, asn1.SEQUENCE)
             kind = algorithm.child(0, asn1.OID).to_oid()
-            encrypted = recipient.child(3).to_octets()
             if kind == _RSA:
                 return self._key.decrypt(encrypted)
             return _oaep_decrypt(self._key, algorithm, encrypted) if kind == _RSAES_OAEP else None
-        if recipient.tag != 0xA1:  # [1] KeyAgreeRecipientInfo
-            return None
         parts = recipient.children()
         shared_info = parts[2].child(0).to_octets() if parts[2].tag == 0xA1 else None  # [1] the user keying material
-        algorithm, keys = parts[-2], parts[-1]
-        encrypted = next((k.child(1).to_octets() for k in keys.children() if self._is_for(k.child(0))), None)
+        algorithm = parts[-2]
         digest = _ECDH.get(algorithm.child(0, asn1.OID).to_oid())
         wrap = algorithm.child(1, asn1.SEQUENCE)
         size = _AES_WRAP.get(wrap.child(0, asn1.OID).to_oid())
         originator = parts[1].child(0)
-        if encrypted is None or digest is None or size is None or originator.tag != 0xA1:  # [1] OriginatorPublicKey
+        if digest is None or size is None or originator.tag != 0xA1:  # [1] OriginatorPublicKey
             return None
         bits = originator.child(1, asn1.BIT_STRING).content
         try:
@@ -113,8 +122,20 @@ class CertificateKey:
         shared = _ec.shared_secret(self._key.curve, self._key.d, point)
         return _unwrap(_agreed_key(digest, shared, wrap.raw, shared_info, size), encrypted)
 
-    def open_envelope(self, der: bytes) -> bytes | None:
-        """The contents of a CMS EnvelopedData, if it was made for this key; None if not."""
+    def open_envelopes(self, envelopes: Iterable[bytes]) -> bytes | None:
+        """The contents of the first of these CMS EnvelopedData that was made for this key, and holds a
+        seed and permissions; None if there is none."""
+        tries = [_MAX_TRIES]
+        for der in envelopes:
+            content = self.open_envelope(der, tries)
+            if content is not None and len(content) >= 24:
+                return content
+        return None
+
+    def open_envelope(self, der: bytes, tries: list[int] | None = None) -> bytes | None:
+        """The contents of a CMS EnvelopedData, if it was made for this key; None if not. ``tries``
+        holds how often the private key may still be used."""
+        tries = tries if tries is not None else [_MAX_TRIES]
         try:
             info = asn1.parse(der)
             if info.child(0, asn1.OID).to_oid() != _ENVELOPED_DATA:
@@ -124,7 +145,13 @@ class CertificateKey:
             i = 2 if parts[1].tag == 0xA0 else 1  # [0] originatorInfo
             key = None
             for recipient in parts[i].children():
-                key = self._content_key(recipient)
+                encrypted = self._encrypted_key(recipient)
+                if encrypted is None:
+                    continue
+                if not tries[0]:
+                    return None
+                tries[0] -= 1
+                key = self._content_key(recipient, encrypted)
                 if key is not None:
                     break
             if key is None:
@@ -137,7 +164,7 @@ class CertificateKey:
             data = body.content if body.tag == 0x80 else b"".join(k.to_octets() for k in body.children())
         except (Asn1Error, IndexError):
             return None
-        if size is None or len(key) != size or len(iv) != 16 or not data or len(data) % 16:
+        if size is None or len(key) != size or len(iv) != 16 or not 0 < len(data) <= _MAX_CONTENT or len(data) % 16:
             return None
         plain = cbc_decrypt(key, iv, data)
         pad = plain[-1]
@@ -293,7 +320,7 @@ def recipient_certificates(source: bytes | str | CertificateInfo | Sequence[byte
     if not out:
         raise ValueError("no certificate given")
     for cert in out:
-        if cert._ec is None and (cert._rsa is None or cert._pss_only):
+        if cert._ec is None and (cert._rsa is None or cert._pss_only or not _rsa_supported(cert._rsa)):
             raise ValueError("only certificates with RSA keys, or EC keys on P-256, P-384 or P-521, can be recipients, "
                              f"not {cert.subject!r}")
     return out

@@ -95,8 +95,8 @@ final class Pss {
         int bits = n.bitLength() - 1;
         int size = (bits + 7) / 8;
         byte[] value = Signer.hash(p.digest(), message);
-        if (n.bitLength() > MAX_RSA_BITS || e.bitLength() > MAX_RSA_BITS || e.compareTo(BigInteger.valueOf(3)) < 0
-                || signature.length != (n.bitLength() + 7) / 8 || size < value.length + p.salt() + 2) {
+        if (!Signatures.rsaSupported(n, e) || signature.length != (n.bitLength() + 7) / 8
+                || size < value.length + p.salt() + 2) {
             return false;
         }
         BigInteger s = new BigInteger(1, signature);

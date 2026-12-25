@@ -251,11 +251,11 @@ public final class Signer {
                 }
             }
             if (node.child(1).tag == Asn1.SEQUENCE) {
-                pkcs8 = node.raw;
+                pkcs8 = node.raw();
             } else { // PKCS #1 RSAPrivateKey: wrapped as PKCS #8
                 node.child(8, Asn1.INTEGER);
                 pkcs8 = Asn1.sequence(Asn1.integer(0), Asn1.sequence(Asn1.oid(CertificateInfo.RSA), Asn1.nul()),
-                        Asn1.octets(node.raw));
+                        Asn1.octets(node.raw()));
             }
             return KeyFactory.getInstance("RSA").generatePrivate(new PKCS8EncodedKeySpec(pkcs8));
         } catch (Asn1.Asn1Exception | GeneralSecurityException | IndexOutOfBoundsException e) {
@@ -274,16 +274,20 @@ public final class Signer {
         return key;
     }
 
-    static byte[] hash(String digest, byte[]... parts) {
+    static MessageDigest messageDigest(String digest) {
         try {
-            MessageDigest md = MessageDigest.getInstance(digest);
-            for (byte[] part : parts) {
-                md.update(part);
-            }
-            return md.digest();
+            return MessageDigest.getInstance(digest);
         } catch (NoSuchAlgorithmException e) {
             throw new IllegalStateException(e);
         }
+    }
+
+    static byte[] hash(String digest, byte[]... parts) {
+        MessageDigest md = messageDigest(digest);
+        for (byte[] part : parts) {
+            md.update(part);
+        }
+        return md.digest();
     }
 
     /** The signer's certificate. */
@@ -353,7 +357,7 @@ public final class Signer {
                 Asn1.integer(1),
                 Asn1.sequence(cert.issuerRaw, cert.serialRaw),
                 digestAlgorithm,
-                Asn1.tlv(0xA0, Asn1.parse(attributes).content), // [0] IMPLICIT: the SET's content
+                Asn1.tlv(0xA0, Asn1.parse(attributes).content()), // [0] IMPLICIT: the SET's content
                 signatureAlgorithm,
                 Asn1.octets(signature),
                 unsigned);

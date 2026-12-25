@@ -18,6 +18,8 @@ internal static class Asn1
     internal const int Oid = 0x06;
 
     private const int MaxDepth = 64;
+    private const int MaxParts = 100_000; // of one element
+    private const int MaxOid = 128; // bytes; a number made from a UUID takes 19
 
     /// <summary>The data is not the ASN.1 structure expected.</summary>
     internal sealed class Asn1Exception : ArgumentException
@@ -111,24 +113,39 @@ internal static class Asn1
 
     // -- decoding --------------------------------------------------------------------
 
-    /// <summary>One decoded element. Raw is its whole encoding, Content what is inside.</summary>
+    /// <summary>
+    /// One decoded element. Raw is its whole encoding, Content what is inside. Its parts are decoded when
+    /// they are asked for.
+    /// </summary>
     internal sealed class Node
     {
+        private readonly byte[] _data;
+        private readonly int _start; // in the data, as the other two: of the element,
+        private readonly int _inside; // of its content,
+        private readonly int _outside; // and where that ends
+        private readonly int _depth;
         private List<Node>? _children;
 
-        internal Node(int tag, byte[] raw, byte[] content, List<Node>? children)
+        internal Node(int tag, byte[] data, int start, int inside, int outside, int end, int depth, List<Node>? children)
         {
             Tag = tag;
-            Raw = raw;
-            Content = content;
+            _data = data;
+            _start = start;
+            _inside = inside;
+            _outside = outside;
+            End = end;
+            _depth = depth;
             _children = children;
         }
 
         internal int Tag { get; }
 
-        internal byte[] Raw { get; }
+        /// <summary>Where the element ends in the data.</summary>
+        internal int End { get; }
 
-        internal byte[] Content { get; }
+        internal byte[] Raw => _data[_start..End];
+
+        internal byte[] Content => _data[_inside.._outside];
 
         internal bool Constructed => (Tag & 0x20) != 0;
 
@@ -140,7 +157,13 @@ internal static class Asn1
                 {
                     throw new Asn1Exception("a primitive element has no parts");
                 }
-                _children = ParseAll(Content, 1);
+                var parts = new List<Node>();
+                int pos = _inside;
+                while (pos < _outside)
+                {
+                    pos = AddPart(parts, _data, pos, _outside, _depth + 1);
+                }
+                _children = parts;
             }
             return _children;
         }
@@ -162,22 +185,24 @@ internal static class Asn1
 
         internal BigInteger ToBigInteger()
         {
-            if (Tag != Integer || Content.Length == 0)
+            byte[] content = Content;
+            if (Tag != Integer || content.Length == 0)
             {
                 throw new Asn1Exception("not an integer");
             }
-            return new BigInteger(Content, isUnsigned: false, isBigEndian: true);
+            return new BigInteger(content, isUnsigned: false, isBigEndian: true);
         }
 
         internal string ToOid()
         {
-            if (Tag != Oid || Content.Length == 0 || (Content[^1] & 0x80) != 0)
+            byte[] content = Content;
+            if (Tag != Oid || content.Length == 0 || (content[^1] & 0x80) != 0 || content.Length > MaxOid)
             {
                 throw new Asn1Exception("not an object identifier");
             }
             var arcs = new List<BigInteger>();
             BigInteger value = BigInteger.Zero;
-            foreach (byte b in Content)
+            foreach (byte b in content)
             {
                 value = (value << 7) | (b & 0x7F);
                 if ((b & 0x80) == 0)
@@ -214,71 +239,62 @@ internal static class Asn1
     /// The first element of <paramref name="data"/>; anything after it is ignored (PDF pads a
     /// signature's Contents with zeros).
     /// </summary>
-    internal static Node Parse(byte[] data)
-    {
-        int pos = 0;
-        return ParseOne(data, ref pos, 0);
-    }
+    internal static Node Parse(byte[] data) => ParseOne(data, 0, data.Length, 0);
 
-    private static List<Node> ParseAll(byte[] data, int depth)
+    /// <summary>Adds the element at <paramref name="pos"/> to <paramref name="parts"/>, and returns where it ends.</summary>
+    private static int AddPart(List<Node> parts, byte[] data, int pos, int limit, int depth)
     {
-        var output = new List<Node>();
-        int pos = 0;
-        while (pos < data.Length)
+        if (parts.Count == MaxParts)
         {
-            output.Add(ParseOne(data, ref pos, depth));
+            throw new Asn1Exception("an element has too many parts");
         }
-        return output;
+        Node part = ParseOne(data, pos, limit, depth);
+        parts.Add(part);
+        return part.End;
     }
 
-    private static Node ParseOne(byte[] data, ref int at, int depth)
+    /// <summary>The element at <paramref name="start"/>, which ends before <paramref name="limit"/>.</summary>
+    private static Node ParseOne(byte[] data, int start, int limit, int depth)
     {
         if (depth > MaxDepth)
         {
             throw new Asn1Exception("elements are nested too deeply");
         }
-        int start = at;
-        int pos = start;
-        if (pos + 2 > data.Length)
+        if (start + 2 > limit)
         {
             throw new Asn1Exception("the data ends inside an element");
         }
-        int tag = data[pos];
+        int tag = data[start];
         if ((tag & 0x1F) == 0x1F)
         {
             throw new Asn1Exception("high tag numbers are not used here");
         }
-        int first = data[pos + 1];
-        pos += 2;
-        if (first == 0x80) // indefinite length (BER): parts up to an end-of-contents marker
+        long length = data[start + 1];
+        int pos = start + 2;
+        if (length == 0x80) // indefinite length (BER): parts up to an end-of-contents marker
         {
             if ((tag & 0x20) == 0)
             {
                 throw new Asn1Exception("a primitive element cannot have an indefinite length");
             }
             var children = new List<Node>();
-            int contentStart = pos;
             while (true)
             {
-                if (pos + 2 > data.Length)
+                if (pos + 2 > limit)
                 {
                     throw new Asn1Exception("the data ends inside an element");
                 }
                 if (data[pos] == 0 && data[pos + 1] == 0)
                 {
-                    byte[] content = data[contentStart..pos];
-                    pos += 2;
-                    at = pos;
-                    return new Node(tag, data[start..pos], content, children);
+                    return new Node(tag, data, start, start + 2, pos, pos + 2, depth, children);
                 }
-                children.Add(ParseOne(data, ref pos, depth + 1));
+                pos = AddPart(children, data, pos, limit, depth + 1);
             }
         }
-        long length;
-        if ((first & 0x80) != 0)
+        if ((length & 0x80) != 0)
         {
-            int count = first & 0x7F;
-            if (count > 4 || pos + count > data.Length)
+            int count = (int)length & 0x7F;
+            if (count > 4 || pos + count > limit)
             {
                 throw new Asn1Exception("bad length");
             }
@@ -289,19 +305,12 @@ internal static class Asn1
             }
             pos += count;
         }
-        else
-        {
-            length = first;
-        }
-        if (pos + length > data.Length)
+        if (pos + length > limit)
         {
             throw new Asn1Exception("the data ends inside an element");
         }
         int end = (int)(pos + length);
-        byte[] body = data[pos..end];
-        List<Node>? kids = (tag & 0x20) != 0 ? ParseAll(body, depth + 1) : null;
-        at = end;
-        return new Node(tag, data[start..end], body, kids);
+        return new Node(tag, data, start, pos, end, end, depth, null);
     }
 
     // -- PEM -----------------------------------------------------------------------------

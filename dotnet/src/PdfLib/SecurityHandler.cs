@@ -420,22 +420,10 @@ internal sealed class SecurityHandler
             throw new PdfSyntaxException("the recipients of the public-key security handler are missing");
         }
         List<byte[]> items = recipients.Take(4096).Select(r => ((PdfString)r).Value.ToArray()).ToList();
-        byte[]? seed = null;
-        uint p = 0;
-        foreach (byte[] item in items)
-        {
-            byte[]? content = key.OpenEnvelope(item);
-            if (content is { Length: >= 24 })
-            {
-                seed = content[..20];
-                p = (uint)(content[20] << 24 | content[21] << 16 | content[22] << 8 | content[23]);
-                break;
-            }
-        }
-        if (seed is null)
-        {
-            throw new PdfPasswordException("the document is not encrypted for this certificate");
-        }
+        byte[] content = key.OpenEnvelopes(items)
+            ?? throw new PdfPasswordException("the document is not encrypted for this certificate");
+        byte[] seed = content[..20];
+        uint p = (uint)(content[20] << 24 | content[21] << 16 | content[22] << 8 | content[23]);
         PdfObject? flag = filterDict.ContainsKey("EncryptMetadata") ? filterDict.Get("EncryptMetadata") : encrypt.Get("EncryptMetadata");
         bool encryptMetadata = !(flag is PdfBoolean b && !b.Value);
         byte[] all = Concat(seed, Concat(items.ToArray()), encryptMetadata ? Array.Empty<byte>() : new byte[] { 0xFF, 0xFF, 0xFF, 0xFF });

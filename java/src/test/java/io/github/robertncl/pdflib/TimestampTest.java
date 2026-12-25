@@ -99,9 +99,9 @@ class TimestampTest {
         assertEquals(4, parts.size());
         assertEquals(1, parts.get(0).toBigInteger().intValue());
         assertEquals("2.16.840.1.101.3.4.2.3", parts.get(1).child(0).child(0).toOid());
-        assertArrayEquals(Signer.hash("SHA-512", "data".getBytes(StandardCharsets.US_ASCII)), parts.get(1).child(1).content);
+        assertArrayEquals(Signer.hash("SHA-512", "data".getBytes(StandardCharsets.US_ASCII)), parts.get(1).child(1).content());
         assertEquals("1.2.3.4.5", parts.get(2).toOid());
-        assertArrayEquals(new byte[] {1, 1, (byte) 0xFF}, parts.get(3).raw);
+        assertArrayEquals(new byte[] {1, 1, (byte) 0xFF}, parts.get(3).raw());
         TimestampAuthority plain = new TimestampAuthority(r -> null);
         assertArrayEquals(plain.request(new byte[] {1}), plain.request(new byte[] {1}));
         assertEquals(3, Asn1.parse(plain.request(new byte[] {1})).children().size());

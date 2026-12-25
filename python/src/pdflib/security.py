@@ -270,14 +270,10 @@ class SecurityHandler:
         if not isinstance(recipients, PdfArray) or not all(isinstance(r, PdfString) for r in recipients):
             raise PdfSyntaxError("the recipients of the public-key security handler are missing")
         items = [r.value for r in recipients if isinstance(r, PdfString)][:4096]
-        seed = None
-        for item in items:
-            content = key.open_envelope(item)
-            if content is not None and len(content) >= 24:
-                seed, p = content[:20], int.from_bytes(content[20:24], "big")
-                break
-        if seed is None:
+        content = key.open_envelopes(items)
+        if content is None:
             raise PdfPasswordError("the document is not encrypted for this certificate")
+        seed, p = content[:20], int.from_bytes(content[20:24], "big")
         flag = filter_dict.get("EncryptMetadata", encrypt.get("EncryptMetadata"))
         encrypt_metadata = flag != PdfBoolean(False)
         file_key = digest(seed + b"".join(items) + (b"" if encrypt_metadata else b"\xff" * 4)).digest()[:n]

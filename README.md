@@ -98,6 +98,13 @@ its fields up to 500,000 kids and 64 MiB of full names in all. A stream may have
 one edit may list 10 million annotations, resources and content streams; more raises
 `PdfSyntaxError`. Pages that inherit their resources from a node of the page tree
 share one copy of them when they are merged.
+
+Files also bring the keys their signatures are checked with. An RSA key may have 16,384 bits, and
+its exponent 64 (256 in keys of up to 3,072 bits). `signatures()` checks a signature once, however
+many fields have it, and stops after about 10 seconds of work: the signatures left are not valid,
+and their `problem` says that they were not checked. Opening a file with a `CertificateKey` uses the
+private key 64 times at most.
+
 The whole file is still read into memory, so cap the size of files you accept.
 
 The shared test files in `testdata/` are built byte by byte by
@@ -1346,8 +1353,8 @@ or a key service and use `Signer.external`.
 - the signature must match the signer's certificate (`valid`);
 - `covers_document` is false if anything was appended after signing.
 
-It does not decide whether to trust the certificate: chains and revocation are the
-application's business. A signature that names its signing certificate, as
+`problem` says why a signature is not valid. Whether to trust the certificate is the application's
+business: chains and revocation are not checked. A signature that names its signing certificate, as
 PAdES ones do, must name the one it carries. Not yet: encrypted private keys, and reading what
 changed after a signature.
 
