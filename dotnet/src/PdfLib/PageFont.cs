@@ -1,3 +1,5 @@
+using System.Text;
+
 namespace PdfLib;
 
 /// <summary>
@@ -26,18 +28,20 @@ internal sealed class PageFont
     private readonly TextExtractor.Extractor _page;
     private readonly bool _composite;
     private readonly CMap? _toUnicode;
+    private readonly bool _utf16; // whether the codes are UTF-16, by a name where the ToUnicode stream should be
     private readonly double _scale = 0.001; // glyph space to text space; Type 3 fonts give a FontMatrix
     // simple fonts
     private int _standard = -1;
     private string _table = NoTable; // the text of the 256 codes of the encoding the font starts from; 0 is none
+    private string _fallback = EncodingData.WinAnsi; // the text of codes that the encoding has none for
     private Dictionary<int, string> _differences = NoDifferences; // the names of the glyphs that are others
+    private bool _dingbats;
     private long _first;
     private PdfArray _widths = new();
     private double _missingWidth;
     // composite fonts
-    private CMap? _encoding;
-    private string? _predefined; // the codes' encoding, for a predefined CJK CMap
-    private bool _hasCids = true; // not known for a predefined CMap
+    private CMap? _encoding = CMap.Identity; // null if it is not known
+    private Cjk.Collection? _collection; // of the CIDs, if it is one whose text is known
     private double _defaultWidth = 1000;
     private CidWidths? _cidWidths;
 
@@ -49,7 +53,9 @@ internal sealed class PageFont
         _reader = reader;
         _page = page;
         _composite = new PdfName("Type0").Equals(font.Get("Subtype"));
-        _toUnicode = reader.Resolve(font.Get("ToUnicode")) is PdfStream stream ? page.GetCMap(stream) : null;
+        PdfObject codes = reader.Resolve(font.Get("ToUnicode"));
+        _toUnicode = codes is PdfStream stream ? page.GetCMap(stream) : null;
+        _utf16 = codes is PdfName name && name.Value.StartsWith("Identity", StringComparison.Ordinal);
         if (new PdfName("Type3").Equals(font.Get("Subtype"))
             && reader.Resolve(font.Get("FontMatrix")) is PdfArray { Count: 6 } matrix
             && TextExtractor.Number(reader.Resolve(matrix[0])) is double value && double.IsFinite(value))
@@ -81,12 +87,17 @@ internal sealed class PageFont
         _standard = Array.IndexOf(Standard14Data.Names, std);
 
         // The base encoding: the font's own for Symbol and ZapfDingbats, else StandardEncoding.
+        _dingbats = std == "ZapfDingbats";
         _table = std switch
         {
             "Symbol" => EncodingData.Symbol,
-            "ZapfDingbats" => NoTable,
+            "ZapfDingbats" => EncodingData.ZapfDingbats,
             _ => EncodingData.Standard,
         };
+        if (std is "Symbol" or "ZapfDingbats")
+        {
+            _fallback = NoTable;
+        }
         PdfObject start = _reader.Resolve(font.Get("Encoding"));
         if (start is PdfDictionary dict)
         {
@@ -125,14 +136,13 @@ internal sealed class PageFont
         PdfObject enc = _reader.Resolve(font.Get("Encoding"));
         if (enc is PdfStream stream)
         {
-            _encoding = _page.GetCMap(stream);
+            _encoding = _page.GetCMap(stream) ?? CMap.Identity;
         }
         else if (enc is PdfName name)
         {
-            _hasCids = name.Value is "Identity-H" or "Identity-V";
-            // Other predefined CMaps (9.7.5.2, Table 118): the codes are text in a known encoding.
-            _predefined = _hasCids ? null : Cjk.Kind(name.Value);
+            _encoding = CMap.Predefined(name.Value);
         }
+        _collection = _encoding?.Collection;
         if (_reader.Resolve(font.Get("DescendantFonts")) is PdfArray { Count: > 0 } descendants
             && _reader.Resolve(descendants[0]) is PdfDictionary descendant)
         {
@@ -143,6 +153,11 @@ internal sealed class PageFont
             if (_reader.Resolve(descendant.Get("W")) is PdfArray widths)
             {
                 _cidWidths = _page.GetCidWidths(widths);
+            }
+            if (_collection is null && _reader.Resolve(descendant.Get("CIDSystemInfo")) is PdfDictionary system
+                && _reader.Resolve(system.Get("Ordering")) is PdfString ordering)
+            {
+                _collection = Cjk.GetCollection(Encoding.Latin1.GetString(ordering.Value.Span));
             }
         }
     }
@@ -176,10 +191,7 @@ internal sealed class PageFont
             {
                 return false;
             }
-            int size = !_font._composite ? 1
-                : _font._predefined is not null ? Cjk.CodeLength(_font._predefined, _data, _pos)
-                : _font._encoding?.Spaces.Size(_data, _pos) ?? 2;
-            Size = Math.Max(1, Math.Min(size, _data.Length - _pos));
+            Size = !_font._composite ? 1 : Math.Min(_font._encoding?.Spaces.Size(_data, _pos) ?? 2, _data.Length - _pos);
             _code = 0;
             for (int i = 0; i < Size; i++)
             {
@@ -202,7 +214,7 @@ internal sealed class PageFont
 
     private string Text(int size, long code)
     {
-        if (_toUnicode?.TextOf(CMap.Key(size, code)) is { } text)
+        if (_toUnicode?.TextOf(size, code) is { } text)
         {
             return text;
         }
@@ -210,26 +222,35 @@ internal sealed class PageFont
         {
             return Encoded((int)code);
         }
-        if (_predefined is not null)
+        if (_encoding?.EncodedText(size, code) is { } known)
         {
-            var bytes = new byte[size];
-            for (int i = 0; i < size; i++)
-            {
-                bytes[i] = (byte)(code >> (8 * (size - 1 - i)));
-            }
-            return Cjk.Decode(_predefined, bytes);
+            return known;
         }
-        return "";
+        if (_utf16 && size == 2 && code != 0)
+        {
+            return code is >= 0xD800 and <= 0xDFFF ? "\uFFFD" : ((char)code).ToString();
+        }
+        return _encoding is not null && _collection is not null ? _collection.Text(_encoding.CidOf(CMap.Key(size, code)) ?? 0) : "";
     }
 
-    /// <summary>The text of a code of a simple font by its encoding.</summary>
+    /// <summary>
+    /// The text of a code of a simple font by its encoding. Where that says nothing the code is taken
+    /// for text, as other readers do: glyphs made for one document often have just numbers for names.
+    /// </summary>
     private string Encoded(int code)
     {
         if (_differences.TryGetValue(code, out string? name))
         {
-            return GlyphNames.Text(name) ?? "";
+            if (name == ".notdef")
+            {
+                return "";
+            }
+            if (GlyphNames.Text(name, _dingbats) is { } text)
+            {
+                return text;
+            }
         }
-        char ch = _table[code];
+        char ch = name is null && _table[code] != 0 ? _table[code] : _fallback[code];
         return ch == 0 ? "" : ch.ToString();
     }
 
@@ -239,12 +260,7 @@ internal sealed class PageFont
         {
             return SimpleWidth((int)code) * _scale;
         }
-        long? cid = _hasCids ? code : null;
-        if (_encoding is not null)
-        {
-            cid = _encoding.CidOf(CMap.Key(size, code)) ?? 0;
-        }
-        double? width = cid is long known ? _cidWidths?.Get(known) : null;
+        double? width = _encoding is not null ? _cidWidths?.Get(_encoding.CidOf(CMap.Key(size, code)) ?? 0) : null;
         return (width ?? _defaultWidth) * _scale;
     }
 

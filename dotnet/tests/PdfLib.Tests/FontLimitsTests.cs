@@ -28,14 +28,16 @@ public class FontLimitsTests
         Page = $"/Contents 5 0 R/Resources<</Font<<{Join(fonts, " ", i => $"/F{i} {20 + i} 0 R")}>>>>", Pages = pages,
     }.Put(5, Stream(content));
 
-    private static PdfReader WithFonts(string content) => Page(content, 4)
+    private static PdfReader WithFonts(string content) => Page(content, 5)
         .Put(20, "<</Type/Font/Subtype/Type1/BaseFont/Helvetica/Encoding<</Differences 30 0 R>>>>")
         .Put(21, "<</Type/Font/Subtype/Type1/BaseFont/Times-Roman/Encoding<</Differences 30 0 R>>>>")
         .Put(22, Composite("/Encoding/Identity-H/ToUnicode 31 0 R", "32 0 R"))
         .Put(23, Composite("/Encoding/Identity-V/ToUnicode 31 0 R", "32 0 R"))
         .Put(30, "[" + Times("65/A/B/C/D/E/F/G ", 3) + "]")
         .Put(31, Stream(CMapText))
-        .Put(32, "[" + Times("1[500 600] 3 9 700 ", 4) + "]").Open();
+        .Put(32, "[" + Times("1[500 600] 3 9 700 ", 4) + "]")
+        .Put(24, Composite("/Encoding 33 0 R", "32 0 R"))
+        .Put(33, Stream("1 begincidchar <0001> 5 endcidchar").Replace("<</", "<</UseCMap 31 0 R/")).Open();
 
     [Fact]
     public void RangesFindTheFirstThatHoldsANumber()
@@ -76,9 +78,14 @@ public class FontLimitsTests
             for (int i = 0; i < 50; i++)
             {
                 byte[] data = Bytes(random.Next(1, 6), 9);
-                List<int> sizes = ranges.Where(range => range.Low.Length <= data.Length && Enumerable.Range(0, range.Low.Length)
-                    .All(k => range.Low[k] <= data[k] && data[k] <= range.High[k])).Select(range => range.Low.Length).ToList();
-                Assert.Equal(sizes.Count > 0 ? sizes.Min() : ranges.Min(range => range.Low.Length), spaces.Size(data, 0));
+                // The size of each range, and how many of the bytes are in it before one that is not.
+                List<(int Size, int Count)> having = ranges.Select(range => (range.Low.Length, Enumerable
+                    .Range(0, Math.Min(range.Low.Length, data.Length))
+                    .TakeWhile(k => range.Low[k] <= data[k] && data[k] <= range.High[k]).Count())).ToList();
+                int most = having.Max(range => range.Count);
+                int expected = having.Where(range => range.Count == range.Size).Select(range => range.Size)
+                    .DefaultIfEmpty(having.Where(range => range.Count == most).Min(range => range.Size)).Min();
+                Assert.Equal(expected, spaces.Size(data, 0));
             }
         }
     }
@@ -92,11 +99,10 @@ public class FontLimitsTests
             + "2 begincidrange <01> <04> 10 <03> <06> 20 endcidrange "
             + "2 begincidchar <04> 30 <04> 31 endcidchar"));
         Assert.Equal(new[] { null, "a", "A", "B", "x", "z", null, null },
-            Enumerable.Range(0, 8).Select(code => cmap.TextOf(CMap.Key(1, code))));
+            Enumerable.Range(0, 8).Select(code => cmap.TextOf(1, code)));
         Assert.Equal(new long?[] { null, 10, 11, 12, 31, 22, 23, null },
             Enumerable.Range(0, 8).Select(code => cmap.CidOf(CMap.Key(1, code))));
-        Assert.Null(cmap.TextOf(CMap.Key(2, 1))); // a code of two bytes is another one
-        Assert.Null(cmap.CidOf(CMap.Key(2, 1)));
+        Assert.Null(cmap.CidOf(CMap.Key(2, 1))); // a code of two bytes is another one
     }
 
     [Fact]
@@ -104,9 +110,9 @@ public class FontLimitsTests
     {
         CMap cmap = CMap.Parse(B(
             $"3 beginbfchar <01> <{Times("0041", 256)}> <02> <{Times("0041", 257)}> <03> /uni{Times("0041", 257)} endbfchar"));
-        Assert.Equal(new string('A', 256), cmap.TextOf(CMap.Key(1, 1)));
-        Assert.Null(cmap.TextOf(CMap.Key(1, 2)));
-        Assert.Null(cmap.TextOf(CMap.Key(1, 3)));
+        Assert.Equal(new string('A', 256), cmap.TextOf(1, 1));
+        Assert.Null(cmap.TextOf(1, 2));
+        Assert.Null(cmap.TextOf(1, 3));
     }
 
     [Fact]
@@ -114,8 +120,8 @@ public class FontLimitsTests
     {
         string block = "100 beginbfchar " + Join(100, "", i => $"<{i:X2}> <0041> ") + "endbfchar ";
         CMap cmap = CMap.Parse(B("1 beginbfchar <FE> <0061> endbfchar " + Times(block, 2700) + "1 beginbfchar <FF> <0061> endbfchar "));
-        Assert.Equal("a", cmap.TextOf(CMap.Key(1, 0xFE)));
-        Assert.Null(cmap.TextOf(CMap.Key(1, 0xFF)));
+        Assert.Equal("a", cmap.TextOf(1, 0xFE));
+        Assert.Null(cmap.TextOf(1, 0xFF));
         Assert.InRange(cmap.Work, CMap.MaxWork - 101, CMap.MaxWork); // each block is 102
     }
 
@@ -144,6 +150,79 @@ public class FontLimitsTests
         Assert.False(content.Next());
     }
 
+    [Theory]
+    [InlineData(") > ] { } x", 5)]
+    [InlineData("(a\\n\\(b\\)(c)\r\r\nd\\\r\ne) x", 1 + 8)]
+    [InlineData("/A#20B#C /D x", 2 + 2)]
+    [InlineData("[(a\\n)/B#20(b\\))[(\\t)]]) (\\\\) x", 1 + 4 + 1 + 4 + 1 + 1 + 1)]
+    [InlineData("<</A#20 (b\\n)/C(())>> x", 1 + 2 + 1 + 1 + 2)]
+    [InlineData("[1 y ) 2 --5 >>] <</A[y]>> x", 1 + 7 + 1 + 1 + 1)] // what an array leaves out
+    [InlineData("%a\n1 %b\n %c\r\n%)>]\n2 x", 2)] // but comments do not count
+    public void WhatIsReadPieceByPieceIsCounted(string text, int size)
+    {
+        var content = new ContentReader(B(text));
+        Assert.True(content.Next());
+        Assert.Equal(("x", size), (content.Operator, content.Size));
+        Assert.False(content.Next());
+    }
+
+    [Fact]
+    public void AnOperatorHasAtMost1048576Pieces()
+    {
+        const int most = ContentReader.MaxOperands;
+        foreach (string text in new[]
+        {
+            Times(")", most + 1), "(" + Times("\\n", most) + ")", "/" + Times("#41", most),
+            Times("(", most / 2 + 2) + Times(")", most / 2 + 2),
+        })
+        {
+            Assert.False(new ContentReader(B(text + " n")).Next());
+        }
+        var content = new ContentReader(B("(" + Times("\\n", most - 1) + ") n n"));
+        Assert.True(content.Next());
+        Assert.Equal(most, content.Size);
+        Assert.True(content.Next());
+        Assert.Equal(0, content.Size);
+    }
+
+    [Fact]
+    public void ManyComments()
+    {
+        string text = Times("%\n", 3000) + "1 " + Times("%\n", 3000) + "[2 " + Times("% x\r\n", 3000) + "3] n"
+            + Times(" %", 3000) + "\nn";
+        var content = new ContentReader(B(text));
+        Assert.True(content.Next());
+        string where = text[content.Start..content.End];
+        Assert.True(where.StartsWith("1 ", StringComparison.Ordinal) && where.EndsWith(" n", StringComparison.Ordinal));
+        Assert.Equal(4, content.Size);
+        Assert.True(content.Next());
+        Assert.Equal("n", text[content.Start..content.End]);
+        Assert.False(content.Next());
+    }
+
+    [Theory]
+    [InlineData(" EI")]
+    [InlineData("  EI")]
+    [InlineData(" xEI EIx EI")]
+    [InlineData("\nEIEI EI/\nEI")]
+    public void TheEndOfAnInlineImage(string data)
+    {
+        var content = new ContentReader(B("BI/W 1 ID" + data + " n"));
+        Assert.True(content.Next());
+        Assert.Equal(("BI", 9 + data.Length), (content.Operator, content.End));
+        Assert.True(content.Next());
+        Assert.Equal(("n", 11 + data.Length), (content.Operator, content.End));
+    }
+
+    [Fact]
+    public void AnInlineImageWithoutAnEnd()
+    {
+        var content = new ContentReader(B("BI ID EIx xEI"));
+        Assert.True(content.Next());
+        Assert.Equal(13, content.End); // to the end of the content
+        Assert.False(content.Next());
+    }
+
     [Theory] // The same in Python, Java and .NET: the content, and what it counts as, with 1 for its operator.
     [InlineData("q", 1)]
     [InlineData("1 2 3 4 5 6 7 cm", 1)]
@@ -159,6 +238,7 @@ public class FontLimitsTests
     [InlineData("/F0 9 Tf (12345678) Tj", 104 + 1 + 2)]
     [InlineData("/F0 9 Tf [(1234) 5 (12345678) (1)] TJ", 104 + 1 + 5 / 8 + 1 + 1 + 1 + 2 + 1)]
     [InlineData("/F2 9 Tf <0001000200020001> Tj", 110 + 1 + 2 + 6 / 4)] // two texts of three characters
+    [InlineData("/F2 9 Tf /F4 9 Tf", 110 + 1 + 100 + (1 + 1 + 2 / 2) + 7)] // a CMap and the one that it is based on
     [InlineData("BI /W 1 /H 1 /D [0 1 2 3 4] ID x EI", 1 + 1)]
     public void TheWorkForAPage(string content, int work)
     {
@@ -231,6 +311,61 @@ public class FontLimitsTests
     }
 
     [Fact]
+    public void CodeSpacesThatThreadsShare()
+    {
+        // As those of the CMaps known by their names are: what is worked out at first must not be seen half done.
+        byte[] data = Convert.FromHexString("4182A2B18140FB40");
+        const int Threads = 4;
+        CMap.CodeSpaces[] spaces = Enumerable.Range(0, 2_000).Select(_ =>
+        {
+            var each = new CMap.CodeSpaces();
+            foreach (string range in new[] { "0080", "81409FFC", "A0DF", "E040FCFC" })
+            {
+                each.Add(Convert.FromHexString(range[..(range.Length / 2)]), Convert.FromHexString(range[(range.Length / 2)..]));
+            }
+            return each;
+        }).ToArray();
+        using var start = new Barrier(Threads);
+        int right = 0;
+        Thread[] threads = Enumerable.Range(0, Threads).Select(_ => new Thread(() =>
+        {
+            foreach (CMap.CodeSpaces each in spaces)
+            {
+                start.SignalAndWait(TimeSpan.FromSeconds(10));
+                try
+                {
+                    if (new[] { 0, 1, 3, 4, 6 }.Select(pos => each.Size(data, pos)).SequenceEqual(new[] { 1, 2, 1, 2, 2 }))
+                    {
+                        Interlocked.Increment(ref right);
+                    }
+                }
+                catch (IndexOutOfRangeException)
+                {
+                    // it does not count
+                }
+            }
+        })).ToArray();
+        Array.ForEach(threads, thread => thread.Start());
+        Array.ForEach(threads, thread => thread.Join());
+        Assert.Equal(Threads * spaces.Length, right);
+    }
+
+    [Fact]
+    public void CMapsThatAreBasedOnABigOne()
+    {
+        // Each counts with what it is based on, whether that is read again or not.
+        string big = Stream(Times($"100 begincidrange {Times("<0000> <FFFF> 1 ", 100)}endcidrange ", 400));
+        string damaged = Stream(new string('x', 5_000_000)).Replace("<</", "<</Filter/FlateDecode/");
+        PdfReader Based(int count, string baseMap) => Page($"BT {Join(count, " ", i => $"/F{i} 9 Tf <0001> Tj")} ET", count)
+            .Put(20, 100, i => Composite($"/Encoding {500 + i} 0 R"))
+            .Put(500, 100, _ => Stream("1 begincidchar <0001> 5 endcidchar").Replace("<</", "<</UseCMap 499 0 R/"))
+            .Put(499, baseMap).Open();
+        Assert.Equal("", Based(30, big).ExtractText(0));
+        Assert.Equal("", Based(100, damaged).ExtractText(0));
+        TooMuch(Based(100, big));
+    }
+
+    [Fact]
     public void CodeSpacesAndALongString()
     {
         string cmap = Times($"100 begincodespacerange {Times("<00000000> <FFFFFF00>", 100)} endcodespacerange ", 50)
@@ -241,16 +376,26 @@ public class FontLimitsTests
     }
 
     [Fact]
+    public void TextShownManyTimesNearby()
+    {
+        // The width of the letter is 556, and what is at most 100 from one that counts is the same made to look bold.
+        PdfReader reader = Page("BT /F0 1000 Tf " + Join(50_000, "", x => $"1 0 0 1 {x} 90 Tm (a) Tj ") + "ET")
+            .Put(20, "<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>").Open();
+        Assert.Equal(new string('a', 496), reader.ExtractText(0));
+        Assert.Equal(50_000, reader.ExtractChunks(0).Count);
+    }
+
+    [Fact]
     public void CMapsAreKeptFromPageToPage()
     {
         PdfReader reader = WithFonts("");
         var toUnicode = (PdfStream)reader.Resolve(((PdfDictionary)reader.Get(22)).Get("ToUnicode"));
         (CMap? cmap, int size) = reader.CMaps.Get(toUnicode);
-        Assert.Equal("B", cmap?.TextOf(CMap.Key(2, 4)));
+        Assert.Equal("B", cmap?.TextOf(2, 4));
         Assert.Equal(CMapText.Length, size);
         Assert.Same(cmap, reader.CMaps.Get(toUnicode).CMap);
         toUnicode.Data = B(CMapText.Replace("<0041>", "<0051>"));
-        Assert.Equal("R", reader.CMaps.Get(toUnicode).CMap?.TextOf(CMap.Key(2, 4))); // as its data is new
+        Assert.Equal("R", reader.CMaps.Get(toUnicode).CMap?.TextOf(2, 4)); // as its data is new
     }
 
     [Theory] // The same in Python, Java and .NET: U+FFFD for each half of a surrogate pair on its own, and for an odd byte.

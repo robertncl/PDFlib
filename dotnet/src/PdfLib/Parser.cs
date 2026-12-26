@@ -25,8 +25,16 @@ public sealed class Parser
     private readonly int _end;
     private int _depth;
 
-    /// <summary>How many more objects there may be in arrays and dictionaries.</summary>
+    /// <summary>
+    /// How many more objects there may be in arrays and dictionaries, and escapes and parentheses in
+    /// strings and names: what has to be read piece by piece.
+    /// </summary>
     internal long Left = long.MaxValue;
+
+    /// <summary>
+    /// Whether this is a content stream, or a CMap: words in an array that are not objects are left out.
+    /// </summary>
+    internal bool Content;
 
     /// <summary>Makes a parser over <paramref name="data"/>.</summary>
     /// <param name="data">The bytes to parse.</param>
@@ -200,6 +208,26 @@ public sealed class Parser
         return number;
     }
 
+    /// <summary>
+    /// An object in an array of a content stream, or null for a word that is not one: an operator,
+    /// or a sign alone. There are no references.
+    /// </summary>
+    private PdfObject? ParseWord()
+    {
+        string token = ReadToken();
+        switch (token)
+        {
+            case "true":
+                return PdfBoolean.True;
+            case "false":
+                return PdfBoolean.False;
+            case "null":
+                return PdfNull.Instance;
+        }
+        PdfObject? number = ParseNumber(token);
+        return ReferenceEquals(number, OutOfRange) ? new PdfReal(0) : number;
+    }
+
     /// <summary>After an integer, looks ahead for <c>g R</c>; rewinds if it is not there.</summary>
     private PdfReference? TryReference(long number)
     {
@@ -250,6 +278,10 @@ public sealed class Parser
         while (Position < _end && IsRegular(_data[Position]))
         {
             int c = _data[Position];
+            if (c == '#')
+            {
+                Count();
+            }
             if (c == '#' && Position + 2 < _end && HexValue(_data[Position + 1]) >= 0 && HexValue(_data[Position + 2]) >= 0)
             {
                 raw.Add((byte)(HexValue(_data[Position + 1]) * 16 + HexValue(_data[Position + 2])));
@@ -295,6 +327,14 @@ public sealed class Parser
                 throw new PdfSyntaxException("unterminated string", start);
             }
             int c = _data[Position++];
+            if (c == ')' && parens == 1)
+            {
+                return new PdfString(output.ToArray());
+            }
+            if (c is '\\' or '(' or ')' or '\r')
+            {
+                Count();
+            }
             if (c == '\\')
             {
                 if (Position >= n)
@@ -338,10 +378,7 @@ public sealed class Parser
             }
             else if (c == ')')
             {
-                if (--parens == 0)
-                {
-                    return new PdfString(output.ToArray());
-                }
+                parens--;
                 output.Add((byte)c);
             }
             else if (c == '\r') // any end-of-line marker reads as a single LF
@@ -405,7 +442,7 @@ public sealed class Parser
     {
         if (--Left < 0)
         {
-            throw Error("too many objects");
+            throw Error("too much to read piece by piece");
         }
     }
 
@@ -430,14 +467,26 @@ public sealed class Parser
             {
                 throw new PdfSyntaxException("unterminated array", start);
             }
-            if (_data[Position] == ']')
+            int c = _data[Position];
+            if (c == ']')
             {
                 Position++;
                 _depth--;
                 return array;
             }
             Count();
-            array.Add(ParseObject());
+            if (!Content || c is '/' or '(' or '<' or '[')
+            {
+                array.Add(ParseObject());
+            }
+            else if (IsDelimiter(c))
+            {
+                Position++;
+            }
+            else if (ParseWord() is { } word)
+            {
+                array.Add(word);
+            }
         }
     }
 

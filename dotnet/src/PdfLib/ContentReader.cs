@@ -7,9 +7,10 @@ namespace PdfLib;
 internal sealed class ContentReader
 {
     /// <summary>
-    /// The most objects before one operator, with those in arrays and dictionaries. Operators take
-    /// six at most, and strings of text come in arrays of hundreds; a small file can hold a hundred
-    /// million.
+    /// The most objects before one operator, with those in arrays and dictionaries, and with what
+    /// else is read piece by piece: escapes and parentheses in strings and names, and stray
+    /// delimiters. Operators take six operands at most, and strings of text come in arrays of
+    /// hundreds; a small file can hold a hundred million.
     /// </summary>
     internal const int MaxOperands = 1 << 20;
 
@@ -32,13 +33,16 @@ internal sealed class ContentReader
     /// <summary>Where its operator ends, or the image data for <c>BI</c>.</summary>
     internal int End { get; private set; }
 
-    /// <summary>How many objects the operands are, with those inside them.</summary>
+    /// <summary>
+    /// How many objects the operands are, with those inside them, and what else counts for
+    /// <see cref="MaxOperands"/>.
+    /// </summary>
     internal int Size { get; private set; }
 
     internal ContentReader(byte[] data)
     {
         _data = data;
-        _parser = new Parser(data);
+        _parser = new Parser(data) { Content = true };
     }
 
     /// <summary>Reads the next operation. False at the end, and quietly at malformed data, as viewers do.</summary>
@@ -88,6 +92,7 @@ internal sealed class ContentReader
             }
             if (c is ')' or '>' or ']' or '{' or '}')
             {
+                _parser.Count();
                 _parser.Position = pos + 1; // a stray delimiter
                 continue;
             }

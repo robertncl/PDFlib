@@ -14,14 +14,14 @@ from struct import unpack
 from typing import TYPE_CHECKING, Iterable, Iterator
 
 from . import _cjk
-from ._cmap import CMap, Ranges
+from ._cmap import IDENTITY, CMap, Ranges, code_key, predefined
 from ._encodings import ENCODINGS
 from ._glyph_names import glyph_text
 from ._standard14 import FONTS as _STANDARD14
 from ._standard14 import WIN_ANSI as _WIN_ANSI_CODES
 from ._unicode import to_visual
 from .errors import PdfError
-from .objects import PdfArray, PdfDictionary, PdfInteger, PdfName, PdfObject, PdfReal, PdfStream
+from .objects import PdfArray, PdfDictionary, PdfInteger, PdfName, PdfObject, PdfReal, PdfStream, PdfString, utf16
 
 if TYPE_CHECKING:
     from .reader import PdfReader
@@ -41,7 +41,8 @@ _STANDARD_ALIASES = {
 # The text of the 256 codes of each encoding a simple font can start from.
 _TABLES = {name: tuple(chr(cp) if cp else "" for cp in ENCODINGS[key]) for name, key in (
     ("StandardEncoding", "Standard"), ("WinAnsiEncoding", "WinAnsi"), ("MacRomanEncoding", "MacRoman"))}
-_OWN_TABLES = {"Symbol": tuple(chr(cp) if cp else "" for cp in ENCODINGS["Symbol"]), "ZapfDingbats": ("",) * 256}
+_OWN_TABLES = {name: tuple(chr(cp) if cp else "" for cp in ENCODINGS[name]) for name in ("Symbol", "ZapfDingbats")}
+_NO_TABLE = ("",) * 256
 
 #: A code's number of bytes, its text as seen from left to right, its width in
 #: text space before the font size, whether word spacing applies to it (9.3.3),
@@ -68,6 +69,8 @@ class Font:
         self.composite = font.get("Subtype") == PdfName("Type0")
         to_unicode = r(font.get("ToUnicode"))
         self._to_unicode = page.cmap(to_unicode) if isinstance(to_unicode, PdfStream) else None
+        # Some files name a CMap where a stream should be: the codes are UTF-16.
+        self._utf16 = isinstance(to_unicode, PdfName) and to_unicode.value.startswith("Identity")
         # Glyph space to text space: 1/1000, except Type 3 fonts, which give a FontMatrix.
         self.scale = 0.001
         if font.get("Subtype") == PdfName("Type3"):
@@ -99,6 +102,8 @@ class Font:
 
         # The base encoding: the font's own for Symbol and ZapfDingbats, else StandardEncoding.
         table = _OWN_TABLES.get(standard, _TABLES["StandardEncoding"])
+        self._dingbats = standard == "ZapfDingbats"
+        self._fallback = _NO_TABLE if standard in _OWN_TABLES else _TABLES["WinAnsiEncoding"]
         encoding = r(font.get("Encoding"))
         self._differences: dict[int, str] = {}
         if isinstance(encoding, PdfDictionary):
@@ -125,19 +130,16 @@ class Font:
 
     def _init_composite(self, font: PdfDictionary) -> None:
         r = self._reader.resolve
-        self._encoding: CMap | None = None
-        self._predefined: str | None = None  # the codes' encoding, for a predefined CJK CMap
-        identity = True
+        self._encoding: CMap | None = IDENTITY  # None if it is not known
         encoding = r(font.get("Encoding"))
         if isinstance(encoding, PdfStream):
-            self._encoding = self._page.cmap(encoding)
+            self._encoding = self._page.cmap(encoding) or IDENTITY
         elif isinstance(encoding, PdfName):
-            identity = encoding.value in ("Identity-H", "Identity-V")
-            # Other predefined CMaps (9.7.5.2, Table 118): the codes are text in a known encoding.
-            self._predefined = None if identity else _cjk.kind(encoding.value)
-        self._has_cids = identity
+            self._encoding = predefined(encoding.value)
         # Whether all codes have two bytes.
-        self._pairs = self._predefined is None and (self._encoding is None or self._encoding.spaces.only == 2)
+        self._pairs = self._encoding is None or self._encoding.spaces.only == 2
+        # The character collection of the CIDs, if it is one whose text is known.
+        self._collection = self._encoding.collection if self._encoding is not None else None
         self._default_width = 1000.0
         self._cid_widths: CidWidths | None = None
         descendants = r(font.get("DescendantFonts"))
@@ -149,6 +151,10 @@ class Font:
             widths = r(descendant.get("W"))
             if isinstance(widths, PdfArray):
                 self._cid_widths = self._page.cid_widths(widths)
+            system = r(descendant.get("CIDSystemInfo"))
+            ordering = r(system.get("Ordering")) if isinstance(system, PdfDictionary) else None
+            if self._collection is None and isinstance(ordering, PdfString):
+                self._collection = _cjk.collection(ordering.value.decode("latin-1"))
 
     # common
 
@@ -172,13 +178,7 @@ class Font:
         """The glyphs of a string whose codes have different sizes."""
         pos, end = 0, len(data)
         while pos < end:
-            if self._predefined is not None:
-                size = _cjk.code_length(self._predefined, data, pos)
-            elif self._encoding is not None:
-                size = self._encoding.spaces.size(data, pos)
-            else:
-                size = 2
-            size = max(1, min(size, end - pos))
+            size = min(self._encoding.spaces.size(data, pos), end - pos)
             code = int.from_bytes(data[pos : pos + size], "big")
             key = size << 32 | code
             yield self._known.get(key) or self._glyph(size, code, key)
@@ -198,19 +198,30 @@ class Font:
 
     def _text(self, size: int, code: int) -> str:
         if self._to_unicode is not None:
-            text = self._to_unicode.text(size << 32 | code)
+            text = self._to_unicode.text(size, code)
             if text is not None:
                 return text
         if not self.composite:
             return self._encoded(code)
-        if self._predefined is not None:
-            return _cjk.decode(self._predefined, code.to_bytes(size, "big"))
+        if self._encoding is not None:
+            text = self._encoding.encoded_text(size, code)
+            if text is not None:
+                return text
+        if self._utf16 and size == 2 and code:
+            return utf16(code.to_bytes(2, "big"))
+        if self._encoding is not None and self._collection is not None:
+            return self._collection.text(self._encoding.cid(code_key(size, code)) or 0)
         return ""
 
     def _encoded(self, code: int) -> str:
-        """The text of a code of a simple font by its encoding."""
+        """The text of a code of a simple font by its encoding. Where that says
+        nothing the code is taken for text, as other readers do: glyphs made for
+        one document often have just numbers for names."""
         name = self._differences.get(code)
-        return self._table[code] if name is None else glyph_text(name) or ""
+        if name == ".notdef":
+            return ""
+        text = self._table[code] if name is None else glyph_text(name, self._dingbats)
+        return text or self._fallback[code]
 
     def width(self, size: int, code: int) -> float:
         """A code's advance in text space units (before the font size)."""
@@ -218,11 +229,8 @@ class Font:
             width = self._simple_width(code)
         else:
             width = None
-            cid: int | None = code if self._has_cids else None  # a predefined CMap: the CID is not known
-            if self._encoding is not None:
-                cid = self._encoding.cid(size << 32 | code) or 0
-            if cid is not None and self._cid_widths is not None:
-                width = self._cid_widths.get(cid)
+            if self._encoding is not None and self._cid_widths is not None:
+                width = self._cid_widths.get(self._encoding.cid(code_key(size, code)) or 0)
             if width is None:
                 width = self._default_width
         return width * self.scale

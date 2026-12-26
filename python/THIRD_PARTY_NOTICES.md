@@ -15,8 +15,8 @@ generated source files, re-indexed by character code:
 - `dotnet/src/PdfLib/Standard14Data.cs`
 
 `tools/gen_encodings.py` reads the glyph names and codes in the same AFM files
-(StandardEncoding and the Symbol font's built-in encoding) and writes the
-tables that text extraction uses to turn character codes back into Unicode:
+(StandardEncoding and the built-in encodings of Symbol and ZapfDingbats) and writes
+the tables that text extraction uses to turn character codes back into Unicode:
 
 - `python/src/pdflib/_encodings.py`
 - `java/src/main/java/io/github/robertncl/pdflib/EncodingData.java`
@@ -49,6 +49,101 @@ The copyright notices in the AFM files are:
 - ZapfDingbats: Copyright (c) 1985, 1987, 1988, 1989, 1997 Adobe Systems Incorporated.
   All Rights Reserved. ITC Zapf Dingbats is a registered trademark of International
   Typeface Corporation.
+
+## Adobe Glyph List
+
+`third_party/adobe-glyph-list/` contains the Adobe Glyph List and the list for ITC
+Zapf Dingbats, unmodified, from <https://github.com/adobe-type-tools/agl-aglfn>.
+`tools/gen_glyph_names.py` reads them and writes the text that each glyph name stands
+for, with changes that the script lists, into generated source files:
+
+- `python/src/pdflib/_glyph_list.py`
+- `java/src/main/java/io/github/robertncl/pdflib/GlyphList.java`
+- `dotnet/src/PdfLib/GlyphList.cs`
+
+`tools/gen_encodings.py` reads the list for ITC Zapf Dingbats too, for that font's
+encoding in the files it writes (see above). The lists are under the following license:
+
+```
+Copyright 2002-2019 Adobe (http://www.adobe.com/).
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are
+met:
+
+Redistributions of source code must retain the above copyright notice,
+this list of conditions and the following disclaimer.
+
+Redistributions in binary form must reproduce the above copyright
+notice, this list of conditions and the following disclaimer in the
+documentation and/or other materials provided with the distribution.
+
+Neither the name of Adobe nor the names of its contributors may be
+used to endorse or promote products derived from this software without
+specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+"AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+```
+
+## Adobe CMap resources and mapping resources for PDF
+
+`third_party/adobe-cmaps/cmaps.tar.xz` contains files, unmodified, from
+<https://github.com/adobe-type-tools/cmap-resources> (the CMaps of the character
+collections Adobe-CNS1, Adobe-GB1, Adobe-Japan1, Adobe-Korea1 and Adobe-KR, without
+those that only say what they say in another form) and from
+<https://github.com/adobe-type-tools/mapping-resources-pdf> (the text of the characters
+of these collections). `tools/gen_cjk.py` reads them and writes, with changes that the
+script lists, one compressed file with the tables that text extraction needs for
+Chinese, Japanese and Korean fonts, which is the same in all three packages:
+
+- `python/src/pdflib/cjk.bin`
+- `java/src/main/resources/io/github/robertncl/pdflib/cjk.bin`
+- `dotnet/src/PdfLib/cjk.bin`
+
+The script also writes checksums of the tables, for the tests, into
+`testdata/cjk-tables.txt`. The files are under the following license (in some of them
+the years are 1990-2019, 1990-2020 or 1990-2022):
+
+```
+Copyright 1990-2023 Adobe. All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are
+met:
+
+Redistributions of source code must retain the above copyright notice,
+this list of conditions and the following disclaimer.
+
+Redistributions in binary form must reproduce the above copyright
+notice, this list of conditions and the following disclaimer in the
+documentation and/or other materials provided with the distribution.
+
+Neither the name of Adobe nor the names of its contributors may be
+used to endorse or promote products derived from this software without
+specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+"AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+```
 
 ## Unicode Character Database
 

@@ -1,5 +1,6 @@
 package io.github.robertncl.pdflib;
 
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -28,20 +29,22 @@ final class PageFont {
     private final TextExtractor.Extractor page;
     private final boolean composite;
     private final CMap toUnicode;
+    private final boolean utf16; // whether the codes are UTF-16, by a name where the ToUnicode stream should be
     /** The width of a space, or what stands for it: a quarter of the font's size. */
     final double space;
     private double scale = 0.001; // glyph space to text space; Type 3 fonts give a FontMatrix
     // simple fonts
     private int standard = -1;
     private String table; // the text of the 256 codes of the encoding the font starts from; 0 is none
+    private String fallback = EncodingData.WIN_ANSI; // the text of codes that the encoding has none for
     private Map<Integer, String> differences = Map.of(); // the names of the glyphs that are others
+    private boolean dingbats;
     private long first;
     private PdfArray widths = new PdfArray();
     private double missingWidth;
     // composite fonts
-    private CMap encoding;
-    private String predefined; // the codes' encoding, for a predefined CJK CMap
-    private boolean hasCids = true; // not known for a predefined CMap
+    private CMap encoding = CMap.IDENTITY; // null if it is not known
+    private Cjk.Collection collection; // of the CIDs, if it is one whose text is known
     private double defaultWidth = 1000;
     private CidWidths cidWidths;
 
@@ -49,7 +52,9 @@ final class PageFont {
         this.reader = reader;
         this.page = page;
         composite = new PdfName("Type0").equals(font.get("Subtype"));
-        toUnicode = reader.resolve(font.get("ToUnicode")) instanceof PdfStream stream ? page.cmap(stream) : null;
+        PdfObject codes = reader.resolve(font.get("ToUnicode"));
+        toUnicode = codes instanceof PdfStream stream ? page.cmap(stream) : null;
+        utf16 = codes instanceof PdfName name && name.getValue().startsWith("Identity");
         if (new PdfName("Type3").equals(font.get("Subtype"))
                 && reader.resolve(font.get("FontMatrix")) instanceof PdfArray matrix && matrix.size() == 6) {
             Double value = TextExtractor.number(reader.resolve(matrix.get(0)));
@@ -77,7 +82,11 @@ final class PageFont {
         standard = Arrays.asList(Standard14Data.NAMES).indexOf(std);
 
         // The base encoding: the font's own for Symbol and ZapfDingbats, else StandardEncoding.
-        table = std.equals("Symbol") ? EncodingData.SYMBOL : std.equals("ZapfDingbats") ? NO_TABLE : EncodingData.STANDARD;
+        dingbats = std.equals("ZapfDingbats");
+        table = std.equals("Symbol") ? EncodingData.SYMBOL : dingbats ? EncodingData.ZAPF_DINGBATS : EncodingData.STANDARD;
+        if (table != EncodingData.STANDARD) {
+            fallback = NO_TABLE;
+        }
         PdfObject base = reader.resolve(font.get("Encoding"));
         if (base instanceof PdfDictionary dict) {
             base = reader.resolve(dict.get("BaseEncoding"));
@@ -111,12 +120,12 @@ final class PageFont {
     private void initComposite(PdfDictionary font) {
         PdfObject enc = reader.resolve(font.get("Encoding"));
         if (enc instanceof PdfStream stream) {
-            encoding = page.cmap(stream);
+            CMap cmap = page.cmap(stream);
+            encoding = cmap != null ? cmap : CMap.IDENTITY;
         } else if (enc instanceof PdfName name) {
-            hasCids = name.getValue().equals("Identity-H") || name.getValue().equals("Identity-V");
-            // Other predefined CMaps (9.7.5.2, Table 118): the codes are text in a known encoding.
-            predefined = hasCids ? null : Cjk.kind(name.getValue());
+            encoding = CMap.predefined(name.getValue());
         }
+        collection = encoding != null ? encoding.collection() : null;
         if (reader.resolve(font.get("DescendantFonts")) instanceof PdfArray array && array.size() > 0
                 && reader.resolve(array.get(0)) instanceof PdfDictionary descendant) {
             Double width = TextExtractor.number(reader.resolve(descendant.get("DW")));
@@ -125,6 +134,10 @@ final class PageFont {
             }
             if (reader.resolve(descendant.get("W")) instanceof PdfArray w) {
                 cidWidths = page.cidWidths(w);
+            }
+            if (collection == null && reader.resolve(descendant.get("CIDSystemInfo")) instanceof PdfDictionary system
+                    && reader.resolve(system.get("Ordering")) instanceof PdfString ordering) {
+                collection = Cjk.collection(new String(ordering.getValue(), StandardCharsets.ISO_8859_1));
             }
         }
     }
@@ -148,9 +161,7 @@ final class PageFont {
             if (pos >= data.length) {
                 return false;
             }
-            size = !composite ? 1 : predefined != null ? Cjk.codeLength(predefined, data, pos)
-                    : encoding != null ? encoding.spaces.size(data, pos) : 2;
-            size = Math.max(1, Math.min(size, data.length - pos));
+            size = !composite ? 1 : Math.min(encoding != null ? encoding.spaces.size(data, pos) : 2, data.length - pos);
             code = 0;
             for (int i = 0; i < size; i++) {
                 code = code << 8 | (data[pos + i] & 0xFF);
@@ -180,7 +191,7 @@ final class PageFont {
 
     private String text(int size, long code) {
         if (toUnicode != null) {
-            String text = toUnicode.text(CMap.key(size, code));
+            String text = toUnicode.text(size, code);
             if (text != null) {
                 return text;
             }
@@ -188,24 +199,33 @@ final class PageFont {
         if (!composite) {
             return encoded((int) code);
         }
-        if (predefined != null) {
-            byte[] bytes = new byte[size];
-            for (int i = 0; i < size; i++) {
-                bytes[i] = (byte) (code >> 8 * (size - 1 - i));
-            }
-            return Cjk.decode(predefined, bytes);
+        String text = encoding != null ? encoding.encodedText(size, code) : null;
+        if (text != null) {
+            return text;
         }
-        return "";
+        if (utf16 && size == 2 && code != 0) {
+            return code >= 0xD800 && code <= 0xDFFF ? "\uFFFD" : String.valueOf((char) code);
+        }
+        return encoding != null && collection != null ? collection.text(cid(size, code)) : "";
     }
 
-    /** The text of a code of a simple font by its encoding. */
+    /**
+     * The text of a code of a simple font by its encoding. Where that says nothing the code is
+     * taken for text, as other readers do: glyphs made for one document often have just numbers
+     * for names.
+     */
     private String encoded(int code) {
         String name = differences.get(code);
         if (name != null) {
-            String text = GlyphNames.text(name);
-            return text == null ? "" : text;
+            if (name.equals(".notdef")) {
+                return "";
+            }
+            String text = GlyphNames.text(name, dingbats);
+            if (text != null) {
+                return text;
+            }
         }
-        char ch = table.charAt(code);
+        char ch = name == null && table.charAt(code) != 0 ? table.charAt(code) : fallback.charAt(code);
         return ch == 0 ? "" : String.valueOf(ch);
     }
 
@@ -213,12 +233,12 @@ final class PageFont {
         if (!composite) {
             return simpleWidth((int) code) * scale;
         }
-        long cid = hasCids ? code : -1;
-        if (encoding != null) {
-            cid = Math.max(0, encoding.cid(CMap.key(size, code)));
-        }
-        Double width = cid >= 0 && cidWidths != null ? cidWidths.get(cid) : null;
+        Double width = encoding != null && cidWidths != null ? cidWidths.get(cid(size, code)) : null;
         return (width != null ? width : defaultWidth) * scale;
+    }
+
+    private long cid(int size, long code) {
+        return Math.max(0, encoding.cid(CMap.key(size, code)));
     }
 
     private double simpleWidth(int code) {

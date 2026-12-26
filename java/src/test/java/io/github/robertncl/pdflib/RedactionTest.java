@@ -138,6 +138,36 @@ class RedactionTest {
     }
 
     @Test
+    void textOfDamagedOperatorsAndMissingFonts() {
+        // Viewers leave out the operator in the array, and show another font for the one that the page lacks.
+        record Case(String content, double x, double width, String left) {
+        }
+        for (Case test : List.of(new Case("[(AAA) Tj (BBB)] TJ", 42, 60, "AAA"), new Case("[(AAA) Tj (BBB)] TJ", 10, 25, "BBB"),
+                new Case("(D) Tj /F9 10 Tf 20 0 Td (AAABBB) Tj", 45, 2, "D"))) {
+            String content = "BT /F0 10 Tf 20 90 Td " + test.content() + " ET";
+            SharedObjectsTest.Pdf pdf = new SharedObjectsTest.Pdf()
+                    .put(5, "<</Length " + content.length() + ">>stream\n" + content + "\nendstream")
+                    .put(20, "<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>");
+            pdf.page = "/Contents 5 0 R/Resources<</Font<</F0 20 0 R>>>>";
+            Editor editor = new Editor(pdf.open());
+            editor.page(0).redact(test.x(), 85, test.width(), 15);
+            assertEquals(test.left(), new PdfReader(editor.toBytes()).extractText(0));
+        }
+    }
+
+    @Test
+    void textOfACjkFontLiesWhereTheWidthsOfItsCidsSay() {
+        String content = "BT /F0 10 Tf 20 90 Td (AB 12345 CD) Tj ET"; // each letter is 5 wide, and not 10, as the default is
+        SharedObjectsTest.Pdf pdf = new SharedObjectsTest.Pdf()
+                .put(5, "<</Length " + content.length() + ">>stream\n" + content + "\nendstream")
+                .put(20, "<</Type/Font/Subtype/Type0/Encoding/90ms-RKSJ-H/DescendantFonts[<</W[231 632 500]>>]>>");
+        pdf.page = "/Contents 5 0 R/Resources<</Font<</F0 20 0 R>>>>";
+        Editor editor = new Editor(pdf.open());
+        editor.page(0).redact(35.5, 85, 24, 15);
+        assertEquals("AB  CD", new PdfReader(editor.toBytes()).extractText(0));
+    }
+
+    @Test
     void hostileContent() throws Exception {
         // A form that draws itself, and deep nesting: drawn no more where they reach an area.
         Document doc = new Document();

@@ -1,0 +1,187 @@
+# Small pages and the text they have, the same in Python, Java and .NET.
+#
+# "= what the case is about", then the objects of the file, by number: "20 <<...>>", or "5 stream ..." for a stream
+# with that data, after its dictionary if that has entries. 5 is the content of the page, and the fonts F0 to F9 are
+# the objects 20 to 29. Last, "> text", where \n is a new line and \uXXXX the character with that number.
+
+= glyph names: variants, letters in one glyph, numbers
+20 <</Type/Font/Subtype/Type1/BaseFont/X/Encoding<</Differences[65/a.sc/f_i/T_h.liga/uni00410042/uni00e9.alt/u1F600/u0416_u0418]>>>>
+5 stream BT /F0 9 Tf (ABCDEFG) Tj ET
+> afiThABé😀ЖИ
+
+= glyph names: other languages, small capitals, old figures, other names of one glyph
+20 <</Type/Font/Subtype/Type1/BaseFont/X/Encoding<</Differences[65/alpha/afii10017/Aacutesmall/oneoldstyle/twosuperior/threeinferior/Germandbls/space/nbspace/hyphen/sfthyphen/fi/Delta/mu/lslash]>>>>
+5 stream BT /F0 9 Tf (ABCDEFGHIJKLMNO) Tj ET
+> αАá1²₃ẞ\u0020\u00A0-\u00AD\uFB01∆µł
+
+= glyph names: TeX
+20 <</Type/Font/Subtype/Type1/BaseFont/CMSY10/Encoding<</Differences[65/ff/dotlessj/epsilon1/arrowright/similar/lessorequalslant/parenleftbig/summationdisplay/radicalbigg/bardbl/angbracketleft]>>>>
+5 stream BT /F0 9 Tf (ABCDEFGHIJK) Tj ET
+> \uFB00ȷϵ→∼⩽(∑√‖⟨
+
+= glyph names that say nothing: the code is taken for text, but .notdef has none
+20 <</Type/Font/Subtype/Type3/FontMatrix[.001 0 0 .001 0 0]/Encoding<</Differences[65/g1/C66/uniD800/.notdef/nonsense.x/uni123/u12345678 146/x146]>>>>
+5 stream BT /F0 9 Tf (ABCDEFG\222) Tj ET
+> ABCEFG’
+
+= a code that the encoding of the font does not have is taken for text
+20 <</Type/Font/Subtype/Type1/BaseFont/X>>
+21 <</Type/Font/Subtype/Type1/BaseFont/X/Encoding/MacRomanEncoding>>
+5 stream BT /F0 9 Tf (it's \222\351) Tj /F1 9 Tf (\216\237) Tj ET
+> it’s ’Øéü
+
+= ZapfDingbats: its own encoding, its own names, and those of other fonts
+20 <</Type/Font/Subtype/Type1/BaseFont/ZapfDingbats>>
+21 <</Type/Font/Subtype/Type1/BaseFont/ZapfDingbats/Encoding<</Differences[65/a20/a1/A/a999]>>>>
+22 <</Type/Font/Subtype/Type1/BaseFont/X/Encoding<</Differences[65/a20]>>>>
+5 stream BT /F0 9 Tf (4!n\254\200) Tj /F1 9 Tf (ABCD) Tj /F2 9 Tf (A) Tj ET
+> ✔✁■①❨✔✁AA
+
+= Symbol: its own encoding, with nothing for the codes that it does not have
+20 <</Type/Font/Subtype/Type1/BaseFont/Symbol>>
+5 stream BT /F0 9 Tf (abg\200\346\345) Tj ET
+> αβγ⎛∑
+
+= ToUnicode: ranges over more than the last byte, to more than one byte of text
+20 <</Type/Font/Subtype/Type0/Encoding/Identity-H/ToUnicode 30 0 R/DescendantFonts[<<>>]>>
+30 stream 6 beginbfrange <0100> <02FF> <0041> <1000> <10FF> <00610062> <2000> <2FFF> <00FE> <3000> <3001> <D7FF> <3100> <3110> <FFFE> <3200> <3210> <D83DDFFF> endbfrange
+5 stream BT /F0 9 Tf <010001010201 10001001 20012002 30003001 31003101310232003201> Tj ET
+> ABłabacÿĀ퟿\uFFFD\uFFFE\uFFFF🟿🠀
+
+= ToUnicode: an array shorter than its range, a range that ends before it starts, and one of two lengths
+20 <</Type/Font/Subtype/Type3/Encoding<<>>/ToUnicode 30 0 R>>
+30 stream 4 beginbfrange <41> <44> [<0061> <00620063>] <46> <45> <0078> <47> <0048> <0078> <49> <49> [/fi] endbfrange
+5 stream BT /F0 9 Tf (ABCDEFGHI) Tj ET
+> abcCDEFGH\uFB01
+
+= ToUnicode: text of one byte, and of three
+20 <</Type/Font/Subtype/Type3/Encoding<<>>/ToUnicode 30 0 R>>
+30 stream 3 beginbfchar <41> <78> <42> <007900> <43> <> endbfchar 1 beginbfrange <44> <45> <7A> endbfrange
+5 stream BT /F0 9 Tf (ABCDE) Tj ET
+> xyz{
+
+= ToUnicode: codes of another size than those shown
+20 <</Type/Font/Subtype/Type0/Encoding/Identity-H/ToUnicode 30 0 R/DescendantFonts[<<>>]>>
+21 <</Type/Font/Subtype/Type1/BaseFont/X/ToUnicode 31 0 R>>
+30 stream 2 beginbfchar <01> <0041> <0002> <0042> endbfchar 1 beginbfrange <02> <04> <0061> endbfrange
+31 stream 1 beginbfrange <0041> <0043> <0061> endbfrange
+5 stream BT /F0 9 Tf <0001000200030103> Tj /F1 9 Tf (ABCD) Tj ET
+> ABbabcD
+
+= ToUnicode: U+0000 is no text, so the font's encoding counts
+20 <</Type/Font/Subtype/Type1/BaseFont/X/ToUnicode 30 0 R>>
+30 stream 4 beginbfchar <41> <0000> <42> <00000062> <43> <> <44> <00000000> endbfchar
+5 stream BT /F0 9 Tf (ABCDE) Tj ET
+> AbDE
+
+= ToUnicode by name: the codes are UTF-16, but for a simple font its encoding counts
+20 <</Type/Font/Subtype/Type0/Encoding/Identity-H/ToUnicode/Identity-H/DescendantFonts[<<>>]>>
+21 <</Type/Font/Subtype/Type1/BaseFont/X/Encoding/WinAnsiEncoding/ToUnicode/Identity-H>>
+22 <</Type/Font/Subtype/Type0/Encoding/Identity-H/ToUnicode/Other/DescendantFonts[<<>>]>>
+5 stream BT /F0 9 Tf <00410000D83D0416> Tj /F1 9 Tf (\351) Tj /F2 9 Tf <0041> Tj ET
+> A\uFFFDЖé
+
+= codes that are in no code space: as long as the shortest range that has the most of their bytes
+20 <</Type/Font/Subtype/Type0/Encoding 30 0 R/ToUnicode 31 0 R/DescendantFonts[<<>>]>>
+30 stream 3 begincodespacerange <00> <7F> <8140> <9FFC> <E00000> <E0FFFF> endcodespacerange
+31 stream 1 beginbfrange <00> <7F> <0000> endbfrange 5 beginbfchar <8140> <0031> <8120> <0032> <E04141> <0033> <FF> <0034> <9F> <0035> endbfchar
+5 stream BT /F0 9 Tf <41 8140 42 8120 43 E04141 44 FF 45 9F> Tj ET
+> A1B2C3D4E5
+
+= words in an array that are not objects are left out, and so are delimiters
+20 <</Type/Font/Subtype/Type1/BaseFont/X>>
+5 stream BT /F0 9 Tf [(A) Tj (B) 10 Tc > (C) } ) - 1e999 (D) true null (E)] TJ [(F)] TJ ET
+> ABCDEF
+
+= a font that the page does not have
+20 <</Type/Font/Subtype/Type1/BaseFont/X>>
+5 stream BT /F9 9 Tf (Hi \222) Tj /F0 9 Tf (!) Tj /F8 9 Tf (?) Tj ET
+> Hi ’!?
+
+= text shown again to look bold: once
+20 <</Type/Font/Subtype/Type1/BaseFont/Helvetica>>
+5 stream BT /F0 10 Tf 20 90 Td (Bold) Tj .3 0 Td (Bold) Tj .2 .3 Td (Bold) Tj ET BT /F0 10 Tf 60 90 Td (word) Tj ET BT /F0 10 Tf 60 90 Td (word) Tj ET
+> Bold word
+
+= text shown again further away, in another size, or other text: all of it
+20 <</Type/Font/Subtype/Type1/BaseFont/Helvetica>>
+5 stream BT /F0 10 Tf 20 90 Td (a) Tj 5.56 0 Td (a) Tj 5.56 0 Td /F0 11 Tf (a) Tj 10 0 Td /F0 10 Tf (i) Tj .5 0 Td (l) Tj ET BT /F0 10 Tf 30 Tz 60 90 Td (i) Tj (i) Tj ET
+> aaa il ii
+
+= marks before the first letter follow it, and others the letter before them
+20 <</Type/Font/Subtype/Type1/BaseFont/X/Widths[500 0 0]/FirstChar 65/Encoding<</Differences[65/e/acutecomb/gravecomb]>>>>
+5 stream BT /F0 10 Tf 20 90 Td (B) Tj (A) Tj (CA) Tj ET BT /F0 10 Tf 90 90 Td (BC) Tj (AA) Tj ET BT 20 60 Td (B) Tj ET BT 20 60 Td (A) Tj ET BT 25 60 Td (A) Tj ET
+> e\u0301\u0300e e\u0301\u0300e\ne\u0301e
+
+= marks on right-to-left letters stay before them, as seen from left to right
+20 <</Type/Font/Subtype/Type1/BaseFont/X/Widths[500 0 500]/FirstChar 65/Encoding<</Differences[65/afii57664/afii57798/afii57665]>>>>
+5 stream BT /F0 10 Tf 20 90 Td (B) Tj (A) Tj (C) Tj ET
+> \u05D1\u05D0\u05B7
+
+= text that goes back: a space that is less than its spacing, and widths below zero
+20 <</Type/Font/Subtype/Type1/BaseFont/X/Widths[50 500 -500 50]/FirstChar 65/FontDescriptor<</MissingWidth 500>>>>
+5 stream BT /F0 10 Tf 20 90 Td -5.5 Tw ( ) Tj 0 Tw (B) Tj ( ) Tj (B) Tj ET BT 20 60 Td -5.5 Tw ( ) Tj 0 Tw (A) Tj (D) Tj (B) Tj ET BT 90 30 Td (C) Tj (C) Tj ET
+> \u0020B B\n\u0020ADB\nCC
+
+= a known character collection: the text of its CIDs, of one character, more or none
+20 <</Type/Font/Subtype/Type0/Encoding/Identity-H/DescendantFonts[<</CIDSystemInfo<</Registry(Adobe)/Ordering(Japan1)>>>>]>>
+21 <</Type/Font/Subtype/Type0/Encoding/Identity-V/DescendantFonts[<</CIDSystemInfo<</Registry(Adobe)/Ordering(Korea1)>>>>]>>
+22 <</Type/Font/Subtype/Type0/Encoding/Identity-H/DescendantFonts[<</CIDSystemInfo<</Registry(Adobe)/Ordering(Identity)>>>>]>>
+5 stream BT /F0 9 Tf <034B 04B0 00E7 0022 0000 2067 EA60 046D> Tj /F1 9 Tf <1000> Tj /F2 9 Tf <1000> Tj ET
+> あ一\u0020AXIII逢琪
+
+= predefined CMaps by the widths of their CIDs, which tell where there is space
+20 <</Type/Font/Subtype/Type0/Encoding/90ms-RKSJ-H/DescendantFonts[<</W[231 632 500]>>]>>
+21 <</Type/Font/Subtype/Type0/Encoding/90ms-RKSJ-H/DescendantFonts[<<>>]>>
+5 stream BT /F0 10 Tf (AB) Tj 14 0 Td (CD) Tj 0 -20 Td /F1 10 Tf (AB) Tj 24 0 Td (CD) Tj 0 -20 Td /F0 10 Tf (\202\240A) Tj 15 0 Td (B) Tj ET
+> AB CD\nAB CD\nあAB
+
+= predefined CMaps: control codes are spaces, and codes without a character U+FFFD, also when cut off
+20 <</Type/Font/Subtype/Type0/Encoding/90ms-RKSJ-H/DescendantFonts[<<>>]>>
+21 <</Type/Font/Subtype/Type0/Encoding/UniJIS-UTF16-H/DescendantFonts[<<>>]>>
+22 <</Type/Font/Subtype/Type0/Encoding/UniJIS-UTF8-H/DescendantFonts[<<>>]>>
+23 <</Type/Font/Subtype/Type0/Encoding/UniJIS-UTF32-H/DescendantFonts[<<>>]>>
+5 stream BT /F0 9 Tf <41 01 42 8540 43 82> Tj /F1 9 Tf <0041 0001 0042 D83D0041 0043 DE00 00> Tj /F2 9 Tf <41 01 C3A9 C1A9 E09F80 EDA0A0 E38182 F09F9880 F4909090 E3> Tj /F3 9 Tf <00000041 0000D83D 0001F600 00110000 0000> Tj ET
+> A B\uFFFDC\uFFFDA B\uFFFDC\uFFFD\uFFFDA é\uFFFD\uFFFD\uFFFDあ😀\uFFFD\uFFFDA\uFFFD😀\uFFFD\uFFFD
+
+= predefined CMaps for vertical writing: arrows that are drawn turned, and private codes that stand for a character
+20 <</Type/Font/Subtype/Type0/Encoding/90ms-RKSJ-V/DescendantFonts[<<>>]>>
+21 <</Type/Font/Subtype/Type0/Encoding/UniCNS-UTF16-H/DescendantFonts[<<>>]>>
+5 stream BT /F0 9 Tf <81A8 81A9 8169> Tj /F1 9 Tf <F6B1 F8FF> Tj ET
+> →←（①\uF8FF
+
+= CMaps based on others: by their dictionary, or by an operator, but not by both, and each with its own CIDs first
+20 <</Type/Font/Subtype/Type0/Encoding 30 0 R/DescendantFonts[<</CIDSystemInfo<</Ordering(Japan1)>>>>]>>
+21 <</Type/Font/Subtype/Type0/Encoding 31 0 R/DescendantFonts[<<>>]>>
+22 <</Type/Font/Subtype/Type0/Encoding 32 0 R/DescendantFonts[<</CIDSystemInfo<</Ordering(Japan1)>>>>]>>
+30 stream /90ms-RKSJ-H usecmap 1 begincidrange <8540> <8541> 843 endcidrange 1 begincidchar <42> 1200 endcidchar
+31 <</UseCMap/UniJIS-UTF8-H>> stream /90ms-RKSJ-H usecmap 1 begincodespacerange <FFFF> <FFFF> endcodespacerange 1 begincidchar <42> 36 endcidchar
+32 <</UseCMap 30 0 R>> stream 1 begincidchar <43> 35 endcidchar
+5 stream BT /F0 9 Tf <41 42 8540 8541 82A2 8542> Tj /F1 9 Tf <41 42 E38182 FFFF> Tj /F2 9 Tf <41 42 43 8540> Tj ET
+> A一あぃい\uFFFDACあ\uFFFDA一Bあ
+
+= CMaps based on others: a base of a base counts only if it is known by its name, and none that is the CMap itself
+20 <</Type/Font/Subtype/Type0/Encoding 30 0 R/DescendantFonts[<</CIDSystemInfo<</Ordering(Japan1)>>>>]>>
+21 <</Type/Font/Subtype/Type0/Encoding 33 0 R/DescendantFonts[<</CIDSystemInfo<</Ordering(Japan1)>>>>]>>
+22 <</Type/Font/Subtype/Type0/Encoding/Identity-H/ToUnicode 34 0 R/DescendantFonts[<<>>]>>
+30 <</UseCMap 31 0 R>> stream 1 begincidchar <0001> 34 endcidchar
+31 <</UseCMap 32 0 R>> stream 1 begincidchar <0002> 35 endcidchar
+32 stream 1 begincidchar <0003> 36 endcidchar
+33 <</UseCMap 33 0 R>> stream 1 begincidchar <0001> 34 endcidchar
+34 <</UseCMap 35 0 R>> stream 1 beginbfchar <0001> <0061> endbfchar
+35 stream 2 beginbfchar <0001> <0062> <0002> <0063> endbfchar
+5 stream BT /F0 9 Tf <0001 0002 0003> Tj /F1 9 Tf <0001> Tj /F2 9 Tf <0001 0002> Tj ET
+> ABAac
+
+= an encoding with the operators for text: these are the CIDs, whose widths count
+20 <</Type/Font/Subtype/Type0/Encoding 30 0 R/ToUnicode/Identity-H/DescendantFonts[<</W[3 [250 300 400]]>>]>>
+21 <</Type/Font/Subtype/Type0/Encoding 30 0 R/DescendantFonts[<</CIDSystemInfo<</Ordering(Japan1)>>>>]>>
+30 stream 1 begincodespacerange <0000> <FFFF> endcodespacerange 1 beginbfchar <0041> <0003> endbfchar 1 beginbfrange <0042> <0043> <0004> endbfrange
+5 stream BT /F0 10 Tf <0041 0042> Tj 9 0 Td <0043> Tj 0 -20 Td /F1 10 Tf <0041 0043 0044> Tj ET
+> AB C\n"$
+
+= an encoding that is not known: codes of two bytes, as wide as the default says
+20 <</Type/Font/Subtype/Type0/Encoding/Nonsense-H/DescendantFonts[<</CIDSystemInfo<</Ordering(Japan1)>>/DW 500/W[0 9999 2000]>>]>>
+21 <</Type/Font/Subtype/Type1/BaseFont/X>>
+5 stream BT /F0 10 Tf <0041 0042> Tj /F1 10 Tf (a) Tj ET
+> a

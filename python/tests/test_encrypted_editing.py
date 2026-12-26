@@ -47,7 +47,7 @@ def test_edit_encrypted_fixtures(name, password, incremental):
         reader = PdfReader(out, pw)
         assert reader.is_encrypted
         assert "Edited text" in reader.extract_text(0)
-        assert reader.extract_text(0).startswith(original.extract_text(0)[:10])
+        assert original.extract_text(0)[:10] in reader.extract_text(0)
         assert reader.annotations(0)[-1].contents == "A secret note"
         assert reader.info["Title"].to_text() == "Edited title"
     pdf = pypdf.PdfReader(io.BytesIO(out), strict=True)

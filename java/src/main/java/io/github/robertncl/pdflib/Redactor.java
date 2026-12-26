@@ -380,7 +380,7 @@ final class Redactor {
                 }
                 case "Tf" -> {
                     if (args.size() >= 2 && args.get(args.size() - 2) instanceof PdfName name) {
-                        ts.font = extractor.font(resources, name.getValue());
+                        ts.font = extractor.font(resources, name.getValue(), null);
                         Double size = TextExtractor.number(args.get(args.size() - 1));
                         ts.size = size != null ? size : 0.0;
                     }
