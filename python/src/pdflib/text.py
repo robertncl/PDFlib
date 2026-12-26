@@ -1,46 +1,43 @@
 """Text extraction, implemented from ISO 32000-1:2008 section 9 ("Text"):
-text objects and operators (9.4), text state (9.3), simple fonts and their
-encodings (9.6.6, Annex D), composite fonts and CMaps (9.7), and ToUnicode
-CMaps (9.10).
+text objects and operators (9.4) and text state (9.3). The fonts are read by
+``_fonts`` and their CMaps by ``_cmap``.
 
 The extractor runs a page's content stream, works out where each piece of
 text lands on the page, and then reads the pieces back in lines, top to
 bottom and left to right, adding a space where a gap is wider than about
 half a space. Form XObjects are followed.
 
-Untrusted files: the work for one page is capped at
-:data:`MAX_OPERATIONS` content operators and :data:`MAX_CONTENT_BYTES` bytes
-of content, counting those in forms each time a form is drawn, so a file of
-forms that draw each other many times over cannot run for hours, and neither
-can a small form of nothing but white space drawn again and again. Past either
-cap, :class:`PdfSyntaxError` is raised. Each stream (contents, form or CMap) is
+Untrusted files: the work for one page is capped at :data:`MAX_OPERATIONS`
+content operators and :data:`MAX_CONTENT_BYTES` bytes of content, counting
+those in forms each time a form is drawn, so a file of forms that draw each
+other many times over cannot run for hours, and neither can a small form of
+nothing but white space drawn again and again. Long operands, long strings and
+fonts count as more operators, by the work they are. Past either cap,
+:class:`PdfSyntaxError` is raised. Each stream (contents, form or CMap) is
 decoded once per page, however often it is used.
 """
 
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Callable, Iterator
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Iterator
 
-from . import _cjk
-from ._encodings import ENCODINGS, NAMES
-from ._standard14 import FONTS as _STANDARD14
-from ._standard14 import WIN_ANSI as _WIN_ANSI_CODES
-from .errors import PdfError, PdfSyntaxError
+from ._cmap import CMap
+from ._content import operations
+from ._fonts import CidWidths, Font, number, read_differences
 from ._unicode import is_marks, is_sign, to_logical, to_visual
+from .errors import PdfError, PdfSyntaxError
 from .objects import (
     PdfArray,
     PdfDictionary,
     PdfInteger,
     PdfName,
     PdfObject,
-    PdfReal,
     PdfReference,
     PdfStream,
     PdfString,
 )
-from .parser import Parser, _OUT_OF_RANGE, _parse_number
 
 if TYPE_CHECKING:
     from .reader import PdfReader
@@ -48,14 +45,16 @@ if TYPE_CHECKING:
 __all__ = ["TextChunk", "extract_text", "extract_chunks", "parse_content", "content_operations", "MAX_OPERATIONS",
            "MAX_CONTENT_BYTES"]
 
-#: The most content operators run to extract one page's text.
+#: The most content operators run to extract one page's text. These count as more
+#: operators: every eight objects in the operands of one, every four bytes of text
+#: shown, each string of a TJ operator, and each font (as a hundred).
 MAX_OPERATIONS = 2_000_000
 #: The most bytes of content read to extract one page's text: the page's
 #: content streams, and each form's content every time the form is drawn.
 MAX_CONTENT_BYTES = 256 * 1024 * 1024
 _MAX_FORM_DEPTH = 16
-_MAX_GLYPHS = 65536  # glyphs a font remembers; a composite font has billions of codes
 _MAX_STATE_DEPTH = 256
+_FONT_WORK = 100
 
 Matrix = tuple  # (a, b, c, d, e, f)
 _IDENTITY: Matrix = (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
@@ -77,7 +76,7 @@ def parse_content(data: bytes) -> Iterator[tuple[str, list[PdfObject]]]:
     whose operand is the image dictionary; the image data is skipped. Parsing
     stops quietly at malformed data, as viewers do, keeping what came before.
     """
-    for op, operands, _, _ in content_operations(data):
+    for op, operands, _, _, _ in operations(data):
         yield op, operands
 
 
@@ -85,484 +84,8 @@ def content_operations(data: bytes) -> Iterator[tuple[str, list[PdfObject], int,
     """As :func:`parse_content`, with where each operation starts and ends in
     ``data``: from its first operand (or its operator) to the end of its
     operator, or of the image data for ``BI``."""
-    parser = Parser(data)
-    operands: list[PdfObject] = []
-    n = len(data)
-    start = -1
-    while True:
-        try:
-            parser.skip_whitespace()
-            if parser.pos >= n:
-                return
-            if start < 0:
-                start = parser.pos
-            c = data[parser.pos]
-            if c in b"/(<[":
-                operands.append(parser.parse_object())
-                continue
-            if c in b")>]{}":
-                parser.pos += 1  # a stray delimiter
-                continue
-            token = parser.read_token()
-            number = _parse_number(token)
-            if number is not None and number is not _OUT_OF_RANGE:
-                operands.append(number)
-                continue
-            if number is _OUT_OF_RANGE:
-                operands.append(PdfReal(0.0))
-                continue
-            operator = token.decode("latin-1")
-            if operator in ("true", "false", "null"):
-                operands.append(Parser(token).parse_object())
-                continue
-            if operator == "BI":
-                image = _inline_image(parser)
-                yield "BI", [image], start, parser.pos
-            else:
-                yield operator, operands, start, parser.pos
-            operands = []
-            start = -1
-        except PdfError:
-            return
-
-
-def _inline_image(parser: Parser) -> PdfDictionary:
-    """Read an inline image's dictionary and skip its data, up to and including EI (8.9.7)."""
-    data = parser.data
-    image = PdfDictionary()
-    while True:
-        parser.skip_whitespace()
-        if parser.pos >= len(data):
-            raise PdfSyntaxError("inline image without ID")
-        if data[parser.pos] == 0x2F:  # a key
-            key = parser.parse_object()
-            image[key.value] = parser.parse_object()  # type: ignore[union-attr]
-            continue
-        token = parser.read_token()
-        if token != b"ID":
-            raise PdfSyntaxError("inline image without ID")
-        break
-    pos = parser.pos + 1  # one white-space byte follows ID
-    # The data ends at EI with white space before it and white space or the end after it.
-    while True:
-        found = data.find(b"EI", pos)
-        if found < 0:
-            parser.pos = len(data)
-            return image
-        before = data[found - 1] if found > 0 else 0x20
-        after = data[found + 2] if found + 2 < len(data) else 0x20
-        if before in b"\x00\t\n\x0c\r " and after in b"\x00\t\n\x0c\r ":
-            parser.pos = found + 2
-            return image
-        pos = found + 1
-
-
-# -- CMaps ---------------------------------------------------------------------
-
-class CMap:
-    """The parts of a CMap (9.7.5, 9.10.3) text extraction needs.
-
-    ``codespace`` gives how many bytes each code has; ``unicode`` maps codes to
-    text (ToUnicode); ``cids`` maps codes to CIDs (an embedded encoding CMap).
-    """
-
-    def __init__(self) -> None:
-        self.codespace: list[tuple[int, int, int]] = []  # (byte count, low, high)
-        self.unicode: dict[tuple[int, int], str] = {}  # (byte count, code) -> text
-        self.cid_single: dict[tuple[int, int], int] = {}
-        self.cid_ranges: list[tuple[int, int, int, int]] = []  # (byte count, low, high, first CID)
-
-    @classmethod
-    def parse(cls, data: bytes) -> "CMap":
-        cmap = cls()
-        for operator, operands in parse_content(data):
-            if operator == "endcodespacerange":
-                for low, high in _groups(operands, 2):
-                    if isinstance(low, PdfString) and isinstance(high, PdfString) and \
-                            1 <= len(low.value) == len(high.value) <= 4:
-                        cmap.codespace.append((len(low.value), _int(low.value), _int(high.value)))
-            elif operator == "endbfchar":
-                for src, dst in _groups(operands, 2):
-                    if isinstance(src, PdfString) and 1 <= len(src.value) <= 4:
-                        text = _utf16(dst)
-                        if text is not None:
-                            cmap.unicode[(len(src.value), _int(src.value))] = text
-            elif operator == "endbfrange":
-                for low, high, dst in _groups(operands, 3):
-                    cmap._bf_range(low, high, dst)
-            elif operator == "endcidchar":
-                for src, cid in _groups(operands, 2):
-                    if isinstance(src, PdfString) and 1 <= len(src.value) <= 4 and isinstance(cid, PdfInteger):
-                        cmap.cid_single[(len(src.value), _int(src.value))] = cid.value
-            elif operator == "endcidrange":
-                for low, high, cid in _groups(operands, 3):
-                    if isinstance(low, PdfString) and isinstance(high, PdfString) and \
-                            1 <= len(low.value) == len(high.value) <= 4 and isinstance(cid, PdfInteger):
-                        cmap.cid_ranges.append((len(low.value), _int(low.value), _int(high.value), cid.value))
-        return cmap
-
-    def _bf_range(self, low: PdfObject, high: PdfObject, dst: PdfObject) -> None:
-        if not (isinstance(low, PdfString) and isinstance(high, PdfString)):
-            return
-        size = len(low.value)
-        if not 1 <= size == len(high.value) <= 4:
-            return
-        # Only the last byte varies within a range (9.10.3), so a range holds at most 256 codes.
-        if low.value[:-1] != high.value[:-1] or low.value[-1] > high.value[-1]:
-            return
-        first = _int(low.value)
-        count = high.value[-1] - low.value[-1] + 1
-        if isinstance(dst, PdfArray):
-            for i in range(min(count, len(dst))):
-                text = _utf16(dst[i])
-                if text is not None:
-                    self.unicode[(size, first + i)] = text
-        elif isinstance(dst, PdfString) and dst.value:
-            base = dst.value
-            for i in range(count):
-                # The last byte of the destination is incremented for each code.
-                value = base[:-1] + bytes([(base[-1] + i) & 0xFF])
-                text = _utf16(PdfString(value))
-                if text is not None:
-                    self.unicode[(size, first + i)] = text
-
-    def code_length(self, data: bytes, pos: int) -> int:
-        """How many bytes the code starting at ``data[pos]`` has (9.7.6.2)."""
-        if not self.codespace:
-            return 2
-        for length in (1, 2, 3, 4):
-            if pos + length > len(data):
-                break
-            value = _int(data[pos : pos + length])
-            for size, low, high in self.codespace:
-                if size == length and _in_range(value, low, high, length):
-                    return length
-        # Not in any range: use the shortest length a range has (9.7.6.3).
-        return min(size for size, _, _ in self.codespace)
-
-    def cid(self, size: int, code: int) -> int | None:
-        cid = self.cid_single.get((size, code))
-        if cid is not None:
-            return cid
-        for range_size, low, high, first in self.cid_ranges:
-            if range_size == size and low <= code <= high:
-                return first + code - low
-        return None
-
-
-def _in_range(value: int, low: int, high: int, length: int) -> bool:
-    """A code space range is checked byte by byte (9.7.6.2)."""
-    for shift in range(8 * (length - 1), -1, -8):
-        byte = (value >> shift) & 0xFF
-        if not (low >> shift) & 0xFF <= byte <= (high >> shift) & 0xFF:
-            return False
-    return True
-
-
-def _groups(items: list[PdfObject], size: int) -> Iterator[tuple[PdfObject, ...]]:
-    for i in range(0, len(items) - size + 1, size):
-        yield tuple(items[i : i + size])
-
-
-def _int(data: bytes) -> int:
-    return int.from_bytes(data, "big")
-
-
-def _utf16(obj: PdfObject) -> str | None:
-    """A ToUnicode destination: UTF-16BE bytes (9.10.3); a name gives a glyph name."""
-    if isinstance(obj, PdfString):
-        value = obj.value
-        if len(value) % 2:
-            value = value + b"\x00"
-        return value.decode("utf-16-be", errors="replace")
-    if isinstance(obj, PdfName):
-        return _glyph_text(obj.value)
-    return None
-
-
-def _glyph_text(name: str) -> str | None:
-    """The text for a glyph name: from the table, or uniXXXX / uXXXX[XX] (Annex D, AGL rules)."""
-    cp = NAMES.get(name)
-    if cp is not None:
-        return chr(cp)
-    base = name.split(".", 1)[0]  # 'a.sc' is a variant of 'a'
-    if base != name:
-        cp = NAMES.get(base)
-        if cp is not None:
-            return chr(cp)
-    if base.startswith("uni") and len(base) >= 7 and (len(base) - 3) % 4 == 0:
-        chars = []
-        for i in range(3, len(base), 4):
-            part = base[i : i + 4]
-            if not _is_hex(part):
-                return None
-            value = int(part, 16)
-            if 0xD800 <= value <= 0xDFFF:
-                return None
-            chars.append(chr(value))
-        return "".join(chars)
-    if base.startswith("u") and 5 <= len(base) <= 7 and _is_hex(base[1:]):
-        value = int(base[1:], 16)
-        if value <= 0x10FFFF and not 0xD800 <= value <= 0xDFFF:
-            return chr(value)
-    return None
-
-
-def _is_hex(text: str) -> bool:
-    return bool(text) and all(c in "0123456789ABCDEF" for c in text)
-
-
-# -- fonts -----------------------------------------------------------------------
-
-_STANDARD_ALIASES = {
-    "Arial": "Helvetica", "Arial,Bold": "Helvetica-Bold", "Arial,Italic": "Helvetica-Oblique",
-    "Arial,BoldItalic": "Helvetica-BoldOblique", "TimesNewRoman": "Times-Roman",
-    "TimesNewRoman,Bold": "Times-Bold", "TimesNewRoman,Italic": "Times-Italic",
-    "TimesNewRoman,BoldItalic": "Times-BoldItalic", "CourierNew": "Courier",
-    "CourierNew,Bold": "Courier-Bold", "CourierNew,Italic": "Courier-Oblique",
-    "CourierNew,BoldItalic": "Courier-BoldOblique",
-}
-
-
-def _parse_cmap(reader: "PdfReader", stream: PdfStream) -> "CMap | None":
-    """An embedded CMap; None if it cannot be read."""
-    try:
-        return CMap.parse(reader.decode_stream(stream))
-    except PdfError:
-        return None
-
-
-class _Font:
-    """What extraction needs from a font: code lengths, text and widths."""
-
-    def __init__(self, reader: "PdfReader", font: PdfDictionary,
-                 cmap: "Callable[[PdfStream], CMap | None] | None" = None) -> None:
-        r = reader.resolve
-        if cmap is None:
-            cmap = lambda stream: _parse_cmap(reader, stream)  # noqa: E731
-        self._glyphs: dict[tuple[int, int], tuple[str, float, bool]] = {}
-        self.composite = font.get("Subtype") == PdfName("Type0")
-        self.to_unicode: CMap | None = None
-        to_unicode = r(font.get("ToUnicode"))
-        if isinstance(to_unicode, PdfStream):
-            self.to_unicode = cmap(to_unicode)
-        # Glyph space to text space: 1/1000, except Type 3 fonts, which give a FontMatrix.
-        self.scale = 0.001
-        if font.get("Subtype") == PdfName("Type3"):
-            matrix = r(font.get("FontMatrix"))
-            if isinstance(matrix, PdfArray) and len(matrix) == 6:
-                value = _number(r(matrix[0]))
-                if value is not None and math.isfinite(value):
-                    self.scale = value
-        if self.composite:
-            self._init_composite(reader, font, cmap)
-        else:
-            self._init_simple(reader, font)
-
-    # simple fonts (9.6)
-
-    def _init_simple(self, reader: "PdfReader", font: PdfDictionary) -> None:
-        r = reader.resolve
-        base_font = r(font.get("BaseFont"))
-        name = base_font.value if isinstance(base_font, PdfName) else ""
-        if len(name) > 7 and name[6] == "+":  # a subset prefix, such as ABCDEF+
-            name = name[7:]
-        standard = _STANDARD_ALIASES.get(name, name)
-        self.standard = _STANDARD14.get(standard)
-
-        # The base encoding: the font's own for Symbol and ZapfDingbats, else StandardEncoding.
-        if standard == "Symbol":
-            table = list(ENCODINGS["Symbol"])
-        elif standard == "ZapfDingbats":
-            table = [0] * 256
-        else:
-            table = list(ENCODINGS["Standard"])
-        encoding = r(font.get("Encoding"))
-        differences = None
-        if isinstance(encoding, PdfDictionary):
-            base = r(encoding.get("BaseEncoding"))
-            if isinstance(base, PdfName):
-                table = self._base(base.value, table)
-            differences = r(encoding.get("Differences"))
-        elif isinstance(encoding, PdfName):
-            table = self._base(encoding.value, table)
-        self.codes = [chr(v) if v else "" for v in table]
-        if isinstance(differences, PdfArray):
-            code = 0
-            for item in differences:
-                item = r(item)
-                if isinstance(item, PdfInteger):
-                    code = item.value
-                elif isinstance(item, PdfName):
-                    if 0 <= code <= 255:
-                        self.codes[code] = _glyph_text(item.value) or ""
-                    code += 1
-
-        self.widths: dict[int, float] = {}
-        first = r(font.get("FirstChar"))
-        widths = r(font.get("Widths"))
-        if isinstance(first, PdfInteger) and isinstance(widths, PdfArray):
-            for i, w in enumerate(widths):
-                value = _number(r(w))
-                if value is not None and 0 <= first.value + i <= 255:
-                    self.widths[first.value + i] = value
-        self.missing_width = 0.0
-        descriptor = r(font.get("FontDescriptor"))
-        if isinstance(descriptor, PdfDictionary):
-            value = _number(r(descriptor.get("MissingWidth")))
-            if value is not None:
-                self.missing_width = value
-
-    @staticmethod
-    def _base(name: str, default: list[int]) -> list[int]:
-        key = {"StandardEncoding": "Standard", "WinAnsiEncoding": "WinAnsi",
-               "MacRomanEncoding": "MacRoman"}.get(name)
-        return list(ENCODINGS[key]) if key else default
-
-    # composite fonts (9.7)
-
-    def _init_composite(self, reader: "PdfReader", font: PdfDictionary,
-                        cmap: "Callable[[PdfStream], CMap | None]") -> None:
-        r = reader.resolve
-        self.encoding: CMap | None = None
-        self.identity = True
-        self.predefined: str | None = None  # the codes' encoding, for a predefined CJK CMap
-        encoding = r(font.get("Encoding"))
-        if isinstance(encoding, PdfStream):
-            self.encoding = cmap(encoding)
-            self.identity = self.encoding is None
-        elif isinstance(encoding, PdfName):
-            name = encoding.value
-            self.identity = name in ("Identity-H", "Identity-V")
-            # Other predefined CMaps (9.7.5.2, Table 118): the codes are text in a known encoding.
-            self.predefined = None if self.identity else _cjk.kind(name)
-        self.default_width = 1000.0
-        self.cid_widths: dict[int, float] = {}
-        self.cid_width_ranges: list[tuple[int, int, float]] = []
-        descendants = r(font.get("DescendantFonts"))
-        descendant = r(descendants[0]) if isinstance(descendants, PdfArray) and len(descendants) else None
-        if isinstance(descendant, PdfDictionary):
-            dw = _number(r(descendant.get("DW")))
-            if dw is not None:
-                self.default_width = dw
-            w = r(descendant.get("W"))
-            if isinstance(w, PdfArray):
-                self._parse_w(reader, w)
-
-    def _parse_w(self, reader: "PdfReader", w: PdfArray) -> None:
-        """The W array (9.7.4.3): ``c [w1 w2 ...]`` or ``c_first c_last w``."""
-        items = [reader.resolve(x) for x in w]
-        i = 0
-        while i + 1 < len(items):
-            first = items[i]
-            if not isinstance(first, PdfInteger):
-                break
-            following = items[i + 1]
-            if isinstance(following, PdfArray):
-                for j, value in enumerate(following):
-                    number = _number(reader.resolve(value))
-                    if number is not None:
-                        self.cid_widths.setdefault(first.value + j, number)
-                i += 2
-            elif i + 2 < len(items) and isinstance(following, PdfInteger):
-                number = _number(items[i + 2])
-                if number is not None:
-                    self.cid_width_ranges.append((first.value, following.value, number))
-                i += 3
-            else:
-                break
-
-    # common
-
-    def split(self, data: bytes) -> list[tuple[int, int]]:
-        """The codes in a string, as (byte count, code)."""
-        if not self.composite:
-            return [(1, b) for b in data]
-        codes = []
-        pos = 0
-        cmap = self.encoding
-        while pos < len(data):
-            if cmap is not None:
-                length = cmap.code_length(data, pos)
-            elif self.predefined is not None:
-                length = _cjk.code_length(self.predefined, data, pos)
-            else:
-                length = 2
-            length = max(1, min(length, len(data) - pos))
-            codes.append((length, _int(data[pos : pos + length])))
-            pos += length
-        return codes
-
-    def text(self, size: int, code: int) -> str:
-        if self.to_unicode is not None:
-            text = self.to_unicode.unicode.get((size, code))
-            if text is not None:
-                return text
-        if not self.composite:
-            return self.codes[code]
-        if self.predefined is not None:
-            return _cjk.decode(self.predefined, code.to_bytes(size, "big"))
-        return ""
-
-    def width(self, size: int, code: int) -> float:
-        """The glyph's advance in text space units (before the font size)."""
-        if not self.composite:
-            w = self.widths.get(code)
-            if w is None:
-                if self.standard is not None:
-                    w = float(self._standard_width(code))
-                else:
-                    w = self.missing_width
-            return w * self.scale
-        cid = code
-        if not self.identity and self.encoding is not None:
-            found = self.encoding.cid(size, code)
-            cid = found if found is not None else 0
-        elif not self.identity:
-            return self.default_width * self.scale  # a predefined CMap: the CID is not known
-        w = self.cid_widths.get(cid)
-        if w is None:
-            w = self.default_width
-            for low, high, value in self.cid_width_ranges:
-                if low <= cid <= high:
-                    w = value
-                    break
-        return w * self.scale
-
-    def _standard_width(self, code: int) -> int:
-        """Width from the standard 14 metrics, which are indexed by WinAnsi code (or built-in code)."""
-        symbolic, _, _, _, _, widths = self.standard
-        if symbolic:
-            return widths[code]
-        char = self.codes[code]
-        if len(char) == 1:
-            win = _WIN_ANSI_CODES.get(ord(char))
-            if win is not None:
-                return widths[win]
-        return 0
-
-    def is_space(self, size: int, code: int) -> bool:
-        """Word spacing applies to the single-byte code 32 (9.3.3)."""
-        return size == 1 and code == 32
-
-    def glyph(self, size: int, code: int) -> tuple[str, float, bool]:
-        """A code's text, width and whether word spacing applies, worked out once
-        for each of the first :data:`_MAX_GLYPHS` codes the font shows."""
-        key = (size, code)
-        found = self._glyphs.get(key)
-        if found is None:
-            found = (self.text(size, code), self.width(size, code), self.is_space(size, code))
-            if len(self._glyphs) < _MAX_GLYPHS:
-                self._glyphs[key] = found
-        return found
-
-
-def _number(obj: PdfObject | None) -> float | None:
-    if isinstance(obj, PdfInteger):
-        return float(obj.value)
-    if isinstance(obj, PdfReal):
-        return obj.value
-    return None
+    for op, operands, start, end, _ in operations(data):
+        yield op, operands, start, end
 
 
 # -- running content ---------------------------------------------------------------
@@ -587,11 +110,15 @@ class TextChunk:
     space_width: float
 
 
+def _placed(chunk: TextChunk, x: float, y: float, end_x: float, end_y: float) -> TextChunk:
+    return TextChunk(chunk.text, x, y, end_x, end_y, chunk.size, chunk.space_width)
+
+
 class _TextState:
     __slots__ = ("font", "size", "char_spacing", "word_spacing", "scale", "leading", "rise")
 
     def __init__(self) -> None:
-        self.font: _Font | None = None
+        self.font: Font | None = None
         self.size = 0.0
         self.char_spacing = 0.0
         self.word_spacing = 0.0
@@ -627,11 +154,21 @@ class _Extractor:
         self._actual_chunk = -1
         self.operations = 0
         self.content_bytes = 0
-        self._fonts: dict[int, _Font | None] = {}  # by id of the font dictionary
+        self.glyphs = 0  # that the fonts remember
         self._form_stack: list[int] = []
-        # Decoded streams and parsed CMaps, by id of the stream (kept with it, so the id stays its own).
+        # What was read for the page, by the identity of the object it was read from (kept with it, so
+        # that the identity stays its own): fonts, decoded streams, CMaps, and arrays that fonts share.
+        self._fonts: dict[int, tuple[PdfDictionary, Font | None]] = {}
         self._decoded: dict[int, tuple[PdfStream, bytes | None]] = {}
         self._cmaps: dict[int, tuple[PdfStream, CMap | None]] = {}
+        self._differences: dict[int, tuple[PdfArray, dict[int, str]]] = {}
+        self._cid_widths: dict[int, tuple[PdfArray, CidWidths]] = {}
+
+    def count(self, work: int) -> None:
+        """Count work as a number of operators."""
+        self.operations += work
+        if self.operations > MAX_OPERATIONS:
+            raise PdfSyntaxError(f"page content runs more than {MAX_OPERATIONS} operators")
 
     def count_bytes(self, size: int) -> None:
         self.content_bytes += size
@@ -652,7 +189,24 @@ class _Extractor:
     def cmap(self, stream: PdfStream) -> CMap | None:
         entry = self._cmaps.get(id(stream))
         if entry is None:
-            entry = self._cmaps[id(stream)] = (stream, _parse_cmap(self.reader, stream))
+            cmap, size = self.reader._cmaps.get(stream)
+            self.count_bytes(size)
+            self.count(cmap.work if cmap is not None else 0)
+            entry = self._cmaps[id(stream)] = (stream, cmap)
+        return entry[1]
+
+    def differences(self, array: PdfArray) -> dict[int, str]:
+        entry = self._differences.get(id(array))
+        if entry is None:
+            self.count(len(array) // 8)
+            entry = self._differences[id(array)] = (array, read_differences(self.reader, array))
+        return entry[1]
+
+    def cid_widths(self, array: PdfArray) -> CidWidths:
+        entry = self._cid_widths.get(id(array))
+        if entry is None:
+            self.count(len(array) // 8)
+            entry = self._cid_widths[id(array)] = (array, CidWidths(self.reader, array))
         return entry[1]
 
     def run(self, data: bytes, resources: PdfDictionary | None, ctm: Matrix) -> None:
@@ -663,10 +217,8 @@ class _Extractor:
         tlm: Matrix = _IDENTITY
         self.count_bytes(len(data))
         base = len(self._open)
-        for op, args in parse_content(data):
-            self.operations += 1
-            if self.operations > MAX_OPERATIONS:
-                raise PdfSyntaxError(f"page content runs more than {MAX_OPERATIONS} operators")
+        for op, args, _, _, size in operations(data):
+            self.count(1 + size // 8)
             if op in _MOVES:
                 self._line += 1
             if op == "q":
@@ -684,10 +236,10 @@ class _Extractor:
             elif op == "Tf":
                 if len(args) >= 2 and isinstance(args[-2], PdfName):
                     ts.font = self._font(resources, args[-2].value)
-                    size = _number(args[-1])
-                    ts.size = size if size is not None else 0.0
+                    value = number(args[-1])
+                    ts.size = value if value is not None else 0.0
             elif op in ("Tc", "Tw", "Tz", "TL", "Ts"):
-                value = _number(args[-1]) if args else None
+                value = number(args[-1]) if args else None
                 if value is not None:
                     if op == "Tc":
                         ts.char_spacing = value
@@ -727,9 +279,10 @@ class _Extractor:
                         continue
                     for item in items:
                         if isinstance(item, PdfString):
+                            self.count(1)
                             tm = self._show(item.value, ts, tm, ctm)
                         else:
-                            adjust = _number(item)
+                            adjust = number(item)
                             if adjust is not None and ts.font is not None:
                                 tx = -adjust / 1000 * ts.size * ts.scale
                                 tm = _multiply((1.0, 0.0, 0.0, 1.0, tx, 0.0), tm)
@@ -784,32 +337,28 @@ class _Extractor:
 
     def _show(self, data: bytes, ts: _TextState, tm: Matrix, ctm: Matrix) -> Matrix:
         font = ts.font
-        if font is None:
+        if font is None or not data:
             return tm
-        codes = font.split(data)
-        if not codes:
-            return tm
+        self.count(len(data) // 4)
         size_matrix = (ts.size * ts.scale, 0.0, 0.0, ts.size, 0.0, ts.rise)
         start = _multiply(_multiply(size_matrix, tm), ctm)
         parts = []
-        glyph, size, scale = font.glyph, ts.size, ts.scale
-        char_spacing, word_spacing = ts.char_spacing, ts.word_spacing
+        units = 0  # of long texts that single codes stand for
+        size, scale, char_spacing, word_spacing = ts.size, ts.scale, ts.char_spacing, ts.word_spacing
         a, b, c, d, e, f = tm
-        for length, code in codes:
-            text, width, space = glyph(length, code)
-            parts.append(text if len(text) < 2 else to_visual(text))
+        for _, text, width, space, long in font.glyphs(data):
+            parts.append(text)
+            units += long
             tx = (width * size + (char_spacing + (word_spacing if space else 0.0))) * scale
             # tm = _multiply((1, 0, 0, 1, tx, 0), tm), written out: the same arithmetic, without a call a glyph.
             a, b, c, d, e, f = (1.0 * a + 0.0 * c, 1.0 * b + 0.0 * d, 0.0 * a + 1.0 * c, 0.0 * b + 1.0 * d,
                                 tx * a + 0.0 * c + e, tx * b + 0.0 * d + f)
+        self.count(units // 4)
         tm = (a, b, c, d, e, f)
         end = _multiply(_multiply(size_matrix, tm), ctm)
         # The size on the page: the length of the text space's vertical unit.
         size = math.hypot(start[2], start[3])
-        space = font.width(1, 32) if not font.composite else 0.0
-        if space <= 0:
-            space = 0.25 * (1000 * font.scale if font.scale > 0 else 1)
-        space_width = space * math.hypot(start[0], start[1])
+        space_width = font.space * math.hypot(start[0], start[1])
         text = "".join(parts)
         rise_x, rise_y = ts.rise * (tm[2] * ctm[0] + tm[3] * ctm[2]), ts.rise * (tm[2] * ctm[1] + tm[3] * ctm[3])
         if self._actual is not None:
@@ -836,9 +385,9 @@ class _Extractor:
         if abs(ox * (y - chunk.y) - oy * (x - chunk.x)) > 0.5 * chunk.size:
             return
         if ox * (x - chunk.x) + oy * (y - chunk.y) < 0:
-            chunk = replace(chunk, x=x, y=y)
+            chunk = _placed(chunk, x, y, chunk.end_x, chunk.end_y)
         if ox * (end_x - chunk.end_x) + oy * (end_y - chunk.end_y) > 0:
-            chunk = replace(chunk, end_x=end_x, end_y=end_y)
+            chunk = _placed(chunk, chunk.x, chunk.y, end_x, end_y)
         self.chunks[index] = chunk
 
     def pieces(self) -> list[tuple[TextChunk, tuple[int, int] | None]]:
@@ -872,7 +421,7 @@ class _Extractor:
                 if 0.0 <= start <= end + chunk.space_width * 0.5:
                     if start + width > end and not is_mark:
                         end = start + width
-                        out[-1] = replace(first, end_x=chunk.end_x, end_y=chunk.end_y), place[1]
+                        out[-1] = _placed(first, first.x, first.y, chunk.end_x, chunk.end_y), place[1]
                     texts[-1] += [*(self.chunks[k].text for k in waiting), chunk.text]
                     waiting = []
                     continue
@@ -883,7 +432,8 @@ class _Extractor:
             texts.append([*(self.chunks[k].text for k in waiting), chunk.text])
             waiting = []
             last, end = place, width
-        return [(replace(chunk, text="".join(text)), mark) for (chunk, mark), text in zip(out, texts)]
+        return [(TextChunk("".join(text), chunk.x, chunk.y, chunk.end_x, chunk.end_y, chunk.size, chunk.space_width),
+                 mark) for (chunk, mark), text in zip(out, texts)]
 
     def _on_line(self, index: int) -> TextChunk:
         """A chunk as it would be without text rise."""
@@ -891,9 +441,9 @@ class _Extractor:
         _, x, y = self.places[index]
         if x == 0.0 and y == 0.0:
             return chunk
-        return replace(chunk, x=chunk.x - x, y=chunk.y - y, end_x=chunk.end_x - x, end_y=chunk.end_y - y)
+        return _placed(chunk, chunk.x - x, chunk.y - y, chunk.end_x - x, chunk.end_y - y)
 
-    def _font(self, resources: PdfDictionary | None, name: str) -> _Font | None:
+    def _font(self, resources: PdfDictionary | None, name: str) -> Font | None:
         r = self.reader.resolve
         fonts = r(resources.get("Font")) if resources is not None else None
         if not isinstance(fonts, PdfDictionary):
@@ -901,13 +451,17 @@ class _Extractor:
         font = r(fonts.get(name))
         if not isinstance(font, PdfDictionary):
             return None
-        key = id(font)
-        if key not in self._fonts:
+        entry = self._fonts.get(id(font))
+        if entry is None:
+            self.count(_FONT_WORK)
             try:
-                self._fonts[key] = _Font(self.reader, font, self.cmap)
+                entry = (font, Font(self.reader, font, self))
             except PdfError:
-                self._fonts[key] = None
-        return self._fonts[key]
+                self.count(0)  # fails again if the font took more than the page may
+                self.count_bytes(0)
+                entry = (font, None)
+            self._fonts[id(font)] = entry
+        return entry[1]
 
     def _form(self, resources: PdfDictionary | None, name: str, ctm: Matrix) -> None:
         r = self.reader.resolve
@@ -936,7 +490,7 @@ class _Extractor:
 def _numbers(args: list[PdfObject], count: int) -> list[float] | None:
     if len(args) < count:
         return None
-    values = [_number(a) for a in args[-count:]]
+    values = [number(a) for a in args[-count:]]
     if any(v is None for v in values):
         return None
     return values  # type: ignore[return-value]

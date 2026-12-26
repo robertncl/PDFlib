@@ -18,9 +18,8 @@ public sealed record TextChunk(string Text, double X, double Y, double EndX, dou
 public sealed record ContentOperation(string Operator, IReadOnlyList<PdfObject> Operands);
 
 /// <summary>
-/// Text extraction (ISO 32000-1:2008, section 9): text objects and operators (9.4), text state
-/// (9.3), simple fonts and their encodings (9.6.6, Annex D), composite fonts and CMaps (9.7), and
-/// ToUnicode CMaps (9.10).
+/// Text extraction (ISO 32000-1:2008, section 9): text objects and operators (9.4) and text state
+/// (9.3). The fonts are read by <c>PageFont</c> and their CMaps by <c>CMap</c>.
 /// </summary>
 /// <remarks>
 /// The extractor runs a page's content stream, works out where each piece of text lands on the
@@ -29,13 +28,18 @@ public sealed record ContentOperation(string Operator, IReadOnlyList<PdfObject> 
 /// work for one page is capped at <see cref="MaxOperations"/> content operators and
 /// <see cref="MaxContentBytes"/> bytes of content, counting those in forms each time a form is
 /// drawn, so a file of forms that draw each other many times over cannot run for hours, and neither
-/// can a small form of nothing but white space drawn again and again; past either cap,
+/// can a small form of nothing but white space drawn again and again. Long operands, long strings and
+/// fonts count as more operators, by the work they are. Past either cap,
 /// <see cref="PdfSyntaxException"/> is thrown. Each stream (contents, form or CMap) is decoded once
 /// per page, however often it is used.
 /// </remarks>
 public static class TextExtractor
 {
-    /// <summary>The most content operators run to extract one page's text.</summary>
+    /// <summary>
+    /// The most content operators run to extract one page's text. These count as more operators:
+    /// every eight objects in the operands of one, every four bytes of text shown, each string of a
+    /// TJ operator, and each font (as a hundred).
+    /// </summary>
     public const int MaxOperations = 2_000_000;
     internal static int OperationLimit = MaxOperations; // tests lower it
     /// <summary>
@@ -46,17 +50,9 @@ public static class TextExtractor
     internal static long ContentByteLimit = MaxContentBytes; // tests lower it
     internal const int MaxFormDepth = 16;
     internal const int MaxStateDepth = 256;
+    private const int FontWork = 100;
     internal static readonly double[] Identity = { 1, 0, 0, 1, 0, 0 };
     private static readonly PdfName Form = new("Form");
-    private static readonly Dictionary<string, string> StandardAliases = new()
-    {
-        ["Arial"] = "Helvetica", ["Arial,Bold"] = "Helvetica-Bold", ["Arial,Italic"] = "Helvetica-Oblique",
-        ["Arial,BoldItalic"] = "Helvetica-BoldOblique", ["TimesNewRoman"] = "Times-Roman",
-        ["TimesNewRoman,Bold"] = "Times-Bold", ["TimesNewRoman,Italic"] = "Times-Italic",
-        ["TimesNewRoman,BoldItalic"] = "Times-BoldItalic", ["CourierNew"] = "Courier",
-        ["CourierNew,Bold"] = "Courier-Bold", ["CourierNew,Italic"] = "Courier-Oblique",
-        ["CourierNew,BoldItalic"] = "Courier-BoldOblique",
-    };
 
     // -- content streams ---------------------------------------------------
 
@@ -68,685 +64,12 @@ public static class TextExtractor
     public static List<ContentOperation> ParseContent(byte[] data)
     {
         var ops = new List<ContentOperation>();
-        foreach (Span span in ContentOperations(data))
+        var content = new ContentReader(data);
+        while (content.Next())
         {
-            ops.Add(span.Operation);
+            ops.Add(new ContentOperation(content.Operator, content.Operands));
         }
         return ops;
-    }
-
-    /// <summary>
-    /// An operation and where it is in its content stream: from its first operand (or its
-    /// operator) to the end of its operator, or of the image data for <c>BI</c>.
-    /// </summary>
-    internal readonly record struct Span(ContentOperation Operation, int Start, int End);
-
-    /// <summary>As <see cref="ParseContent"/>, with where each operation starts and ends.</summary>
-    internal static List<Span> ContentOperations(byte[] data)
-    {
-        var ops = new List<Span>();
-        int start = -1;
-        var parser = new Parser(data);
-        var operands = new List<PdfObject>();
-        int n = data.Length;
-        try
-        {
-            while (true)
-            {
-                parser.SkipWhitespace();
-                int pos = parser.Position;
-                if (pos >= n)
-                {
-                    return ops;
-                }
-                if (start < 0)
-                {
-                    start = pos;
-                }
-                int c = data[pos];
-                if (c is '/' or '(' or '<' or '[')
-                {
-                    operands.Add(parser.ParseObject());
-                    continue;
-                }
-                if (c is ')' or '>' or ']' or '{' or '}')
-                {
-                    parser.Position = pos + 1; // a stray delimiter
-                    continue;
-                }
-                string token = parser.ReadToken();
-                PdfObject? number = Parser.ParseNumber(token);
-                if (ReferenceEquals(number, Parser.OutOfRange))
-                {
-                    operands.Add(new PdfReal(0));
-                    continue;
-                }
-                if (number is not null)
-                {
-                    operands.Add(number);
-                    continue;
-                }
-                switch (token)
-                {
-                    case "true":
-                        operands.Add(PdfBoolean.True);
-                        break;
-                    case "false":
-                        operands.Add(PdfBoolean.False);
-                        break;
-                    case "null":
-                        operands.Add(PdfNull.Instance);
-                        break;
-                    case "BI":
-                        PdfDictionary image = InlineImage(parser, data);
-                        ops.Add(new Span(new ContentOperation("BI", new PdfObject[] { image }), start, parser.Position));
-                        operands = new List<PdfObject>();
-                        start = -1;
-                        break;
-                    default:
-                        ops.Add(new Span(new ContentOperation(token, operands), start, parser.Position));
-                        operands = new List<PdfObject>();
-                        start = -1;
-                        break;
-                }
-            }
-        }
-        catch (PdfException)
-        {
-            return ops;
-        }
-    }
-
-    /// <summary>Reads an inline image's dictionary and skips its data, up to and including EI (8.9.7).</summary>
-    private static PdfDictionary InlineImage(Parser parser, byte[] data)
-    {
-        var image = new PdfDictionary();
-        while (true)
-        {
-            parser.SkipWhitespace();
-            if (parser.Position >= data.Length)
-            {
-                throw new PdfSyntaxException("inline image without ID");
-            }
-            if (data[parser.Position] == '/')
-            {
-                var key = (PdfName)parser.ParseObject();
-                image.Set(key.Value, parser.ParseObject());
-                continue;
-            }
-            if (parser.ReadToken() != "ID")
-            {
-                throw new PdfSyntaxException("inline image without ID");
-            }
-            break;
-        }
-        int pos = parser.Position + 1; // one white-space byte follows ID
-        byte[] ei = { (byte)'E', (byte)'I' };
-        while (true)
-        {
-            int found = Parser.IndexOf(data, ei, pos);
-            if (found < 0)
-            {
-                parser.Position = data.Length;
-                return image;
-            }
-            int before = found > 0 ? data[found - 1] : ' ';
-            int after = found + 2 < data.Length ? data[found + 2] : ' ';
-            if (Parser.IsWhitespace(before) && Parser.IsWhitespace(after))
-            {
-                parser.Position = found + 2;
-                return image;
-            }
-            pos = found + 1;
-        }
-    }
-
-    // -- CMaps ---------------------------------------------------------------
-
-    /// <summary>
-    /// The parts of a CMap (9.7.5, 9.10.3) text extraction needs: how many bytes each code has,
-    /// the text for codes (ToUnicode), and the CIDs for codes (an embedded encoding CMap).
-    /// </summary>
-    internal sealed class CMap
-    {
-        internal readonly List<(int Size, long Low, long High)> Codespace = new();
-        internal readonly Dictionary<(int Size, long Code), string> Unicode = new();
-        internal readonly Dictionary<(int Size, long Code), long> CidSingle = new();
-        internal readonly List<(int Size, long Low, long High, long First)> CidRanges = new();
-
-        internal static CMap Parse(byte[] data)
-        {
-            var cmap = new CMap();
-            foreach (ContentOperation op in ParseContent(data))
-            {
-                IReadOnlyList<PdfObject> args = op.Operands;
-                switch (op.Operator)
-                {
-                    case "endcodespacerange":
-                        for (int i = 0; i + 1 < args.Count; i += 2)
-                        {
-                            if (args[i] is PdfString low && args[i + 1] is PdfString high
-                                && low.Value.Length >= 1 && low.Value.Length == high.Value.Length && low.Value.Length <= 4)
-                            {
-                                cmap.Codespace.Add((low.Value.Length, ToInt(low.Value.Span), ToInt(high.Value.Span)));
-                            }
-                        }
-                        break;
-                    case "endbfchar":
-                        for (int i = 0; i + 1 < args.Count; i += 2)
-                        {
-                            if (args[i] is PdfString src && src.Value.Length is >= 1 and <= 4 && Utf16(args[i + 1]) is { } text)
-                            {
-                                cmap.Unicode[(src.Value.Length, ToInt(src.Value.Span))] = text;
-                            }
-                        }
-                        break;
-                    case "endbfrange":
-                        for (int i = 0; i + 2 < args.Count; i += 3)
-                        {
-                            cmap.BfRange(args[i], args[i + 1], args[i + 2]);
-                        }
-                        break;
-                    case "endcidchar":
-                        for (int i = 0; i + 1 < args.Count; i += 2)
-                        {
-                            if (args[i] is PdfString src && src.Value.Length is >= 1 and <= 4 && args[i + 1] is PdfInteger cid)
-                            {
-                                cmap.CidSingle[(src.Value.Length, ToInt(src.Value.Span))] = cid.Value;
-                            }
-                        }
-                        break;
-                    case "endcidrange":
-                        for (int i = 0; i + 2 < args.Count; i += 3)
-                        {
-                            if (args[i] is PdfString low && args[i + 1] is PdfString high
-                                && low.Value.Length >= 1 && low.Value.Length == high.Value.Length && low.Value.Length <= 4
-                                && args[i + 2] is PdfInteger cid)
-                            {
-                                cmap.CidRanges.Add((low.Value.Length, ToInt(low.Value.Span), ToInt(high.Value.Span), cid.Value));
-                            }
-                        }
-                        break;
-                }
-            }
-            return cmap;
-        }
-
-        private void BfRange(PdfObject lowObj, PdfObject highObj, PdfObject dst)
-        {
-            if (lowObj is not PdfString lowString || highObj is not PdfString highString)
-            {
-                return;
-            }
-            ReadOnlySpan<byte> low = lowString.Value.Span;
-            ReadOnlySpan<byte> high = highString.Value.Span;
-            int size = low.Length;
-            if (size < 1 || size != high.Length || size > 4)
-            {
-                return;
-            }
-            // Only the last byte varies within a range (9.10.3), so a range holds at most 256 codes.
-            if (!low[..^1].SequenceEqual(high[..^1]) || low[^1] > high[^1])
-            {
-                return;
-            }
-            long first = ToInt(low);
-            int count = high[^1] - low[^1] + 1;
-            if (dst is PdfArray array)
-            {
-                for (int i = 0; i < Math.Min(count, array.Count); i++)
-                {
-                    if (Utf16(array[i]) is { } text)
-                    {
-                        Unicode[(size, first + i)] = text;
-                    }
-                }
-            }
-            else if (dst is PdfString str && str.Value.Length > 0)
-            {
-                byte[] baseBytes = str.Value.ToArray();
-                for (int i = 0; i < count; i++)
-                {
-                    // The last byte of the destination is incremented for each code.
-                    byte[] value = (byte[])baseBytes.Clone();
-                    value[^1] = (byte)(baseBytes[^1] + i);
-                    if (Utf16(new PdfString(value)) is { } text)
-                    {
-                        Unicode[(size, first + i)] = text;
-                    }
-                }
-            }
-        }
-
-        /// <summary>How many bytes the code starting at <c>data[pos]</c> has (9.7.6.2).</summary>
-        internal int CodeLength(ReadOnlySpan<byte> data, int pos)
-        {
-            if (Codespace.Count == 0)
-            {
-                return 2;
-            }
-            for (int length = 1; length <= 4; length++)
-            {
-                if (pos + length > data.Length)
-                {
-                    break;
-                }
-                long value = ToInt(data.Slice(pos, length));
-                foreach (var (size, low, high) in Codespace)
-                {
-                    if (size == length && InRange(value, low, high, length))
-                    {
-                        return length;
-                    }
-                }
-            }
-            // Not in any range: use the shortest length a range has (9.7.6.3).
-            return Codespace.Min(r => r.Size);
-        }
-
-        internal long? Cid(int size, long code)
-        {
-            if (CidSingle.TryGetValue((size, code), out long cid))
-            {
-                return cid;
-            }
-            foreach (var (rangeSize, low, high, first) in CidRanges)
-            {
-                if (rangeSize == size && low <= code && code <= high)
-                {
-                    return first + code - low;
-                }
-            }
-            return null;
-        }
-    }
-
-    /// <summary>A code space range is checked byte by byte (9.7.6.2).</summary>
-    private static bool InRange(long value, long low, long high, int length)
-    {
-        for (int shift = 8 * (length - 1); shift >= 0; shift -= 8)
-        {
-            long b = (value >> shift) & 0xFF;
-            if (b < ((low >> shift) & 0xFF) || b > ((high >> shift) & 0xFF))
-            {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    private static long ToInt(ReadOnlySpan<byte> data)
-    {
-        long value = 0;
-        foreach (byte b in data)
-        {
-            value = (value << 8) | b;
-        }
-        return value;
-    }
-
-    /// <summary>A ToUnicode destination: UTF-16BE bytes (9.10.3); a name gives a glyph name.</summary>
-    private static string? Utf16(PdfObject obj)
-    {
-        if (obj is PdfString str)
-        {
-            byte[] value = str.Value.ToArray();
-            if (value.Length % 2 != 0)
-            {
-                Array.Resize(ref value, value.Length + 1);
-            }
-            return Encoding.BigEndianUnicode.GetString(value);
-        }
-        if (obj is PdfName name)
-        {
-            return GlyphText(name.Value);
-        }
-        return null;
-    }
-
-    /// <summary>The text for a glyph name: from the table, or uniXXXX / uXXXX[XX] (Annex D, AGL rules).</summary>
-    internal static string? GlyphText(string name)
-    {
-        int index = Array.BinarySearch(EncodingData.Names, name, StringComparer.Ordinal);
-        if (index >= 0)
-        {
-            return char.ConvertFromUtf32(EncodingData.NameCodes[index]);
-        }
-        int dot = name.IndexOf('.');
-        string baseName = dot < 0 ? name : name[..dot]; // 'a.sc' is a variant of 'a'
-        if (baseName != name)
-        {
-            index = Array.BinarySearch(EncodingData.Names, baseName, StringComparer.Ordinal);
-            if (index >= 0)
-            {
-                return char.ConvertFromUtf32(EncodingData.NameCodes[index]);
-            }
-        }
-        if (baseName.StartsWith("uni", StringComparison.Ordinal) && baseName.Length >= 7 && (baseName.Length - 3) % 4 == 0)
-        {
-            var chars = new StringBuilder();
-            for (int i = 3; i < baseName.Length; i += 4)
-            {
-                string part = baseName.Substring(i, 4);
-                if (!IsHex(part))
-                {
-                    return null;
-                }
-                int value = Convert.ToInt32(part, 16);
-                if (value is >= 0xD800 and <= 0xDFFF)
-                {
-                    return null;
-                }
-                chars.Append((char)value);
-            }
-            return chars.ToString();
-        }
-        if (baseName.StartsWith('u') && baseName.Length is >= 5 and <= 7 && IsHex(baseName[1..]))
-        {
-            int value = Convert.ToInt32(baseName[1..], 16);
-            if (value <= 0x10FFFF && value is not (>= 0xD800 and <= 0xDFFF))
-            {
-                return char.ConvertFromUtf32(value);
-            }
-        }
-        return null;
-    }
-
-    private static bool IsHex(string text) => text.Length > 0 && text.All(c => c is >= '0' and <= '9' or >= 'A' and <= 'F');
-
-    // -- fonts -----------------------------------------------------------------
-
-    /// <summary>What extraction needs from a font: code lengths, text and widths.</summary>
-    internal sealed class FontInfo
-    {
-        internal readonly bool Composite;
-        internal readonly CMap? ToUnicode;
-        internal readonly double Scale = 0.001; // glyph space to text space; Type 3 fonts give a FontMatrix
-        // simple fonts
-        private int _standard = -1;
-        private string[] _codes = Array.Empty<string>();
-        private readonly Dictionary<int, double> _widths = new();
-        private double _missingWidth;
-        // composite fonts
-        private CMap? _encoding;
-        private bool _identity = true;
-        private string? _predefined; // the codes' encoding, for a predefined CJK CMap
-        private double _defaultWidth = 1000;
-        private readonly Dictionary<long, double> _cidWidths = new();
-        private readonly List<(long Low, long High, double Width)> _cidWidthRanges = new();
-
-        internal FontInfo(PdfReader reader, PdfDictionary font, Func<PdfStream, CMap?> cmaps)
-        {
-            Composite = new PdfName("Type0").Equals(font.Get("Subtype"));
-            if (reader.Resolve(font.Get("ToUnicode")) is PdfStream stream)
-            {
-                ToUnicode = cmaps(stream);
-            }
-            if (new PdfName("Type3").Equals(font.Get("Subtype"))
-                && reader.Resolve(font.Get("FontMatrix")) is PdfArray matrix && matrix.Count == 6
-                && Number(reader.Resolve(matrix[0])) is double value && double.IsFinite(value))
-            {
-                Scale = value;
-            }
-            if (Composite)
-            {
-                InitComposite(reader, font, cmaps);
-            }
-            else
-            {
-                InitSimple(reader, font);
-            }
-        }
-
-        private void InitSimple(PdfReader reader, PdfDictionary font)
-        {
-            string name = reader.Resolve(font.Get("BaseFont")) is PdfName baseFont ? baseFont.Value : "";
-            if (name.Length > 7 && name[6] == '+') // a subset prefix, such as ABCDEF+
-            {
-                name = name[7..];
-            }
-            string std = StandardAliases.GetValueOrDefault(name, name);
-            _standard = Array.IndexOf(Standard14Data.Names, std);
-
-            // The base encoding: the font's own for Symbol and ZapfDingbats, else StandardEncoding.
-            string table = std switch
-            {
-                "Symbol" => EncodingData.Symbol,
-                "ZapfDingbats" => new string('\0', 256),
-                _ => EncodingData.Standard,
-            };
-            PdfObject encoding = reader.Resolve(font.Get("Encoding"));
-            PdfObject? differences = null;
-            if (encoding is PdfDictionary dict)
-            {
-                if (reader.Resolve(dict.Get("BaseEncoding")) is PdfName baseEncoding)
-                {
-                    table = Base(baseEncoding.Value, table);
-                }
-                differences = reader.Resolve(dict.Get("Differences"));
-            }
-            else if (encoding is PdfName baseName)
-            {
-                table = Base(baseName.Value, table);
-            }
-            _codes = new string[256];
-            for (int i = 0; i < 256; i++)
-            {
-                _codes[i] = table[i] == 0 ? "" : table[i].ToString();
-            }
-            if (differences is PdfArray array)
-            {
-                long code = 0;
-                foreach (PdfObject raw in array)
-                {
-                    PdfObject item = reader.Resolve(raw);
-                    if (item is PdfInteger integer)
-                    {
-                        code = integer.Value;
-                    }
-                    else if (item is PdfName glyph)
-                    {
-                        if (code is >= 0 and <= 255)
-                        {
-                            _codes[code] = GlyphText(glyph.Value) ?? "";
-                        }
-                        code++;
-                    }
-                }
-            }
-            if (reader.Resolve(font.Get("FirstChar")) is PdfInteger first && reader.Resolve(font.Get("Widths")) is PdfArray widths)
-            {
-                for (int i = 0; i < widths.Count; i++)
-                {
-                    long code = first.Value + i;
-                    if (Number(reader.Resolve(widths[i])) is double value && code is >= 0 and <= 255)
-                    {
-                        _widths[(int)code] = value;
-                    }
-                }
-            }
-            if (reader.Resolve(font.Get("FontDescriptor")) is PdfDictionary descriptor
-                && Number(reader.Resolve(descriptor.Get("MissingWidth"))) is double missing)
-            {
-                _missingWidth = missing;
-            }
-        }
-
-        private static string Base(string name, string fallback) => name switch
-        {
-            "StandardEncoding" => EncodingData.Standard,
-            "WinAnsiEncoding" => EncodingData.WinAnsi,
-            "MacRomanEncoding" => EncodingData.MacRoman,
-            _ => fallback,
-        };
-
-        private void InitComposite(PdfReader reader, PdfDictionary font, Func<PdfStream, CMap?> cmaps)
-        {
-            PdfObject enc = reader.Resolve(font.Get("Encoding"));
-            if (enc is PdfStream stream)
-            {
-                _encoding = cmaps(stream);
-                _identity = _encoding is null;
-            }
-            else if (enc is PdfName name)
-            {
-                _identity = name.Value is "Identity-H" or "Identity-V";
-                // Other predefined CMaps (9.7.5.2, Table 118): the codes are text in a known encoding.
-                _predefined = _identity ? null : Cjk.Kind(name.Value);
-            }
-            if (reader.Resolve(font.Get("DescendantFonts")) is PdfArray descendants && descendants.Count > 0
-                && reader.Resolve(descendants[0]) is PdfDictionary descendant)
-            {
-                if (Number(reader.Resolve(descendant.Get("DW"))) is double dw)
-                {
-                    _defaultWidth = dw;
-                }
-                if (reader.Resolve(descendant.Get("W")) is PdfArray w)
-                {
-                    ParseW(reader, w);
-                }
-            }
-        }
-
-        /// <summary>The W array (9.7.4.3): <c>c [w1 w2 ...]</c> or <c>c_first c_last w</c>.</summary>
-        private void ParseW(PdfReader reader, PdfArray w)
-        {
-            var items = w.Select(reader.Resolve).ToList();
-            int i = 0;
-            while (i + 1 < items.Count)
-            {
-                if (items[i] is not PdfInteger first)
-                {
-                    break;
-                }
-                PdfObject following = items[i + 1];
-                if (following is PdfArray array)
-                {
-                    for (int j = 0; j < array.Count; j++)
-                    {
-                        if (Number(reader.Resolve(array[j])) is double value)
-                        {
-                            _cidWidths.TryAdd(first.Value + j, value);
-                        }
-                    }
-                    i += 2;
-                }
-                else if (i + 2 < items.Count && following is PdfInteger last)
-                {
-                    if (Number(items[i + 2]) is double value)
-                    {
-                        _cidWidthRanges.Add((first.Value, last.Value, value));
-                    }
-                    i += 3;
-                }
-                else
-                {
-                    break;
-                }
-            }
-        }
-
-        /// <summary>The codes in a string, as (byte count, code).</summary>
-        internal List<(int Size, long Code)> Split(byte[] data)
-        {
-            var result = new List<(int, long)>();
-            if (!Composite)
-            {
-                foreach (byte b in data)
-                {
-                    result.Add((1, b));
-                }
-                return result;
-            }
-            int pos = 0;
-            while (pos < data.Length)
-            {
-                int length = _encoding?.CodeLength(data, pos)
-                    ?? (_predefined is not null ? Cjk.CodeLength(_predefined, data, pos) : 2);
-                length = Math.Max(1, Math.Min(length, data.Length - pos));
-                result.Add((length, ToInt(data.AsSpan(pos, length))));
-                pos += length;
-            }
-            return result;
-        }
-
-        internal string Text(int size, long code)
-        {
-            if (ToUnicode is not null && ToUnicode.Unicode.TryGetValue((size, code), out string? text))
-            {
-                return text;
-            }
-            if (!Composite)
-            {
-                return _codes[code];
-            }
-            if (_predefined is not null)
-            {
-                var bytes = new byte[size];
-                for (int i = 0; i < size; i++)
-                {
-                    bytes[i] = (byte)(code >> (8 * (size - 1 - i)));
-                }
-                return Cjk.Decode(_predefined, bytes);
-            }
-            return "";
-        }
-
-        /// <summary>The glyph's advance in text space units (before the font size).</summary>
-        internal double Width(int size, long code)
-        {
-            double w;
-            if (!Composite)
-            {
-                if (!_widths.TryGetValue((int)code, out w))
-                {
-                    w = _standard >= 0 ? StandardWidth((int)code) : _missingWidth;
-                }
-                return w * Scale;
-            }
-            long cid = code;
-            if (!_identity && _encoding is not null)
-            {
-                cid = _encoding.Cid(size, code) ?? 0;
-            }
-            else if (!_identity)
-            {
-                return _defaultWidth * Scale; // a predefined CMap: the CID is not known
-            }
-            if (!_cidWidths.TryGetValue(cid, out w))
-            {
-                w = _defaultWidth;
-                foreach (var (low, high, value) in _cidWidthRanges)
-                {
-                    if (low <= cid && cid <= high)
-                    {
-                        w = value;
-                        break;
-                    }
-                }
-            }
-            return w * Scale;
-        }
-
-        /// <summary>Width from the standard 14 metrics, indexed by WinAnsi code (or built-in code).</summary>
-        private int StandardWidth(int code)
-        {
-            int[] metrics = Standard14Data.Widths[_standard];
-            if (Standard14Data.Symbolic[_standard])
-            {
-                return metrics[code];
-            }
-            string ch = _codes[code];
-            var runes = ch.EnumerateRunes().ToList();
-            if (runes.Count == 1 && StandardFont.WinAnsiCode(runes[0].Value) is int win)
-            {
-                return metrics[win];
-            }
-            return 0;
-        }
-
-        /// <summary>Word spacing applies to the single-byte code 32 (9.3.3).</summary>
-        internal static bool IsSpace(int size, long code) => size == 1 && code == 32;
     }
 
     internal static double? Number(PdfObject? obj) => obj switch
@@ -760,7 +83,7 @@ public static class TextExtractor
 
     internal sealed class TextState
     {
-        internal FontInfo? Font;
+        internal PageFont? Font;
         internal double Size;
         internal double CharSpacing;
         internal double WordSpacing;
@@ -779,19 +102,6 @@ public static class TextExtractor
     };
 
     internal static double[] Translate(double tx, double ty) => new[] { 1, 0, 0, 1, tx, ty };
-
-    /// <summary>An embedded CMap; null if it cannot be read.</summary>
-    private static CMap? ParseCMap(PdfReader reader, PdfStream stream)
-    {
-        try
-        {
-            return CMap.Parse(reader.DecodeStream(stream));
-        }
-        catch (PdfException)
-        {
-            return null;
-        }
-    }
 
     /// <summary>Operators that go to another line.</summary>
     private static readonly HashSet<string> Moves = new() { "BT", "Td", "TD", "Tm", "T*", "'", "\"", "cm", "Q" };
@@ -812,17 +122,30 @@ public static class TextExtractor
         private int _actualDepth;
         private int _actualChunk = -1;
         private readonly List<(int, long)?> _open = new(); // of the marked content open now
-        internal long Operations;
-        private readonly Dictionary<PdfDictionary, FontInfo?> _fonts = new(ReferenceEqualityComparer.Instance);
+        internal long Operations { get; private set; }
         private readonly Stack<int> _formStack = new();
         private long _contentBytes;
-        // Decoded forms and parsed CMaps, by their stream; null for those that cannot be read.
+        // What was read for the page, by the object it was read from: fonts, decoded streams, CMaps, and arrays
+        // that fonts share. Null for what cannot be read.
+        private readonly Dictionary<PdfDictionary, PageFont?> _fonts = new(ReferenceEqualityComparer.Instance);
         private readonly Dictionary<PdfStream, byte[]?> _decoded = new(ReferenceEqualityComparer.Instance);
         private readonly Dictionary<PdfStream, CMap?> _cmaps = new(ReferenceEqualityComparer.Instance);
+        private readonly Dictionary<PdfArray, Dictionary<int, string>> _differences = new(ReferenceEqualityComparer.Instance);
+        private readonly Dictionary<PdfArray, PageFont.CidWidths> _cidWidths = new(ReferenceEqualityComparer.Instance);
 
         internal Extractor(PdfReader reader)
         {
             _reader = reader;
+        }
+
+        /// <summary>Counts work as a number of operators.</summary>
+        internal void Count(long work)
+        {
+            Operations += work;
+            if (Operations > OperationLimit)
+            {
+                throw new PdfSyntaxException($"page content runs more than {OperationLimit} operators");
+            }
         }
 
         internal void CountBytes(long size)
@@ -851,14 +174,38 @@ public static class TextExtractor
             return data;
         }
 
-        private CMap? GetCMap(PdfStream stream)
+        internal CMap? GetCMap(PdfStream stream)
         {
             if (!_cmaps.TryGetValue(stream, out CMap? cmap))
             {
-                cmap = ParseCMap(_reader, stream);
+                (cmap, int size) = _reader.CMaps.Get(stream);
+                CountBytes(size);
+                Count(cmap?.Work ?? 0);
                 _cmaps[stream] = cmap;
             }
             return cmap;
+        }
+
+        internal Dictionary<int, string> Differences(PdfArray array)
+        {
+            if (!_differences.TryGetValue(array, out Dictionary<int, string>? names))
+            {
+                Count(array.Count / 8);
+                names = PageFont.ReadDifferences(_reader, array);
+                _differences[array] = names;
+            }
+            return names;
+        }
+
+        internal PageFont.CidWidths GetCidWidths(PdfArray array)
+        {
+            if (!_cidWidths.TryGetValue(array, out PageFont.CidWidths? widths))
+            {
+                Count(array.Count / 8);
+                widths = new PageFont.CidWidths(_reader, array);
+                _cidWidths[array] = widths;
+            }
+            return widths;
         }
 
         internal void Run(byte[] data, PdfDictionary? resources, double[] ctm)
@@ -869,14 +216,12 @@ public static class TextExtractor
             double[] tlm = Identity;
             CountBytes(data.Length);
             int start = _open.Count;
-            foreach (ContentOperation operation in ParseContent(data))
+            var content = new ContentReader(data);
+            while (content.Next())
             {
-                if (++Operations > OperationLimit)
-                {
-                    throw new PdfSyntaxException($"page content runs more than {OperationLimit} operators");
-                }
-                string op = operation.Operator;
-                IReadOnlyList<PdfObject> args = operation.Operands;
+                Count(1 + content.Size / 8);
+                string op = content.Operator;
+                IReadOnlyList<PdfObject> args = content.Operands;
                 if (Moves.Contains(op))
                 {
                     _line++;
@@ -972,6 +317,7 @@ public static class TextExtractor
                             {
                                 if (item is PdfString str)
                                 {
+                                    Count(1);
                                     tm = Show(str.Value.ToArray(), ts, tm, ctm);
                                 }
                                 else if (Number(item) is double adjust && ts.Font is not null)
@@ -1055,37 +401,39 @@ public static class TextExtractor
 
         private double[] Show(byte[] data, TextState ts, double[] tm, double[] ctm)
         {
-            FontInfo? font = ts.Font;
-            if (font is null)
+            PageFont? font = ts.Font;
+            if (font is null || data.Length == 0)
             {
                 return tm;
             }
+            Count(data.Length / 4);
             var parts = new StringBuilder();
-            double[]? start = null;
+            long units = 0; // of long texts that single codes stand for
             double[] sizeMatrix = { ts.Size * ts.Scale, 0, 0, ts.Size, 0, ts.Rise };
-            foreach (var (length, code) in font.Split(data))
+            double[] start = Multiply(Multiply(sizeMatrix, tm), ctm);
+            PageFont.Glyphs glyphs = font.GlyphsOf(data);
+            while (glyphs.Next())
             {
-                double[] trm = Multiply(Multiply(sizeMatrix, tm), ctm);
-                start ??= trm;
-                string shown = font.Text(length, code);
-                parts.Append(shown.Length < 2 ? shown : UnicodeText.ToVisual(shown));
-                double spacing = ts.CharSpacing + (FontInfo.IsSpace(length, code) ? ts.WordSpacing : 0.0);
-                double tx = (font.Width(length, code) * ts.Size + spacing) * ts.Scale;
+                string shown = glyphs.Text;
+                if (shown.Length > 1)
+                {
+                    units += shown.Length;
+                    if (units / 4 > OperationLimit)
+                    {
+                        Count(units / 4); // too much, so nothing more is put together
+                    }
+                    shown = UnicodeText.ToVisual(shown);
+                }
+                parts.Append(shown);
+                double spacing = ts.CharSpacing + (glyphs.IsSpace ? ts.WordSpacing : 0.0);
+                double tx = (glyphs.Width * ts.Size + spacing) * ts.Scale;
                 tm = Multiply(Translate(tx, 0), tm);
             }
-            if (start is null)
-            {
-                return tm;
-            }
+            Count(units / 4);
             double[] end = Multiply(Multiply(sizeMatrix, tm), ctm);
             // The size on the page: the length of the text space's vertical unit.
             double size = double.Hypot(start[2], start[3]);
-            double space = !font.Composite ? font.Width(1, 32) : 0.0;
-            if (space <= 0)
-            {
-                space = 0.25 * (font.Scale > 0 ? 1000 * font.Scale : 1);
-            }
-            double spaceWidth = space * double.Hypot(start[0], start[1]);
+            double spaceWidth = font.Space * double.Hypot(start[0], start[1]);
             string text = parts.ToString();
             double riseX = ts.Rise * (tm[2] * ctm[0] + tm[3] * ctm[2]);
             double riseY = ts.Rise * (tm[2] * ctm[1] + tm[3] * ctm[3]);
@@ -1222,26 +570,28 @@ public static class TextExtractor
             return x == 0 && y == 0 ? c : c with { X = c.X - x, Y = c.Y - y, EndX = c.EndX - x, EndY = c.EndY - y };
         }
 
-        internal FontInfo? GetFont(PdfDictionary? resources, string name)
+        internal PageFont? GetFont(PdfDictionary? resources, string name)
         {
             if (resources is null || _reader.Resolve(resources.Get("Font")) is not PdfDictionary fonts
                 || _reader.Resolve(fonts.Get(name)) is not PdfDictionary font)
             {
                 return null;
             }
-            if (!_fonts.TryGetValue(font, out FontInfo? info))
+            if (!_fonts.TryGetValue(font, out PageFont? found))
             {
+                Count(FontWork);
                 try
                 {
-                    info = new FontInfo(_reader, font, GetCMap);
+                    found = new PageFont(_reader, font, this);
                 }
                 catch (PdfException)
                 {
-                    info = null;
+                    Count(0); // fails again if the font took more than the page may
+                    CountBytes(0);
                 }
-                _fonts[font] = info;
+                _fonts[font] = found;
             }
-            return info;
+            return found;
         }
 
         private void DrawForm(PdfDictionary? resources, string name, double[] ctm)

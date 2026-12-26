@@ -123,6 +123,15 @@ public class RedactionLimitsTests
     }
 
     [Fact]
+    public void LongStringsAreWork()
+    {
+        // Every four bytes count as an operator, also without a font.
+        Assert.Equal($"BT\n99 99 Td\n({Times("a", 1000)}) Tj\nET\n",
+            Content(Redacted(Page("").Put(5000, Stream("", $"BT 99 99 Td ({Times("a", 1000)}) Tj ET")))));
+        Refused("more than 2000000 operators", Page("").Put(5000, Stream("", $"BT 99 99 Td ({Times("a", 8_000_000)}) Tj ET")));
+    }
+
+    [Fact]
     public void PropertyListsThatAreOneDictionary()
     {
         const int count = 4000;

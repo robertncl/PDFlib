@@ -295,15 +295,13 @@ internal sealed class Redactor
         var listed = new List<Mark>(); // marked content with property lists, in this content
         var keptLists = new HashSet<string>(); // property lists still used as they are
         _extractor.CountBytes(data.Length);
-        foreach (TextExtractor.Span span in TextExtractor.ContentOperations(data))
+        var operations = new ContentReader(data);
+        while (operations.Next())
         {
-            if (++_extractor.Operations > TextExtractor.OperationLimit)
-            {
-                throw new PdfSyntaxException($"page content runs more than {TextExtractor.OperationLimit} operators");
-            }
-            string op = span.Operation.Operator;
-            IReadOnlyList<PdfObject> args = span.Operation.Operands;
-            byte[] raw = data[span.Start..span.End];
+            _extractor.Count(1 + operations.Size / 8);
+            string op = operations.Operator;
+            IReadOnlyList<PdfObject> args = operations.Operands;
+            byte[] raw = data[operations.Start..operations.End];
             if (op is "m" or "l" or "c" or "v" or "y" or "h" or "re")
             {
                 if (op is "m" or "re" || path.Count == 0)
@@ -749,7 +747,7 @@ internal sealed class Redactor
     private (double[] Tm, byte[]? Replaced) Show(IReadOnlyList<PdfObject> items, TextExtractor.TextState ts, double[] tm,
         double[] ctm)
     {
-        TextExtractor.FontInfo? font = ts.Font;
+        PageFont? font = ts.Font;
         double size = ts.Size;
         double scale = ts.Scale;
         double[] sizeMatrix = { size * scale, 0, 0, size, 0, ts.Rise };
@@ -767,6 +765,7 @@ internal sealed class Redactor
                 continue;
             }
             byte[] data = text.Value.ToArray();
+            _extractor.Count(1 + data.Length / 4);
             if (font is null) // no widths: the run is taken out if its start is near an area
             {
                 double width = 0.5 * data.Length;
@@ -783,11 +782,11 @@ internal sealed class Redactor
             }
             int pos = 0;
             var run = new MemoryStream();
-            foreach ((int length, long code) in font.Split(data))
+            PageFont.Glyphs glyphs = font.GlyphsOf(data);
+            while (glyphs.Next())
             {
-                double width = font.Width(length, code);
-                double tx = (width * size + ts.CharSpacing
-                    + (TextExtractor.FontInfo.IsSpace(length, code) ? ts.WordSpacing : 0.0)) * scale;
+                double width = glyphs.Width;
+                double tx = (width * size + ts.CharSpacing + (glyphs.IsSpace ? ts.WordSpacing : 0.0)) * scale;
                 double[] glyphBox = Box(TextExtractor.Multiply(TextExtractor.Multiply(sizeMatrix, tm), ctm), 0, GlyphBottom,
                     Math.Max(width, 0.0), GlyphTop);
                 if (Hits(glyphBox, _areas))
@@ -804,10 +803,10 @@ internal sealed class Redactor
                 }
                 else
                 {
-                    run.Write(data, pos, length);
+                    run.Write(data, pos, glyphs.Size);
                 }
                 tm = TextExtractor.Multiply(TextExtractor.Translate(tx, 0), tm);
-                pos += length;
+                pos += glyphs.Size;
             }
             if (run.Length > 0)
             {

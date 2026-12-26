@@ -25,6 +25,9 @@ public sealed class Parser
     private readonly int _end;
     private int _depth;
 
+    /// <summary>How many more objects there may be in arrays and dictionaries.</summary>
+    internal long Left = long.MaxValue;
+
     /// <summary>Makes a parser over <paramref name="data"/>.</summary>
     /// <param name="data">The bytes to parse.</param>
     /// <param name="position">Where to start.</param>
@@ -398,6 +401,14 @@ public sealed class Parser
         return new PdfString(output.ToArray(), hex: true);
     }
 
+    internal void Count()
+    {
+        if (--Left < 0)
+        {
+            throw Error("too many objects");
+        }
+    }
+
     private void Enter()
     {
         if (++_depth > MaxDepth)
@@ -425,6 +436,7 @@ public sealed class Parser
                 _depth--;
                 return array;
             }
+            Count();
             array.Add(ParseObject());
         }
     }
@@ -452,6 +464,7 @@ public sealed class Parser
             {
                 throw Error("dictionary key is not a name");
             }
+            Count();
             PdfName key = ParseName();
             dictionary.Set(key.Value, ParseObject());
         }

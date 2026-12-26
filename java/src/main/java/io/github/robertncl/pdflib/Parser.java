@@ -28,6 +28,8 @@ public final class Parser {
     private final int end;
     private int pos;
     private int depth;
+    /** How many more objects there may be in arrays and dictionaries. */
+    long left = Long.MAX_VALUE;
 
     public Parser(byte[] data) {
         this(data, 0, null);
@@ -403,6 +405,12 @@ public final class Parser {
         return new PdfString(out.toArray(), true);
     }
 
+    void count() {
+        if (--left < 0) {
+            throw error("too many objects");
+        }
+    }
+
     private void enter() {
         if (++depth > MAX_DEPTH) {
             throw error("arrays and dictionaries nested too deeply");
@@ -424,6 +432,7 @@ public final class Parser {
                 depth--;
                 return array;
             }
+            count();
             array.add(parseObject());
         }
     }
@@ -446,6 +455,7 @@ public final class Parser {
             if (at(pos) != '/') {
                 throw error("dictionary key is not a name");
             }
+            count();
             PdfName key = parseName();
             dictionary.put(key.getValue(), parseObject());
         }

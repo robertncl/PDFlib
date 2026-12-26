@@ -30,6 +30,8 @@ import itertools
 import math
 from typing import TYPE_CHECKING, Callable, Sequence
 
+from ._content import operations
+from ._fonts import number as _number
 from .content import _num
 from .errors import PdfError, PdfSyntaxError
 from .filters import flate_encode
@@ -47,16 +49,13 @@ from .objects import (
 )
 from .page_images import SPACES, _Lookups, _names, jpx_size, sized
 from .text import (
-    MAX_OPERATIONS,
     Matrix,
     _IDENTITY,
     _Extractor,
     _matrix,
     _multiply,
-    _number,
     _numbers,
     _TextState,
-    content_operations,
     form_matrix,
 )
 
@@ -306,10 +305,8 @@ class Redactor:
         marks: list[_Mark] = []  # with property lists, in this content
         kept_lists: set[str] = set()  # property lists still used as they are
         self.extractor.count_bytes(len(data))
-        for op, args, start, end in content_operations(data):
-            self.extractor.operations += 1
-            if self.extractor.operations > MAX_OPERATIONS:
-                raise PdfSyntaxError(f"page content runs more than {MAX_OPERATIONS} operators")
+        for op, args, start, end, length in operations(data):
+            self.extractor.count(1 + length // 8)
             raw = data[start:end]
             if op in ("m", "l", "c", "v", "y", "h", "re"):
                 if op == "m" or op == "re" or not path:
@@ -546,6 +543,7 @@ class Redactor:
                     parts.append(adjust)
                 continue
             data = item.value
+            self.extractor.count(1 + len(data) // 4)
             if font is None:  # no widths: the run is taken out if its start is near an area
                 width = 0.5 * len(data)
                 box = _box(_multiply(_multiply(size_matrix, tm), ctm), 0, _GLYPH_BOTTOM, width, _GLYPH_TOP)
@@ -557,8 +555,7 @@ class Redactor:
                 continue
             pos = 0
             run = bytearray()
-            for length, code in font.split(data):
-                _, width, space = font.glyph(length, code)
+            for length, _, width, space, _ in font.glyphs(data):
                 tx = (width * size + ts.char_spacing + (ts.word_spacing if space else 0.0)) * scale
                 box = _box(_multiply(_multiply(size_matrix, tm), ctm), 0, _GLYPH_BOTTOM, max(width, 0.0), _GLYPH_TOP)
                 if _hits(box, self.areas):

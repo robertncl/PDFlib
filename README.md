@@ -170,8 +170,11 @@ place of what its glyphs map to. For untrusted
 files, the work for one page is capped at two million content operators and
 256 MiB of content (`MAX_CONTENT_BYTES`), counting a form's content each time it
 is drawn, so forms that draw each other many times over cannot run for hours,
-and neither can a small form of white space drawn again and again. Each content
-stream, form and CMap is decoded once per page, however often the page uses it.
+and neither can a small form of white space drawn again and again. Long operands,
+long strings, fonts and CMaps count as more operators, by the work they are. Each
+content stream, form and CMap is decoded once per page, however often the page uses
+it. Of one CMap, at most 262,144 codes are read, and one operator may have about a
+million operands.
 
 ## Extracting images
 

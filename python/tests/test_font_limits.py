@@ -1,0 +1,190 @@
+"""Fonts, CMaps and content that are small in the file and big in memory, or cheap to write and slow to look up:
+what is read of them, how the work for a page is counted, and that all of it is quick."""
+
+import random
+
+import pytest
+
+from pdflib import PdfReader, PdfString, PdfSyntaxError
+from pdflib import text as text_module
+from pdflib._cmap import MAX_WORK, CMap, CodeSpaces, Ranges, code_key
+from pdflib._content import MAX_OPERANDS, operations
+from test_shared_objects import pdf, refs, stream
+
+
+def page(content, objects, fonts=1, pages=1):
+    """A file whose pages have ``content``, and as F0, F1... the objects from 20 on as fonts."""
+    names = " ".join(f"/F{i} {20 + i} 0 R" for i in range(fonts))
+    return PdfReader(pdf({5: stream("", content), **objects}, pages=pages,
+                         page=f"/Contents 5 0 R/Resources<</Font<<{names}>>>>"))
+
+
+def composite(entries, widths="[]"):
+    return f"<</Type/Font/Subtype/Type0{entries}/DescendantFonts[<</W {widths}/DW 500>>]>>"
+
+
+def test_ranges_find_the_first_that_holds_a_number():
+    rnd = random.Random(7)
+    for count in [0, 1, 2, 3, 10, 60] * 30:
+        ranges = [(first, first + rnd.choice([0, 1, 5, 90])) for first in (rnd.randrange(100) for _ in range(count))]
+        found = Ranges(ranges)
+        for number in range(-2, 200):
+            holds = [i for i, (first, last) in enumerate(ranges) if first <= number <= last]
+            assert found.find(number) == (holds[0] if holds else -1)
+
+
+def test_codes_of_different_sizes():
+    rnd = random.Random(8)
+    for _ in range(200):
+        spaces, ranges = CodeSpaces(), []
+        for _ in range(rnd.randrange(1, 80)):
+            size = rnd.randrange(1, 5)
+            low, high = (bytes(rnd.randrange(8) for _ in range(size)) for _ in range(2))
+            ranges.append((low, high))
+            spaces.add(low, high)
+        for _ in range(50):
+            data = bytes(rnd.randrange(9) for _ in range(rnd.randrange(1, 6)))
+            sizes = [len(low) for low, high in ranges
+                     if len(low) <= len(data) and all(a <= b <= c for a, b, c in zip(low, data, high))]
+            assert spaces.size(data, 0) == (min(sizes) if sizes else min(len(low) for low, _ in ranges))
+
+
+def test_the_last_text_and_the_first_cid_of_a_code_count():
+    cmap = CMap.parse(b"3 beginbfchar <01> <0061> <02> <0062> <02> <0063> endbfchar "
+                      b"2 beginbfrange <02> <05> <0041> <04> <06> [<0078> /y] endbfrange "
+                      b"1 beginbfchar <05> <007A> endbfchar "
+                      b"2 begincidrange <01> <04> 10 <03> <06> 20 endcidrange "
+                      b"2 begincidchar <04> 30 <04> 31 endcidchar")
+    assert [cmap.text(code_key(1, code)) for code in range(8)] == [None, "a", "A", "B", "x", "z", None, None]
+    assert [cmap.cid(code_key(1, code)) for code in range(8)] == [None, 10, 11, 12, 31, 22, 23, None]
+    assert cmap.text(code_key(2, 1)) is cmap.cid(code_key(2, 1)) is None  # a code of two bytes is another one
+
+
+def test_a_text_has_at_most_512_bytes():
+    cmap = CMap.parse(b"3 beginbfchar <01> <%s> <02> <%s> <03> /uni%s endbfchar"
+                      % (b"0041" * 256, b"0041" * 257, b"0041" * 257))
+    assert [cmap.text(code_key(1, code)) for code in (1, 2, 3)] == ["A" * 256, None, None]
+
+
+def test_a_cmap_has_at_most_262144_operations():
+    block = b"100 beginbfchar " + b"".join(b"<%02X> <0041> " % i for i in range(100)) + b"endbfchar "
+    cmap = CMap.parse(b"1 beginbfchar <FE> <0061> endbfchar " + block * 2700 + b"1 beginbfchar <FF> <0061> endbfchar ")
+    assert cmap.text(code_key(1, 0xFE)) == "a"
+    assert cmap.text(code_key(1, 0xFF)) is None
+    assert MAX_WORK - 102 < cmap.work <= MAX_WORK  # each block is 102
+
+
+def test_an_operator_has_at_most_1048576_operands():
+    assert [size for *_, size in operations(b"0 " * MAX_OPERANDS + b"n n")] == [MAX_OPERANDS, 0]
+    assert list(operations(b"[" + b"0 " * MAX_OPERANDS + b"] n")) == []
+    assert list(operations(b"<</A[" + b"/B " * MAX_OPERANDS + b"]>> n")) == []
+
+
+def test_operands_are_counted():
+    found = operations(b"q 1 2 3 [4 5] /A <</B [6 [7]] /C 8>> [[[]]] x BI /W 1 /D [0 1] /H 1 ID x EI")
+    assert [(op, size) for op, _, _, _, size in found] == [("q", 0), ("x", 7 + 2 + 5 + 2), ("BI", 3 + 2)]
+
+
+CMAP = "2 beginbfchar <0001> <0066> <0002> <00660069006C> endbfchar 1 beginbfrange <0003> <0009> <0041> endbfrange"
+FONTS = {
+    20: "<</Type/Font/Subtype/Type1/BaseFont/Helvetica/Encoding<</Differences 30 0 R>>>>",
+    21: "<</Type/Font/Subtype/Type1/BaseFont/Times-Roman/Encoding<</Differences 30 0 R>>>>",
+    22: composite("/Encoding/Identity-H/ToUnicode 31 0 R", "32 0 R"),
+    23: composite("/Encoding/Identity-V/ToUnicode 31 0 R", "32 0 R"),
+    30: "[" + "65/A/B/C/D/E/F/G " * 3 + "]",
+    31: stream("", CMAP),
+    32: "[" + "1[500 600] 3 9 700 " * 4 + "]",
+}
+
+
+def test_the_work_for_a_page():
+    # The same in Python, Java and .NET. Each case: the content, and what it counts as, with 1 for its operator.
+    work = {
+        "q": 1,
+        "1 2 3 4 5 6 7 cm": 1,
+        "1 2 3 4 5 6 7 8 cm": 1 + 1,
+        "/P <</A [1 2 3 4 5 6 7 8 9 10 11 12 13 14]>> BDC": 1 + 2,
+        "(12345678) Tj": 1,  # no font
+        "/F0 9 Tf": 1 + 100 + 24 // 8,
+        "/F0 9 Tf /F0 9 Tf": 1 + 100 + 24 // 8 + 1,
+        "/F0 9 Tf /F1 9 Tf": 1 + 100 + 24 // 8 + 1 + 100,
+        "/F2 9 Tf": 1 + 100 + (1 + 1 + 4 // 2 + 1 + 1 + 3 // 2) + 20 // 8,
+        "/F2 9 Tf /F3 9 Tf": 1 + 100 + 7 + 20 // 8 + 1 + 100,
+        "/F0 9 Tf (1234567) Tj": 104 + 1 + 1,
+        "/F0 9 Tf (12345678) Tj": 104 + 1 + 2,
+        "/F0 9 Tf [(1234) 5 (12345678) (1)] TJ": 104 + 1 + 5 // 8 + 1 + 1 + 1 + 2 + 1,
+        "/F2 9 Tf <0001000200020001> Tj": 110 + 1 + 2 + 6 // 4,  # two texts of three characters
+        "BI /W 1 /H 1 /D [0 1 2 3 4] ID x EI": 1 + 1,
+    }
+    assert {content: text_module._extract(r := page(content, FONTS, 4), r.pages[0]).operations for content in work} == work
+
+
+def test_too_much_work_for_a_page():
+    shown = "/F0 9 Tf (" + "x" * 8_000_000 + ") Tj"
+    many = {20 + i: "<</Type/Font/Subtype/Type3>>" for i in range(20_000)}
+    for reader in (page(shown, FONTS), page(" ".join(f"/F{i} 9 Tf" for i in range(20_000)), many, 20_000)):
+        with pytest.raises(PdfSyntaxError, match="more than 2000000 operators"):
+            reader.extract_text(0)
+
+
+def test_texts_of_single_codes_are_work():
+    # A font of a few hundred bytes gives a text of 256 characters to a code of one byte.
+    cmap = stream("", "1 begincodespacerange <00> <FF> endcodespacerange 1 beginbfchar <41> <" + "0042" * 256 + "> endbfchar")
+    fonts = {20: "<</Type/Font/Subtype/Type3/ToUnicode 21 0 R>>", 21: cmap}
+    assert page("BT /F0 9 Tf (" + "A" * 1_000 + ") Tj ET", fonts).extract_text(0) == "B" * 256_000
+    with pytest.raises(PdfSyntaxError, match="more than 2000000 operators"):
+        page("BT /F0 9 Tf (" + "A" * 100_000 + ") Tj ET", fonts).extract_text(0)
+
+
+def test_widths_of_cids():
+    widths = "[1[100 200] 2[300 400] 2 9 500 5 6 600 7 8 (x) 10[/x 700 99 0 R] 10 12 800 20 10 900 -5[1 2]]"
+    reader = page("".join(f"BT /F0 1000 Tf <{cid:04X}> Tj ET " for cid in range(16)),
+                  {20: composite("/Encoding/Identity-H/ToUnicode 21 0 R", widths),
+                   21: stream("", "1 beginbfrange <0000> <000F> <0041> endbfrange")})
+    assert [round(chunk.end_x) for chunk in reader.extract_chunks(0)] == [
+        500, 100, 200, 400, 500, 500, 500, 500, 500, 500, 800, 700, 800, 500, 500, 500]
+
+
+def test_widths_of_simple_fonts():
+    font = "<</Type/Font/Subtype/Type1/BaseFont/X/FirstChar %d/Widths[100 (x) 99 0 R 400 500]/FontDescriptor<</MissingWidth 50>>>>"
+    for first, widths in ((65, [100, 50, 50, 400]), (64, [50, 50, 400, 500]), (61, [500, 50, 50, 50]), (60, [50] * 4),
+                          (68, [50, 50, 50, 100]), (69, [50] * 4), (-(1 << 63), [50] * 4), ((1 << 63) - 1, [50] * 4)):
+        chunks = page("".join(f"BT /F0 1000 Tf ({c}) Tj ET " for c in "ABCD"), {20: font % first}).extract_chunks(0)
+        assert [round(chunk.end_x) for chunk in chunks] == widths
+
+
+def test_fonts_that_share_big_arrays_and_cmaps():
+    count, cids = 2_000, "[" + " ".join(f"{i} {i + 50_000} {i % 1000}" for i in range(20_000)) + "]"
+    fonts = {20 + i: composite("/Encoding 5000 0 R/ToUnicode 5000 0 R", "5001 0 R") for i in range(0, count, 2)}
+    fonts.update({21 + i: "<</Type/Font/Subtype/Type3/FirstChar 0/Widths 5001 0 R/Encoding<</Differences 5002 0 R>>>>"
+                  for i in range(0, count, 2)})
+    fonts[5000] = stream("", "2 begincodespacerange <00> <7F> <8000> <FFFF> endcodespacerange " + "".join(
+        f"100 beginbfrange {'<8000> <80FF> <0041>' * 100} endbfrange " for _ in range(100)))
+    fonts[5001], fonts[5002] = cids, "[" + "65/A/B " * 20_000 + "]"
+    content = "BT 9 TL " + " ".join(f"/F{i} 9 Tf T* {('<8002>', '(A)')[i % 2]} Tj" for i in range(count)) + " ET"
+    assert page(content, fonts, count, 3).extract_text(2) == "\n".join(["C", "A"] * (count // 2))
+
+
+def test_code_spaces_and_a_long_string():
+    cmap = stream("", "".join(f"100 begincodespacerange {'<00000000> <FFFFFF00>' * 100} endcodespacerange " for _ in range(50))
+                  + "1 begincodespacerange <000000> <FFFFFF> endcodespacerange")
+    reader = page("BT /F0 9 Tf <" + "00000001" * 100_000 + "> Tj ET", {20: composite("/Encoding 21 0 R"), 21: cmap})
+    assert reader.extract_text(0) == ""
+
+
+def test_cmaps_are_kept_from_page_to_page():
+    reader = page("", FONTS, 4, 2)
+    to_unicode = reader.resolve(reader.get(22).get("ToUnicode"))
+    cmap, size = reader._cmaps.get(to_unicode)
+    assert cmap.text(code_key(2, 4)) == "B" and size == len(CMAP)
+    assert reader._cmaps.get(to_unicode)[0] is cmap
+    to_unicode.data = to_unicode.data.replace(b"<0041>", b"<0051>")
+    assert reader._cmaps.get(to_unicode)[0].text(code_key(2, 4)) == "R"  # as its data is new
+
+
+def test_damaged_text_strings():
+    # The same in Python, Java and .NET: U+FFFD for each half of a surrogate pair on its own, and for an odd byte.
+    for data, text in (("FEFF0041D8000042", "A\ufffdB"), ("FEFFD800D8000042", "\ufffd\ufffdB"), ("FEFFDC00D800DC00", "\ufffd\U00010000"),
+                       ("FEFF0041D8", "A\ufffd"), ("FEFF0041D800D8", "A\ufffd\ufffd"), ("FEFFD800", "\ufffd"), ("FEFF", ""),
+                       ("EFBBBF41EDA08042", "A\ufffd\ufffd\ufffdB"), ("EFBBBFEDA0", "\ufffd\ufffd"), ("EFBBBFE18041", "\ufffdA")):
+        assert PdfString(bytes.fromhex(data)).to_text() == text

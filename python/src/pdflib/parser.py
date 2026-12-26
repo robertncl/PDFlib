@@ -74,6 +74,8 @@ class Parser:
         self.resolve = resolve
         self.end = len(data) if limit is None else max(0, min(limit, len(data)))
         self._depth = 0
+        #: How many more objects there may be in arrays and dictionaries.
+        self.left = 1 << 62
 
     # -- lexical level ---------------------------------------------------
 
@@ -263,6 +265,11 @@ class Parser:
             digits.append(0x30)  # a missing final digit is taken as 0
         return PdfString(bytes.fromhex(digits.decode("ascii")), hex=True)
 
+    def _count(self) -> None:
+        self.left -= 1
+        if self.left < 0:
+            raise self.error("too many objects")
+
     def _enter(self) -> None:
         self._depth += 1
         if self._depth > MAX_DEPTH:
@@ -281,6 +288,7 @@ class Parser:
                 self.pos += 1
                 self._depth -= 1
                 return array
+            self._count()
             array.append(self.parse_object())
 
     def _parse_dictionary(self) -> PdfDictionary:
@@ -298,6 +306,7 @@ class Parser:
                 return dictionary
             if self.data[self.pos] != 0x2F:
                 raise self.error("dictionary key is not a name")
+            self._count()
             key = self._parse_name()
             dictionary[key] = self.parse_object()
 

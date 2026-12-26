@@ -336,7 +336,7 @@ public final class TrueTypeFont extends Font {
                     continue;
                 }
                 byte[] raw = table.bytes(strings + table.u16(record + 10), table.u16(record + 8));
-                found = new String(raw, platform == 3 ? StandardCharsets.UTF_16BE : StandardCharsets.ISO_8859_1);
+                found = platform == 3 ? PdfString.utf16(raw, 0) : new String(raw, StandardCharsets.ISO_8859_1);
                 break;
             }
             if (found != null) {

@@ -80,16 +80,50 @@ public final class PdfString extends PdfObject {
 
     private String decodeText() {
         if (value.length >= 2 && (value[0] & 0xFF) == 0xFE && (value[1] & 0xFF) == 0xFF) {
-            return new String(value, 2, value.length - 2, StandardCharsets.UTF_16BE);
+            return utf16(value, 2);
         }
         if (value.length >= 3 && (value[0] & 0xFF) == 0xEF && (value[1] & 0xFF) == 0xBB && (value[2] & 0xFF) == 0xBF) {
-            return new String(value, 3, value.length - 3, StandardCharsets.UTF_8);
+            return utf8(value, 3);
         }
         char[] chars = new char[value.length];
         for (int i = 0; i < value.length; i++) {
             chars[i] = PDF_DOC[value[i] & 0xFF];
         }
         return new String(chars);
+    }
+
+    /**
+     * Decodes UTF-16BE that starts at {@code from}. Halves of surrogate pairs on their own and an odd
+     * last byte become U+FFFD. (Java's own decoder drops the character after a first half, too.)
+     */
+    static String utf16(byte[] data, int from) {
+        char[] chars = new char[(data.length - from + 1) / 2];
+        for (int i = 0; i < chars.length; i++) {
+            int pos = from + 2 * i;
+            chars[i] = pos + 1 < data.length ? (char) ((data[pos] & 0xFF) << 8 | data[pos + 1] & 0xFF) : 0xFFFD;
+        }
+        for (int i = 0; i < chars.length; i++) {
+            if (i + 1 < chars.length && Character.isSurrogatePair(chars[i], chars[i + 1])) {
+                i++;
+            } else if (Character.isSurrogate(chars[i])) {
+                chars[i] = 0xFFFD;
+            }
+        }
+        return new String(chars);
+    }
+
+    /**
+     * Decodes UTF-8 that starts at {@code from}. Each byte of a half of a surrogate pair becomes U+FFFD.
+     * (Java's own decoder gives one for all of them.)
+     */
+    static String utf8(byte[] data, int from) {
+        byte[] bytes = Arrays.copyOfRange(data, from, data.length);
+        for (int i = 0; i + 1 < bytes.length; i++) {
+            if (bytes[i] == (byte) 0xED && (bytes[i + 1] & 0xFF) >= 0xA0) {
+                bytes[i] = (byte) 0xFF; // as wrong, and taken on its own
+            }
+        }
+        return new String(bytes, StandardCharsets.UTF_8);
     }
 
     public byte[] getValue() {

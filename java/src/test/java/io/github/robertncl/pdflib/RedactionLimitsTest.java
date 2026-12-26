@@ -162,6 +162,15 @@ class RedactionLimitsTest {
     }
 
     @Test
+    void longStringsAreWork() {
+        // Every four bytes count as an operator, also without a font.
+        assertEquals("BT\n99 99 Td\n(" + "a".repeat(1000) + ") Tj\nET\n", content(redacted(
+                page("").put(5000, stream("", "BT 99 99 Td (" + "a".repeat(1000) + ") Tj ET")))));
+        refused("more than 2000000 operators",
+                page("").put(5000, stream("", "BT 99 99 Td (" + "a".repeat(8_000_000) + ") Tj ET")));
+    }
+
+    @Test
     void propertyListsThatAreOneDictionary() {
         int count = 4000;
         java.util.function.IntFunction<String> marked = i -> "/Span/P" + i + " BDC " + SECRET + " EMC\n";

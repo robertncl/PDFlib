@@ -36,7 +36,7 @@ from typing import Callable
 
 from . import _cff, _layout, _shaping, _unicode
 from .objects import (PdfArray, PdfDictionary, PdfInteger, PdfName, PdfObject, PdfReal, PdfReference, PdfStream,
-                      PdfString, to_pdf)
+                      PdfString, to_pdf, utf16)
 
 __all__ = ["TrueTypeFont", "FontFormatError"]
 
@@ -288,7 +288,7 @@ class TrueTypeFont:
                 if name.u16(record) != platform or name.u16(record + 6) != 6:
                     continue
                 raw = name.bytes(strings + name.u16(record + 10), name.u16(record + 8))
-                found = raw.decode("utf-16-be", "replace") if platform == 3 else raw.decode("latin-1")
+                found = utf16(raw) if platform == 3 else raw.decode("latin-1")
                 break
             if found is not None:
                 break

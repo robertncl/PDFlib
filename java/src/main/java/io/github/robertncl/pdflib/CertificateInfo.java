@@ -261,14 +261,13 @@ public final class CertificateInfo {
 
     /** The text of a directory string (X.520). */
     static String text(Asn1.Node node) {
-        Charset codec = switch (node.tag) {
-            case 0x0C -> StandardCharsets.UTF_8;
-            case 0x13, 0x14, 0x16, 0x1A -> StandardCharsets.ISO_8859_1;
-            case 0x1E -> StandardCharsets.UTF_16BE;
-            case 0x1C -> Charset.forName("UTF-32BE");
-            default -> null;
+        return switch (node.tag) {
+            case 0x0C -> PdfString.utf8(node.content(), 0);
+            case 0x13, 0x14, 0x16, 0x1A -> new String(node.content(), StandardCharsets.ISO_8859_1);
+            case 0x1E -> PdfString.utf16(node.content(), 0);
+            case 0x1C -> new String(node.content(), Charset.forName("UTF-32BE"));
+            default -> "#" + HexFormat.of().formatHex(node.raw());
         };
-        return codec == null ? "#" + HexFormat.of().formatHex(node.raw()) : new String(node.content(), codec);
     }
 
     /** A name's attribute value, escaped as RFC 4514 asks. */
