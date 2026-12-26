@@ -5,7 +5,7 @@ using static PdfLib.Tests.TestUtil;
 
 namespace PdfLib.Tests;
 
-[Collection("RandomBytes")] // tests that encrypt share SecurityHandler.RandomBytes, so they run one at a time
+[Collection("RandomBytes")] // tests here replace SecurityHandler.RandomBytes, so they run alone
 public class RecipientsTests
 {
     /// <summary>The same bytes in the Python and Java suites.</summary>

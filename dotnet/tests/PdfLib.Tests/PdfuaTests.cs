@@ -3,7 +3,6 @@ using static PdfLib.Tests.TestUtil;
 
 namespace PdfLib.Tests;
 
-[Collection("RandomBytes")] // tests that encrypt share SecurityHandler.RandomBytes, so they run one at a time
 public class PdfuaTests
 {
     // Built the same way in the Python and Java suites: PDF/UA-1 alone, and with PDF/A-2u.

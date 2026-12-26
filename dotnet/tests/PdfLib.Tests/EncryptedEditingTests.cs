@@ -5,7 +5,7 @@ using static PdfLib.Tests.TestUtil;
 
 namespace PdfLib.Tests;
 
-[Collection("RandomBytes")] // tests that encrypt share SecurityHandler.RandomBytes, so they run one at a time
+[Collection("RandomBytes")] // tests here replace SecurityHandler.RandomBytes, so they run alone
 public class EncryptedEditingTests
 {
     private const string EncryptedEditSha256 = "68c4c4d851fd634a6963476d38deb6eaf45a802ac2e667a1183f630b644cd304";

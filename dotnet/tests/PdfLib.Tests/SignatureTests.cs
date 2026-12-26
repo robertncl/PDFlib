@@ -8,7 +8,6 @@ using static PdfLib.Tests.TestUtil;
 
 namespace PdfLib.Tests;
 
-[Collection("RandomBytes")] // tests that encrypt share SecurityHandler.RandomBytes, so they run one at a time
 public class SignatureTests
 {
     private const string SignedSha256 = "3d1df98e1efaac5eea9996d285cb88bf0e801d34fe15d60e8a04e2d5fea9486c";

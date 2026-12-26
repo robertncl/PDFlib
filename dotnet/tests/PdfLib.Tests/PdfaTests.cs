@@ -5,7 +5,6 @@ using static PdfLib.Tests.TestUtil;
 
 namespace PdfLib.Tests;
 
-[Collection("RandomBytes")]
 public class PdfaTests
 {
     private const string PdfaSha256 = "13e17fc26127cac785408d923ecb7b73bfad6a556b7cb1582d83082e0b64ea01";

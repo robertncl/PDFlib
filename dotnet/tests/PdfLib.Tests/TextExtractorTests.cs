@@ -3,7 +3,7 @@ using static PdfLib.Tests.TestUtil;
 
 namespace PdfLib.Tests;
 
-[Collection("TextExtractor")] // tests change the operation limit, so they run one at a time
+[Collection("TextExtractor")] // tests here lower the limits, so they run alone
 public sealed class TextExtractorTests : IDisposable
 {
     // The Python and Java suites check the same text.

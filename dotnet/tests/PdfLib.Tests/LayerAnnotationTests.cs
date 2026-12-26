@@ -3,7 +3,6 @@ using System.Security.Cryptography;
 namespace PdfLib.Tests;
 
 /// <summary>Annotations, links and form fields in layers, and changing an existing file's layers.</summary>
-[Collection("RandomBytes")] // tests that encrypt share SecurityHandler.RandomBytes, so they run one at a time
 public class LayerAnnotationTests
 {
     // The same in the Python and Java suites.
