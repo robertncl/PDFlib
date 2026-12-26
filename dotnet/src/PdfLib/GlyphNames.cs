@@ -9,8 +9,10 @@ namespace PdfLib;
 /// </summary>
 internal static class GlyphNames
 {
-    /// <summary>Longer names say nothing: room for "uni" and 256 UTF-16 units.</summary>
-    private const int MaxName = 3 + 4 * 256;
+    // Each glyph shown can ask for its name again, so longer names than PDF has (Annex C), and those with more parts
+    // that are not known, say nothing. In real files names have up to 20 characters and one such part.
+    private const int MaxName = 127;
+    private const int MaxUnknown = 4;
 
     /// <summary>The UTF-16 units, in hexadecimal digits, of the names in the lists; made when first asked for.</summary>
     private static readonly Lazy<Dictionary<string, string>> Names = new(() => Read(GlyphList.Names));
@@ -42,9 +44,11 @@ internal static class GlyphNames
         }
         int dot = name.IndexOf('.');
         var text = new StringBuilder();
+        int unknown = 0;
         // 'a.sc' is a variant of 'a', and 'f_i' two letters in one glyph.
-        foreach (string part in (dot < 0 ? name : name[..dot]).Split('_'))
+        foreach (string part in (dot < 0 ? name : name[..dot]).Split('_', StringSplitOptions.RemoveEmptyEntries))
         {
+            int before = text.Length;
             string? units = dingbats ? Dingbats.Value.GetValueOrDefault(part) : null;
             units ??= Names.Value.GetValueOrDefault(part);
             if (units is null && part.StartsWith("uni", StringComparison.Ordinal))
@@ -62,6 +66,10 @@ internal static class GlyphNames
                 {
                     text.Append(char.ConvertFromUtf32(point));
                 }
+            }
+            if (text.Length == before && ++unknown > MaxUnknown)
+            {
+                return null;
             }
         }
         return text.Length == 0 ? null : text.ToString();

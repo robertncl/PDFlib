@@ -10,8 +10,13 @@ import java.util.Map;
  */
 final class GlyphNames {
 
-    /** Longer names say nothing: room for "uni" and 256 UTF-16 units. */
-    private static final int MAX_NAME = 3 + 4 * 256;
+    /**
+     * Each glyph shown can ask for its name again, so longer names than PDF has (Annex C), and those
+     * with more parts that are not known, say nothing. In real files names have up to 20 characters
+     * and one such part.
+     */
+    private static final int MAX_NAME = 127;
+    private static final int MAX_UNKNOWN = 4;
 
     private GlyphNames() {
     }
@@ -43,8 +48,13 @@ final class GlyphNames {
         }
         int dot = name.indexOf('.');
         StringBuilder text = new StringBuilder();
+        int unknown = 0;
         // 'a.sc' is a variant of 'a', and 'f_i' two letters in one glyph.
         for (String part : (dot < 0 ? name : name.substring(0, dot)).split("_")) {
+            if (part.isEmpty()) {
+                continue;
+            }
+            int before = text.length();
             String units = dingbats ? Tables.DINGBATS.get(part) : null;
             if (units == null) {
                 units = Tables.NAMES.get(part);
@@ -59,6 +69,9 @@ final class GlyphNames {
                 if (point >= 0 && point <= 0x10FFFF && !(point >= 0xD800 && point <= 0xDFFF)) {
                     text.appendCodePoint(point);
                 }
+            }
+            if (text.length() == before && ++unknown > MAX_UNKNOWN) {
+                return null;
             }
         }
         return text.isEmpty() ? null : text.toString();
