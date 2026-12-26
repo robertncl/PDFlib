@@ -151,6 +151,15 @@ def test_text_of_damaged_operators_and_missing_fonts():
         assert PdfReader(editor.to_bytes()).extract_text(0) == left
 
 
+def test_text_of_a_cjk_font_lies_where_the_widths_of_its_cids_say():
+    content = "BT /F0 10 Tf 20 90 Td (AB 12345 CD) Tj ET"  # each letter is 5 wide, and not 10, as the default is
+    editor = Editor(PdfReader(pdf({5: stream("", content),
+                                   20: "<</Type/Font/Subtype/Type0/Encoding/90ms-RKSJ-H/DescendantFonts[<</W[231 632 500]>>]>>"},
+                                  page="/Contents 5 0 R/Resources<</Font<</F0 20 0 R>>>>")))
+    editor.page(0).redact(35.5, 85, 24, 15)
+    assert PdfReader(editor.to_bytes()).extract_text(0) == "AB  CD"
+
+
 def test_hostile_content():
     # A form that draws itself, and deep nesting: drawn no more where they reach an area.
     doc = Document()

@@ -130,6 +130,8 @@ FONTS = {
     30: "[" + "65/A/B/C/D/E/F/G " * 3 + "]",
     31: stream("", CMAP),
     32: "[" + "1[500 600] 3 9 700 " * 4 + "]",
+    24: composite("/Encoding 33 0 R", "32 0 R"),
+    33: stream("/UseCMap 31 0 R", "1 begincidchar <0001> 5 endcidchar"),
 }
 
 
@@ -150,9 +152,10 @@ def test_the_work_for_a_page():
         "/F0 9 Tf (12345678) Tj": 104 + 1 + 2,
         "/F0 9 Tf [(1234) 5 (12345678) (1)] TJ": 104 + 1 + 5 // 8 + 1 + 1 + 1 + 2 + 1,
         "/F2 9 Tf <0001000200020001> Tj": 110 + 1 + 2 + 6 // 4,  # two texts of three characters
+        "/F2 9 Tf /F4 9 Tf": 110 + 1 + 100 + (1 + 1 + 2 // 2) + 7,  # a CMap and the one that it is based on
         "BI /W 1 /H 1 /D [0 1 2 3 4] ID x EI": 1 + 1,
     }
-    assert {content: text_module._extract(r := page(content, FONTS, 4), r.pages[0]).operations for content in work} == work
+    assert {content: text_module._extract(r := page(content, FONTS, 5), r.pages[0]).operations for content in work} == work
 
 
 def test_too_much_work_for_a_page():
@@ -199,6 +202,21 @@ def test_fonts_that_share_big_arrays_and_cmaps():
     fonts[5001], fonts[5002] = cids, "[" + "65/A/B " * 20_000 + "]"
     content = "BT 9 TL " + " ".join(f"/F{i} 9 Tf T* {('<8002>', '(A)')[i % 2]} Tj" for i in range(count)) + " ET"
     assert page(content, fonts, count, 3).extract_text(2) == "\n".join(["C", "A"] * (count // 2))
+
+
+def test_cmaps_that_are_based_on_a_big_one():
+    # Each counts with what it is based on, whether that is read again or not.
+    big = stream("", f"100 begincidrange {'<0000> <FFFF> 1 ' * 100}endcidrange " * 400)
+    fonts = {20 + i: composite(f"/Encoding {500 + i} 0 R") for i in range(100)}
+    fonts.update({500 + i: stream("/UseCMap 499 0 R", "1 begincidchar <0001> 5 endcidchar") for i in range(100)})
+    for count, damaged in ((30, False), (100, True)):
+        base = big if not damaged else stream("/Filter/FlateDecode", "x" * 5_000_000)
+        content = "BT " + " ".join(f"/F{i} 9 Tf <0001> Tj" for i in range(count)) + " ET"
+        reader = page(content, {**fonts, 499: base}, count)
+        assert reader.extract_text(0) == ""
+    with pytest.raises(PdfSyntaxError, match="more than 2000000 operators"):
+        content = "BT " + " ".join(f"/F{i} 9 Tf <0001> Tj" for i in range(100)) + " ET"
+        page(content, {**fonts, 499: big}, 100).extract_text(0)
 
 
 def test_code_spaces_and_a_long_string():

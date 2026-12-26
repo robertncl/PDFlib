@@ -1,5 +1,6 @@
 package io.github.robertncl.pdflib;
 
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -42,9 +43,8 @@ final class PageFont {
     private PdfArray widths = new PdfArray();
     private double missingWidth;
     // composite fonts
-    private CMap encoding;
-    private String predefined; // the codes' encoding, for a predefined CJK CMap
-    private boolean hasCids = true; // not known for a predefined CMap
+    private CMap encoding = CMap.IDENTITY; // null if it is not known
+    private Cjk.Collection collection; // of the CIDs, if it is one whose text is known
     private double defaultWidth = 1000;
     private CidWidths cidWidths;
 
@@ -120,12 +120,12 @@ final class PageFont {
     private void initComposite(PdfDictionary font) {
         PdfObject enc = reader.resolve(font.get("Encoding"));
         if (enc instanceof PdfStream stream) {
-            encoding = page.cmap(stream);
+            CMap cmap = page.cmap(stream);
+            encoding = cmap != null ? cmap : CMap.IDENTITY;
         } else if (enc instanceof PdfName name) {
-            hasCids = name.getValue().equals("Identity-H") || name.getValue().equals("Identity-V");
-            // Other predefined CMaps (9.7.5.2, Table 118): the codes are text in a known encoding.
-            predefined = hasCids ? null : Cjk.kind(name.getValue());
+            encoding = CMap.predefined(name.getValue());
         }
+        collection = encoding != null ? encoding.collection() : null;
         if (reader.resolve(font.get("DescendantFonts")) instanceof PdfArray array && array.size() > 0
                 && reader.resolve(array.get(0)) instanceof PdfDictionary descendant) {
             Double width = TextExtractor.number(reader.resolve(descendant.get("DW")));
@@ -134,6 +134,10 @@ final class PageFont {
             }
             if (reader.resolve(descendant.get("W")) instanceof PdfArray w) {
                 cidWidths = page.cidWidths(w);
+            }
+            if (collection == null && reader.resolve(descendant.get("CIDSystemInfo")) instanceof PdfDictionary system
+                    && reader.resolve(system.get("Ordering")) instanceof PdfString ordering) {
+                collection = Cjk.collection(new String(ordering.getValue(), StandardCharsets.ISO_8859_1));
             }
         }
     }
@@ -157,9 +161,7 @@ final class PageFont {
             if (pos >= data.length) {
                 return false;
             }
-            size = !composite ? 1 : predefined != null ? Cjk.codeLength(predefined, data, pos)
-                    : encoding != null ? encoding.spaces.size(data, pos) : 2;
-            size = Math.max(1, Math.min(size, data.length - pos));
+            size = !composite ? 1 : Math.min(encoding != null ? encoding.spaces.size(data, pos) : 2, data.length - pos);
             code = 0;
             for (int i = 0; i < size; i++) {
                 code = code << 8 | (data[pos + i] & 0xFF);
@@ -197,17 +199,14 @@ final class PageFont {
         if (!composite) {
             return encoded((int) code);
         }
-        if (predefined != null) {
-            byte[] bytes = new byte[size];
-            for (int i = 0; i < size; i++) {
-                bytes[i] = (byte) (code >> 8 * (size - 1 - i));
-            }
-            return Cjk.decode(predefined, bytes);
+        String text = encoding != null ? encoding.encodedText(size, code) : null;
+        if (text != null) {
+            return text;
         }
         if (utf16 && size == 2 && code != 0) {
             return code >= 0xD800 && code <= 0xDFFF ? "\uFFFD" : String.valueOf((char) code);
         }
-        return "";
+        return encoding != null && collection != null ? collection.text(cid(size, code)) : "";
     }
 
     /**
@@ -234,12 +233,12 @@ final class PageFont {
         if (!composite) {
             return simpleWidth((int) code) * scale;
         }
-        long cid = hasCids ? code : -1;
-        if (encoding != null) {
-            cid = Math.max(0, encoding.cid(CMap.key(size, code)));
-        }
-        Double width = cid >= 0 && cidWidths != null ? cidWidths.get(cid) : null;
+        Double width = encoding != null && cidWidths != null ? cidWidths.get(cid(size, code)) : null;
         return (width != null ? width : defaultWidth) * scale;
+    }
+
+    private long cid(int size, long code) {
+        return Math.max(0, encoding.cid(CMap.key(size, code)));
     }
 
     private double simpleWidth(int code) {

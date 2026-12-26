@@ -1,16 +1,18 @@
+using System.Collections.Concurrent;
 using System.Text;
 
 namespace PdfLib;
 
 /// <summary>
 /// What extraction needs from a CMap (ISO 32000-1:2008, 9.7.5 and 9.10.3): how many bytes each code
-/// of a composite font has, which CIDs the codes stand for, and their text (ToUnicode).
+/// of a composite font has, which CIDs the codes stand for, and their text (ToUnicode). They are in
+/// the file, or known by their names.
 /// </summary>
 /// <remarks>
 /// A CMap may map ranges of any length and any number of times over, so ranges are kept as they are
 /// and looked up, not written out code by code. Codes are given by their <see cref="Key(int, long)"/>.
 /// </remarks>
-internal sealed class CMap
+internal class CMap
 {
     /// <summary>
     /// The most operations of a CMap that are read, with one more for every two objects in their
@@ -32,6 +34,7 @@ internal sealed class CMap
     private readonly Dictionary<long, long> _cids = new();
     private readonly List<(long First, long Last, long Cid)> _cidRanges = new(); // the CID is of the first code
     private Ranges? _findCid;
+    private CMap? _base;
 
     /// <summary>How much work reading it was: its operations, and one more for every two objects in them.</summary>
     internal int Work { get; private set; }
@@ -150,11 +153,22 @@ internal sealed class CMap
     internal sealed class CodeSpaces
     {
         private readonly List<(byte[] Low, byte[] High)> _ranges = new();
-        private ulong[][][]? _having; // for each place in a code and each byte, the ranges that have the byte there, as bits
-        private ulong[][] _sized = Array.Empty<ulong[]>(); // and those of each size
+        private Bits? _bits; // set at once, when it is first needed, as threads share the CMaps known by name
+
+        /// <summary>For each place in a code and each byte, the ranges that have the byte there, as bits; and those of each size.</summary>
+        private sealed record Bits(ulong[][][] Having, ulong[][] Sized);
 
         /// <summary>The size of all codes; 0 if they differ.</summary>
         internal int Only { get; private set; } = 2;
+
+        /// <summary>Adds the ranges of another CMap.</summary>
+        internal void Include(CodeSpaces spaces)
+        {
+            foreach ((byte[] low, byte[] high) in spaces._ranges)
+            {
+                Add(low, high);
+            }
+        }
 
         internal void Add(byte[] low, byte[] high)
         {
@@ -162,20 +176,20 @@ internal sealed class CMap
             {
                 _ranges.Add((low, high));
                 Only = _ranges.Count == 1 || Only == low.Length ? low.Length : 0;
-                _having = null;
+                _bits = null;
             }
         }
 
-        private ulong[][][] Prepare()
+        private Bits Prepare()
         {
             int words = (_ranges.Count + 63) / 64;
-            _sized = Enumerable.Range(0, 5).Select(_ => new ulong[words]).ToArray();
+            ulong[][] sized = Enumerable.Range(0, 5).Select(_ => new ulong[words]).ToArray();
             ulong[][][] having = Enumerable.Range(0, 4)
                 .Select(_ => Enumerable.Range(0, 256).Select(_ => new ulong[words]).ToArray()).ToArray();
             for (int i = 0; i < _ranges.Count; i++)
             {
                 (byte[] low, byte[] high) = _ranges[i];
-                _sized[low.Length][i / 64] |= 1UL << i;
+                sized[low.Length][i / 64] |= 1UL << i;
                 for (int place = 0; place < low.Length; place++)
                 {
                     for (int b = low[place]; b <= high[place]; b++)
@@ -184,7 +198,7 @@ internal sealed class CMap
                     }
                 }
             }
-            return having;
+            return new Bits(having, sized);
         }
 
         /// <summary>How many bytes the code at <c>data[pos]</c> has.</summary>
@@ -194,8 +208,8 @@ internal sealed class CMap
             {
                 return Only;
             }
-            ulong[][][] having = _having ??= Prepare();
-            var found = new ulong[_sized[0].Length]; // the ranges that have the bytes so far
+            (ulong[][][] having, ulong[][] sized) = _bits ??= Prepare();
+            var found = new ulong[sized[0].Length]; // the ranges that have the bytes so far
             Array.Fill(found, ulong.MaxValue);
             for (int place = 0; place < 4 && pos + place < data.Length; place++)
             {
@@ -204,7 +218,7 @@ internal sealed class CMap
                 {
                     now[i] &= found[i];
                 }
-                if (Meet(now, _sized[place + 1]))
+                if (Meet(now, sized[place + 1]))
                 {
                     return place + 1;
                 }
@@ -216,7 +230,7 @@ internal sealed class CMap
             }
             // Not in any range: the shortest of those that have the most bytes of it (9.7.6.3).
             int size = 1;
-            while (!Meet(found, _sized[size]))
+            while (!Meet(found, sized[size]))
             {
                 size++;
             }
@@ -237,9 +251,24 @@ internal sealed class CMap
         }
     }
 
-    internal static CMap Parse(byte[] data)
+    /// <summary>Takes what this CMap does not give from another one (9.7.5.3), if there is one.</summary>
+    private void Use(CMap? other)
+    {
+        if (other is not null && _base is null)
+        {
+            _base = other;
+            Spaces.Include(other.Spaces);
+        }
+    }
+
+    /// <summary>The character collection of its CIDs, if it is known by the CMap's name.</summary>
+    internal virtual Cjk.Collection? Collection => _base?.Collection;
+
+    /// <summary>Reads a CMap, which may be based on another one.</summary>
+    internal static CMap Parse(byte[] data, CMap? baseMap = null)
     {
         var cmap = new CMap();
+        cmap.Use(baseMap);
         var content = new ContentReader(data);
         while (content.Next())
         {
@@ -300,6 +329,12 @@ internal sealed class CMap
                         }
                     }
                     break;
+                case "usecmap":
+                    if (args.Count > 0 && args[^1] is PdfName name)
+                    {
+                        cmap.Use(Predefined(name.Value));
+                    }
+                    break;
             }
         }
         return cmap;
@@ -346,8 +381,12 @@ internal sealed class CMap
                 }
             }
         }
-        return null;
+        return _base?.TextOf(size, code);
     }
+
+    /// <summary>The text of a code of a font that has this CMap as its encoding, or null: only predefined ones give it.</summary>
+    internal virtual string? EncodedText(int size, long code) =>
+        _base is not null && OwnCid(Key(size, code)) is null ? _base.EncodedText(size, code) : null;
 
     private string? Entry(long key)
     {
@@ -374,7 +413,9 @@ internal sealed class CMap
     }
 
     /// <summary>The CID of a code, or null if the CMap does not give it.</summary>
-    internal long? CidOf(long key)
+    internal virtual long? CidOf(long key) => OwnCid(key) ?? _base?.CidOf(key);
+
+    private long? OwnCid(long key)
     {
         if (_cids.TryGetValue(key, out long cid))
         {
@@ -389,7 +430,126 @@ internal sealed class CMap
                 return _cidRanges[which].Cid + key - _cidRanges[which].First;
             }
         }
-        return null;
+        // Some files have the operators for text in their encodings: these are then CIDs too.
+        return Entry(key) is { Length: > 0 } text && text.Length == (char.IsHighSurrogate(text[0]) ? 2 : 1)
+            ? char.ConvertToUtf32(text, 0) : null;
+    }
+
+    /// <summary>Identity-H and Identity-V: codes of two bytes that are CIDs.</summary>
+    internal static readonly CMap Identity = new IdentityMap();
+
+    private sealed class IdentityMap : CMap
+    {
+        internal override long? CidOf(long key) => key & 0xFFFFFFFF;
+    }
+
+    /// <summary>A CMap for Chinese, Japanese or Korean that is known by its name (9.7.5.2).</summary>
+    private sealed class PredefinedMap : CMap
+    {
+        // UniJIS-UTF8-H, UniJIS-UTF16-H and UniJIS-UTF32-H have one table. Those with UCS2 in their names have
+        // others, but files may have codes of four bytes for them too.
+        private static readonly string[] Utf8 = { "00-7F", "C080-DFBF", "E08080-EFBFBF", "F0808080-F7BFBFBF" };
+        private static readonly string[] Utf16 = { "0000-D7FF", "D800DC00-DBFFDFFF", "E000-FFFF" };
+
+        private readonly Cjk.Table _table;
+        private readonly Cjk.Table _plain;
+        private readonly int _unit; // the bits of a unit, if the codes are the characters themselves in UTF-8, UTF-16 or UTF-32
+
+        internal PredefinedMap(string name, Cjk.Table table)
+        {
+            _table = table;
+            // What a glyph for vertical writing means is what the horizontal one means: some arrows are drawn turned.
+            _plain = name.EndsWith('V') ? table.Base ?? table : table;
+            Collection = Cjk.GetCollection(table.Collection);
+            _unit = !name.StartsWith("Uni", StringComparison.Ordinal) ? 0
+                : name.Contains("UTF8", StringComparison.Ordinal) ? 8 : name.Contains("UTF32", StringComparison.Ordinal) ? 32 : 16;
+            foreach (string range in _unit == 8 ? Utf8 : _unit == 16 ? Utf16 : table.Spaces)
+            {
+                string[] ends = range.Split('-');
+                Spaces.Add(Convert.FromHexString(ends[0]), Convert.FromHexString(ends[1]));
+            }
+        }
+
+        internal override Cjk.Collection? Collection { get; }
+
+        /// <summary>The code of the character in Unicode, or the code itself; -1 if there is no such character.</summary>
+        private long Character(int size, long code)
+        {
+            if (_unit == 0)
+            {
+                return code;
+            }
+            long value = code;
+            long least = 0;
+            if (_unit == 8 && size > 1)
+            {
+                value = (code >> (8 * (size - 1))) ^ ((0xFF00 >> size) & 0xFF); // without the ones that say how many bytes there are
+                if (value >= 0x80 >> size)
+                {
+                    return -1;
+                }
+                for (int shift = 8 * (size - 2); shift >= 0; shift -= 8)
+                {
+                    if (((code >> shift) & 0xC0) != 0x80)
+                    {
+                        return -1;
+                    }
+                    value = value << 6 | ((code >> shift) & 0x3F);
+                }
+                least = size == 2 ? 0x80 : size == 3 ? 0x800 : 0x10000;
+            }
+            else if (_unit == 16 && size == 4)
+            {
+                if (code >> 26 != 0x36 || ((code >> 10) & 0x3F) != 0x37) // not two surrogates, a high and a low one
+                {
+                    return -1;
+                }
+                value = 0x10000 + (((code >> 16) & 0x3FF) << 10 | (code & 0x3FF));
+            }
+            else if (_unit != 8 * size || (_unit == 8 && code >= 0x80))
+            {
+                return -1;
+            }
+            return value < least || value > 0x10FFFF || value is >= 0xD800 and <= 0xDFFF ? -1 : value;
+        }
+
+        internal override long? CidOf(long key)
+        {
+            long code = Character((int)(key >> 32), key & 0xFFFFFFFF);
+            return code >= 0 ? _table.CidOf(code) : null;
+        }
+
+        /// <summary>The text of a code: the character that it is or that its CID stands for, or U+FFFD if there is none.</summary>
+        internal override string? EncodedText(int size, long code)
+        {
+            long character = Character(size, code);
+            if (character < 0)
+            {
+                return "\uFFFD";
+            }
+            string itself = _unit != 0 ? char.ConvertFromUtf32((int)character) : "\uFFFD";
+            bool isPrivate = character is (>= 0xE000 and <= 0xF8FF) or >= 0xF0000;
+            if (_unit != 0 && character >= 32 && !isPrivate)
+            {
+                return itself;
+            }
+            string text = _plain.CidOf(character) is long cid ? Collection?.Text(cid) ?? "" : "";
+            return text.Length > 0 ? text : itself;
+        }
+    }
+
+    private static readonly ConcurrentDictionary<string, CMap> PredefinedMaps = new(
+        new Dictionary<string, CMap> { ["Identity-H"] = Identity, ["Identity-V"] = Identity });
+
+    /// <summary>The predefined CMap with this name (9.7.5.2, Table 118), or null if there is none.</summary>
+    internal static CMap? Predefined(string name)
+    {
+        if (!PredefinedMaps.TryGetValue(name, out CMap? cmap)
+            && Cjk.GetTable(name.Replace("UTF8", "UTF32").Replace("UTF16", "UTF32")) is { } table)
+        {
+            cmap = PredefinedMaps[name] = new PredefinedMap(name, table);
+        }
+        return cmap;
     }
 
     /// <summary>The bytes of a code, or null if this is not one.</summary>
@@ -453,6 +613,8 @@ internal sealed class CMap
     {
         private readonly PdfReader _reader;
         private readonly Dictionary<PdfStream, (byte[] Raw, CMap? CMap, int Size)> _entries = new(ReferenceEqualityComparer.Instance);
+        // Those of other CMaps, read without their own.
+        private readonly Dictionary<PdfStream, (byte[] Raw, CMap? CMap, int Size)> _bases = new(ReferenceEqualityComparer.Instance);
         private int _work;
 
         internal Kept(PdfReader reader)
@@ -461,36 +623,45 @@ internal sealed class CMap
         }
 
         /// <summary>The CMap in a stream, or null if it cannot be read, and how many bytes were read for it.</summary>
-        internal (CMap? CMap, int Size) Get(PdfStream stream)
+        internal (CMap? CMap, int Size) Get(PdfStream stream, bool isBase = false)
         {
-            if (_entries.TryGetValue(stream, out var entry) && entry.Raw == stream.Raw)
+            var kept = isBase ? _bases : _entries;
+            if (kept.TryGetValue(stream, out var entry) && entry.Raw == stream.Raw)
             {
                 return (entry.CMap, entry.Size);
             }
-            CMap? cmap = null;
-            int size = 0;
-            try
-            {
-                byte[] data = _reader.DecodeStream(stream);
-                cmap = Parse(data);
-                size = data.Length;
-            }
-            catch (PdfException)
-            {
-                // it stays null
-            }
+            (CMap? cmap, int size) = Read(stream, isBase);
             int added = 1 + (cmap?.Work ?? 0);
             if (_work + added > KeptWork)
             {
                 _entries.Clear();
+                _bases.Clear();
                 _work = 0;
             }
             if (added <= KeptWork)
             {
-                _entries[stream] = (stream.Raw, cmap, size);
+                kept[stream] = (stream.Raw, cmap, size);
                 _work += added;
             }
             return (cmap, size);
+        }
+
+        private (CMap? CMap, int Size) Read(PdfStream stream, bool isBase)
+        {
+            try
+            {
+                byte[] data = _reader.DecodeStream(stream);
+                PdfObject use = _reader.Resolve(stream.Dictionary.Get("UseCMap"));
+                (CMap? other, int size) = use is PdfStream based && !isBase ? Get(based, isBase: true)
+                    : (use is PdfName name ? Predefined(name.Value) : null, 0);
+                CMap cmap = Parse(data, other);
+                cmap.Work += other?.Work ?? 0;
+                return (cmap, data.Length + size);
+            }
+            catch (PdfException)
+            {
+                return (null, 0);
+            }
         }
     }
 }

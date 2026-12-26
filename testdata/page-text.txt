@@ -1,8 +1,8 @@
 # Small pages and the text they have, the same in Python, Java and .NET.
 #
 # "= what the case is about", then the objects of the file, by number: "20 <<...>>", or "5 stream ..." for a stream
-# with that data. 5 is the content of the page, and the fonts F0 to F9 are the objects 20 to 29. Last, "> text",
-# where \n is a new line and \uXXXX the character with that number.
+# with that data, after its dictionary if that has entries. 5 is the content of the page, and the fonts F0 to F9 are
+# the objects 20 to 29. Last, "> text", where \n is a new line and \uXXXX the character with that number.
 
 = glyph names: variants, letters in one glyph, numbers
 20 <</Type/Font/Subtype/Type1/BaseFont/X/Encoding<</Differences[65/a.sc/f_i/T_h.liga/uni00410042/uni00e9.alt/u1F600/u0416_u0418]>>>>
@@ -122,3 +122,66 @@
 20 <</Type/Font/Subtype/Type1/BaseFont/X/Widths[50 500 -500 50]/FirstChar 65/FontDescriptor<</MissingWidth 500>>>>
 5 stream BT /F0 10 Tf 20 90 Td -5.5 Tw ( ) Tj 0 Tw (B) Tj ( ) Tj (B) Tj ET BT 20 60 Td -5.5 Tw ( ) Tj 0 Tw (A) Tj (D) Tj (B) Tj ET BT 90 30 Td (C) Tj (C) Tj ET
 > \u0020B B\n\u0020ADB\nCC
+
+= a known character collection: the text of its CIDs, of one character, more or none
+20 <</Type/Font/Subtype/Type0/Encoding/Identity-H/DescendantFonts[<</CIDSystemInfo<</Registry(Adobe)/Ordering(Japan1)>>>>]>>
+21 <</Type/Font/Subtype/Type0/Encoding/Identity-V/DescendantFonts[<</CIDSystemInfo<</Registry(Adobe)/Ordering(Korea1)>>>>]>>
+22 <</Type/Font/Subtype/Type0/Encoding/Identity-H/DescendantFonts[<</CIDSystemInfo<</Registry(Adobe)/Ordering(Identity)>>>>]>>
+5 stream BT /F0 9 Tf <034B 04B0 00E7 0022 0000 2067 EA60 046D> Tj /F1 9 Tf <1000> Tj /F2 9 Tf <1000> Tj ET
+> あ一\u0020AXIII逢琪
+
+= predefined CMaps by the widths of their CIDs, which tell where there is space
+20 <</Type/Font/Subtype/Type0/Encoding/90ms-RKSJ-H/DescendantFonts[<</W[231 632 500]>>]>>
+21 <</Type/Font/Subtype/Type0/Encoding/90ms-RKSJ-H/DescendantFonts[<<>>]>>
+5 stream BT /F0 10 Tf (AB) Tj 14 0 Td (CD) Tj 0 -20 Td /F1 10 Tf (AB) Tj 24 0 Td (CD) Tj 0 -20 Td /F0 10 Tf (\202\240A) Tj 15 0 Td (B) Tj ET
+> AB CD\nAB CD\nあAB
+
+= predefined CMaps: control codes are spaces, and codes without a character U+FFFD, also when cut off
+20 <</Type/Font/Subtype/Type0/Encoding/90ms-RKSJ-H/DescendantFonts[<<>>]>>
+21 <</Type/Font/Subtype/Type0/Encoding/UniJIS-UTF16-H/DescendantFonts[<<>>]>>
+22 <</Type/Font/Subtype/Type0/Encoding/UniJIS-UTF8-H/DescendantFonts[<<>>]>>
+23 <</Type/Font/Subtype/Type0/Encoding/UniJIS-UTF32-H/DescendantFonts[<<>>]>>
+5 stream BT /F0 9 Tf <41 01 42 8540 43 82> Tj /F1 9 Tf <0041 0001 0042 D83D0041 0043 DE00 00> Tj /F2 9 Tf <41 01 C3A9 C1A9 E09F80 EDA0A0 E38182 F09F9880 F4909090 E3> Tj /F3 9 Tf <00000041 0000D83D 0001F600 00110000 0000> Tj ET
+> A B\uFFFDC\uFFFDA B\uFFFDC\uFFFD\uFFFDA é\uFFFD\uFFFD\uFFFDあ😀\uFFFD\uFFFDA\uFFFD😀\uFFFD\uFFFD
+
+= predefined CMaps for vertical writing: arrows that are drawn turned, and private codes that stand for a character
+20 <</Type/Font/Subtype/Type0/Encoding/90ms-RKSJ-V/DescendantFonts[<<>>]>>
+21 <</Type/Font/Subtype/Type0/Encoding/UniCNS-UTF16-H/DescendantFonts[<<>>]>>
+5 stream BT /F0 9 Tf <81A8 81A9 8169> Tj /F1 9 Tf <F6B1 F8FF> Tj ET
+> →←（①\uF8FF
+
+= CMaps based on others: by their dictionary, or by an operator, but not by both, and each with its own CIDs first
+20 <</Type/Font/Subtype/Type0/Encoding 30 0 R/DescendantFonts[<</CIDSystemInfo<</Ordering(Japan1)>>>>]>>
+21 <</Type/Font/Subtype/Type0/Encoding 31 0 R/DescendantFonts[<<>>]>>
+22 <</Type/Font/Subtype/Type0/Encoding 32 0 R/DescendantFonts[<</CIDSystemInfo<</Ordering(Japan1)>>>>]>>
+30 stream /90ms-RKSJ-H usecmap 1 begincidrange <8540> <8541> 843 endcidrange 1 begincidchar <42> 1200 endcidchar
+31 <</UseCMap/UniJIS-UTF8-H>> stream /90ms-RKSJ-H usecmap 1 begincodespacerange <FFFF> <FFFF> endcodespacerange 1 begincidchar <42> 36 endcidchar
+32 <</UseCMap 30 0 R>> stream 1 begincidchar <43> 35 endcidchar
+5 stream BT /F0 9 Tf <41 42 8540 8541 82A2 8542> Tj /F1 9 Tf <41 42 E38182 FFFF> Tj /F2 9 Tf <41 42 43 8540> Tj ET
+> A一あぃい\uFFFDACあ\uFFFDA一Bあ
+
+= CMaps based on others: a base of a base counts only if it is known by its name, and none that is the CMap itself
+20 <</Type/Font/Subtype/Type0/Encoding 30 0 R/DescendantFonts[<</CIDSystemInfo<</Ordering(Japan1)>>>>]>>
+21 <</Type/Font/Subtype/Type0/Encoding 33 0 R/DescendantFonts[<</CIDSystemInfo<</Ordering(Japan1)>>>>]>>
+22 <</Type/Font/Subtype/Type0/Encoding/Identity-H/ToUnicode 34 0 R/DescendantFonts[<<>>]>>
+30 <</UseCMap 31 0 R>> stream 1 begincidchar <0001> 34 endcidchar
+31 <</UseCMap 32 0 R>> stream 1 begincidchar <0002> 35 endcidchar
+32 stream 1 begincidchar <0003> 36 endcidchar
+33 <</UseCMap 33 0 R>> stream 1 begincidchar <0001> 34 endcidchar
+34 <</UseCMap 35 0 R>> stream 1 beginbfchar <0001> <0061> endbfchar
+35 stream 2 beginbfchar <0001> <0062> <0002> <0063> endbfchar
+5 stream BT /F0 9 Tf <0001 0002 0003> Tj /F1 9 Tf <0001> Tj /F2 9 Tf <0001 0002> Tj ET
+> ABAac
+
+= an encoding with the operators for text: these are the CIDs, whose widths count
+20 <</Type/Font/Subtype/Type0/Encoding 30 0 R/ToUnicode/Identity-H/DescendantFonts[<</W[3 [250 300 400]]>>]>>
+21 <</Type/Font/Subtype/Type0/Encoding 30 0 R/DescendantFonts[<</CIDSystemInfo<</Ordering(Japan1)>>>>]>>
+30 stream 1 begincodespacerange <0000> <FFFF> endcodespacerange 1 beginbfchar <0041> <0003> endbfchar 1 beginbfrange <0042> <0043> <0004> endbfrange
+5 stream BT /F0 10 Tf <0041 0042> Tj 9 0 Td <0043> Tj 0 -20 Td /F1 10 Tf <0041 0043 0044> Tj ET
+> AB C\n"$
+
+= an encoding that is not known: codes of two bytes, as wide as the default says
+20 <</Type/Font/Subtype/Type0/Encoding/Nonsense-H/DescendantFonts[<</CIDSystemInfo<</Ordering(Japan1)>>/DW 500/W[0 9999 2000]>>]>>
+21 <</Type/Font/Subtype/Type1/BaseFont/X>>
+5 stream BT /F0 10 Tf <0041 0042> Tj /F1 10 Tf (a) Tj ET
+> a

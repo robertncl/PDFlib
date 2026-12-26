@@ -22,7 +22,8 @@ def cases():
             text = re.sub(r"\\u([0-9A-F]{4})", lambda match: chr(int(match[1], 16)), rest.replace("\\n", "\n"))
             yield pytest.param(objects, text, id=name)
         elif key.isdigit():
-            objects[int(key)] = stream("", rest[7:]) if rest.startswith("stream ") else rest
+            entries, is_stream, data = rest.partition("stream ")
+            objects[int(key)] = stream(entries.strip("<> "), data) if is_stream else rest
 
 
 @pytest.mark.parametrize("objects, text", list(cases()))

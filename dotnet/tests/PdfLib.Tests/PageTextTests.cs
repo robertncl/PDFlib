@@ -37,8 +37,10 @@ public class PageTextTests
             }
             else if (int.TryParse(parts[0], out int number))
             {
-                string? data = rest.StartsWith("stream ") ? rest[7..] : null;
-                pdf.Put(number, data is null ? rest : $"<</Length {data.Length}>>stream\n{data}\nendstream");
+                int start = rest.IndexOf("stream ", StringComparison.Ordinal);
+                string data = start >= 0 ? rest[(start + 7)..] : "";
+                string entries = start > 0 ? rest[2..(start - 3)] : "";
+                pdf.Put(number, start < 0 ? rest : $"<<{entries}/Length {data.Length}>>stream\n{data}\nendstream");
             }
         }
         Assert.True(count > 0);

@@ -1,141 +1,190 @@
+using System.Buffers.Binary;
+using System.IO.Compression;
 using System.Text;
 
 namespace PdfLib;
 
 /// <summary>
-/// Predefined CJK CMaps (ISO 32000-1 9.7.5.2, Table 118) for text extraction. A composite font may
-/// name a predefined CMap as its Encoding instead of embedding one. The codes in its strings are
-/// then text in a known character encoding: Unicode (UTF-16, UTF-8, UTF-32), Shift-JIS, EUC-JP,
-/// GBK, GB 18030, Big Five or Korean (UHC). Without a ToUnicode map, extraction splits the codes by
-/// that encoding's byte structure and decodes them with .NET's code pages, so no CMap data has to
-/// ship with the library. CMaps whose codes are the 7-bit forms of JIS X 0208, GB 2312 or KS X 1001
-/// (such as <c>H</c>, <c>GB-H</c> and <c>KSC-H</c>) are read as their EUC forms. What this does not
-/// give is the CID of each code: glyph widths then fall back to the font's default width.
+/// What readers have to know for Chinese, Japanese and Korean fonts (ISO 32000-1:2008): which
+/// characters (CIDs) the codes of the predefined CMaps stand for (9.7.5.2, Table 118), and the text
+/// of the characters in Adobe's character collections (9.7.3 and 9.10.2).
 /// </summary>
+/// <remarks>
+/// Both come from Adobe's files. <c>tools/gen_cjk.py</c> makes <c>cjk.bin</c> of them, and says how
+/// that is built. A table is read when a font first needs it, then kept.
+/// </remarks>
 internal static class Cjk
 {
-    /// <summary>The encoding of the codes of the predefined CMap <paramref name="name"/>, or null if unknown.</summary>
-    internal static string? Kind(string name)
+    private static readonly Lazy<(byte[] Data, int Start, Dictionary<string, string[]> Entries)> File = new(Read);
+    private static readonly Dictionary<string, Collection> Collections = new();
+    private static readonly Dictionary<string, Table> Tables = new();
+
+    /// <summary>The file, where its tables start, and the words of its directory by the first two of each line.</summary>
+    private static (byte[], int, Dictionary<string, string[]>) Read()
     {
-        string baseName;
-        if (name.EndsWith("-H", StringComparison.Ordinal) || name.EndsWith("-V", StringComparison.Ordinal))
+        using Stream resource = typeof(Cjk).Assembly.GetManifestResourceStream("PdfLib.cjk.bin")!;
+        var data = new byte[resource.Length];
+        resource.ReadExactly(data);
+        int start = 4 + (int)BinaryPrimitives.ReadUInt32BigEndian(data);
+        var entries = new Dictionary<string, string[]>();
+        foreach (string line in Encoding.ASCII.GetString(Inflate(data, 4, start - 4)).Split('\n', StringSplitOptions.RemoveEmptyEntries))
         {
-            baseName = name[..^2];
+            string[] words = line.Split(' ');
+            entries[words[0] + " " + words[1]] = words;
         }
-        else if (name is "H" or "V")
-        {
-            baseName = "";
-        }
-        else
-        {
-            return null;
-        }
-        if (baseName.StartsWith("Uni", StringComparison.Ordinal))
-        {
-            if (baseName.Contains("UTF16", StringComparison.Ordinal) || baseName.Contains("UCS2", StringComparison.Ordinal))
-            {
-                return "utf16";
-            }
-            if (baseName.Contains("UTF8", StringComparison.Ordinal))
-            {
-                return "utf8";
-            }
-            return baseName.Contains("UTF32", StringComparison.Ordinal) ? "utf32" : null;
-        }
-        if (baseName.Contains("RKSJ", StringComparison.Ordinal))
-        {
-            return "sjis";
-        }
-        return baseName switch
-        {
-            "EUC" => "eucjp",
-            "" or "Ext" or "Add" or "NWP" => "jis",
-            _ when baseName.StartsWith("GBK2K", StringComparison.Ordinal) => "gb18030",
-            _ when baseName.StartsWith("GBK", StringComparison.Ordinal) || baseName.StartsWith("GBpc-EUC", StringComparison.Ordinal)
-                || baseName.StartsWith("GB-EUC", StringComparison.Ordinal) => "gbk",
-            "GB" => "gb",
-            _ when baseName.StartsWith("HKscs", StringComparison.Ordinal) => "big5hkscs",
-            _ when baseName.StartsWith("B5", StringComparison.Ordinal) || baseName.StartsWith("ETen", StringComparison.Ordinal)
-                || baseName.StartsWith("ETHK", StringComparison.Ordinal) => "big5",
-            "KSC-EUC" or "KSCpc-EUC" or "KSCms-UHC" or "KSCms-UHC-HW" => "uhc",
-            "KSC" => "ksc",
-            _ => null,
-        };
+        return (data, start, entries);
     }
 
-    /// <summary>The length of the code at <paramref name="pos"/>, by the byte structure of encoding <paramref name="kind"/>.</summary>
-    internal static int CodeLength(string kind, ReadOnlySpan<byte> data, int pos)
+    private static byte[] Inflate(byte[] data, int from, int length)
     {
-        int b = data[pos];
-        switch (kind)
+        using var zlib = new ZLibStream(new MemoryStream(data, from, length), CompressionMode.Decompress);
+        using var output = new MemoryStream();
+        zlib.CopyTo(output);
+        return output.ToArray();
+    }
+
+    private static uint[] Numbers(string[] entry)
+    {
+        byte[] data = Inflate(File.Value.Data, File.Value.Start + int.Parse(entry[^2]), int.Parse(entry[^1]));
+        var numbers = new uint[data.Length / 4];
+        for (int i = 0; i < data.Length; i++)
         {
-            case "jis" or "gb" or "ksc":
-                return 2;
-            case "utf16":
-                return b is >= 0xD8 and <= 0xDB ? 4 : 2;
-            case "utf32":
-                return 4;
-            case "utf8":
-                return b < 0xC0 ? 1 : b < 0xE0 ? 2 : b < 0xF0 ? 3 : 4;
-            case "sjis":
-                return b is >= 0x81 and <= 0x9F or >= 0xE0 and <= 0xFC ? 2 : 1;
-            case "eucjp":
-                return b == 0x8F ? 3 : b == 0x8E || b is >= 0xA1 and <= 0xFE ? 2 : 1;
-            case "gb18030":
-                if (b is >= 0x81 and <= 0xFE)
+            numbers[i % numbers.Length] |= (uint)data[i] << (8 * (i / numbers.Length));
+        }
+        return numbers;
+    }
+
+    /// <summary>A number that is written as an unsigned one, less the 1 that tells it from 0 for none.</summary>
+    private static int Signed(uint number) => (int)((number - 1) >> 1) ^ -(int)((number - 1) & 1);
+
+    /// <summary>The text of the characters in a character collection.</summary>
+    internal sealed class Collection
+    {
+        private readonly int[] _characters;
+        private readonly string[] _texts; // those of more than one character
+
+        internal Collection(uint[] numbers)
+        {
+            _characters = new int[numbers[0]];
+            int following = 0;
+            for (int cid = 0; cid < _characters.Length; cid++)
+            {
+                if (numbers[cid + 1] != 0)
                 {
-                    return pos + 1 < data.Length && data[pos + 1] is >= 0x30 and <= 0x39 ? 4 : 2;
+                    _characters[cid] = following + Signed(numbers[cid + 1]);
+                    if (_characters[cid] < 0x110000)
+                    {
+                        following = _characters[cid] + 1;
+                    }
                 }
-                return 1;
-            default: // gbk, big5, uhc
-                return b is >= 0x81 and <= 0xFE ? 2 : 1;
+            }
+            var all = new StringBuilder();
+            foreach (uint number in numbers.Skip(_characters.Length + 1))
+            {
+                all.Append(char.ConvertFromUtf32((int)number));
+            }
+            _texts = all.ToString().Split('\0');
+        }
+
+        /// <summary>The text of a character, or "" if it is not known.</summary>
+        internal string Text(long cid)
+        {
+            int character = cid >= 0 && cid < _characters.Length ? _characters[cid] : 0;
+            return character >= 0x110000 ? _texts[character - 0x110000]
+                : character != 0 ? char.ConvertFromUtf32(character) : "";
         }
     }
 
-    private static Encoding? Strict(string kind)
+    /// <summary>The CIDs of the codes in a predefined CMap.</summary>
+    internal sealed class Table
     {
-        int codePage = kind switch
-        {
-            "sjis" => 932,
-            "eucjp" or "jis" => 51932,
-            "gbk" or "gb" => 936,
-            "gb18030" => 54936,
-            "big5" or "big5hkscs" => 950, // .NET has no HKSCS code page: Big Five without the Hong Kong additions
-            "uhc" or "ksc" => 949,
-            _ => 0,
-        };
-        return kind switch
-        {
-            "utf16" => new UnicodeEncoding(bigEndian: true, byteOrderMark: false, throwOnInvalidBytes: true),
-            "utf8" => new UTF8Encoding(false, throwOnInvalidBytes: true),
-            "utf32" => new UTF32Encoding(bigEndian: true, byteOrderMark: false, throwOnInvalidCharacters: true),
-            _ => CodePagesEncodingProvider.Instance.GetEncoding(codePage, EncoderFallback.ExceptionFallback,
-                DecoderFallback.ExceptionFallback),
-        };
-    }
+        private readonly int? _undefined;
+        private readonly long[] _starts;
+        private readonly long[] _ends;
+        private readonly int[] _cids;
 
-    /// <summary>The text of one code; U+FFFD if the code page cannot decode it.</summary>
-    internal static string Decode(string kind, byte[] code)
-    {
-        byte[] bytes = (byte[])code.Clone();
-        if (kind is "jis" or "gb" or "ksc")
+        /// <summary>The name of the collection.</summary>
+        internal string Collection { get; }
+
+        /// <summary>Its code space ranges: each the first and last code, with a hyphen between them.</summary>
+        internal string[] Spaces { get; }
+
+        /// <summary>The CMap that this one is based on.</summary>
+        internal Table? Base { get; }
+
+        internal Table(string[] entry, Table? baseTable, uint[] numbers)
         {
-            for (int i = 0; i < bytes.Length; i++)
+            Collection = entry[2];
+            Spaces = entry[3].Split(',');
+            _undefined = entry[4] == "-" ? null : int.Parse(entry[4]);
+            Base = baseTable;
+            int count = numbers.Length / 3;
+            _starts = new long[count];
+            _ends = new long[count];
+            _cids = new int[count];
+            long code = 0;
+            int following = 0;
+            for (int i = 0; i < count; i++)
             {
-                bytes[i] |= 0x80; // the 7-bit form to EUC
+                _starts[i] = code + numbers[i];
+                _ends[i] = _starts[i] + numbers[count + i];
+                code = _ends[i] + 1;
+                _cids[i] = -1;
+                if (numbers[2 * count + i] != 0)
+                {
+                    _cids[i] = following + Signed(numbers[2 * count + i]);
+                    following = _cids[i] + (int)numbers[count + i] + 1;
+                }
             }
         }
-        try
+
+        /// <summary>The CID of a code, or null if it has none.</summary>
+        internal long? CidOf(long code)
         {
-            return Strict(kind)?.GetString(bytes) ?? "�";
+            for (Table? table = this; table is not null; table = table.Base)
+            {
+                int i = Array.BinarySearch(table._starts, code);
+                if (i < 0)
+                {
+                    i = ~i - 1;
+                }
+                if (i >= 0 && code <= table._ends[i])
+                {
+                    if (table._cids[i] < 0)
+                    {
+                        break;
+                    }
+                    return table._cids[i] + code - table._starts[i];
+                }
+            }
+            return code < 32 ? _undefined : null;
         }
-        catch (DecoderFallbackException)
+    }
+
+    /// <summary>The character collection with this name (its <c>Ordering</c>), if it is known.</summary>
+    internal static Collection? GetCollection(string name)
+    {
+        lock (Collections)
         {
-            return "�";
+            if (!Collections.TryGetValue(name, out Collection? collection)
+                && File.Value.Entries.TryGetValue("text " + name, out string[]? entry))
+            {
+                collection = Collections[name] = new Collection(Numbers(entry));
+            }
+            return collection;
         }
-        catch (ArgumentException)
+    }
+
+    /// <summary>The table of the predefined CMap with this name, if there is one.</summary>
+    internal static Table? GetTable(string name)
+    {
+        lock (Tables)
         {
-            return "�";
+            if (!Tables.TryGetValue(name, out Table? table) && File.Value.Entries.TryGetValue("cmap " + name, out string[]? entry))
+            {
+                table = Tables[name] = new Table(entry, entry[5] == "-" ? null : GetTable(entry[5]), Numbers(entry));
+            }
+            return table;
         }
     }
 }

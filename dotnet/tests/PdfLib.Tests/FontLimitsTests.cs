@@ -28,14 +28,16 @@ public class FontLimitsTests
         Page = $"/Contents 5 0 R/Resources<</Font<<{Join(fonts, " ", i => $"/F{i} {20 + i} 0 R")}>>>>", Pages = pages,
     }.Put(5, Stream(content));
 
-    private static PdfReader WithFonts(string content) => Page(content, 4)
+    private static PdfReader WithFonts(string content) => Page(content, 5)
         .Put(20, "<</Type/Font/Subtype/Type1/BaseFont/Helvetica/Encoding<</Differences 30 0 R>>>>")
         .Put(21, "<</Type/Font/Subtype/Type1/BaseFont/Times-Roman/Encoding<</Differences 30 0 R>>>>")
         .Put(22, Composite("/Encoding/Identity-H/ToUnicode 31 0 R", "32 0 R"))
         .Put(23, Composite("/Encoding/Identity-V/ToUnicode 31 0 R", "32 0 R"))
         .Put(30, "[" + Times("65/A/B/C/D/E/F/G ", 3) + "]")
         .Put(31, Stream(CMapText))
-        .Put(32, "[" + Times("1[500 600] 3 9 700 ", 4) + "]").Open();
+        .Put(32, "[" + Times("1[500 600] 3 9 700 ", 4) + "]")
+        .Put(24, Composite("/Encoding 33 0 R", "32 0 R"))
+        .Put(33, Stream("1 begincidchar <0001> 5 endcidchar").Replace("<</", "<</UseCMap 31 0 R/")).Open();
 
     [Fact]
     public void RangesFindTheFirstThatHoldsANumber()
@@ -236,6 +238,7 @@ public class FontLimitsTests
     [InlineData("/F0 9 Tf (12345678) Tj", 104 + 1 + 2)]
     [InlineData("/F0 9 Tf [(1234) 5 (12345678) (1)] TJ", 104 + 1 + 5 / 8 + 1 + 1 + 1 + 2 + 1)]
     [InlineData("/F2 9 Tf <0001000200020001> Tj", 110 + 1 + 2 + 6 / 4)] // two texts of three characters
+    [InlineData("/F2 9 Tf /F4 9 Tf", 110 + 1 + 100 + (1 + 1 + 2 / 2) + 7)] // a CMap and the one that it is based on
     [InlineData("BI /W 1 /H 1 /D [0 1 2 3 4] ID x EI", 1 + 1)]
     public void TheWorkForAPage(string content, int work)
     {
@@ -305,6 +308,61 @@ public class FontLimitsTests
             .Put(5001, $"[{Join(20_000, " ", i => $"{i} {i + 50_000} {i % 1000}")}]")
             .Put(5002, $"[{Times("65/A/B ", 20_000)}]").Open();
         Assert.Equal(Join(Count, "\n", i => i % 2 == 0 ? "C" : "A"), reader.ExtractText(2));
+    }
+
+    [Fact]
+    public void CodeSpacesThatThreadsShare()
+    {
+        // As those of the CMaps known by their names are: what is worked out at first must not be seen half done.
+        byte[] data = Convert.FromHexString("4182A2B18140FB40");
+        const int Threads = 4;
+        CMap.CodeSpaces[] spaces = Enumerable.Range(0, 2_000).Select(_ =>
+        {
+            var each = new CMap.CodeSpaces();
+            foreach (string range in new[] { "0080", "81409FFC", "A0DF", "E040FCFC" })
+            {
+                each.Add(Convert.FromHexString(range[..(range.Length / 2)]), Convert.FromHexString(range[(range.Length / 2)..]));
+            }
+            return each;
+        }).ToArray();
+        using var start = new Barrier(Threads);
+        int right = 0;
+        Thread[] threads = Enumerable.Range(0, Threads).Select(_ => new Thread(() =>
+        {
+            foreach (CMap.CodeSpaces each in spaces)
+            {
+                start.SignalAndWait(TimeSpan.FromSeconds(10));
+                try
+                {
+                    if (new[] { 0, 1, 3, 4, 6 }.Select(pos => each.Size(data, pos)).SequenceEqual(new[] { 1, 2, 1, 2, 2 }))
+                    {
+                        Interlocked.Increment(ref right);
+                    }
+                }
+                catch (IndexOutOfRangeException)
+                {
+                    // it does not count
+                }
+            }
+        })).ToArray();
+        Array.ForEach(threads, thread => thread.Start());
+        Array.ForEach(threads, thread => thread.Join());
+        Assert.Equal(Threads * spaces.Length, right);
+    }
+
+    [Fact]
+    public void CMapsThatAreBasedOnABigOne()
+    {
+        // Each counts with what it is based on, whether that is read again or not.
+        string big = Stream(Times($"100 begincidrange {Times("<0000> <FFFF> 1 ", 100)}endcidrange ", 400));
+        string damaged = Stream(new string('x', 5_000_000)).Replace("<</", "<</Filter/FlateDecode/");
+        PdfReader Based(int count, string baseMap) => Page($"BT {Join(count, " ", i => $"/F{i} 9 Tf <0001> Tj")} ET", count)
+            .Put(20, 100, i => Composite($"/Encoding {500 + i} 0 R"))
+            .Put(500, 100, _ => Stream("1 begincidchar <0001> 5 endcidchar").Replace("<</", "<</UseCMap 499 0 R/"))
+            .Put(499, baseMap).Open();
+        Assert.Equal("", Based(30, big).ExtractText(0));
+        Assert.Equal("", Based(100, damaged).ExtractText(0));
+        TooMuch(Based(100, big));
     }
 
     [Fact]

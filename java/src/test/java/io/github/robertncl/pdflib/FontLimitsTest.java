@@ -11,11 +11,18 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import io.github.robertncl.pdflib.SharedObjectsTest.Pdf;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.function.BiFunction;
 import java.util.function.IntFunction;
 import java.util.function.ToIntFunction;
 import java.util.stream.Collectors;
@@ -61,7 +68,9 @@ class FontLimitsTest {
                 .put(23, composite("/Encoding/Identity-V/ToUnicode 31 0 R", "32 0 R"))
                 .put(30, "[" + "65/A/B/C/D/E/F/G ".repeat(3) + "]")
                 .put(31, stream(CMAP))
-                .put(32, "[" + "1[500 600] 3 9 700 ".repeat(4) + "]");
+                .put(32, "[" + "1[500 600] 3 9 700 ".repeat(4) + "]")
+                .put(24, composite("/Encoding 33 0 R", "32 0 R"))
+                .put(33, stream("1 begincidchar <0001> 5 endcidchar").replaceFirst("<<", "<</UseCMap 31 0 R"));
     }
 
     @Test
@@ -264,9 +273,10 @@ class FontLimitsTest {
         work.put("/F0 9 Tf (12345678) Tj", 104 + 1 + 2);
         work.put("/F0 9 Tf [(1234) 5 (12345678) (1)] TJ", 104 + 1 + 5 / 8 + 1 + 1 + 1 + 2 + 1);
         work.put("/F2 9 Tf <0001000200020001> Tj", 110 + 1 + 2 + 6 / 4); // two texts of three characters
+        work.put("/F2 9 Tf /F4 9 Tf", 110 + 1 + 100 + (1 + 1 + 2 / 2) + 7); // a CMap and the one that it is based on
         work.put("BI /W 1 /H 1 /D [0 1 2 3 4] ID x EI", 1 + 1);
         work.forEach((content, expected) -> {
-            PdfReader reader = page(fonts(), content, 4);
+            PdfReader reader = page(fonts(), content, 5);
             assertEquals(expected.longValue(), TextExtractor.extract(reader, reader.getPages().get(0)).operations, content);
         });
     }
@@ -330,6 +340,56 @@ class FontLimitsTest {
         PdfReader reader = page(pdf, "BT 9 TL "
                 + join(count, " ", i -> "/F" + i + " 9 Tf T* " + (i % 2 == 0 ? "<8002>" : "(A)") + " Tj") + " ET", count);
         assertEquals(join(count, "\n", i -> i % 2 == 0 ? "C" : "A"), reader.extractText(2));
+    }
+
+    @Test
+    void codeSpacesThatThreadsShare() throws Exception {
+        // As those of the CMaps known by their names are: what is worked out at first must not be seen half done.
+        byte[] data = HexFormat.of().parseHex("4182A2B18140FB40");
+        int threads = 4;
+        int rounds = 2_000;
+        List<CMap.CodeSpaces> spaces = new ArrayList<>();
+        for (int i = 0; i < rounds; i++) {
+            CMap.CodeSpaces each = new CMap.CodeSpaces();
+            for (String range : List.of("0080", "81409FFC", "A0DF", "E040FCFC")) {
+                each.add(HexFormat.of().parseHex(range.substring(0, range.length() / 2)),
+                        HexFormat.of().parseHex(range.substring(range.length() / 2)));
+            }
+            spaces.add(each);
+        }
+        CyclicBarrier start = new CyclicBarrier(threads);
+        ExecutorService pool = Executors.newFixedThreadPool(threads);
+        try {
+            List<Future<Integer>> right = pool.invokeAll(Collections.nCopies(threads, () -> {
+                int count = 0;
+                for (CMap.CodeSpaces each : spaces) {
+                    start.await(10, TimeUnit.SECONDS);
+                    count += each.size(data, 0) == 1 && each.size(data, 1) == 2 && each.size(data, 3) == 1
+                            && each.size(data, 4) == 2 && each.size(data, 6) == 2 ? 1 : 0;
+                }
+                return count;
+            }));
+            for (Future<Integer> count : right) {
+                assertEquals(rounds, count.get());
+            }
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
+    void cMapsThatAreBasedOnABigOne() {
+        // Each counts with what it is based on, whether that is read again or not.
+        String big = stream(("100 begincidrange " + "<0000> <FFFF> 1 ".repeat(100) + "endcidrange ").repeat(400));
+        String damaged = stream("x".repeat(5_000_000)).replaceFirst("<<", "<</Filter/FlateDecode");
+        BiFunction<Integer, String, PdfReader> based = (count, base) -> page(
+                new Pdf().put(20, 100, i -> composite("/Encoding " + (500 + i) + " 0 R", "[]"))
+                        .put(500, 100, i -> stream("1 begincidchar <0001> 5 endcidchar").replaceFirst("<<", "<</UseCMap 499 0 R"))
+                        .put(499, base),
+                "BT " + join(count, " ", i -> "/F" + i + " 9 Tf <0001> Tj") + " ET", count);
+        assertEquals("", based.apply(30, big).extractText(0));
+        assertEquals("", based.apply(100, damaged).extractText(0));
+        tooMuch(based.apply(100, big));
     }
 
     @Test
