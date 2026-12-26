@@ -20,13 +20,15 @@ decoded once per page, however often it is used.
 from __future__ import annotations
 
 import math
+from collections import defaultdict
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import TYPE_CHECKING, Iterator
 
 from ._cmap import CMap
 from ._content import operations
 from ._fonts import CidWidths, Font, number, read_differences
-from ._unicode import is_marks, is_sign, to_logical, to_visual
+from ._unicode import is_marks, is_rtl, is_sign, to_logical, to_visual
 from .errors import PdfError, PdfSyntaxError
 from .objects import (
     PdfArray,
@@ -55,6 +57,11 @@ MAX_CONTENT_BYTES = 256 * 1024 * 1024
 _MAX_FORM_DEPTH = 16
 _MAX_STATE_DEPTH = 256
 _FONT_WORK = 100
+_NEAR = 0.1  # of the font size: text shown again this near is the same text, made to look bold
+
+#: Shown for a font that the resources do not have, as viewers do.
+_DEFAULT_FONT = PdfDictionary({"Type": PdfName("Font"), "Subtype": PdfName("Type1"), "BaseFont": PdfName("Helvetica"),
+                               "Encoding": PdfName("WinAnsiEncoding")})
 
 Matrix = tuple  # (a, b, c, d, e, f)
 _IDENTITY: Matrix = (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
@@ -65,6 +72,13 @@ def _multiply(m: Matrix, n: Matrix) -> Matrix:
     a, b, c, d, e, f = m
     p, q, r, s, t, u = n
     return (a * p + b * r, a * q + b * s, c * p + d * r, c * q + d * s, e * p + f * r + t, e * q + f * s + u)
+
+
+@lru_cache(maxsize=64)  # most of the text on a page has one direction
+def _direction(dx: float, dy: float) -> tuple[float, float] | None:
+    """The vector of length 1 that points the same way, or None if the length is 0."""
+    length = math.sqrt(dx * dx + dy * dy)
+    return (dx / length, dy / length) if length else None
 
 
 # -- content streams -----------------------------------------------------------
@@ -143,9 +157,9 @@ class _Extractor:
         self.chunks: list[TextChunk] = []
         # For each chunk, the marked content it is in: the form's object number (0 for the page), and the MCID.
         self.marks: list[tuple[int, int] | None] = []
-        # And the line it is shown on, a number for each time the content moves to one; and how far text rise
-        # moves it from that line.
-        self.places: list[tuple[int, float, float]] = []
+        # And the line it is shown on, a number for each time the content moves to one; how far text rise moves
+        # it from that line; and the direction of the line.
+        self.places: list[tuple[int, float, float, tuple[float, float]]] = []
         self._line = 0
         self._open: list[tuple[int, int] | None] = []  # of the marked content open now
         # The replacement text in force (14.9.4): how many marks were open before its own, and the text; and
@@ -235,7 +249,7 @@ class _Extractor:
                 tm = tlm = _IDENTITY
             elif op == "Tf":
                 if len(args) >= 2 and isinstance(args[-2], PdfName):
-                    ts.font = self._font(resources, args[-2].value)
+                    ts.font = self._font(resources, args[-2].value, _DEFAULT_FONT)
                     value = number(args[-1])
                     ts.size = value if value is not None else 0.0
             elif op in ("Tc", "Tw", "Tz", "TL", "Ts"):
@@ -369,13 +383,15 @@ class _Extractor:
             self._actual_chunk = len(self.chunks)
         self.chunks.append(TextChunk(text, start[4], start[5], end[4], end[5], size, space_width))
         self.marks.append(self._open[-1] if self._open else None)
-        self.places.append((self._line, rise_x, rise_y))
+        # Text without a size has the direction in which it goes.
+        direction = _direction(start[0], start[1]) or _direction(end[4] - start[4], end[5] - start[5]) or (0.0, 0.0)
+        self.places.append((self._line, rise_x, rise_y, direction))
         return tm
 
     def _widen(self, index: int, x: float, y: float, end_x: float, end_y: float) -> None:
         """Make a chunk reach from (x, y) to (end_x, end_y) too, places on the line itself, if they are on its line."""
         chunk = self.chunks[index]
-        _, rise_x, rise_y = self.places[index]
+        _, rise_x, rise_y, _ = self.places[index]
         x, y, end_x, end_y = x + rise_x, y + rise_y, end_x + rise_x, end_y + rise_y
         dx, dy = end_x - x, end_y - y
         length = math.sqrt(dx * dx + dy * dy)
@@ -393,12 +409,14 @@ class _Extractor:
     def pieces(self) -> list[tuple[TextChunk, tuple[int, int] | None]]:
         """The chunks, each with its marked content, where those that one line of the
         content shows without a space between them are one, on the line itself: marks
-        go back over their letter, and connected letters may be above the line."""
+        go back over their letter, and connected letters may be above the line. What
+        is shown twice, to look bold, is there once."""
+        repeated = self._repeated()
         out: list[tuple[TextChunk, tuple[int, int] | None]] = []
         texts: list[list[str]] = []  # of each piece
         waiting: list[int] = []  # marks shown before the letter they are on
         last: tuple[int, tuple[int, int] | None] | None = None  # the line and marked content of the last piece
-        end = 0.0  # where that ends, along the line from where it started
+        ox = oy = end = 0.0  # its direction, and where it ends, in that direction from where it started
         for i in range(len(self.chunks) + 1):
             place = (self.places[i][0], self.marks[i]) if i < len(self.chunks) else None
             if waiting and (self.places[waiting[0]][0], self.marks[waiting[0]]) != place:  # no letter came
@@ -406,50 +424,91 @@ class _Extractor:
                 texts.append([self.chunks[k].text for k in waiting])
                 waiting = []
                 last = None
-            if place is None or not self.chunks[i].text:
+            if place is None or not self.chunks[i].text or i in repeated:
                 continue
             chunk = self._on_line(i)
-            dx, dy = chunk.end_x - chunk.x, chunk.end_y - chunk.y
-            width = math.sqrt(dx * dx + dy * dy)
-            is_mark = width <= 1e-9 or is_marks(chunk.text)
+            dx, dy = self.places[i][3]
+            width = dx * (chunk.end_x - chunk.x) + dy * (chunk.end_y - chunk.y)
+            is_mark = width <= 1e-9 or is_marks(chunk.text)  # or it goes back
             if last == place:
                 first = out[-1][0]
-                dx, dy = first.end_x - first.x, first.end_y - first.y
-                length = math.sqrt(dx * dx + dy * dy)
-                ox, oy = dx / length, dy / length
                 start = ox * (chunk.x - first.x) + oy * (chunk.y - first.y)
                 if 0.0 <= start <= end + chunk.space_width * 0.5:
-                    if start + width > end and not is_mark:
-                        end = start + width
+                    stop = ox * (chunk.end_x - first.x) + oy * (chunk.end_y - first.y)
+                    if stop > end and not is_mark:
+                        end = stop
                         out[-1] = _placed(first, first.x, first.y, chunk.end_x, chunk.end_y), place[1]
-                    texts[-1] += [*(self.chunks[k].text for k in waiting), chunk.text]
+                    texts[-1] += _marked([self.chunks[k].text for k in waiting], chunk.text)
                     waiting = []
                     continue
             if is_mark:
                 waiting.append(i)
                 continue
             out.append((chunk, place[1]))
-            texts.append([*(self.chunks[k].text for k in waiting), chunk.text])
+            texts.append(_marked([self.chunks[k].text for k in waiting], chunk.text))
             waiting = []
-            last, end = place, width
+            last, ox, oy, end = place, dx, dy, width
         return [(TextChunk("".join(text), chunk.x, chunk.y, chunk.end_x, chunk.end_y, chunk.size, chunk.space_width),
                  mark) for (chunk, mark), text in zip(out, texts)]
+
+    def _repeated(self) -> set[int]:
+        """The chunks that show the same text as one before them, of the same size and at nearly the same place."""
+        kinds: dict[tuple, list[int]] = defaultdict(list)
+        for i, (chunk, mark) in enumerate(zip(self.chunks, self.marks)):
+            kinds[chunk.text, chunk.size, chunk.space_width, mark].append(i)
+        chunks, floor = self.chunks, math.floor
+        repeated: set[int] = set()
+        before: dict[int, int] = {}  # for a chunk that counts, the one before it in its square of the page
+        for (_, size, space_width, _), which in kinds.items():
+            if len(which) == 1 or not (size > 0 and space_width > 0):
+                continue
+            near = _NEAR * min(size, 4 * space_width)
+            side = 4 * near
+            if side == math.inf:
+                continue
+            last: dict[int, int] = {}  # in each square, by its numbers across and up
+            for i in which:
+                x, y = chunks[i].x, chunks[i].y
+                if not (abs(x) < 1e9 * side and abs(y) < 1e9 * side):
+                    continue
+                p, q, right, top = (floor((x - near) / side), floor((y - near) / side),
+                                    floor((x + near) / side), floor((y + near) / side))
+                squares = [(p << 32) + q]
+                if right != p:
+                    squares.append((right << 32) + q)
+                if top != q:
+                    squares += [square + 1 for square in squares]
+                for square in squares:
+                    other = last.get(square, -1)
+                    while other >= 0:
+                        dx, dy = x - chunks[other].x, y - chunks[other].y
+                        if dx * dx + dy * dy <= near * near:
+                            repeated.add(i)
+                            break
+                        other = before.get(other, -1)
+                if i not in repeated:
+                    square = (floor(x / side) << 32) + floor(y / side)
+                    if square in last:
+                        before[i] = last[square]
+                    last[square] = i
+        return repeated
 
     def _on_line(self, index: int) -> TextChunk:
         """A chunk as it would be without text rise."""
         chunk = self.chunks[index]
-        _, x, y = self.places[index]
+        _, x, y, _ = self.places[index]
         if x == 0.0 and y == 0.0:
             return chunk
         return _placed(chunk, chunk.x - x, chunk.y - y, chunk.end_x - x, chunk.end_y - y)
 
-    def _font(self, resources: PdfDictionary | None, name: str) -> Font | None:
+    def _font(self, resources: PdfDictionary | None, name: str, default: PdfDictionary | None = None) -> Font | None:
+        """The font with a name in the resources, or ``default`` if it is not there; None if it cannot be read."""
         r = self.reader.resolve
         fonts = r(resources.get("Font")) if resources is not None else None
-        if not isinstance(fonts, PdfDictionary):
-            return None
-        font = r(fonts.get(name))
+        font = r(fonts.get(name)) if isinstance(fonts, PdfDictionary) else default
         if not isinstance(font, PdfDictionary):
+            font = default
+        if font is None:
             return None
         entry = self._fonts.get(id(font))
         if entry is None:
@@ -485,6 +544,16 @@ class _Extractor:
             self.run(data, own if isinstance(own, PdfDictionary) else resources, _multiply(matrix, ctm))
         finally:
             self._form_stack.pop()
+
+
+def _marked(before: list[str], text: str) -> list[str]:
+    """``text`` with the marks that were shown before it, which are on its first
+    letter. They follow that letter, but in right-to-left text, as seen from left
+    to right, it follows them."""
+    if not before or is_rtl(text):
+        return [*before, text]
+    marks = [mark for mark in before if is_marks(mark)]
+    return [*(other for other in before if not is_marks(other)), text[0], *marks, text[1:]]
 
 
 def _numbers(args: list[PdfObject], count: int) -> list[float] | None:
@@ -548,12 +617,18 @@ def _layout(chunks: list[TextChunk]) -> str:
     for line in lines:
         line.sort(key=lambda p: (p[2], p[3]))
         text = ""
+        marks: list[str] = []  # that the letter after them is under
         previous_end = None
-        for _, _, start, _, end, chunk in line:
+        for i, (_, _, start, _, end, chunk) in enumerate(line):
             if previous_end is not None and text and not text.endswith(" ") and not chunk.text.startswith(" "):
                 if start - previous_end > chunk.space_width * 0.5 and not is_sign(ord(chunk.text[0])):
                     text += " "
-            text += chunk.text
+            following = line[i + 1][2] if i + 1 < len(line) else None
+            if following is not None and (following < end or not text and following == end) and is_marks(chunk.text):
+                marks.append(chunk.text)
+            else:
+                text += "".join(_marked(marks, chunk.text))
+                marks = []
             previous_end = end if previous_end is None else max(previous_end, end)
         out.append(to_logical(text))
     return "\n".join(out)

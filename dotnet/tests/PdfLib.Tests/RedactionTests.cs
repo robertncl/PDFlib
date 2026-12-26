@@ -121,6 +121,21 @@ public class RedactionTests
         Assert.True(Contains(content, "/Fm1 Do"));
     }
 
+    [Theory]
+    [InlineData("[(AAA) Tj (BBB)] TJ", 42, 60, "AAA")]
+    [InlineData("[(AAA) Tj (BBB)] TJ", 10, 25, "BBB")]
+    [InlineData("(D) Tj /F9 10 Tf 20 0 Td (AAABBB) Tj", 45, 2, "D")]
+    public void TextOfDamagedOperatorsAndMissingFonts(string content, double x, double width, string left)
+    {
+        // Viewers leave out the operator in the array, and show another font for the one that the page lacks.
+        content = $"BT /F0 10 Tf 20 90 Td {content} ET";
+        var editor = new Editor(new SharedObjectsTests.Pdf { Page = "/Contents 5 0 R/Resources<</Font<</F0 20 0 R>>>>" }
+            .Put(5, $"<</Length {content.Length}>>stream\n{content}\nendstream")
+            .Put(20, "<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>").Open());
+        editor.Page(0).Redact(x, 85, width, 15);
+        Assert.Equal(left, new PdfReader(editor.ToBytes()).ExtractText(0));
+    }
+
     [Fact]
     public void HostileContent()
     {

@@ -83,11 +83,15 @@ objects deep stops being followed, so a hostile file cannot overflow the stack;
 the stream is then read up to its `endstream`. Cross-reference streams and object
 streams may list no more objects than the file has bytes (or 262,144, if that is more),
 since a few hundred compressed bytes could otherwise claim millions of them; and decoded
-object streams are kept for reuse only up to 64 MiB in all. Each object is parsed only up
+object streams are kept for reuse only up to 64 MiB in all. What is read from object streams is
+limited as well, to about a million objects and four more for each byte of the file, where 16
+bytes count as an object, and so does an escape or a parenthesis in a string: many times what
+real files hold. Each object is parsed only up
 to the start of the next one (by the cross-reference offsets, or by the object
 headers found when the file is repaired), so a damaged object such as an
 unterminated string cannot make every object scan the rest of the file; reading
-or repairing a file takes time linear in its size. Malformed input raises
+or repairing a file takes time linear in its size. An object that is too damaged to read is
+tried once, however many others name it. Malformed input raises
 `PdfSyntaxError` (`PdfSyntaxException`), including names containing `#00` and
 numbers too large for a double. A string that many objects share (an outline
 title, a field value) is turned into text once, so every use shares one copy.
@@ -137,9 +141,15 @@ page, and reads the pieces back in lines, top to bottom and left to right; it
 adds a space where a gap is wider than about half a space. It follows form
 XObjects, and handles rotated text, text rise, kerning and word spacing. Text
 comes from ToUnicode maps when a font has one; otherwise from the font's
-encoding (Standard, WinAnsi, MacRoman, the Symbol font's, with `Differences`
-and Adobe glyph names, including `uniXXXX` and `uXXXXX`). Composite (Type 0)
-fonts are read through their embedded CMaps and Identity-H/V.
+encoding (Standard, WinAnsi, MacRoman, those of Symbol and ZapfDingbats, with
+`Differences` and the names of the Adobe Glyph List, of TeX fonts, and made of
+others, such as `f_i`, `a.sc`, `uniXXXX` and `uXXXXX`). Composite (Type 0) fonts
+are read through their embedded CMaps and Identity-H/V. Where the encoding of a
+simple font says nothing, the code is taken for text, and a font that the page
+lacks is read as Helvetica, as viewers show it.
+
+Text shown two or more times at the same place, to look bold, is there once in
+`extract_text`, and marks that a file shows before their letter follow it.
 
 `extract_text` gives right-to-left lines in reading order, and uses `ActualText` where a file has
 it. The order is worked out from the letters on the line, as a PDF does not record it, so a line
@@ -174,7 +184,7 @@ and neither can a small form of white space drawn again and again. Long operands
 long strings, fonts and CMaps count as more operators, by the work they are. Each
 content stream, form and CMap is decoded once per page, however often the page uses
 it. Of one CMap, at most 262,144 codes are read, and one operator may have about a
-million operands.
+million operands, where escapes in strings and stray delimiters count, too.
 
 ## Extracting images
 

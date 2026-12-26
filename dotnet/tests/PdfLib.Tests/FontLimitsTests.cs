@@ -76,9 +76,14 @@ public class FontLimitsTests
             for (int i = 0; i < 50; i++)
             {
                 byte[] data = Bytes(random.Next(1, 6), 9);
-                List<int> sizes = ranges.Where(range => range.Low.Length <= data.Length && Enumerable.Range(0, range.Low.Length)
-                    .All(k => range.Low[k] <= data[k] && data[k] <= range.High[k])).Select(range => range.Low.Length).ToList();
-                Assert.Equal(sizes.Count > 0 ? sizes.Min() : ranges.Min(range => range.Low.Length), spaces.Size(data, 0));
+                // The size of each range, and how many of the bytes are in it before one that is not.
+                List<(int Size, int Count)> having = ranges.Select(range => (range.Low.Length, Enumerable
+                    .Range(0, Math.Min(range.Low.Length, data.Length))
+                    .TakeWhile(k => range.Low[k] <= data[k] && data[k] <= range.High[k]).Count())).ToList();
+                int most = having.Max(range => range.Count);
+                int expected = having.Where(range => range.Count == range.Size).Select(range => range.Size)
+                    .DefaultIfEmpty(having.Where(range => range.Count == most).Min(range => range.Size)).Min();
+                Assert.Equal(expected, spaces.Size(data, 0));
             }
         }
     }
@@ -92,11 +97,10 @@ public class FontLimitsTests
             + "2 begincidrange <01> <04> 10 <03> <06> 20 endcidrange "
             + "2 begincidchar <04> 30 <04> 31 endcidchar"));
         Assert.Equal(new[] { null, "a", "A", "B", "x", "z", null, null },
-            Enumerable.Range(0, 8).Select(code => cmap.TextOf(CMap.Key(1, code))));
+            Enumerable.Range(0, 8).Select(code => cmap.TextOf(1, code)));
         Assert.Equal(new long?[] { null, 10, 11, 12, 31, 22, 23, null },
             Enumerable.Range(0, 8).Select(code => cmap.CidOf(CMap.Key(1, code))));
-        Assert.Null(cmap.TextOf(CMap.Key(2, 1))); // a code of two bytes is another one
-        Assert.Null(cmap.CidOf(CMap.Key(2, 1)));
+        Assert.Null(cmap.CidOf(CMap.Key(2, 1))); // a code of two bytes is another one
     }
 
     [Fact]
@@ -104,9 +108,9 @@ public class FontLimitsTests
     {
         CMap cmap = CMap.Parse(B(
             $"3 beginbfchar <01> <{Times("0041", 256)}> <02> <{Times("0041", 257)}> <03> /uni{Times("0041", 257)} endbfchar"));
-        Assert.Equal(new string('A', 256), cmap.TextOf(CMap.Key(1, 1)));
-        Assert.Null(cmap.TextOf(CMap.Key(1, 2)));
-        Assert.Null(cmap.TextOf(CMap.Key(1, 3)));
+        Assert.Equal(new string('A', 256), cmap.TextOf(1, 1));
+        Assert.Null(cmap.TextOf(1, 2));
+        Assert.Null(cmap.TextOf(1, 3));
     }
 
     [Fact]
@@ -114,8 +118,8 @@ public class FontLimitsTests
     {
         string block = "100 beginbfchar " + Join(100, "", i => $"<{i:X2}> <0041> ") + "endbfchar ";
         CMap cmap = CMap.Parse(B("1 beginbfchar <FE> <0061> endbfchar " + Times(block, 2700) + "1 beginbfchar <FF> <0061> endbfchar "));
-        Assert.Equal("a", cmap.TextOf(CMap.Key(1, 0xFE)));
-        Assert.Null(cmap.TextOf(CMap.Key(1, 0xFF)));
+        Assert.Equal("a", cmap.TextOf(1, 0xFE));
+        Assert.Null(cmap.TextOf(1, 0xFF));
         Assert.InRange(cmap.Work, CMap.MaxWork - 101, CMap.MaxWork); // each block is 102
     }
 
@@ -141,6 +145,79 @@ public class FontLimitsTests
             Assert.True(content.Next());
             Assert.Equal(expected, (content.Operator, content.Size));
         }
+        Assert.False(content.Next());
+    }
+
+    [Theory]
+    [InlineData(") > ] { } x", 5)]
+    [InlineData("(a\\n\\(b\\)(c)\r\r\nd\\\r\ne) x", 1 + 8)]
+    [InlineData("/A#20B#C /D x", 2 + 2)]
+    [InlineData("[(a\\n)/B#20(b\\))[(\\t)]]) (\\\\) x", 1 + 4 + 1 + 4 + 1 + 1 + 1)]
+    [InlineData("<</A#20 (b\\n)/C(())>> x", 1 + 2 + 1 + 1 + 2)]
+    [InlineData("[1 y ) 2 --5 >>] <</A[y]>> x", 1 + 7 + 1 + 1 + 1)] // what an array leaves out
+    [InlineData("%a\n1 %b\n %c\r\n%)>]\n2 x", 2)] // but comments do not count
+    public void WhatIsReadPieceByPieceIsCounted(string text, int size)
+    {
+        var content = new ContentReader(B(text));
+        Assert.True(content.Next());
+        Assert.Equal(("x", size), (content.Operator, content.Size));
+        Assert.False(content.Next());
+    }
+
+    [Fact]
+    public void AnOperatorHasAtMost1048576Pieces()
+    {
+        const int most = ContentReader.MaxOperands;
+        foreach (string text in new[]
+        {
+            Times(")", most + 1), "(" + Times("\\n", most) + ")", "/" + Times("#41", most),
+            Times("(", most / 2 + 2) + Times(")", most / 2 + 2),
+        })
+        {
+            Assert.False(new ContentReader(B(text + " n")).Next());
+        }
+        var content = new ContentReader(B("(" + Times("\\n", most - 1) + ") n n"));
+        Assert.True(content.Next());
+        Assert.Equal(most, content.Size);
+        Assert.True(content.Next());
+        Assert.Equal(0, content.Size);
+    }
+
+    [Fact]
+    public void ManyComments()
+    {
+        string text = Times("%\n", 3000) + "1 " + Times("%\n", 3000) + "[2 " + Times("% x\r\n", 3000) + "3] n"
+            + Times(" %", 3000) + "\nn";
+        var content = new ContentReader(B(text));
+        Assert.True(content.Next());
+        string where = text[content.Start..content.End];
+        Assert.True(where.StartsWith("1 ", StringComparison.Ordinal) && where.EndsWith(" n", StringComparison.Ordinal));
+        Assert.Equal(4, content.Size);
+        Assert.True(content.Next());
+        Assert.Equal("n", text[content.Start..content.End]);
+        Assert.False(content.Next());
+    }
+
+    [Theory]
+    [InlineData(" EI")]
+    [InlineData("  EI")]
+    [InlineData(" xEI EIx EI")]
+    [InlineData("\nEIEI EI/\nEI")]
+    public void TheEndOfAnInlineImage(string data)
+    {
+        var content = new ContentReader(B("BI/W 1 ID" + data + " n"));
+        Assert.True(content.Next());
+        Assert.Equal(("BI", 9 + data.Length), (content.Operator, content.End));
+        Assert.True(content.Next());
+        Assert.Equal(("n", 11 + data.Length), (content.Operator, content.End));
+    }
+
+    [Fact]
+    public void AnInlineImageWithoutAnEnd()
+    {
+        var content = new ContentReader(B("BI ID EIx xEI"));
+        Assert.True(content.Next());
+        Assert.Equal(13, content.End); // to the end of the content
         Assert.False(content.Next());
     }
 
@@ -241,16 +318,26 @@ public class FontLimitsTests
     }
 
     [Fact]
+    public void TextShownManyTimesNearby()
+    {
+        // The width of the letter is 556, and what is at most 100 from one that counts is the same made to look bold.
+        PdfReader reader = Page("BT /F0 1000 Tf " + Join(50_000, "", x => $"1 0 0 1 {x} 90 Tm (a) Tj ") + "ET")
+            .Put(20, "<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>").Open();
+        Assert.Equal(new string('a', 496), reader.ExtractText(0));
+        Assert.Equal(50_000, reader.ExtractChunks(0).Count);
+    }
+
+    [Fact]
     public void CMapsAreKeptFromPageToPage()
     {
         PdfReader reader = WithFonts("");
         var toUnicode = (PdfStream)reader.Resolve(((PdfDictionary)reader.Get(22)).Get("ToUnicode"));
         (CMap? cmap, int size) = reader.CMaps.Get(toUnicode);
-        Assert.Equal("B", cmap?.TextOf(CMap.Key(2, 4)));
+        Assert.Equal("B", cmap?.TextOf(2, 4));
         Assert.Equal(CMapText.Length, size);
         Assert.Same(cmap, reader.CMaps.Get(toUnicode).CMap);
         toUnicode.Data = B(CMapText.Replace("<0041>", "<0051>"));
-        Assert.Equal("R", reader.CMaps.Get(toUnicode).CMap?.TextOf(CMap.Key(2, 4))); // as its data is new
+        Assert.Equal("R", reader.CMaps.Get(toUnicode).CMap?.TextOf(2, 4)); // as its data is new
     }
 
     [Theory] // The same in Python, Java and .NET: U+FFFD for each half of a surrogate pair on its own, and for an odd byte.

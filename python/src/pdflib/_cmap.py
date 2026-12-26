@@ -108,7 +108,6 @@ class CodeSpaces:
                 now ^= turn
                 row.append(now)
             self._having.append(row)
-        self._shortest = min(len(low) for low, _ in self._ranges)
         self._ready = True
 
     def size(self, data: bytes, pos: int) -> int:
@@ -117,14 +116,16 @@ class CodeSpaces:
             return self.only
         if not self._ready:
             self._prepare()
-        found = -1
+        found = -1  # the ranges that have the bytes so far
         for place in range(min(4, len(data) - pos)):
-            found &= self._having[place][data[pos + place]]
-            if found & self._sized[place + 1]:
+            now = found & self._having[place][data[pos + place]]
+            if now & self._sized[place + 1]:
                 return place + 1
-            if not found:
+            if not now:
                 break
-        return self._shortest  # not in any range (9.7.6.3)
+            found = now
+        # Not in any range: the shortest of those that have the most bytes of it (9.7.6.3).
+        return next(size for size in range(1, 5) if found & self._sized[size])
 
 
 class CMap:
@@ -183,10 +184,10 @@ class CMap:
         return cmap
 
     def _add_range(self, low: bytes, high: bytes, to: PdfObject) -> None:
-        # Only the last byte varies within a range (9.10.3).
-        if len(low) != len(high) or low[:-1] != high[:-1] or low[-1] > high[-1]:
-            return
+        # Only the last byte may vary within a range (9.10.3), but files have ranges of all kinds.
         first, last = _key(low), _key(high)
+        if len(low) != len(high) or first > last:
+            return
         if isinstance(to, PdfArray):
             last = min(last, first + len(to) - 1)
             if first <= last:
@@ -194,8 +195,17 @@ class CMap:
         elif isinstance(to, PdfString) and to.value:
             self._ranges.append((first, last, len(self._texts), to.value))
 
-    def text(self, key: int) -> str | None:
-        """The text of a code, or None if the CMap does not give it."""
+    def text(self, size: int, code: int) -> str | None:
+        """The text of a code, or None if the CMap does not give it. Some CMaps give
+        codes of another size than those shown, such as one byte for fonts with two."""
+        for other in (size, 1, 2, 3, 4):
+            if code >> 8 * other == 0:
+                text = self._entry(code_key(other, code))
+                if text is not None and (not text or text.strip("\0")):  # U+0000 stands for a glyph without text
+                    return text.replace("\0", "")
+        return None
+
+    def _entry(self, key: int) -> str | None:
         single = self._singles.get(key, -1)
         if self._ranges:
             if self._find_range is None:  # the last one counts
@@ -206,8 +216,8 @@ class CMap:
                 if before > single:
                     if isinstance(to, PdfArray):
                         text = _text(to[key - first])
-                    else:  # the last byte goes up by one for each code
-                        text = _text(to[:-1] + bytes(((to[-1] + key - first) & 0xFF,)))
+                    else:
+                        text = _advanced(to, key - first)
                     if text is not None:
                         return text
         return _text(self._texts[single]) if single >= 0 else None
@@ -242,8 +252,20 @@ def _text(to: "PdfObject | bytes | str") -> str | None:
     if isinstance(to, bytes):
         if len(to) > _MAX_TEXT:
             return None
-        return utf16(to + b"\x00" if len(to) % 2 else to)
+        return utf16(b"\x00" + to if len(to) == 1 else to + b"\x00" if len(to) % 2 else to)
     return glyph_text(to.value) if isinstance(to, PdfName) else None
+
+
+def _advanced(to: bytes, offset: int) -> str | None:
+    """What a code in a range stands for: the text of the first code, with its last
+    character that much further on. None if there is no such character."""
+    text = _text(to)
+    if not text:
+        return text
+    last = ord(text[-1]) + offset
+    if last > (0xFFFF if text[-1] <= "\uffff" else 0x10FFFF):
+        return None
+    return text[:-1] + ("\ufffd" if 0xD800 <= last <= 0xDFFF else chr(last))
 
 
 class CMaps:

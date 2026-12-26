@@ -27,3 +27,14 @@ def test_the_notices_have_adobes_terms_and_copyrights():
     for file in files:
         line = next(line for line in file.read_text(encoding="latin-1").splitlines() if line.startswith("Notice "))
         assert plain(line[7:].replace("eserved.", "eserved. ")) in notices, file.name
+
+
+def test_the_notices_have_the_license_of_the_glyph_lists():
+    def plain(text):
+        return " ".join(text.replace("#", " ").split())
+
+    notices = plain((ROOT / "THIRD_PARTY_NOTICES.md").read_text(encoding="utf-8"))
+    for name in ("glyphlist.txt", "zapfdingbats.txt"):
+        text = (ROOT / "third_party" / "adobe-glyph-list" / name).read_text(encoding="utf-8")
+        license = plain(text[text.index("Copyright "):text.index("# ----", 100)])
+        assert license.endswith("SUCH DAMAGE.") and license in notices

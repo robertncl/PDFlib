@@ -17,6 +17,7 @@ public class SharedObjectsTests
     internal sealed class Pdf
     {
         private readonly SortedDictionary<int, string> _parts = new();
+        private readonly Dictionary<int, (int Stream, int Index)> _compressed = new();
 
         public string Catalog { get; init; } = "";
 
@@ -41,6 +42,13 @@ public class SharedObjectsTests
             return this;
         }
 
+        /// <summary>An object that is in an object stream.</summary>
+        public Pdf In(int number, int stream, int index)
+        {
+            _compressed[number] = (stream, index);
+            return this;
+        }
+
         public PdfReader Open() => new(Bytes());
 
         public byte[] Bytes()
@@ -60,6 +68,30 @@ public class SharedObjectsTests
                 output.Write(B($"{number} 0 obj\n{body}\nendobj\n"));
             }
             long start = output.Length;
+            if (_compressed.Count > 0)
+            {
+                int count = Math.Max(_parts.Keys.Max(), _compressed.Keys.Max()) + 2;
+                offsets[count - 1] = start;
+                var entries = new StringBuilder();
+                for (int number = 0; number < count; number++)
+                {
+                    bool direct = offsets.TryGetValue(number, out long at);
+                    int index = 0;
+                    if (_compressed.TryGetValue(number, out var inside))
+                    {
+                        (at, index) = inside;
+                    }
+                    entries.Append((char)(inside.Stream > 0 ? 2 : direct ? 1 : 0));
+                    for (int shift = 24; shift >= 0; shift -= 8)
+                    {
+                        entries.Append((char)(at >> shift & 255));
+                    }
+                    entries.Append((char)(index >> 8)).Append((char)(index & 255));
+                }
+                string crossReferences = Stream($"/Type/XRef/W[1 4 2]/Size {count}/Root 1 0 R", entries.ToString());
+                output.Write(B($"{count - 1} 0 obj\n{crossReferences}\nendobj\nstartxref\n{start}\n%%EOF\n"));
+                return output.ToArray();
+            }
             int size = _parts.Keys.Max() + 1;
             var table = new StringBuilder($"xref\n0 {size}\n0000000000 65535 f\r\n");
             for (int number = 1; number < size; number++)

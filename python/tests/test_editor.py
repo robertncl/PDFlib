@@ -58,7 +58,7 @@ def test_edits(incremental):
     assert reader.info["Title"].to_text() == "Edited"
     # The old text is still there, and the new text is on top.
     old_text = before.extract_text(0)
-    assert reader.extract_text(0).startswith(old_text) and "DRAFT" in reader.extract_text(0)
+    assert old_text in reader.extract_text(0) and "DRAFT" in reader.extract_text(0)
     chunk = [c for c in reader.extract_chunks(0) if c.text == "DRAFT"][0]
     assert (chunk.x, chunk.y, chunk.size) == (150, 400, 60)
     annots = [reader.resolve(a) for a in page["Annots"]]

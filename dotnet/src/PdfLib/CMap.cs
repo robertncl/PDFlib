@@ -150,7 +150,6 @@ internal sealed class CMap
     internal sealed class CodeSpaces
     {
         private readonly List<(byte[] Low, byte[] High)> _ranges = new();
-        private int _shortest;
         private ulong[][][]? _having; // for each place in a code and each byte, the ranges that have the byte there, as bits
         private ulong[][] _sized = Array.Empty<ulong[]>(); // and those of each size
 
@@ -173,11 +172,9 @@ internal sealed class CMap
             _sized = Enumerable.Range(0, 5).Select(_ => new ulong[words]).ToArray();
             ulong[][][] having = Enumerable.Range(0, 4)
                 .Select(_ => Enumerable.Range(0, 256).Select(_ => new ulong[words]).ToArray()).ToArray();
-            _shortest = 4;
             for (int i = 0; i < _ranges.Count; i++)
             {
                 (byte[] low, byte[] high) = _ranges[i];
-                _shortest = Math.Min(_shortest, low.Length);
                 _sized[low.Length][i / 64] |= 1UL << i;
                 for (int place = 0; place < low.Length; place++)
                 {
@@ -198,29 +195,45 @@ internal sealed class CMap
                 return Only;
             }
             ulong[][][] having = _having ??= Prepare();
-            var found = new ulong[_sized[0].Length];
+            var found = new ulong[_sized[0].Length]; // the ranges that have the bytes so far
             Array.Fill(found, ulong.MaxValue);
             for (int place = 0; place < 4 && pos + place < data.Length; place++)
             {
-                ulong[] here = having[place][data[pos + place]];
-                ulong any = 0;
-                ulong whole = 0;
-                for (int i = 0; i < found.Length; i++)
+                var now = (ulong[])having[place][data[pos + place]].Clone();
+                for (int i = 0; i < now.Length; i++)
                 {
-                    found[i] &= here[i];
-                    any |= found[i];
-                    whole |= found[i] & _sized[place + 1][i];
+                    now[i] &= found[i];
                 }
-                if (whole != 0)
+                if (Meet(now, _sized[place + 1]))
                 {
                     return place + 1;
                 }
-                if (any == 0)
+                if (!Meet(now, now))
                 {
                     break;
                 }
+                found = now;
             }
-            return _shortest; // not in any range (9.7.6.3)
+            // Not in any range: the shortest of those that have the most bytes of it (9.7.6.3).
+            int size = 1;
+            while (!Meet(found, _sized[size]))
+            {
+                size++;
+            }
+            return size;
+        }
+
+        /// <summary>Whether a range is in both sets.</summary>
+        private static bool Meet(ulong[] a, ulong[] b)
+        {
+            for (int i = 0; i < a.Length; i++)
+            {
+                if ((a[i] & b[i]) != 0)
+                {
+                    return true;
+                }
+            }
+            return false;
         }
     }
 
@@ -294,13 +307,13 @@ internal sealed class CMap
 
     private void AddRange(byte[] low, byte[] high, PdfObject to)
     {
-        // Only the last byte varies within a range (9.10.3).
-        if (low.Length != high.Length || !low.AsSpan(..^1).SequenceEqual(high.AsSpan(..^1)) || low[^1] > high[^1])
+        // Only the last byte may vary within a range (9.10.3), but files have ranges of all kinds.
+        long first = Key(low);
+        long last = Key(high);
+        if (low.Length != high.Length || first > last)
         {
             return;
         }
-        long first = Key(low);
-        long last = Key(high);
         if (to is PdfArray array)
         {
             last = Math.Min(last, first + array.Count - 1);
@@ -315,8 +328,28 @@ internal sealed class CMap
         }
     }
 
-    /// <summary>The text of a code, or null if the CMap does not give it.</summary>
-    internal string? TextOf(long key)
+    /// <summary>
+    /// The text of a code, or null if the CMap does not give it. Some CMaps give codes of another
+    /// size than those shown, such as one byte for fonts with two.
+    /// </summary>
+    internal string? TextOf(int size, long code)
+    {
+        for (int other = 0; other <= 4; other++)
+        {
+            int tried = other == 0 ? size : other;
+            if (code >> (8 * tried) == 0 && Entry(Key(tried, code)) is { } text)
+            {
+                string shown = text.Replace("\0", ""); // U+0000 stands for a glyph without text
+                if (text.Length == 0 || shown.Length > 0)
+                {
+                    return shown;
+                }
+            }
+        }
+        return null;
+    }
+
+    private string? Entry(long key)
     {
         int single = _singles.GetValueOrDefault(key, -1);
         if (_ranges.Count > 0)
@@ -329,18 +362,7 @@ internal sealed class CMap
                 (long first, _, int before, object to) = _ranges[^(which + 1)];
                 if (before > single)
                 {
-                    int offset = (int)(key - first);
-                    string? text;
-                    if (to is PdfArray array)
-                    {
-                        text = Text(array[offset]);
-                    }
-                    else // the last byte goes up by one for each code
-                    {
-                        var value = (byte[])((byte[])to).Clone();
-                        value[^1] += (byte)offset;
-                        text = Text(value);
-                    }
+                    string? text = to is PdfArray array ? Text(array[(int)(key - first)]) : Advanced((byte[])to, key - first);
                     if (text is not null)
                     {
                         return text;
@@ -384,18 +406,43 @@ internal sealed class CMap
         }
         if (to is PdfName name)
         {
-            return GlyphNames.Text(name.Value);
+            return GlyphNames.Text(name.Value, dingbats: false);
         }
         byte[]? value = to is PdfString str ? str.Value.ToArray() : to as byte[];
         if (value is null || value.Length > MaxText)
         {
             return null;
         }
+        if (value.Length == 1)
+        {
+            value = new byte[] { 0, value[0] };
+        }
         if (value.Length % 2 != 0)
         {
             Array.Resize(ref value, value.Length + 1);
         }
         return Encoding.BigEndianUnicode.GetString(value);
+    }
+
+    /// <summary>
+    /// What a code in a range stands for: the text of the first code, with its last character that
+    /// much further on. Null if there is no such character.
+    /// </summary>
+    private static string? Advanced(byte[] to, long offset)
+    {
+        string? text = Text(to);
+        if (string.IsNullOrEmpty(text))
+        {
+            return text;
+        }
+        int end = text.Length - (char.IsLowSurrogate(text[^1]) ? 2 : 1);
+        int from = char.ConvertToUtf32(text, end);
+        long last = from + offset;
+        if (last > (from <= 0xFFFF ? 0xFFFF : 0x10FFFF))
+        {
+            return null;
+        }
+        return text[..end] + (last is >= 0xD800 and <= 0xDFFF ? "\uFFFD" : char.ConvertFromUtf32((int)last));
     }
 
     /// <summary>
