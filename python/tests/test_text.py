@@ -101,14 +101,14 @@ def test_cmap():
         b"2 begincodespacerange <00> <80> <8140> <FFFF> endcodespacerange\n"
         b"1 beginbfrange <8141> <8143> [<0041> <0042>] endbfrange\n"
         b"1 beginbfrange <20> <22> <0061> endbfrange\n"
-        b"1 beginbfrange <0000> <FFFF> <0041> endbfrange\n"  # spans more than its last byte: ignored
+        b"1 beginbfrange <0002> <0001> <0041> endbfrange\n"  # ends before it starts: ignored
         b"1 begincidrange <8140> <817F> 633 endcidrange\n")
     data = b"\x20\x81\x41\x21"
     assert cmap.spaces.size(data, 0) == 1 and cmap.spaces.size(data, 1) == 2
-    assert cmap.text(code_key(2, 0x8141)) == "A" and cmap.text(code_key(2, 0x8142)) == "B"
-    assert cmap.text(code_key(2, 0x8143)) is None  # the array is shorter than the range
-    assert [cmap.text(code_key(1, c)) for c in (0x20, 0x21, 0x22)] == ["a", "b", "c"]
-    assert cmap.text(code_key(2, 0x0000)) is None
+    assert cmap.text(2, 0x8141) == "A" and cmap.text(2, 0x8142) == "B"
+    assert cmap.text(2, 0x8143) is None  # the array is shorter than the range
+    assert [cmap.text(1, c) for c in (0x20, 0x21, 0x22)] == ["a", "b", "c"]
+    assert cmap.text(2, 1) is cmap.text(2, 2) is None
     assert cmap.cid(code_key(2, 0x8141)) == 634
 
 

@@ -37,6 +37,7 @@ final class ContentReader {
     ContentReader(byte[] data) {
         this.data = data;
         this.parser = new Parser(data);
+        parser.content = true;
     }
 
     /** Reads the next operation. False at the end, and quietly at malformed data, as viewers do. */

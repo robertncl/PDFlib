@@ -1,31 +1,50 @@
-"""The text that glyph names stand for: those of the standard encodings (ISO
-32000-1:2008, Annex D), and names such as ``uni0041`` and ``u1F600``."""
+"""The text that glyph names stand for, by the rules of the Adobe Glyph List
+Specification: the names in the list, those of ligatures (``f_i``) and variants
+(``a.sc``) made of them, and names such as ``uni0041`` and ``u1F600``."""
 
 from __future__ import annotations
 
 import re
+from functools import lru_cache
 
-from ._encodings import NAMES
-
-# UTF-16 units and code points in upper case digits, but for surrogates.
-_UNITS = re.compile(r"uni((?:[0-9A-CEF][0-9A-F]{3}|D[0-7][0-9A-F]{2}){1,256})")
+# Longer names say nothing: room for "uni" and 256 UTF-16 units.
+_MAX_NAME = 3 + 4 * 256
+_UNITS = re.compile(r"(?:[0-9A-CEFa-cef][0-9A-Fa-f]{3}|[Dd][0-7][0-9A-Fa-f]{2})+")  # of characters, not surrogates
 _POINT = re.compile(r"u([0-9A-F]{4,6})")
 
 
-def glyph_text(name: str) -> str | None:
-    """The text for a glyph name, or None if the name does not say."""
-    cp = NAMES.get(name)
-    if cp is None:
-        base = name.partition(".")[0]  # 'a.sc' is a variant of 'a'
-        cp = NAMES.get(base)
-        if cp is None:
-            units = _UNITS.fullmatch(base)
-            if units is not None:
-                return bytes.fromhex(units[1]).decode("utf-16-be")
-            point = _POINT.fullmatch(base)
-            if point is None:
-                return None
+@lru_cache(maxsize=None)
+def _tables() -> tuple[dict[str, str], dict[str, str]]:
+    """The UTF-16 units, in hexadecimal digits, of the names in the list, and of those of ZapfDingbats."""
+    from ._glyph_list import DINGBATS, NAMES
+
+    tables = []
+    for lines in NAMES, DINGBATS:
+        words = " ".join(lines).split(" ")
+        tables.append(dict(zip(words[::2], words[1::2])))
+    return tables[0], tables[1]
+
+
+def glyph_text(name: str, dingbats: bool = False) -> str | None:
+    """The text for a glyph name, or None if the name does not say.
+    ``dingbats`` is whether the font is ZapfDingbats, which has names of its own."""
+    if len(name) > _MAX_NAME or not name.isascii() and len(name.encode("utf-16-le", "surrogatepass")) > 2 * _MAX_NAME:
+        return None
+    names, own = _tables()
+    text = ""
+    for part in name.partition(".")[0].split("_"):  # 'a.sc' is a variant of 'a', and 'f_i' two letters in one glyph
+        units = own.get(part) if dingbats else None
+        if units is None:
+            units = names.get(part)
+        if units is None and part.startswith("uni"):
+            units = part[3:]
+        if units is not None:
+            if _UNITS.fullmatch(units):
+                text += bytes.fromhex(units).decode("utf-16-be")
+            continue
+        point = _POINT.fullmatch(part)
+        if point is not None:
             cp = int(point[1], 16)
-            if cp > 0x10FFFF or 0xD800 <= cp <= 0xDFFF:
-                return None
-    return chr(cp)
+            if cp <= 0x10FFFF and not 0xD800 <= cp <= 0xDFFF:
+                text += chr(cp)
+    return text or None

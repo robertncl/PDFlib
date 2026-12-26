@@ -147,7 +147,6 @@ final class CMap {
         private final List<byte[][]> ranges = new ArrayList<>();
         /** The size of all codes; 0 if they differ. */
         int only = 2;
-        private int shortest;
         private long[][][] having; // for each place in a code and each byte, the ranges that have the byte there, as bits
         private long[][] sized; // and those of each size
 
@@ -163,11 +162,9 @@ final class CMap {
             int words = (ranges.size() + 63) / 64;
             sized = new long[5][words];
             long[][][] found = new long[4][256][words];
-            shortest = 4;
             for (int i = 0; i < ranges.size(); i++) {
                 byte[] low = ranges.get(i)[0];
                 byte[] high = ranges.get(i)[1];
-                shortest = Math.min(shortest, low.length);
                 sized[low.length][i / 64] |= 1L << i;
                 for (int place = 0; place < low.length; place++) {
                     for (int b = low[place] & 0xFF; b <= (high[place] & 0xFF); b++) {
@@ -186,25 +183,37 @@ final class CMap {
             if (having == null) {
                 prepare();
             }
-            long[] found = new long[sized[0].length];
+            long[] found = new long[sized[0].length]; // the ranges that have the bytes so far
             Arrays.fill(found, -1);
             for (int place = 0; place < 4 && pos + place < data.length; place++) {
-                long[] here = having[place][data[pos + place] & 0xFF];
-                long any = 0;
-                long whole = 0;
-                for (int i = 0; i < found.length; i++) {
-                    found[i] &= here[i];
-                    any |= found[i];
-                    whole |= found[i] & sized[place + 1][i];
+                long[] now = having[place][data[pos + place] & 0xFF].clone();
+                for (int i = 0; i < now.length; i++) {
+                    now[i] &= found[i];
                 }
-                if (whole != 0) {
+                if (meet(now, sized[place + 1])) {
                     return place + 1;
                 }
-                if (any == 0) {
+                if (!meet(now, now)) {
                     break;
                 }
+                found = now;
             }
-            return shortest; // not in any range (9.7.6.3)
+            // Not in any range: the shortest of those that have the most bytes of it (9.7.6.3).
+            int size = 1;
+            while (!meet(found, sized[size])) {
+                size++;
+            }
+            return size;
+        }
+
+        /** Whether a range is in both sets. */
+        private static boolean meet(long[] a, long[] b) {
+            for (int i = 0; i < a.length; i++) {
+                if ((a[i] & b[i]) != 0) {
+                    return true;
+                }
+            }
+            return false;
         }
     }
 
@@ -273,13 +282,12 @@ final class CMap {
     }
 
     private void addRange(byte[] low, byte[] high, PdfObject to) {
-        int end = low.length - 1;
-        // Only the last byte varies within a range (9.10.3).
-        if (low.length != high.length || !Arrays.equals(low, 0, end, high, 0, end) || (low[end] & 0xFF) > (high[end] & 0xFF)) {
-            return;
-        }
+        // Only the last byte may vary within a range (9.10.3), but files have ranges of all kinds.
         long first = key(low);
         long last = key(high);
+        if (low.length != high.length || first > last) {
+            return;
+        }
         if (to instanceof PdfArray array) {
             last = Math.min(last, first + array.size() - 1);
             if (first <= last) {
@@ -290,8 +298,26 @@ final class CMap {
         }
     }
 
-    /** The text of a code, or null if the CMap does not give it. */
-    String text(long key) {
+    /**
+     * The text of a code, or null if the CMap does not give it. Some CMaps give codes of another
+     * size than those shown, such as one byte for fonts with two.
+     */
+    String text(int size, long code) {
+        for (int other : new int[] {size, 1, 2, 3, 4}) {
+            if (code >> 8 * other == 0) {
+                String text = entry(key(other, code));
+                if (text != null) {
+                    String shown = text.replace("\0", ""); // U+0000 stands for a glyph without text
+                    if (text.isEmpty() || !shown.isEmpty()) {
+                        return shown;
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
+    private String entry(long key) {
         int single = singles.getOrDefault(key, -1);
         if (!ranges.isEmpty()) {
             if (findRange == null) {
@@ -305,15 +331,9 @@ final class CMap {
             if (which >= 0) {
                 TextRange range = ranges.get(ranges.size() - 1 - which);
                 if (range.before() > single) {
-                    int offset = (int) (key - range.first());
-                    String text;
-                    if (range.to() instanceof PdfArray array) {
-                        text = text(array.get(offset));
-                    } else { // the last byte goes up by one for each code
-                        byte[] value = ((byte[]) range.to()).clone();
-                        value[value.length - 1] += (byte) offset;
-                        text = text(value);
-                    }
+                    long offset = key - range.first();
+                    String text = range.to() instanceof PdfArray array ? text(array.get((int) offset))
+                            : advanced((byte[]) range.to(), offset);
                     if (text != null) {
                         return text;
                     }
@@ -357,13 +377,34 @@ final class CMap {
             return text;
         }
         if (to instanceof PdfName name) {
-            return GlyphNames.text(name.getValue());
+            return GlyphNames.text(name.getValue(), false);
         }
         byte[] value = to instanceof PdfString string ? string.getValue() : to instanceof byte[] bytes ? bytes : null;
         if (value == null || value.length > MAX_TEXT) {
             return null;
         }
+        if (value.length == 1) {
+            value = new byte[] {0, value[0]};
+        }
         return PdfString.utf16(value.length % 2 != 0 ? Arrays.copyOf(value, value.length + 1) : value, 0);
+    }
+
+    /**
+     * What a code in a range stands for: the text of the first code, with its last character that
+     * much further on. Null if there is no such character.
+     */
+    private static String advanced(byte[] to, long offset) {
+        String text = text(to);
+        if (text == null || text.isEmpty()) {
+            return text;
+        }
+        int end = text.offsetByCodePoints(text.length(), -1);
+        int from = text.codePointAt(end);
+        long last = from + offset;
+        if (last > (from <= 0xFFFF ? 0xFFFF : 0x10FFFF)) {
+            return null;
+        }
+        return text.substring(0, end) + (last >= 0xD800 && last <= 0xDFFF ? "\uFFFD" : Character.toString((int) last));
     }
 
     /**

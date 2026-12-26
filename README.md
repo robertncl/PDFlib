@@ -141,9 +141,15 @@ page, and reads the pieces back in lines, top to bottom and left to right; it
 adds a space where a gap is wider than about half a space. It follows form
 XObjects, and handles rotated text, text rise, kerning and word spacing. Text
 comes from ToUnicode maps when a font has one; otherwise from the font's
-encoding (Standard, WinAnsi, MacRoman, the Symbol font's, with `Differences`
-and Adobe glyph names, including `uniXXXX` and `uXXXXX`). Composite (Type 0)
-fonts are read through their embedded CMaps and Identity-H/V.
+encoding (Standard, WinAnsi, MacRoman, those of Symbol and ZapfDingbats, with
+`Differences` and the names of the Adobe Glyph List, of TeX fonts, and made of
+others, such as `f_i`, `a.sc`, `uniXXXX` and `uXXXXX`). Composite (Type 0) fonts
+are read through their embedded CMaps and Identity-H/V. Where the encoding of a
+simple font says nothing, the code is taken for text, and a font that the page
+lacks is read as Helvetica, as viewers show it.
+
+Text shown two or more times at the same place, to look bold, is there once in
+`extract_text`, and marks that a file shows before their letter follow it.
 
 `extract_text` gives right-to-left lines in reading order, and uses `ActualText` where a file has
 it. The order is worked out from the letters on the line, as a PDF does not record it, so a line
