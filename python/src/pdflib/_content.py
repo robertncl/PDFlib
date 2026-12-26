@@ -17,17 +17,18 @@ from typing import Iterator
 
 from .errors import PdfError, PdfSyntaxError
 from .objects import PdfArray, PdfDictionary, PdfInteger, PdfName, PdfObject, PdfReal, PdfString
-from .parser import _OUT_OF_RANGE, _SKIP_RUN, Parser, _decode_name, _parse_number
+from .parser import _OUT_OF_RANGE, Parser, _decode_name, _parse_number
 
-#: The most objects before one operator, with those in arrays and dictionaries.
-#: Operators take six at most, and strings of text come in arrays of hundreds; a
-#: small file can hold a hundred million.
+#: The most objects before one operator, with those in arrays and dictionaries, and
+#: with what else is read piece by piece: escapes and parentheses in strings and
+#: names, and stray delimiters. Operators take six operands at most, and strings of
+#: text come in arrays of hundreds; a small file can hold a hundred million.
 MAX_OPERANDS = 1 << 20
 
 # A token with the white space and comments after it. (Those before it would make
 # the expression try every way to divide them when the token is of no known kind.)
 _ENDS = rb"(?![^\x00\t\n\x0c\r ()<>\[\]{}/%])"
-_INTEGER, _REAL, _OPERATOR, _LITERAL, _HEX, _NAME, _OPEN, _CLOSE = range(1, 9)
+_INTEGER, _REAL, _OPERATOR, _LITERAL, _HEX, _NAME, _OPEN, _CLOSE, _STRAY = range(1, 10)
 _TOKEN = re.compile(
     rb"(?:([+-]?[0-9]{1,18})" + _ENDS +
     rb"|([+-]?(?:[0-9]{1,30}\.[0-9]*|\.[0-9]+))" + _ENDS +
@@ -35,11 +36,12 @@ _TOKEN = re.compile(
     rb"|\(([^\\()\r]*(?:\\[^\r][^\\()\r]*){0,250})\)"
     rb"|<([0-9A-Fa-f\x00\t\n\x0c\r ]*)>"
     rb"|/([^\x00\t\n\x0c\r ()<>\[\]{}/%#]*)" + _ENDS +
-    rb"|(\[)|(\])"
+    rb"|(\[)|(\])|([)>{}])"
     rb"|[\x00-\xff])"  # anything else, so that matches follow each other
-    rb"(?:[\x00\t\n\x0c\r ]+|%[^\r\n]*)*")
+    rb"[\x00\t\n\x0c\r ]*(?:%[^\r\n]*[\x00\t\n\x0c\r ]*){0,100}")  # some comments: each takes memory
 _NOT_OPERATORS = frozenset((b"true", b"false", b"null", b"BI"))
 _AT_ONCE = 1 << 16  # tokens between looks at the number of operands
+_END_IMAGE = re.compile(rb"EI(?<=[\x00\t\n\x0c\r ]EI)(?=[\x00\t\n\x0c\r ]|\Z)")
 
 
 def operations(data: bytes) -> Iterator[tuple[str, list[PdfObject], int, int, int]]:
@@ -47,19 +49,23 @@ def operations(data: bytes) -> Iterator[tuple[str, list[PdfObject], int, int, in
 
     ``start`` and ``end`` say where it is in ``data``, from its first operand (or
     its operator) to the end of its operator, or of the image data for ``BI``;
-    ``size`` is how many objects the operands are, with those inside them. Inline
+    ``size`` is how many objects the operands are, with those inside them, and
+    what else counts for :data:`MAX_OPERANDS`. Inline
     images (``BI ... ID ... EI``) are one ``BI`` operation whose operand is the
     image dictionary. Reading stops quietly at malformed data, as viewers do.
     """
     parser = Parser(data)
+    parser.content = True
     operands: list[PdfObject] = []
     items: list[PdfObject] | None = None  # of the array that is open
-    opened = inside = 0  # where it starts, and how many objects the arrays before it have
-    pos, n = _SKIP_RUN.match(data).end(), len(data)  # type: ignore[union-attr]
+    opened = 0  # where it starts
+    inside = within = 0  # what counts besides the operands, and besides the items of the array
+    parser.skip_whitespace()
+    pos, n = parser.pos, len(data)
     start = pos
     obj: PdfObject
     while pos < n:
-        if len(operands) + inside + (len(items) if items is not None else 0) > MAX_OPERANDS:
+        if len(operands) + inside + (len(items) + within if items is not None else 0) > MAX_OPERANDS:
             return
         for token in islice(_TOKEN.finditer(data, pos), _AT_ONCE):
             kind = token.lastindex
@@ -67,7 +73,10 @@ def operations(data: bytes) -> Iterator[tuple[str, list[PdfObject], int, int, in
                 obj = PdfInteger(int(token[1]))
             elif kind == _REAL:
                 obj = PdfReal(float(token[2]))
-            elif kind == _OPERATOR and items is None and token[3] not in _NOT_OPERATORS:
+            elif kind == _OPERATOR and token[3] not in _NOT_OPERATORS:
+                if items is not None:
+                    within += 1  # no place for an operator: left out
+                    continue
                 size = len(operands) + inside
                 if size > MAX_OPERANDS:
                     return
@@ -80,7 +89,14 @@ def operations(data: bytes) -> Iterator[tuple[str, list[PdfObject], int, int, in
                 text = token[4]
                 if b"\\" in text:
                     parser.pos = token.start()
+                    parser.left = MAX_OPERANDS
                     obj = parser.parse_object()
+                    if items is None:
+                        inside += MAX_OPERANDS - parser.left
+                    else:
+                        within += MAX_OPERANDS - parser.left
+                    if inside + within > MAX_OPERANDS:
+                        return
                 else:
                     obj = PdfString(text)
             elif kind == _HEX:
@@ -92,14 +108,20 @@ def operations(data: bytes) -> Iterator[tuple[str, list[PdfObject], int, int, in
             elif kind == _NAME:
                 obj = PdfName(_decode_name(token[6]))
             elif kind == _OPEN and items is None:
-                items, opened = [], token.start()
+                items, opened, within = [], token.start(), 0
                 continue
             elif kind == _CLOSE and items is not None:
                 array = PdfArray()
                 array._items = items
-                inside += len(items)
+                inside += len(items) + within
                 items = None
                 operands.append(array)
+                continue
+            elif kind == _STRAY and items is not None:
+                within += 1
+                continue
+            elif kind == _STRAY or kind == _CLOSE:
+                inside += 1
                 continue
             else:  # for the parser; an array from its start
                 pos = opened if items is not None else token.start()
@@ -114,14 +136,18 @@ def operations(data: bytes) -> Iterator[tuple[str, list[PdfObject], int, int, in
             continue
 
         parser.pos = pos
+        parser.skip_whitespace()  # comments after many others
+        if parser.pos > pos:
+            if start == pos:
+                start = parser.pos
+            pos = parser.pos
+            continue
         parser.left = left = MAX_OPERANDS - len(operands) - inside
         try:
             c = data[pos]
             if c in b"/(<[":
                 operands.append(parser.parse_object())
                 inside += left - parser.left
-            elif c in b")>]{}":
-                parser.pos += 1  # a stray delimiter
             else:
                 word = parser.read_token()
                 number = _parse_number(word)
@@ -166,16 +192,8 @@ def _inline_image(parser: Parser) -> PdfDictionary:
         if token != b"ID":
             raise PdfSyntaxError("inline image without ID")
         break
-    pos = parser.pos + 1  # one white-space byte follows ID
-    # The data ends at EI with white space before it and white space or the end after it.
-    while True:
-        found = data.find(b"EI", pos)
-        if found < 0:
-            parser.pos = len(data)
-            return image
-        before = data[found - 1] if found > 0 else 0x20
-        after = data[found + 2] if found + 2 < len(data) else 0x20
-        if before in b"\x00\t\n\x0c\r " and after in b"\x00\t\n\x0c\r ":
-            parser.pos = found + 2
-            return image
-        pos = found + 1
+    # One white-space byte follows ID. The data ends at EI with white space before it, and
+    # white space or the end after it.
+    end = _END_IMAGE.search(data, parser.pos + 1)
+    parser.pos = end.end() if end is not None else len(data)
+    return image

@@ -11,12 +11,20 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import io.github.robertncl.pdflib.SharedObjectsTest.Pdf;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.function.BiFunction;
 import java.util.function.IntFunction;
+import java.util.function.ToIntFunction;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 import org.junit.jupiter.api.Test;
@@ -60,7 +68,9 @@ class FontLimitsTest {
                 .put(23, composite("/Encoding/Identity-V/ToUnicode 31 0 R", "32 0 R"))
                 .put(30, "[" + "65/A/B/C/D/E/F/G ".repeat(3) + "]")
                 .put(31, stream(CMAP))
-                .put(32, "[" + "1[500 600] 3 9 700 ".repeat(4) + "]");
+                .put(32, "[" + "1[500 600] 3 9 700 ".repeat(4) + "]")
+                .put(24, composite("/Encoding 33 0 R", "32 0 R"))
+                .put(33, stream("1 begincidchar <0001> 5 endcidchar").replaceFirst("<<", "<</UseCMap 31 0 R"));
     }
 
     @Test
@@ -107,13 +117,19 @@ class FontLimitsTest {
                 ranges.add(range);
                 spaces.add(range[0], range[1]);
             }
-            int shortest = ranges.stream().mapToInt(range -> range[0].length).min().getAsInt();
             for (int i = 0; i < 50; i++) {
                 byte[] data = random(random, 1 + random.nextInt(5), 9);
-                int expected = ranges.stream()
-                        .filter(range -> range[0].length <= data.length && IntStream.range(0, range[0].length)
-                                .allMatch(k -> range[0][k] <= data[k] && data[k] <= range[1][k]))
-                        .mapToInt(range -> range[0].length).min().orElse(shortest);
+                // How many of the bytes are in a range before one that is not.
+                ToIntFunction<byte[][]> having = range -> {
+                    int length = Math.min(range[0].length, data.length);
+                    return IntStream.range(0, length).filter(k -> data[k] < range[0][k] || range[1][k] < data[k])
+                            .findFirst().orElse(length);
+                };
+                int most = ranges.stream().mapToInt(having).max().getAsInt();
+                int expected = ranges.stream().filter(range -> having.applyAsInt(range) == range[0].length)
+                        .mapToInt(range -> range[0].length).min()
+                        .orElseGet(() -> ranges.stream().filter(range -> having.applyAsInt(range) == most)
+                                .mapToInt(range -> range[0].length).min().getAsInt());
                 assertEquals(expected, spaces.size(data, 0));
             }
         }
@@ -129,20 +145,19 @@ class FontLimitsTest {
         String[] texts = {null, "a", "A", "B", "x", "z", null, null};
         long[] cids = {-1, 10, 11, 12, 31, 22, 23, -1};
         for (int code = 0; code < 8; code++) {
-            assertEquals(texts[code], cmap.text(CMap.key(1, code)));
+            assertEquals(texts[code], cmap.text(1, code));
             assertEquals(cids[code], cmap.cid(CMap.key(1, code)));
         }
-        assertNull(cmap.text(CMap.key(2, 1))); // a code of two bytes is another one
-        assertEquals(-1, cmap.cid(CMap.key(2, 1)));
+        assertEquals(-1, cmap.cid(CMap.key(2, 1))); // a code of two bytes is another one
     }
 
     @Test
     void aTextHasAtMost512Bytes() {
         CMap cmap = CMap.parse(b("3 beginbfchar <01> <" + "0041".repeat(256) + "> <02> <" + "0041".repeat(257)
                 + "> <03> /uni" + "0041".repeat(257) + " endbfchar"));
-        assertEquals("A".repeat(256), cmap.text(CMap.key(1, 1)));
-        assertNull(cmap.text(CMap.key(1, 2)));
-        assertNull(cmap.text(CMap.key(1, 3)));
+        assertEquals("A".repeat(256), cmap.text(1, 1));
+        assertNull(cmap.text(1, 2));
+        assertNull(cmap.text(1, 3));
     }
 
     @Test
@@ -150,8 +165,8 @@ class FontLimitsTest {
         String block = "100 beginbfchar " + join(100, "", i -> "<%02X> <0041> ".formatted(i)) + "endbfchar ";
         CMap cmap = CMap.parse(b("1 beginbfchar <FE> <0061> endbfchar " + block.repeat(2700)
                 + "1 beginbfchar <FF> <0061> endbfchar "));
-        assertEquals("a", cmap.text(CMap.key(1, 0xFE)));
-        assertNull(cmap.text(CMap.key(1, 0xFF)));
+        assertEquals("a", cmap.text(1, 0xFE));
+        assertNull(cmap.text(1, 0xFF));
         assertTrue(CMap.MAX_WORK - 102 < cmap.work && cmap.work <= CMap.MAX_WORK); // each block is 102
     }
 
@@ -180,6 +195,67 @@ class FontLimitsTest {
     }
 
     @Test
+    void whatIsReadPieceByPieceIsCounted() {
+        Map<String, Integer> sizes = new LinkedHashMap<>();
+        sizes.put(") > ] { } x", 5);
+        sizes.put("(a\\n\\(b\\)(c)\r\r\nd\\\r\ne) x", 1 + 8);
+        sizes.put("/A#20B#C /D x", 2 + 2);
+        sizes.put("[(a\\n)/B#20(b\\))[(\\t)]]) (\\\\) x", 1 + 4 + 1 + 4 + 1 + 1 + 1);
+        sizes.put("<</A#20 (b\\n)/C(())>> x", 1 + 2 + 1 + 1 + 2);
+        sizes.put("[1 y ) 2 --5 >>] <</A[y]>> x", 1 + 7 + 1 + 1 + 1); // what an array leaves out
+        sizes.put("%a\n1 %b\n %c\r\n%)>]\n2 x", 2); // but comments do not count
+        sizes.forEach((text, size) -> {
+            ContentReader content = new ContentReader(b(text));
+            assertTrue(content.next());
+            assertEquals(Map.entry("x", size), Map.entry(content.operator, content.size), text);
+            assertFalse(content.next());
+        });
+    }
+
+    @Test
+    void anOperatorHasAtMost1048576Pieces() {
+        int most = ContentReader.MAX_OPERANDS;
+        for (String text : List.of(")".repeat(most + 1), "(" + "\\n".repeat(most) + ")", "/" + "#41".repeat(most),
+                "(".repeat(most / 2 + 2) + ")".repeat(most / 2 + 2))) {
+            assertFalse(new ContentReader(b(text + " n")).next());
+        }
+        ContentReader content = new ContentReader(b("(" + "\\n".repeat(most - 1) + ") n n"));
+        assertTrue(content.next());
+        assertEquals(most, content.size);
+        assertTrue(content.next());
+        assertEquals(0, content.size);
+    }
+
+    @Test
+    void manyComments() {
+        String text = "%\n".repeat(3000) + "1 " + "%\n".repeat(3000) + "[2 " + "% x\r\n".repeat(3000) + "3] n"
+                + " %".repeat(3000) + "\nn";
+        ContentReader content = new ContentReader(b(text));
+        assertTrue(content.next());
+        String where = text.substring(content.start, content.end);
+        assertTrue(where.startsWith("1 ") && where.endsWith(" n"));
+        assertEquals(4, content.size);
+        assertTrue(content.next());
+        assertEquals("n", text.substring(content.start, content.end));
+        assertFalse(content.next());
+    }
+
+    @Test
+    void theEndOfAnInlineImage() {
+        for (String data : List.of(" EI", "  EI", " xEI EIx EI", "\nEIEI EI/\nEI")) {
+            ContentReader content = new ContentReader(b("BI/W 1 ID" + data + " n"));
+            assertTrue(content.next());
+            assertEquals(Map.entry("BI", 9 + data.length()), Map.entry(content.operator, content.end));
+            assertTrue(content.next());
+            assertEquals(Map.entry("n", 11 + data.length()), Map.entry(content.operator, content.end));
+        }
+        ContentReader content = new ContentReader(b("BI ID EIx xEI"));
+        assertTrue(content.next());
+        assertEquals(13, content.end); // to the end of the content
+        assertFalse(content.next());
+    }
+
+    @Test
     void theWorkForAPage() {
         // The same in Python, Java and .NET. Each case: the content, and what it counts as, with 1 for its operator.
         Map<String, Integer> work = new LinkedHashMap<>();
@@ -197,9 +273,10 @@ class FontLimitsTest {
         work.put("/F0 9 Tf (12345678) Tj", 104 + 1 + 2);
         work.put("/F0 9 Tf [(1234) 5 (12345678) (1)] TJ", 104 + 1 + 5 / 8 + 1 + 1 + 1 + 2 + 1);
         work.put("/F2 9 Tf <0001000200020001> Tj", 110 + 1 + 2 + 6 / 4); // two texts of three characters
+        work.put("/F2 9 Tf /F4 9 Tf", 110 + 1 + 100 + (1 + 1 + 2 / 2) + 7); // a CMap and the one that it is based on
         work.put("BI /W 1 /H 1 /D [0 1 2 3 4] ID x EI", 1 + 1);
         work.forEach((content, expected) -> {
-            PdfReader reader = page(fonts(), content, 4);
+            PdfReader reader = page(fonts(), content, 5);
             assertEquals(expected.longValue(), TextExtractor.extract(reader, reader.getPages().get(0)).operations, content);
         });
     }
@@ -266,6 +343,56 @@ class FontLimitsTest {
     }
 
     @Test
+    void codeSpacesThatThreadsShare() throws Exception {
+        // As those of the CMaps known by their names are: what is worked out at first must not be seen half done.
+        byte[] data = HexFormat.of().parseHex("4182A2B18140FB40");
+        int threads = 4;
+        int rounds = 2_000;
+        List<CMap.CodeSpaces> spaces = new ArrayList<>();
+        for (int i = 0; i < rounds; i++) {
+            CMap.CodeSpaces each = new CMap.CodeSpaces();
+            for (String range : List.of("0080", "81409FFC", "A0DF", "E040FCFC")) {
+                each.add(HexFormat.of().parseHex(range.substring(0, range.length() / 2)),
+                        HexFormat.of().parseHex(range.substring(range.length() / 2)));
+            }
+            spaces.add(each);
+        }
+        CyclicBarrier start = new CyclicBarrier(threads);
+        ExecutorService pool = Executors.newFixedThreadPool(threads);
+        try {
+            List<Future<Integer>> right = pool.invokeAll(Collections.nCopies(threads, () -> {
+                int count = 0;
+                for (CMap.CodeSpaces each : spaces) {
+                    start.await(10, TimeUnit.SECONDS);
+                    count += each.size(data, 0) == 1 && each.size(data, 1) == 2 && each.size(data, 3) == 1
+                            && each.size(data, 4) == 2 && each.size(data, 6) == 2 ? 1 : 0;
+                }
+                return count;
+            }));
+            for (Future<Integer> count : right) {
+                assertEquals(rounds, count.get());
+            }
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
+    void cMapsThatAreBasedOnABigOne() {
+        // Each counts with what it is based on, whether that is read again or not.
+        String big = stream(("100 begincidrange " + "<0000> <FFFF> 1 ".repeat(100) + "endcidrange ").repeat(400));
+        String damaged = stream("x".repeat(5_000_000)).replaceFirst("<<", "<</Filter/FlateDecode");
+        BiFunction<Integer, String, PdfReader> based = (count, base) -> page(
+                new Pdf().put(20, 100, i -> composite("/Encoding " + (500 + i) + " 0 R", "[]"))
+                        .put(500, 100, i -> stream("1 begincidchar <0001> 5 endcidchar").replaceFirst("<<", "<</UseCMap 499 0 R"))
+                        .put(499, base),
+                "BT " + join(count, " ", i -> "/F" + i + " 9 Tf <0001> Tj") + " ET", count);
+        assertEquals("", based.apply(30, big).extractText(0));
+        assertEquals("", based.apply(100, damaged).extractText(0));
+        tooMuch(based.apply(100, big));
+    }
+
+    @Test
     void codeSpacesAndALongString() {
         String cmap = ("100 begincodespacerange " + "<00000000> <FFFFFF00>".repeat(100) + " endcodespacerange ").repeat(50)
                 + "1 begincodespacerange <000000> <FFFFFF> endcodespacerange";
@@ -275,16 +402,60 @@ class FontLimitsTest {
     }
 
     @Test
+    void textShownManyTimesNearby() {
+        // The width of the letter is 556, and what is at most 100 from one that counts is the same made to look bold.
+        PdfReader reader = page(new Pdf().put(20, "<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>"),
+                "BT /F0 1000 Tf " + join(50_000, "", x -> "1 0 0 1 " + x + " 90 Tm (a) Tj ") + "ET", 1);
+        assertEquals("a".repeat(496), reader.extractText(0));
+        assertEquals(50_000, reader.extractChunks(0).size());
+    }
+
+    @Test
     void cmapsAreKeptFromPageToPage() {
         PdfReader reader = page(fonts(), "", 4);
         PdfStream toUnicode = (PdfStream) reader.resolve(((PdfDictionary) reader.get(22)).get("ToUnicode"));
         CMap.Kept.Entry entry = reader.cmaps.get(toUnicode);
-        assertEquals("B", entry.cmap().text(CMap.key(2, 4)));
+        assertEquals("B", entry.cmap().text(2, 4));
         assertEquals(CMAP.length(), entry.size());
         assertSame(entry.cmap(), reader.cmaps.get(toUnicode).cmap());
         toUnicode.setData(b(CMAP.replace("<0041>", "<0051>")));
         assertNotSame(entry.cmap(), reader.cmaps.get(toUnicode).cmap()); // as its data is new
-        assertEquals("R", reader.cmaps.get(toUnicode).cmap().text(CMap.key(2, 4)));
+        assertEquals("R", reader.cmaps.get(toUnicode).cmap().text(2, 4));
+    }
+
+    @Test
+    void fontProgramsAreKeptFromPageToPage() {
+        PdfReader reader = page(new Pdf()
+                .put(20, "<</Type/Font/Subtype/Type1/BaseFont/X/FontDescriptor<</FontFile 21 0 R>>>>")
+                .put(21, stream("/Encoding 256 array dup 1 /A put dup 2 /alpha put def")), "BT /F0 9 Tf <0102> Tj ET", 1);
+        assertEquals("Aα", reader.extractText(0));
+        PdfStream file = (PdfStream) reader.get(21);
+        FontProgram.Kept.Entry entry = reader.programs.get(file);
+        assertEquals("A", entry.program().encoded(1, false));
+        assertEquals("", entry.program().encoded(3, false));
+        assertEquals(53 / 32 + 11 + 1200 / 16, entry.work()); // bytes, words, and the memory for two names
+        assertEquals("Aα", reader.extractText(0));
+        assertSame(entry.program(), reader.programs.get(file).program());
+        file.setData(b("/Encoding 256 array dup 1 /B put dup 2 /alpha put def"));
+        assertEquals("B", reader.programs.get(file).program().encoded(1, false)); // as its data is new
+        assertEquals("Bα", reader.extractText(0));
+    }
+
+    @Test
+    void fontsThatShareABigProgram() {
+        // Its cmap table gives glyphs to all characters from U+0020 on, of which the first 65,535 have a number.
+        String program = "000100000001000000000000 636D6170000000000000001C00000028"
+                + "00000001 0003000A0000000C 000C0000 0000001C 00000000 00000001 000000200010FFFF00000000 >";
+        Pdf pdf = new Pdf().put(1000, stream(program).replaceFirst("<<", "<</Filter/ASCIIHexDecode"));
+        for (int i = 0; i < 500; i++) {
+            pdf.put(20 + i, "<</Type/Font/Subtype/Type0/Encoding/Identity-H/DescendantFonts[<</Subtype/CIDFontType2"
+                    + "/FontDescriptor<</FontFile2 1000 0 R>>>>]>>");
+        }
+        PdfReader reader = page(pdf, "BT 9 TL " + join(500, " ", i -> String.format("/F%d 9 Tf <%04X> Tj T*", i, i + 0x3000))
+                + " ET", 500);
+        assertEquals(join(500, "\n", i -> Character.toString(i + 0x3020)), reader.extractText(0));
+        // Once 65,537 codes, 2 for its 68 bytes, and 16,446 for 4 bytes of each of 65,536 glyphs and 1,000 more.
+        assertEquals(65_537 + 2 + 16_446, TextExtractor.extract(reader, reader.getPages().get(0)).programWork);
     }
 
     @Test

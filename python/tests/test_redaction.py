@@ -11,6 +11,7 @@ from pdflib import Document, Editor, Image, PdfReader
 from pdflib.errors import PdfError
 from pdflib.objects import PdfArray, PdfStream
 from pdflib.text import extract_chunks
+from test_shared_objects import pdf, stream
 
 SAMPLE = Path(__file__).parent.parent.parent / "testdata" / "redaction" / "sample.pdf"
 AREAS = [(205, 716, 75, 12), (113, 697, 31.5, 10), (200, 590, 180, 105)]
@@ -136,6 +137,41 @@ def test_no_fill_and_nothing_under_the_area():
     content = out.decode_stream(out.resolve(out.pages[1]["Contents"])) if not isinstance(
         out.resolve(out.pages[1]["Contents"]), PdfArray) else b""
     assert b"/Fm1 Do" in content
+
+
+def test_text_of_damaged_operators_and_missing_fonts():
+    # Viewers leave out the operator in the array, and show another font for the one that the page lacks.
+    for content, area, left in (("[(AAA) Tj (BBB)] TJ", (42, 85, 60, 15), "AAA"),
+                                ("[(AAA) Tj (BBB)] TJ", (10, 85, 25, 15), "BBB"),
+                                ("(D) Tj /F9 10 Tf 20 0 Td (AAABBB) Tj", (45, 85, 2, 15), "D")):
+        editor = Editor(PdfReader(pdf({5: stream("", f"BT /F0 10 Tf 20 90 Td {content} ET"),
+                                       20: "<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>"},
+                                      page="/Contents 5 0 R/Resources<</Font<</F0 20 0 R>>>>")))
+        editor.page(0).redact(*area)
+        assert PdfReader(editor.to_bytes()).extract_text(0) == left
+
+
+def test_text_of_a_cjk_font_lies_where_the_widths_of_its_cids_say():
+    content = "BT /F0 10 Tf 20 90 Td (AB 12345 CD) Tj ET"  # each letter is 5 wide, and not 10, as the default is
+    editor = Editor(PdfReader(pdf({5: stream("", content),
+                                   20: "<</Type/Font/Subtype/Type0/Encoding/90ms-RKSJ-H/DescendantFonts[<</W[231 632 500]>>]>>"},
+                                  page="/Contents 5 0 R/Resources<</Font<</F0 20 0 R>>>>")))
+    editor.page(0).redact(35.5, 85, 24, 15)
+    assert PdfReader(editor.to_bytes()).extract_text(0) == "AB  CD"
+
+
+def test_no_font_program_is_read():
+    # Where the text lies is in the PDF, and what it says does not matter.
+    reader = PdfReader(pdf({5: stream("", "BT /F0 10 Tf 20 90 Td <0101> Tj <0202> Tj ET"), 21: stream("", "/Encoding[/x/A/B]"),
+                            20: "<</Type/Font/Subtype/Type1/BaseFont/X/FirstChar 1/Widths[500 700]"
+                                "/FontDescriptor<</FontFile 21 0 R>>>>"},
+                           page="/Contents 5 0 R/Resources<</Font<</F0 20 0 R>>>>"))
+    editor = Editor(reader)
+    editor.page(0).redact(31, 85, 10, 15)
+    data = editor.to_bytes()
+    assert not reader._programs._kept
+    assert reader.extract_text(0) == "AABB" and reader._programs._kept
+    assert PdfReader(data).extract_text(0) == "AA"
 
 
 def test_hostile_content():

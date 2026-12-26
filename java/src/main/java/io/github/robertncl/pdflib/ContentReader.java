@@ -10,9 +10,10 @@ import java.util.List;
 final class ContentReader {
 
     /**
-     * The most objects before one operator, with those in arrays and dictionaries. Operators take
-     * six at most, and strings of text come in arrays of hundreds; a small file can hold a hundred
-     * million.
+     * The most objects before one operator, with those in arrays and dictionaries, and with what
+     * else is read piece by piece: escapes and parentheses in strings and names, and stray
+     * delimiters. Operators take six operands at most, and strings of text come in arrays of
+     * hundreds; a small file can hold a hundred million.
      */
     static final int MAX_OPERANDS = 1 << 20;
 
@@ -30,12 +31,13 @@ final class ContentReader {
     int start;
     /** Where its operator ends, or the image data for {@code BI}. */
     int end;
-    /** How many objects the operands are, with those inside them. */
+    /** How many objects the operands are, with those inside them, and what else counts for {@link #MAX_OPERANDS}. */
     int size;
 
     ContentReader(byte[] data) {
         this.data = data;
         this.parser = new Parser(data);
+        parser.content = true;
     }
 
     /** Reads the next operation. False at the end, and quietly at malformed data, as viewers do. */
@@ -73,6 +75,7 @@ final class ContentReader {
                 continue;
             }
             if (c == ')' || c == '>' || c == ']' || c == '{' || c == '}') {
+                parser.count();
                 parser.setPosition(pos + 1); // a stray delimiter
                 continue;
             }
