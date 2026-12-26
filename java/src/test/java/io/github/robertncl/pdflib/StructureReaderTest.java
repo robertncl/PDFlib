@@ -98,4 +98,23 @@ class StructureReaderTest {
         }
         assertEquals(StructureReader.MAX_DEPTH, depth);
     }
+
+    @Test
+    void spacesBetweenPieces() {
+        // The widths of the glyphs of a Type 3 font say how much room is a space, as its matrix may be any; and in
+        // the other font code 32 has a width that no space has.
+        String content = "/P <</MCID 0>> BDC BT /F0 .125 Tf (AB) Tj 13 0 Td (C) Tj 9 0 Td (D) Tj 10 -20 Td "
+                + "/F1 10 Tf (AB) Tj 11 0 Td (C) Tj 7 0 Td (D) Tj ET EMC";
+        SharedObjectsTest.Pdf pdf = new SharedObjectsTest.Pdf()
+                .put(5, "<</Length " + content.length() + ">>stream\n" + content + "\nendstream")
+                .put(6, "<</Type/StructTreeRoot/K 7 0 R/ParentTree<</Nums[0[7 0 R]]>>>>")
+                .put(7, "<</Type/StructElem/S/P/P 6 0 R/Pg 10 0 R/K 0>>")
+                .put(20, "<</Type/Font/Subtype/Type3/FontMatrix[1 0 0 1 0 0]/FirstChar 65/Widths[48 48 48 48]>>")
+                .put(21, "<</Type/Font/Subtype/Type1/BaseFont/X/FirstChar 32/Widths[2000]"
+                        + "/FontDescriptor<</MissingWidth 500>>>>");
+        pdf.catalog = "/StructTreeRoot 6 0 R/MarkInfo<</Marked true>>";
+        pdf.page = "/StructParents 0/Contents 5 0 R/Resources<</Font<</F0 20 0 R/F1 21 0 R>>>>";
+        PdfReader reader = pdf.open();
+        assertEquals("ABC D ABC D", reader.structureText(reader.getStructure().get(0)));
+    }
 }

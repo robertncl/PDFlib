@@ -28,7 +28,7 @@ public class FontLimitsTests
         Page = $"/Contents 5 0 R/Resources<</Font<<{Join(fonts, " ", i => $"/F{i} {20 + i} 0 R")}>>>>", Pages = pages,
     }.Put(5, Stream(content));
 
-    private static PdfReader WithFonts(string content) => Page(content, 6)
+    private static PdfReader WithFonts(string content) => Page(content, 9)
         .Put(20, "<</Type/Font/Subtype/Type1/BaseFont/Helvetica/Encoding<</Differences 30 0 R>>>>")
         .Put(21, "<</Type/Font/Subtype/Type1/BaseFont/Times-Roman/Encoding<</Differences 30 0 R>>>>")
         .Put(22, Composite("/Encoding/Identity-H/ToUnicode 31 0 R", "32 0 R/W2 34 0 R"))
@@ -39,7 +39,11 @@ public class FontLimitsTests
         .Put(24, Composite("/Encoding 33 0 R", "32 0 R"))
         .Put(33, Stream("1 begincidchar <0001> 5 endcidchar").Replace("<</", "<</UseCMap 31 0 R/"))
         .Put(34, "[" + Times("1[-500 440 880] 3 9 -700 440 880 ", 4) + "]")
-        .Put(25, Composite("/Encoding/Identity-V", "32 0 R/W2 34 0 R")).Open();
+        .Put(25, Composite("/Encoding/Identity-V", "32 0 R/W2 34 0 R"))
+        .Put(26, "<</Type/Font/Subtype/Type3/FirstChar 65/Widths 32 0 R>>")
+        .Put(27, "<</Type/Font/Subtype/Type3/FirstChar 65/Widths 35 0 R>>")
+        .Put(28, "<</Type/Font/Subtype/Type1/FirstChar 65/Widths 35 0 R>>")
+        .Put(35, "[" + Times("500 ", 1000) + "]").Open();
 
     [Fact]
     public void RangesFindTheFirstThatHoldsANumber()
@@ -242,6 +246,8 @@ public class FontLimitsTests
     [InlineData("/F0 9 Tf [(1234) 5 (12345678) (1)] TJ", 104 + 1 + 5 / 8 + 1 + 1 + 1 + 2 + 1)]
     [InlineData("/F2 9 Tf <0001000200020001> Tj", 110 + 1 + 2 + 6 / 4)] // two texts of three characters
     [InlineData("/F2 9 Tf /F4 9 Tf", 110 + 1 + 100 + (1 + 1 + 2 / 2) + 7)] // a CMap and the one that it is based on
+    [InlineData("/F6 9 Tf /F7 9 Tf", 1 + 100 + 20 / 8 + 1 + 100 + 256 / 8)] // the widths of codes say how large type is
+    [InlineData("/F8 9 Tf", 1 + 100)]
     [InlineData("BI /W 1 /H 1 /D [0 1 2 3 4] ID x EI", 1 + 1)]
     public void TheWorkForAPage(string content, int work)
     {

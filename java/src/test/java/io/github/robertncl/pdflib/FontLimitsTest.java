@@ -72,7 +72,11 @@ class FontLimitsTest {
                 .put(24, composite("/Encoding 33 0 R", "32 0 R"))
                 .put(33, stream("1 begincidchar <0001> 5 endcidchar").replaceFirst("<<", "<</UseCMap 31 0 R"))
                 .put(34, "[" + "1[-500 440 880] 3 9 -700 440 880 ".repeat(4) + "]")
-                .put(25, composite("/Encoding/Identity-V", "32 0 R/W2 34 0 R"));
+                .put(25, composite("/Encoding/Identity-V", "32 0 R/W2 34 0 R"))
+                .put(26, "<</Type/Font/Subtype/Type3/FirstChar 65/Widths 32 0 R>>")
+                .put(27, "<</Type/Font/Subtype/Type3/FirstChar 65/Widths 35 0 R>>")
+                .put(28, "<</Type/Font/Subtype/Type1/FirstChar 65/Widths 35 0 R>>")
+                .put(35, "[" + "500 ".repeat(1000) + "]");
     }
 
     @Test
@@ -277,9 +281,11 @@ class FontLimitsTest {
         work.put("/F0 9 Tf [(1234) 5 (12345678) (1)] TJ", 104 + 1 + 5 / 8 + 1 + 1 + 1 + 2 + 1);
         work.put("/F2 9 Tf <0001000200020001> Tj", 110 + 1 + 2 + 6 / 4); // two texts of three characters
         work.put("/F2 9 Tf /F4 9 Tf", 110 + 1 + 100 + (1 + 1 + 2 / 2) + 7); // a CMap and the one that it is based on
+        work.put("/F6 9 Tf /F7 9 Tf", 1 + 100 + 20 / 8 + 1 + 100 + 256 / 8); // the widths of codes say how large type is
+        work.put("/F8 9 Tf", 1 + 100);
         work.put("BI /W 1 /H 1 /D [0 1 2 3 4] ID x EI", 1 + 1);
         work.forEach((content, expected) -> {
-            PdfReader reader = page(fonts(), content, 6);
+            PdfReader reader = page(fonts(), content, 9);
             assertEquals(expected.longValue(), TextExtractor.extract(reader, reader.getPages().get(0)).operations, content);
         });
     }

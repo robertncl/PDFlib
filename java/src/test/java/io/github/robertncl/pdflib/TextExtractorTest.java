@@ -225,6 +225,25 @@ class TextExtractorTest {
         assertEquals(20.0, chunk.endX(), 1e-9); // two glyphs, each 100 * 0.01 * 10 points wide
     }
 
+    @Test
+    void howLargeTypeAndItsSpacesAre() {
+        // The matrix of a Type 3 font may be any, so the widths of its glyphs say how large they look. In the third
+        // font code 32 is another glyph, so its width is not that of a space.
+        String content = "BT /F0 .125 Tf (AB) Tj 0 -20 Td /F1 10 Tf (!) Tj 0 -20 Td /F2 10 Tf ( ) Tj 0 -20 Td"
+                + " /F3 160 Tf (A) Tj ET";
+        SharedObjectsTest.Pdf pdf = new SharedObjectsTest.Pdf()
+                .put(5, "<</Length " + content.length() + ">>stream\n" + content + "\nendstream")
+                .put(20, "<</Type/Font/Subtype/Type3/FontMatrix[1 0 0 1 0 0]/FirstChar 65/Widths[32 64 0 (x) 48]>>")
+                .put(21, "<</Type/Font/Subtype/Type3/FontMatrix[.0078125 0 0 .0078125 0 0]/FirstChar 32/Widths[48 96]>>")
+                .put(22, "<</Type/Font/Subtype/Type1/BaseFont/X/FirstChar 32/Widths[875]"
+                        + "/Encoding<</Differences[32/Lslash]>>>>")
+                .put(23, "<</Type/Font/Subtype/Type3/FontMatrix[-.0009765625 0 0 1 0 0]/FirstChar 65/Widths[64]>>");
+        pdf.page = "/Contents 5 0 R/Resources<</Font<</F0 20 0 R/F1 21 0 R/F2 22 0 R/F3 23 0 R>>>>";
+        assertEquals(List.of(new TextChunk("AB", 0, 0, 12, 0, 12, 3), new TextChunk("!", 0, -20, 7.5, -20, 10, 3.75),
+                new TextChunk("\u0141", 0, -40, 8.75, -40, 10, 2.5), new TextChunk("A", 0, -60, -10, -60, 20, 5)),
+                pdf.open().extractChunks(0));
+    }
+
     private static PdfReader pageWith(PdfWriter writer, PdfObject contents, PdfDictionary resources) {
         PdfReference pages = writer.reserve();
         PdfReference page = writer.add(new PdfDictionary().put("Type", new PdfName("Page")).put("Parent", pages)

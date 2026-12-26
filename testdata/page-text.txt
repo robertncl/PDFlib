@@ -232,3 +232,38 @@
 20 <</Type/Font/Subtype/Type1/BaseFont/Helvetica>>
 5 stream BT /F0 10 Tf .8 .3 -.3 .8 50 700 Tm (first) Tj 0 0 Td (A) Tj .8 .3 -.3 .8 57 610 Tm (one) Tj 0 0 Td (BC) Tj .8 .3 -.3 .8 64 520 Tm (slanted) Tj 0 0 Td (DEFG) Tj .8 .3 -.3 .8 71 430 Tm (line) Tj 0 0 Td (H) Tj .8 .3 -.3 .8 78 340 Tm (five) Tj 0 0 Td (IJKLM) Tj .8 .3 -.3 .8 85 250 Tm (on) Tj 0 0 Td (NOP) Tj ET
 > firstA\noneBC\nslantedDEFG\nlineH\nfiveIJKLM\nonNOP
+
+= Type 3 fonts: how much room is a space goes by how wide the glyphs are, as their matrix may be any
+20 <</Type/Font/Subtype/Type3/FontMatrix[1 0 0 1 0 0]/FirstChar 65/LastChar 70/Widths[40 44 0 40 42 40]/Encoding<</Differences[65/A/B/C/D/E/F]>>>>
+21 <</Type/Font/Subtype/Type3/FontMatrix[.011 0 0 -.011 0 0]/FirstChar 65/LastChar 68/Widths[50 0 50 50]/Encoding<</Differences[65/A/B/C/D]>>>>
+22 <</Type/Font/Subtype/Type3/FontMatrix[.00048 0 0 .00048 0 0]/FirstChar 65/LastChar 68/Widths[500 550 0 450]/Encoding<</Differences[65/A/B/C/D]>>>>
+5 stream BT /F0 .12 Tf (A) Tj 5.3 0 Td (B) Tj 6.8 0 Td (D) Tj /F1 10 Tf 1 0 0 1 0 -30 Tm [(A) -90 (A) -160 (C) -500 (D)] TJ /F2 20 Tf 1 0 0 1 0 -60 Tm (A) Tj 5.3 0 Td (B) Tj 8.5 0 Td (D) Tj ET
+> AB D\nAA C D\nAB D
+
+= Type 3 fonts: pieces are on one line, or drawn twice, by the size that they appear to have
+20 <</Type/Font/Subtype/Type3/FontMatrix[1 0 0 1 0 0]/FirstChar 65/LastChar 70/Widths[40 40 40 40 40 40]/Encoding<</Differences[65/A/B/C/D/E/F]>>>>
+5 stream BT /F0 .12 Tf 0 700 Td (AB) Tj .3 0 Td (AB) Tj 20 2 Td (C) Tj -20.3 -14 Td (DE) Tj ET
+> AB C\nDE
+
+= a code 32 that is another glyph, or has too wide a space, does not say how wide a space is
+20 <</Type/Font/Subtype/Type1/BaseFont/CMR10/FirstChar 32/LastChar 66/Widths[898 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 500 500]/Encoding<</Differences[32/suppress 65/A/B]>>>>
+21 <</Type/Font/Subtype/Type1/BaseFont/X/FirstChar 32/LastChar 66/Widths[1000 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 500 500]>>
+22 <</Type/Font/Subtype/Type1/BaseFont/X/FirstChar 32/LastChar 66/Widths[100 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 500 500]/ToUnicode 30 0 R>>
+30 stream 1 beginbfchar <20> <0078> endbfchar
+5 stream BT /F0 10 Tf [(A) -120 (A) -130 (B)] TJ 0 -20 Td /F1 10 Tf [(A) -120 (A) -130 (B)] TJ 0 -20 Td /F2 10 Tf [(A) -120 (A) -130 (B)] TJ ET
+> AA B\nAA B\nAA B
+
+= .notdef is a space where the space should be, and nothing elsewhere
+20 <</Type/Font/Subtype/Type1/BaseFont/X/FirstChar 32/LastChar 33/Widths[250 250]/Encoding<</Differences[32/.notdef/.notdef]>>>>
+5 stream BT /F0 10 Tf (a b!c) Tj ET
+> a bc
+
+= a large initial does not draw the small lines beside it into one, but raised text and large words stay on their line
+20 <</Type/Font/Subtype/Type1/BaseFont/Helvetica>>
+5 stream BT /F0 40 Tf 0 700 Td (T) Tj /F0 10 Tf 30 14 Td (he first) Tj 0 -14 Td (second) Tj 0 -14 Td (third) Tj /F0 20 Tf -30 -40 Td (Big) Tj /F0 8 Tf 29.4 7 Td (2) Tj /F0 10 Tf 10 -7 Td (small) Tj ET
+> he first\nT second\nthird\nBig2 small
+
+= text so far out, or so large, that no number says where it is, is left out
+20 <</Type/Font/Subtype/Type1/BaseFont/Helvetica>>
+5 stream BT /F0 10 Tf (A) Tj ET q 99999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999. 0 0 99999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999. 0 0 cm BT /F0 10 Tf 99999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999. 0 Td (B) Tj ET Q BT /F0 99999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999. Tf 99999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999. 0 0 99999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999. 0 0 Tm (C) Tj /F0 10 Tf 1 0 0 1 0 -20 Tm (D) Tj ET
+> A\nD

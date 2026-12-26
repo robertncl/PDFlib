@@ -6,6 +6,8 @@ import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
+import java.util.stream.IntStream;
 
 /**
  * What reading text needs from a font of a page (ISO 32000-1:2008): the codes in a string, their
@@ -38,7 +40,9 @@ final class PageFont {
     private boolean vertical;
     private final CMap toUnicode;
     private final boolean utf16; // whether the codes are UTF-16, by a name where the ToUnicode stream should be
-    /** The width of a space, or what stands for it: a quarter of the font's size. */
+    /** How large the type is for a font size of 1: that large, but for some Type 3 fonts. */
+    final double em;
+    /** The width of a space, or what stands for it: a quarter of an em. */
     final double space;
     private double scale = 0.001; // glyph space to text space; Type 3 fonts give a FontMatrix
     private PdfDictionary described; // the dictionary that has the font descriptor
@@ -73,8 +77,8 @@ final class PageFont {
         PdfObject codes = reader.resolve(font.get("ToUnicode"));
         toUnicode = codes instanceof PdfStream stream ? page.cmap(stream) : null;
         utf16 = codes instanceof PdfName name && name.getValue().startsWith("Identity");
-        if (new PdfName("Type3").equals(font.get("Subtype"))
-                && reader.resolve(font.get("FontMatrix")) instanceof PdfArray matrix && matrix.size() == 6) {
+        boolean type3 = new PdfName("Type3").equals(font.get("Subtype"));
+        if (type3 && reader.resolve(font.get("FontMatrix")) instanceof PdfArray matrix && matrix.size() == 6) {
             Double value = TextExtractor.number(reader.resolve(matrix.get(0)));
             if (value != null && Double.isFinite(value)) {
                 scale = value;
@@ -85,8 +89,18 @@ final class PageFont {
         } else {
             initSimple(font);
         }
-        double width = composite ? 0 : width(1, 32);
-        space = width > 0 ? width : 0.25 * (scale > 0 ? 1000 * scale : 1);
+        em = type3 && !composite ? type3Em() : 1;
+        double width = !composite && hasSpace() ? width(1, 32) : 0;
+        space = width > 0 ? width : 0.25 * em;
+    }
+
+    /** Whether code 32 is a space, and not another glyph. */
+    private boolean hasSpace() {
+        String text = toUnicode != null ? toUnicode.text(1, 32) : null;
+        if (text == null) {
+            text = encoded(32);
+        }
+        return text.equals(" ") || text.equals("\u00a0");
     }
 
     // simple fonts (9.6)
@@ -141,6 +155,19 @@ final class PageFont {
             first = start.getValue();
             widths = array;
         }
+    }
+
+    /**
+     * How large an em of a Type 3 font is in text space. Its matrix may make its glyphs of any size, and nothing
+     * says how large they are meant to be, but letters are about half an em wide.
+     */
+    private double type3Em() {
+        int size = Math.min(widths.size(), 256);
+        page.count(size / 8);
+        double[] found = IntStream.range(0, size).mapToObj(i -> number(reader, widths.get(i))).filter(Objects::nonNull)
+                .mapToDouble(value -> Math.abs(value * scale)).filter(width -> 0 < width && width < 1e6).sorted().toArray();
+        double median = found.length > 0 ? found[found.length / 2] : 0.5;
+        return 0.2 <= median && median <= 1.5 ? 1 : 2 * median;
     }
 
     // composite fonts (9.7)
@@ -319,7 +346,7 @@ final class PageFont {
         String name = differences.get(code);
         if (name != null) {
             if (name.equals(".notdef")) {
-                return "";
+                return code == 32 ? " " : ""; // a font needs no glyph for a space
             }
             String text = GlyphNames.text(name, dingbats);
             if (text != null) {

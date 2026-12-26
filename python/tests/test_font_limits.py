@@ -137,6 +137,10 @@ FONTS = {
     33: stream("/UseCMap 31 0 R", "1 begincidchar <0001> 5 endcidchar"),
     34: "[" + "1[-500 440 880] 3 9 -700 440 880 " * 4 + "]",
     25: composite("/Encoding/Identity-V", "32 0 R/W2 34 0 R"),
+    26: "<</Type/Font/Subtype/Type3/FirstChar 65/Widths 32 0 R>>",
+    27: "<</Type/Font/Subtype/Type3/FirstChar 65/Widths 35 0 R>>",
+    28: "<</Type/Font/Subtype/Type1/FirstChar 65/Widths 35 0 R>>",
+    35: "[" + "500 " * 1000 + "]",
 }
 
 
@@ -159,9 +163,11 @@ def test_the_work_for_a_page():
         "/F0 9 Tf [(1234) 5 (12345678) (1)] TJ": 104 + 1 + 5 // 8 + 1 + 1 + 1 + 2 + 1,
         "/F2 9 Tf <0001000200020001> Tj": 110 + 1 + 2 + 6 // 4,  # two texts of three characters
         "/F2 9 Tf /F4 9 Tf": 110 + 1 + 100 + (1 + 1 + 2 // 2) + 7,  # a CMap and the one that it is based on
+        "/F6 9 Tf /F7 9 Tf": 1 + 100 + 20 // 8 + 1 + 100 + 256 // 8,  # the widths of codes say how large type is
+        "/F8 9 Tf": 1 + 100,
         "BI /W 1 /H 1 /D [0 1 2 3 4] ID x EI": 1 + 1,
     }
-    assert {content: text_module._extract(r := page(content, FONTS, 6), r.pages[0]).operations for content in work} == work
+    assert {content: text_module._extract(r := page(content, FONTS, 9), r.pages[0]).operations for content in work} == work
 
 
 def test_too_much_work_for_a_page():

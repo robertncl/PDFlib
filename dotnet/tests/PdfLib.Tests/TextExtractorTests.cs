@@ -216,6 +216,31 @@ public sealed class TextExtractorTests : IDisposable
         Assert.Equal(20.0, chunk.EndX, 9); // two glyphs, each 100 * 0.01 * 10 points wide
     }
 
+    [Fact]
+    public void HowLargeTypeAndItsSpacesAre()
+    {
+        // The matrix of a Type 3 font may be any, so the widths of its glyphs say how large they look. In the third
+        // font code 32 is another glyph, so its width is not that of a space.
+        const string content = "BT /F0 .125 Tf (AB) Tj 0 -20 Td /F1 10 Tf (!) Tj 0 -20 Td /F2 10 Tf ( ) Tj 0 -20 Td"
+            + " /F3 160 Tf (A) Tj ET";
+        PdfReader reader = new SharedObjectsTests.Pdf
+        {
+            Page = "/Contents 5 0 R/Resources<</Font<</F0 20 0 R/F1 21 0 R/F2 22 0 R/F3 23 0 R>>>>",
+        }
+            .Put(5, $"<</Length {content.Length}>>stream\n{content}\nendstream")
+            .Put(20, "<</Type/Font/Subtype/Type3/FontMatrix[1 0 0 1 0 0]/FirstChar 65/Widths[32 64 0 (x) 48]>>")
+            .Put(21, "<</Type/Font/Subtype/Type3/FontMatrix[.0078125 0 0 .0078125 0 0]/FirstChar 32/Widths[48 96]>>")
+            .Put(22, "<</Type/Font/Subtype/Type1/BaseFont/X/FirstChar 32/Widths[875]/Encoding<</Differences[32/Lslash]>>>>")
+            .Put(23, "<</Type/Font/Subtype/Type3/FontMatrix[-.0009765625 0 0 1 0 0]/FirstChar 65/Widths[64]>>").Open();
+        Assert.Equal(
+            new[]
+            {
+                new TextChunk("AB", 0, 0, 12, 0, 12, 3), new TextChunk("!", 0, -20, 7.5, -20, 10, 3.75),
+                new TextChunk("\u0141", 0, -40, 8.75, -40, 10, 2.5), new TextChunk("A", 0, -60, -10, -60, 20, 5),
+            },
+            reader.ExtractChunks(0));
+    }
+
     private static PdfReader PageWith(PdfWriter writer, PdfObject contents, PdfDictionary resources)
     {
         PdfReference pages = writer.Reserve();

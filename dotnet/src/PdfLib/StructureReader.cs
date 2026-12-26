@@ -257,7 +257,7 @@ internal sealed class StructureReader
             double x = chunk.X - before.EndX, y = chunk.Y - before.EndY;
             double size = Math.Max(before.Size, chunk.Size);
             double along = ox * x + oy * y;
-            return Math.Abs(ox * y - oy * x) > size * 0.5 || along > before.SpaceWidth * 0.5 || along < -size;
+            return Math.Abs(ox * y - oy * x) > size * 0.5 || along > before.Gap || along < -size;
         }
 
         internal void EndLine(string? line = null)

@@ -486,10 +486,13 @@ public final class TextExtractor {
             count(units / 4);
             double[] end = multiply(multiply(sizeMatrix, tm), ctm);
             // The size on the page: the length of the text space's vertical unit.
-            double size = length(start[2], start[3]);
+            double size = length(start[2], start[3]) * font.em;
             double dx = font.isVertical() ? -start[2] : start[0]; // the line, but for its length
             double dy = font.isVertical() ? -start[3] : start[1];
             double spaceWidth = font.space * length(dx, dy);
+            if (!Double.isFinite(start[4] + start[5] + end[4] + end[5] + size + spaceWidth)) {
+                return tm; // so far out, or so large, that numbers cannot say where it is
+            }
             String text = parts.toString();
             double riseX = ts.rise * (tm[2] * ctm[0] + tm[3] * ctm[2]);
             double riseY = ts.rise * (tm[2] * ctm[1] + tm[3] * ctm[3]);
@@ -579,7 +582,7 @@ public final class TextExtractor {
                 if (last >= 0 && together(last, i)) {
                     TextChunk first = out.get(out.size() - 1).chunk();
                     double start = ox * (chunk.x() - first.x()) + oy * (chunk.y() - first.y());
-                    if (0.0 <= start && start <= end + chunk.spaceWidth() * 0.5) {
+                    if (0.0 <= start && start <= end + chunk.gap()) {
                         double stop = ox * (chunk.endX() - first.x()) + oy * (chunk.endY() - first.y());
                         if (stop > end && !isMark) {
                             end = stop;
@@ -830,7 +833,9 @@ public final class TextExtractor {
         double linePosition = 0;
         double lineSize = 0;
         for (Placed item : placed) {
-            double tolerance = Math.max(lineSize, item.chunk().size()) * 0.5;
+            // Half of the larger size, as for raised text, but a large initial does not draw in the lines beside it.
+            double size = item.chunk().size();
+            double tolerance = Math.min(Math.max(lineSize, size) * 0.5, Math.min(lineSize, size));
             if (!lines.isEmpty() && item.direction() == lineDirection && item.position() - linePosition <= tolerance) {
                 lines.get(lines.size() - 1).add(item);
                 lineSize = Math.max(lineSize, item.chunk().size());
@@ -859,7 +864,7 @@ public final class TextExtractor {
                 String chunkText = item.chunk().text();
                 if (previousEnd != null && text.length() > 0 && text.charAt(text.length() - 1) != ' '
                         && !chunkText.startsWith(" ")) {
-                    if (item.start() - previousEnd > item.chunk().spaceWidth() * 0.5
+                    if (item.start() - previousEnd > item.chunk().gap()
                             && !UnicodeText.isSign(item.chunk().text().codePointAt(0))) {
                         text.append(' ');
                     }

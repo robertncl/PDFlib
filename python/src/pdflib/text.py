@@ -114,8 +114,9 @@ class TextChunk:
     ``x``, ``y`` is where the first glyph's baseline starts and ``end_x``,
     ``end_y`` where the last glyph's advance ends. In lines from top to bottom,
     these are the middle of the line where the first glyph starts, and where
-    the last one ends. ``size`` is the font size as it appears on the page, and
-    ``space_width`` the width of a space in the chunk's font, also on the page.
+    the last one ends. ``size`` is the font size as it appears on the page
+    (that of a Type 3 font may be a guess from its glyphs), and ``space_width``
+    the width of a space in the chunk's font, also on the page.
     """
 
     #: The characters from left to right, so right-to-left text starts with its end.
@@ -126,6 +127,11 @@ class TextChunk:
     end_y: float
     size: float
     space_width: float
+
+    def _gap(self) -> float:
+        """How much room before the chunk stands for a space: half as much as a space has, but no more than an
+        eighth of the size, as the font may have wide spaces, or another glyph where the space should be."""
+        return min(self.space_width * 0.5, self.size * 0.125)
 
 
 def _placed(chunk: TextChunk, x: float, y: float, end_x: float, end_y: float) -> TextChunk:
@@ -417,9 +423,11 @@ class _Extractor:
         tm = (a, b, c, d, e, f)
         end = _multiply(_multiply(size_matrix, tm), ctm)
         # The size on the page: the length of the text space's vertical unit.
-        size = _length(start[2], start[3])
+        size = _length(start[2], start[3]) * font.em
         along = (-start[2], -start[3]) if vertical else (start[0], start[1])  # the line, but for its length
         space_width = font.space * _length(*along)
+        if not math.isfinite(start[4] + start[5] + end[4] + end[5] + size + space_width):
+            return tm  # so far out, or so large, that numbers cannot say where it is
         text = "".join(parts)
         rise_x, rise_y = ts.rise * (tm[2] * ctm[0] + tm[3] * ctm[2]), ts.rise * (tm[2] * ctm[1] + tm[3] * ctm[3])
         if self._actual is not None:
@@ -480,7 +488,7 @@ class _Extractor:
             if last == place:
                 first = out[-1][0]
                 start = ox * (chunk.x - first.x) + oy * (chunk.y - first.y)
-                if 0.0 <= start <= end + chunk.space_width * 0.5:
+                if 0.0 <= start <= end + chunk._gap():
                     stop = ox * (chunk.end_x - first.x) + oy * (chunk.end_y - first.y)
                     if stop > end and not is_mark:
                         end = stop
@@ -663,7 +671,8 @@ def _layout(chunks: list[TextChunk]) -> str:
     line_size = 0.0
     for item in placed:
         direction, position, _, _, _, chunk = item
-        tolerance = max(line_size, chunk.size) * 0.5
+        # Half of the larger size, as for raised text, but a large initial does not draw in the lines beside it.
+        tolerance = min(max(line_size, chunk.size) * 0.5, min(line_size, chunk.size))
         if lines and direction == line_direction and position - line_position <= tolerance:
             lines[-1].append(item)
             line_size = max(line_size, chunk.size)
@@ -679,7 +688,7 @@ def _layout(chunks: list[TextChunk]) -> str:
         previous_end = None
         for i, (_, _, start, _, end, chunk) in enumerate(line):
             if previous_end is not None and text and not text.endswith(" ") and not chunk.text.startswith(" "):
-                if start - previous_end > chunk.space_width * 0.5 and not is_sign(ord(chunk.text[0])):
+                if start - previous_end > chunk._gap() and not is_sign(ord(chunk.text[0])):
                     text += " "
             following = line[i + 1][2] if i + 1 < len(line) else None
             if following is not None and (following < end or not text and following == end) and is_marks(chunk.text):

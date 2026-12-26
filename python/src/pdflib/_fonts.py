@@ -87,21 +87,28 @@ class Font:
         self._utf16 = isinstance(to_unicode, PdfName) and to_unicode.value.startswith("Identity")
         # Glyph space to text space: 1/1000, except Type 3 fonts, which give a FontMatrix.
         self.scale = 0.001
-        if font.get("Subtype") == PdfName("Type3"):
+        type3 = font.get("Subtype") == PdfName("Type3")
+        if type3:
             matrix = r(font.get("FontMatrix"))
             if isinstance(matrix, PdfArray) and len(matrix) == 6:
                 value = number(r(matrix[0]))
                 if value is not None and math.isfinite(value):
                     self.scale = value
-        #: The width of a space, or what stands for it: a quarter of the font's size.
+        #: How large the type is for a font size of 1: that large, but for some Type 3 fonts.
+        self.em = 1.0
+        #: The width of a space, or what stands for it: a quarter of an em.
         self.space = 0.0
         if self.composite:
             self._init_composite(font)
         else:
             self._init_simple(font)
-            self.space = self.width(1, 32)
+            if type3:
+                self.em = self._type3_em()
+            text = self._to_unicode.text(1, 32) if self._to_unicode is not None else None
+            if (self._encoded(32) if text is None else text) in (" ", "\u00a0"):  # not another glyph
+                self.space = self.width(1, 32)
         if self.space <= 0:
-            self.space = 0.25 * (1000 * self.scale if self.scale > 0 else 1)
+            self.space = 0.25 * self.em
 
     # simple fonts (9.6)
 
@@ -148,6 +155,16 @@ class Font:
         widths = r(font.get("Widths"))
         self._first = first.value if isinstance(first, PdfInteger) else 0
         self._widths = widths if isinstance(first, PdfInteger) and isinstance(widths, PdfArray) else PdfArray()
+
+    def _type3_em(self) -> float:
+        """How large an em of a Type 3 font is in text space. Its matrix may make its glyphs of any size, and
+        nothing says how large they are meant to be, but letters are about half an em wide."""
+        size = min(len(self._widths), 256)
+        self._page.count(size // 8)
+        widths = [abs((_resolved(self._reader, self._widths[i]) or 0.0) * self.scale) for i in range(size)]
+        widths = sorted(width for width in widths if 0 < width < 1e6)
+        median = widths[len(widths) // 2] if widths else 0.5
+        return 1.0 if 0.2 <= median <= 1.5 else 2 * median
 
     # composite fonts (9.7)
 
@@ -298,7 +315,7 @@ class Font:
         glyphs made for one document often have just numbers for names."""
         name = self._differences.get(code)
         if name == ".notdef":
-            return ""
+            return " " if code == 32 else ""  # a font needs no glyph for a space
         text = self._table[code] if name is None else glyph_text(name, self._dingbats)
         return text or self._fallback[code]
 
