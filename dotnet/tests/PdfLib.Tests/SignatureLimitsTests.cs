@@ -10,6 +10,7 @@ namespace PdfLib.Tests;
 /// Files choose the keys, the certificates and the number of the signatures they are checked with, so all of it has a
 /// limit. The Python and Java tests build the same files and expect the same results.
 /// </summary>
+[Collection("RandomBytes")] // tests that encrypt share SecurityHandler.RandomBytes, so they run one at a time
 public class SignatureLimitsTests
 {
     private const string Unreadable = "the signature cannot be read: ";
