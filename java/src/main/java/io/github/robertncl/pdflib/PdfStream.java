@@ -33,6 +33,11 @@ public final class PdfStream extends PdfObject {
         return data.clone();
     }
 
+    /** The data itself, not a copy. */
+    byte[] raw() {
+        return data;
+    }
+
     public void setData(byte[] data) {
         this.data = data.clone();
     }

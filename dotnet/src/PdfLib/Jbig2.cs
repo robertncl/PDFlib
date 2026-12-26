@@ -11,7 +11,10 @@ internal sealed class Jbig2
     /// <summary>The most work for one image, in pixels to decode or copy: room for A2 at 600 dots an inch.</summary>
     private const long MaxWork = 1 << 28;
     private const int Item = 64; // what reading a few numbers counts as
+    private const int Reference = 8; // what naming a symbol in a list counts as
     private const int MaxSymbols = 1 << 20;
+    private const int MaxSegments = 1 << 16;
+    private const int MaxLines = 1 << 12; // of a custom Huffman table; the standard ones have 23 at most
     private const long Unknown = 0xFFFFFFFF;
     private const int And = 1, Xor = 2, Xnor = 3, Replace = 4;
 
@@ -168,6 +171,8 @@ internal sealed class Jbig2
         private readonly int _low, _outside;
         private readonly Dictionary<(int Length, long Code), int> _codes = new();
 
+        internal int Count => _lines.Count;
+
         internal Huffman(List<Line> lines, int low = -1, int outside = -1)
         {
             _lines = lines;
@@ -264,7 +269,7 @@ internal sealed class Jbig2
         {
             long length = bits.Read(lengthSize);
             long extra = bits.Read(rangeSize);
-            if (extra > 32)
+            if (extra > 32 || lines.Count == MaxLines)
             {
                 throw new PdfSyntaxException("the JBIG2 data has a bad Huffman table");
             }
@@ -396,6 +401,7 @@ internal sealed class Jbig2
     private int _background;
     private bool _growing; // the page's height is not known yet
     private readonly Dictionary<long, object> _results = new();
+    private Dictionary<long, object> _shared = new(); // those of the JBIG2Globals stream
 
     private readonly int _maxSize; // of the page, in bytes
 
@@ -425,7 +431,23 @@ internal sealed class Jbig2
     }
 
     private List<T> Referred<T>(Segment segment) =>
-        segment.Refers.Select(n => _results.GetValueOrDefault(n)).OfType<T>().ToList();
+        segment.Refers.Select(n => _results.GetValueOrDefault(n) ?? _shared.GetValueOrDefault(n)).OfType<T>().ToList();
+
+    /// <summary>The symbols of some dictionaries, or of one many times.</summary>
+    private List<Bitmap> Listed(List<SymbolSet> dictionaries)
+    {
+        long count = 0;
+        foreach (SymbolSet d in dictionaries)
+        {
+            count += d.Symbols.Count;
+        }
+        if (count > MaxSymbols)
+        {
+            throw new PdfSyntaxException("the JBIG2 image has too many symbols");
+        }
+        Spend(count * Reference);
+        return dictionaries.SelectMany(d => d.Symbols).ToList();
+    }
 
     // -- generic regions (6.2)
 
@@ -702,14 +724,9 @@ internal sealed class Jbig2
         at += 8;
         List<SymbolSet> dictionaries = Referred<SymbolSet>(segment);
         List<Huffman> custom = Referred<Huffman>(segment);
-        var symbols = new List<Bitmap>();
-        foreach (SymbolSet d in dictionaries)
-        {
-            Spend(d.Symbols.Count);
-            symbols.AddRange(d.Symbols);
-        }
+        List<Bitmap> symbols = Listed(dictionaries);
         int known = symbols.Count;
-        if (count > MaxSymbols || known > MaxSymbols)
+        if (count > MaxSymbols)
         {
             throw new PdfSyntaxException("the JBIG2 image has too many symbols");
         }
@@ -907,11 +924,7 @@ internal sealed class Jbig2
         }
         p.Instances = UInt32(data, at);
         at += 4;
-        foreach (SymbolSet d in Referred<SymbolSet>(segment))
-        {
-            Spend(d.Symbols.Count);
-            p.Symbols.AddRange(d.Symbols);
-        }
+        p.Symbols = Listed(Referred<SymbolSet>(segment));
         p.CodeSize = BitLength(p.Symbols.Count - 1);
         var contexts = new byte[1 << 13];
         if (!huffman)
@@ -1102,7 +1115,9 @@ internal sealed class Jbig2
                     _results[segment.Number] = Patterns(segment);
                     break;
                 case 53:
-                    _results[segment.Number] = CustomTable(data);
+                    Huffman table = CustomTable(data);
+                    _results[segment.Number] = table;
+                    Spend(4L * Item * table.Count);
                     break;
                 case 48:
                     if (_page is not null)
@@ -1278,6 +1293,10 @@ internal sealed class Jbig2
             {
                 throw CutOff();
             }
+            if (output.Count == MaxSegments)
+            {
+                throw new PdfSyntaxException("the JBIG2 data has too many segments");
+            }
             var refers = new long[count];
             at = (int)next;
             for (int i = 0; i < refers.Length; i++)
@@ -1343,14 +1362,37 @@ internal sealed class Jbig2
         return (width, height == Unknown ? last : height); // the ends of its stripes tell
     }
 
-    /// <summary>
-    /// The page, one bit a pixel, rows padded to bytes; black is 0, as in PDF. <paramref name="shared"/>
-    /// holds the segments of the JBIG2Globals stream.
-    /// </summary>
-    internal static byte[] Decode(byte[] data, byte[] shared, int maxSize)
+    /// <summary>What the segments of a JBIG2Globals stream define, for all the images that use them.</summary>
+    internal sealed class Shared
+    {
+        internal readonly Dictionary<long, object> Results;
+        internal readonly long Work;
+        internal readonly byte[]? Data; // the stream itself if it has a page, which each image then goes on with
+
+        internal Shared(byte[] data, int maxSize)
+        {
+            var decoder = new Jbig2(maxSize);
+            decoder.Run(Segments(data));
+            Results = decoder._results;
+            Work = decoder._work;
+            Data = decoder._page is not null ? data : null;
+        }
+    }
+
+    /// <summary>The page, one bit a pixel, rows padded to bytes; black is 0, as in PDF.</summary>
+    internal static byte[] Decode(byte[] data, Shared? shared, int maxSize)
     {
         var decoder = new Jbig2(maxSize);
-        decoder.Run(Segments(shared).Concat(Segments(data)).ToList());
+        if (shared?.Data is not null)
+        {
+            decoder.Run(Segments(shared.Data));
+        }
+        else if (shared is not null)
+        {
+            decoder._shared = shared.Results;
+            decoder._work = shared.Work;
+        }
+        decoder.Run(Segments(data));
         Bitmap page = decoder._page ?? throw new PdfSyntaxException("the JBIG2 image has no page");
         int size = (page.Width + 7) / 8;
         var output = new byte[size * page.Height];

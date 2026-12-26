@@ -19,7 +19,10 @@ final class Jbig2 {
     /** The most work for one image, in pixels to decode or copy: room for A2 at 600 dots an inch. */
     private static final long MAX_WORK = 1 << 28;
     private static final int ITEM = 64; // what reading a few numbers counts as
+    private static final int REFERENCE = 8; // what naming a symbol in a list counts as
     private static final int MAX_SYMBOLS = 1 << 20;
+    private static final int MAX_SEGMENTS = 1 << 16;
+    private static final int MAX_LINES = 1 << 12; // of a custom Huffman table; the standard ones have 23 at most
     private static final long UNKNOWN = 0xFFFFFFFFL;
     private static final int AND = 1;
     private static final int XOR = 2;
@@ -259,7 +262,7 @@ final class Jbig2 {
         while (current < high) {
             long length = bits.read(lengthSize);
             long extra = bits.read(rangeSize);
-            if (extra > 32) {
+            if (extra > 32 || lines.size() == MAX_LINES) {
                 throw new PdfSyntaxException("the JBIG2 data has a bad Huffman table");
             }
             lines.add(new long[] {current, length, extra});
@@ -390,6 +393,7 @@ final class Jbig2 {
     private int background;
     private boolean growing; // the page's height is not known yet
     private final Map<Long, Object> results = new HashMap<>();
+    private Map<Long, Object> shared = Map.of(); // those of the JBIG2Globals stream
 
     private final int maxSize; // of the page, in bytes
 
@@ -416,10 +420,27 @@ final class Jbig2 {
     private <T> List<T> referred(Segment segment, Class<T> kind) {
         List<T> out = new ArrayList<>();
         for (long number : segment.refers) {
-            Object result = results.get(number);
+            Object result = results.getOrDefault(number, shared.get(number));
             if (kind.isInstance(result)) {
                 out.add(kind.cast(result));
             }
+        }
+        return out;
+    }
+
+    /** The symbols of some dictionaries, or of one many times. */
+    private List<Bitmap> listed(List<Symbols> dictionaries) {
+        long count = 0;
+        for (Symbols d : dictionaries) {
+            count += d.symbols.size();
+        }
+        if (count > MAX_SYMBOLS) {
+            throw new PdfSyntaxException("the JBIG2 image has too many symbols");
+        }
+        spend(count * REFERENCE);
+        List<Bitmap> out = new ArrayList<>();
+        for (Symbols d : dictionaries) {
+            out.addAll(d.symbols);
         }
         return out;
     }
@@ -663,13 +684,9 @@ final class Jbig2 {
         at += 8;
         List<Symbols> dictionaries = referred(segment, Symbols.class);
         List<Huffman> custom = referred(segment, Huffman.class);
-        List<Bitmap> symbols = new ArrayList<>();
-        for (Symbols d : dictionaries) {
-            spend(d.symbols.size());
-            symbols.addAll(d.symbols);
-        }
+        List<Bitmap> symbols = listed(dictionaries);
         int known = symbols.size();
-        if (count > MAX_SYMBOLS || known > MAX_SYMBOLS) {
+        if (count > MAX_SYMBOLS) {
             throw new PdfSyntaxException("the JBIG2 image has too many symbols");
         }
         int codeSize = bitLength(known + (int) count - 1);
@@ -846,11 +863,7 @@ final class Jbig2 {
         }
         p.instances = uint32(data, at);
         at += 4;
-        p.symbols = new ArrayList<>();
-        for (Symbols d : referred(segment, Symbols.class)) {
-            spend(d.symbols.size());
-            p.symbols.addAll(d.symbols);
-        }
+        p.symbols = listed(referred(segment, Symbols.class));
         p.codeSize = bitLength(p.symbols.size() - 1);
         byte[] contexts = new byte[1 << 13];
         if (!huffman) {
@@ -1010,7 +1023,11 @@ final class Jbig2 {
             switch (segment.kind) {
                 case 0 -> results.put(segment.number, symbols(segment));
                 case 16 -> results.put(segment.number, patterns(segment));
-                case 53 -> results.put(segment.number, customTable(data));
+                case 53 -> {
+                    Huffman table = customTable(data);
+                    results.put(segment.number, table);
+                    spend(4L * ITEM * table.lines.size());
+                }
                 case 48 -> {
                     if (page != null) {
                         throw new PdfSyntaxException("the JBIG2 image has two pages");
@@ -1158,6 +1175,9 @@ final class Jbig2 {
             if (end + (large ? 8 : 5) > data.length) {
                 throw cutOff();
             }
+            if (out.size() == MAX_SEGMENTS) {
+                throw new PdfSyntaxException("the JBIG2 data has too many segments");
+            }
             long[] refers = new long[(int) count];
             at = (int) next;
             for (int i = 0; i < refers.length; i++) {
@@ -1214,15 +1234,31 @@ final class Jbig2 {
         return new long[] {width, height == UNKNOWN ? last : height}; // the ends of its stripes tell
     }
 
-    /**
-     * The page, one bit a pixel, rows padded to bytes; black is 0, as in PDF. {@code shared} holds the segments
-     * of the JBIG2Globals stream.
-     */
-    static byte[] decode(byte[] data, byte[] shared, int maxSize) {
+    /** What the segments of a JBIG2Globals stream define, for all the images that use them. */
+    static final class Shared {
+        private final Map<Long, Object> results;
+        final long work;
+        private final byte[] data; // the stream itself if it has a page, which each image then goes on with
+
+        Shared(byte[] data, int maxSize) {
+            Jbig2 decoder = new Jbig2(maxSize);
+            decoder.run(segments(data));
+            results = decoder.results;
+            work = decoder.work;
+            this.data = decoder.page != null ? data : null;
+        }
+    }
+
+    /** The page, one bit a pixel, rows padded to bytes; black is 0, as in PDF. */
+    static byte[] decode(byte[] data, Shared shared, int maxSize) {
         Jbig2 decoder = new Jbig2(maxSize);
-        List<Segment> segments = segments(shared);
-        segments.addAll(segments(data));
-        decoder.run(segments);
+        if (shared != null && shared.data != null) {
+            decoder.run(segments(shared.data));
+        } else if (shared != null) {
+            decoder.shared = shared.results;
+            decoder.work = shared.work;
+        }
+        decoder.run(segments(data));
         Bitmap page = decoder.page;
         if (page == null) {
             throw new PdfSyntaxException("the JBIG2 image has no page");

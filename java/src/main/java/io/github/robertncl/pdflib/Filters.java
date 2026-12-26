@@ -4,6 +4,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Function;
 import java.util.zip.DataFormatException;
 import java.util.zip.Inflater;
 
@@ -62,6 +63,15 @@ public final class Filters {
      * {@link PdfSyntaxException} if any filter would produce more than {@code maxSize} bytes.
      */
     public static byte[] decode(byte[] data, PdfObject filters, PdfObject parms, int maxSize) {
+        return decodeWith(data, filters, parms, maxSize, entry -> entry instanceof PdfStream s
+                ? new Jbig2.Shared(decode(s.getData(), s.getDictionary().get("Filter"),
+                        s.getDictionary().get("DecodeParms"), maxSize), maxSize)
+                : null);
+    }
+
+    /** The same, with a function for what a {@code JBIG2Globals} entry defines. */
+    static byte[] decodeWith(byte[] data, PdfObject filters, PdfObject parms, int maxSize,
+            Function<PdfObject, Jbig2.Shared> shared) {
         List<PdfObject> names = asList(filters);
         if (names.size() > MAX_FILTERS) {
             throw new PdfSyntaxException("a stream has more than " + MAX_FILTERS + " filters");
@@ -73,7 +83,7 @@ public final class Filters {
             }
             PdfObject parm = i < parmList.size() ? parmList.get(i) : null;
             data = decodeOne(data, ((PdfName) names.get(i)).getValue(),
-                    parm instanceof PdfDictionary ? (PdfDictionary) parm : null, maxSize);
+                    parm instanceof PdfDictionary ? (PdfDictionary) parm : null, maxSize, shared);
         }
         return data;
     }
@@ -88,7 +98,8 @@ public final class Filters {
         return List.of(value);
     }
 
-    private static byte[] decodeOne(byte[] data, String name, PdfDictionary parms, int maxSize) {
+    private static byte[] decodeOne(byte[] data, String name, PdfDictionary parms, int maxSize,
+            Function<PdfObject, Jbig2.Shared> shared) {
         name = ALIASES.getOrDefault(name, name);
         switch (name) {
             case "FlateDecode":
@@ -112,9 +123,7 @@ public final class Filters {
                 return Jpeg.decode(data, parms != null && parms.get("ColorTransform") instanceof PdfInteger t
                         ? Integer.valueOf(t.getValue() == 0 ? 0 : t.getValue() == 1 ? 1 : 2) : null, maxSize);
             case "JBIG2Decode": // 7.4.7, Table 12
-                return Jbig2.decode(data, parms != null && parms.get("JBIG2Globals") instanceof PdfStream s
-                        ? decode(s.getData(), s.getDictionary().get("Filter"), s.getDictionary().get("DecodeParms"), maxSize)
-                        : new byte[0], maxSize);
+                return Jbig2.decode(data, parms != null ? shared.apply(parms.get("JBIG2Globals")) : null, maxSize);
             case "JPXDecode": // 7.4.9
                 return Jpx.decode(data, maxSize);
             default:

@@ -240,11 +240,19 @@ class ImageTest {
 
     @Test
     void pngTooLargeToSplitAlpha() {
-        byte[] header = java.nio.ByteBuffer.allocate(13).putInt(100_000).putInt(100_000)
-                .put(new byte[] {8, 6, 0, 0, 0}).array();
+        tooLarge(100_000, 100_000, 8, 6);
+        tooLarge(1, 5_000_000, 8, 6); // not much data, but too many rows
+        tooLarge(20_000, 20_000, 1, 3); // 50 MB, but its alpha has a byte a pixel
+    }
+
+    private static void tooLarge(int width, int height, int depth, int kind) {
+        byte[] header = java.nio.ByteBuffer.allocate(13).putInt(width).putInt(height)
+                .put(new byte[] {(byte) depth, (byte) kind, 0, 0, 0}).array();
         java.io.ByteArrayOutputStream png = new java.io.ByteArrayOutputStream();
         png.writeBytes(new byte[] {(byte) 0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n'});
         png.writeBytes(chunk("IHDR", header));
+        png.writeBytes(chunk("PLTE", new byte[6]));
+        png.writeBytes(chunk("tRNS", new byte[1]));
         png.writeBytes(chunk("IDAT", FiltersTest.zlib(new byte[1])));
         png.writeBytes(chunk("IEND", new byte[0]));
         ImageFormatException e = assertThrows(ImageFormatException.class, () -> Image.fromBytes(png.toByteArray()));

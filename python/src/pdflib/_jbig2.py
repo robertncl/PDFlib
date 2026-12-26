@@ -7,6 +7,9 @@ Not supported: the extended templates and colors of its later amendments.
 
 from __future__ import annotations
 
+from collections import ChainMap
+from typing import MutableMapping
+
 from . import _ccitt, _mq
 from .errors import PdfSyntaxError, PdfUnsupportedError
 
@@ -15,7 +18,10 @@ __all__: list[str] = []
 #: The most work for one image, in pixels to decode or copy: room for A2 at 600 dots an inch.
 MAX_WORK = 1 << 28
 _ITEM = 64  # what reading a few numbers counts as
+_REFERENCE = 8  # what naming a symbol in a list counts as
 _MAX_SYMBOLS = 1 << 20
+_MAX_SEGMENTS = 1 << 16
+_MAX_LINES = 1 << 12  # of a custom Huffman table; the standard ones have 23 at most
 _UNKNOWN = 0xFFFFFFFF
 _OR, _AND, _XOR, _XNOR, _REPLACE = range(5)
 
@@ -172,7 +178,7 @@ def _custom_table(data: bytes) -> _Huffman:
     current = low
     while current < high:
         length, extra = bits.read(length_size), bits.read(range_size)
-        if extra > 32:
+        if extra > 32 or len(lines) == _MAX_LINES:
             raise PdfSyntaxError("the JBIG2 data has a bad Huffman table")
         lines.append((current, length, extra))
         current += 1 << extra
@@ -284,7 +290,7 @@ class _Decoder:
         self.page: _Bitmap | None = None
         self.default = 0
         self.growing = False  # the page's height is not known yet
-        self.results: dict[int, _Symbols | list[_Bitmap] | _Bitmap | _Huffman] = {}
+        self.results: MutableMapping[int, _Symbols | list[_Bitmap] | _Bitmap | _Huffman] = {}
 
     def spend(self, amount: int) -> None:
         """Count work, so that a small file cannot ask for hours of it."""
@@ -300,6 +306,14 @@ class _Decoder:
         if (width + 7) // 8 * height > self.max_size:
             raise PdfSyntaxError(f"the decoded data is larger than {self.max_size} bytes")
 
+    def listed(self, dictionaries: list[_Symbols]) -> list[_Bitmap]:
+        """The symbols of some dictionaries, or of one many times."""
+        count = sum(len(d.symbols) for d in dictionaries)
+        if count > _MAX_SYMBOLS:
+            raise PdfSyntaxError("the JBIG2 image has too many symbols")
+        self.spend(count * _REFERENCE)
+        return [symbol for d in dictionaries for symbol in d.symbols]
+
     # -- generic regions (6.2)
 
     def generic(self, decoder: _mq.Decoder, contexts: bytearray, width: int, height: int, template: int,
@@ -310,6 +324,10 @@ class _Decoder:
         mask2, mask1, mask0 = (1 << count2) - 1, (1 << count1) - 1, (1 << count0) - 1
         moved = [(1 << place, x, y) for place, (x, y), normal in zip(places, adaptive, usual) if (x, y) != normal]
         keep = ~sum(bit for bit, _, _ in moved)
+        # In an area of one color the context stays the same, and many pixels can be decoded at once.
+        steady = {} if moved or skip is not None else {
+            v2 * mask2 << shift2 | v1 * mask1 << shift1 | v0 * mask0: (v0, 1 - v1, 1 - v2)
+            for v2 in (0, 1) for v1 in (0, 1) for v0 in (0, 1)}
         empty = bytes(width + 8)
         rows: list[bytearray] = []
         same = 0
@@ -330,53 +348,76 @@ class _Decoder:
             others = [(bit, x, rows[y + dy]) for bit, x, dy in moved if 0 <= y + dy <= y]
             skipped = skip.rows[y] if skip is not None else None
             a, c, left = decoder.a, decoder.c, decoder.left
-            for x in range(width):
-                if skipped is not None and skipped[x]:
-                    symbol = 0
-                else:
-                    i = line2 << shift2 | line1 << shift1 | line0
-                    if moved:
-                        i &= keep
-                        for bit, dx, other in others:
-                            if 0 <= x + dx < width and other[x + dx]:
-                                i |= bit
-                    # the arithmetic decoder, here for speed
-                    context = contexts[i]
-                    q = qe[context]
-                    a -= q
-                    if c >> 16 >= q and a & 0x8000:
-                        c -= q << 16
-                        symbol = context & 1
+            start = 0
+            while start < width:
+                for x in range(start, width):
+                    if skipped is not None and skipped[x]:
+                        symbol = 0
                     else:
-                        if c >> 16 < q:
-                            likely = a < q
-                            a = q
-                        else:
-                            likely = a >= q
+                        i = line2 << shift2 | line1 << shift1 | line0
+                        if moved:
+                            i &= keep
+                            for bit, dx, other in others:
+                                if 0 <= x + dx < width and other[x + dx]:
+                                    i |= bit
+                        # the arithmetic decoder, here for speed
+                        context = contexts[i]
+                        q = qe[context]
+                        a -= q
+                        if c >> 16 >= q and a & 0x8000:
                             c -= q << 16
-                        if likely:
                             symbol = context & 1
-                            contexts[i] = more[context]
+                            if q < 0x300 and i in steady:
+                                before, other1, other2 = steady[i]
+                                run = min((a - 0x8000) // q, (c >> 16) // q, width - 1 - x) if symbol == before else 0
+                                if run > 8:
+                                    end = above.find(other1, x + ahead1 + 1, x + ahead1 + 1 + run)
+                                    if end >= 0:
+                                        run = end - x - ahead1 - 1
+                                    end = above2.find(other2, x + ahead2 + 1, x + ahead2 + 1 + run) if mask2 else -1
+                                    if end >= 0:
+                                        run = end - x - ahead2 - 1
+                                    a -= run * q
+                                    c -= run * q << 16
+                                    start = x + run + 1
+                                    if symbol:
+                                        row[x:start] = b"\1" * (run + 1)
+                                    line1 = (line1 << 1 | above[start + ahead1]) & mask1
+                                    if mask2:
+                                        line2 = (line2 << 1 | above2[start + ahead2]) & mask2
+                                    break
                         else:
-                            symbol = context & 1 ^ 1
-                            contexts[i] = less[context]
-                        while True:
-                            if left == 0:
-                                decoder.c = c
-                                decoder.fill()
-                                c, left = decoder.c, decoder.left
-                            a <<= 1
-                            c <<= 1
-                            left -= 1
-                            if a & 0x8000:
-                                c &= 0xFFFFFFFF
-                                break
-                    if symbol:
-                        row[x] = 1
-                line0 = (line0 << 1 | symbol) & mask0
-                line1 = (line1 << 1 | above[x + ahead1 + 1]) & mask1
-                if mask2:
-                    line2 = (line2 << 1 | above2[x + ahead2 + 1]) & mask2
+                            if c >> 16 < q:
+                                likely = a < q
+                                a = q
+                            else:
+                                likely = a >= q
+                                c -= q << 16
+                            if likely:
+                                symbol = context & 1
+                                contexts[i] = more[context]
+                            else:
+                                symbol = context & 1 ^ 1
+                                contexts[i] = less[context]
+                            while True:
+                                if left == 0:
+                                    decoder.c = c
+                                    decoder.fill()
+                                    c, left = decoder.c, decoder.left
+                                a <<= 1
+                                c <<= 1
+                                left -= 1
+                                if a & 0x8000:
+                                    c &= 0xFFFFFFFF
+                                    break
+                        if symbol:
+                            row[x] = 1
+                    line0 = (line0 << 1 | symbol) & mask0
+                    line1 = (line1 << 1 | above[x + ahead1 + 1]) & mask1
+                    if mask2:
+                        line2 = (line2 << 1 | above2[x + ahead2 + 1]) & mask2
+                else:
+                    break
             decoder.a, decoder.c, decoder.left = a, c, left
         return _Bitmap(width, height, rows)
 
@@ -537,10 +578,9 @@ class _Decoder:
         at += 8
         dictionaries = [r for r in (self.results.get(n) for n in segment.refers) if isinstance(r, _Symbols)]
         custom = [r for r in (self.results.get(n) for n in segment.refers) if isinstance(r, _Huffman)]
-        symbols = [symbol for d in dictionaries for symbol in d.symbols]
-        self.spend(len(symbols))
+        symbols = self.listed(dictionaries)
         known = len(symbols)
-        if count > _MAX_SYMBOLS or known > _MAX_SYMBOLS:
+        if count > _MAX_SYMBOLS:
             raise PdfSyntaxError("the JBIG2 image has too many symbols")
         code_size = (known + count - 1).bit_length() if known + count > 1 else 0
         generic, refinement = bytearray(_CONTEXTS[template]), bytearray(1 << 13)
@@ -670,8 +710,7 @@ class _Decoder:
         p.instances = int.from_bytes(data[at:at + 4], "big")
         at += 4
         found = [self.results.get(n) for n in segment.refers]
-        p.symbols = [symbol for d in found if isinstance(d, _Symbols) for symbol in d.symbols]
-        self.spend(len(p.symbols))
+        p.symbols = self.listed([d for d in found if isinstance(d, _Symbols)])
         p.code_size = (len(p.symbols) - 1).bit_length() if len(p.symbols) > 1 else 0
         contexts = bytearray(1 << 13)
         if not p.huffman:
@@ -791,7 +830,8 @@ class _Decoder:
             elif kind == 16:
                 self.results[segment.number] = self.patterns(segment)
             elif kind == 53:
-                self.results[segment.number] = _custom_table(data)
+                table = self.results[segment.number] = _custom_table(data)
+                self.spend(4 * _ITEM * len(table.lines))
             elif kind == 48:
                 if self.page is not None:
                     raise PdfSyntaxError("the JBIG2 image has two pages")
@@ -903,6 +943,8 @@ def _segments(data: bytes) -> list[_Segment]:
         end = at + count * size
         if end + (8 if large else 5) > len(data):
             raise PdfSyntaxError("the JBIG2 data is cut off")
+        if len(out) == _MAX_SEGMENTS:
+            raise PdfSyntaxError("the JBIG2 data has too many segments")
         refers = [int.from_bytes(data[i:i + size], "big") for i in range(at, end, size)]
         at = end + (4 if large else 1)
         length = int.from_bytes(data[at:at + 4], "big")
@@ -937,11 +979,25 @@ def size(data: bytes) -> tuple[int, int]:
     return width, height
 
 
-def decode(data: bytes, shared: bytes, max_size: int) -> bytes:
-    """The page, one bit a pixel, rows padded to bytes; black is 0, as in PDF. ``shared`` holds
-    the segments of the JBIG2Globals stream."""
+class Shared:
+    """What the segments of a JBIG2Globals stream define, for all the images that use them."""
+
+    def __init__(self, data: bytes, max_size: int) -> None:
+        decoder = _Decoder(max_size)
+        decoder.run(_segments(data))
+        self.results, self.work = decoder.results, decoder.work
+        #: The stream itself if it has a page, which each image then goes on with.
+        self.data = data if decoder.page is not None else b""
+
+
+def decode(data: bytes, shared: Shared | None, max_size: int) -> bytes:
+    """The page, one bit a pixel, rows padded to bytes; black is 0, as in PDF."""
     decoder = _Decoder(max_size)
-    decoder.run(_segments(shared) + _segments(data))
+    if shared is not None and shared.data:
+        decoder.run(_segments(shared.data))
+    elif shared is not None:
+        decoder.results, decoder.work = ChainMap({}, shared.results), shared.work
+    decoder.run(_segments(data))
     page = decoder.page
     if page is None:
         raise PdfSyntaxError("the JBIG2 image has no page")

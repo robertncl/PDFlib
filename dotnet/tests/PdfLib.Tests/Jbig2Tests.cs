@@ -27,13 +27,16 @@ public class Jbig2Tests
     /// <summary>The image as PDFium decodes it.</summary>
     private static byte[] Raw(string name) => File.ReadAllBytes(PathOf(name + ".raw"));
 
+    private static byte[] Decoded(byte[] data, byte[] shared, int maxSize) =>
+        Jbig2.Decode(data, new Jbig2.Shared(shared, maxSize), maxSize);
+
     [Fact]
     public void LikePdfium()
     {
         var all = new List<byte>();
         foreach (string name in Names())
         {
-            byte[] image = Jbig2.Decode(Data(name), Globals(name), 1 << 20);
+            byte[] image = Decoded(Data(name), Globals(name), 1 << 20);
             Assert.True(Raw(name).AsSpan().SequenceEqual(image), name);
             Assert.Equal((53L, 37L), Jbig2.Size(Data(name)));
             all.AddRange(image);
@@ -46,7 +49,7 @@ public class Jbig2Tests
     {
         try
         {
-            Jbig2.Decode(data, shared, 1 << 16);
+            Decoded(data, shared, 1 << 16);
         }
         catch (Exception e) when (e is PdfSyntaxException or PdfUnsupportedException)
         {
@@ -78,7 +81,7 @@ public class Jbig2Tests
     }
 
     private static void Refused(string message, byte[] data, byte[] shared, int maxSize) =>
-        Assert.Contains(message, Assert.Throws<PdfSyntaxException>(() => Jbig2.Decode(data, shared, maxSize)).Message);
+        Assert.Contains(message, Assert.Throws<PdfSyntaxException>(() => Decoded(data, shared, maxSize)).Message);
 
     /// <summary>The data with a width and a height at a place in it.</summary>
     private static byte[] Sized(byte[] data, int at, int size)
@@ -101,7 +104,48 @@ public class Jbig2Tests
         Refused("a symbol that does not exist", Data("text-0"), none, 1 << 20); // its globals are missing
     }
 
+    /// <summary>A segment with the long form of the count of others it refers to, all of them number 1.</summary>
+    private static byte[] Segment(int number, int kind, byte[] data, int refers)
+    {
+        int marks = (refers + 8) / 8;
+        var output = new byte[14 + marks + refers + data.Length];
+        BinaryPrimitives.WriteInt32BigEndian(output, number);
+        output[4] = (byte)kind;
+        BinaryPrimitives.WriteUInt32BigEndian(output.AsSpan(5), 7u << 29 | (uint)refers);
+        output.AsSpan(9 + marks, refers + 1).Fill(1);
+        BinaryPrimitives.WriteInt32BigEndian(output.AsSpan(10 + marks + refers), data.Length);
+        data.CopyTo(output, 14 + marks + refers);
+        return output;
+    }
+
+    [Fact]
+    public void SmallDataCannotAskForMuchMemory()
+    {
+        // a Huffman table for all numbers, each with a line of its own, in 2 bits
+        var table = new byte[5009];
+        BinaryPrimitives.WriteInt32BigEndian(table.AsSpan(1), int.MinValue);
+        BinaryPrimitives.WriteInt32BigEndian(table.AsSpan(5), int.MaxValue);
+        byte[] none = Array.Empty<byte>();
+        Refused("has a bad Huffman table", none, Segment(0, 53, table, 0), 1 << 20);
+        Refused("has too many segments", new byte[11 << 17], none, 1 << 20);
+        // 5 symbols, listed 1,048,580 times by a text region
+        Refused("has too many symbols", Segment(9, 6, new byte[23], 209716), Globals("text-0"), 1 << 20);
+    }
+
     // -- in PDF files
+
+    [Fact]
+    public void SharedSegmentsAreDecodedOnce()
+    {
+        var reader = new PdfReader(Sample());
+        var entry = new PdfReference(9); // the JBIG2Globals of the image T
+        Jbig2.Shared? found = reader.SharedSegments(entry);
+        Assert.NotNull(found);
+        Assert.Same(found, reader.SharedSegments(entry));
+        ((PdfStream)reader.Resolve(entry)).Data = Array.Empty<byte>();
+        Assert.NotSame(found, reader.SharedSegments(entry));
+        Assert.Null(reader.SharedSegments(null));
+    }
 
     private static byte[] Sample() => File.ReadAllBytes(PathOf("sample.pdf"));
 

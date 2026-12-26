@@ -1,3 +1,4 @@
+import random
 import tracemalloc
 import zlib
 
@@ -96,6 +97,24 @@ def test_png_paeth_with_multibyte_pixels():
     assert apply_predictor(data, parms(Predictor=15, Colors=2, Columns=2)) == bytes([10, 20, 11, 21, 15, 25, 20, 30])
 
 
+@pytest.mark.parametrize("columns, colors", [(1, 1), (5, 1), (9, 3), (40, 1), (333, 4)])
+def test_png_predictors_on_rows_of_any_length(columns, colors):
+    rng = random.Random(columns)
+    size = columns * colors
+    data, expected, before = b"", b"", [0] * size
+    for kind in [rng.randrange(5) for _ in range(40)] + [2] * 40 + [1] * 5 + [0] * 5:
+        filtered, row = rng.randbytes(size), []
+        for i, value in enumerate(filtered):  # as PNG (9.2) says it
+            a, c = (row[i - colors], before[i - colors]) if i >= colors else (0, 0)
+            b = before[i]
+            nearest = min((abs(b - c), 0, a), (abs(a - c), 1, b), (abs(a + b - 2 * c), 2, c))[2]
+            row.append((value + (0, a, b, (a + b) // 2, nearest)[kind]) % 256)
+        data += bytes([kind]) + filtered
+        expected += bytes(row)
+        before = row
+    assert apply_predictor(data, parms(Predictor=15, Colors=colors, Columns=columns)) == expected
+
+
 def test_tiff_predictor():
     data = bytes([10, 20, 1, 1, 5, 5, 2, 2])
     assert apply_predictor(data, parms(Predictor=2, Colors=2, Columns=2)) == bytes([10, 20, 11, 21, 5, 5, 7, 7])
@@ -151,4 +170,6 @@ def test_run_length_and_ascii85_output_is_capped():
 def test_png_predictor_with_huge_columns_allocates_nothing():
     # A 1 GiB row for 2 bytes of data: there is no complete row, so nothing comes out.
     parms = PdfDictionary({"Predictor": 12, "Colors": 32, "BitsPerComponent": 16, "Columns": 1 << 24})
+    assert apply_predictor(b"\x00\x00", parms) == b""
+    parms["Predictor"], parms["BitsPerComponent"] = 2, 8
     assert apply_predictor(b"\x00\x00", parms) == b""

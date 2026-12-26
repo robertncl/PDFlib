@@ -10,7 +10,8 @@ decrypts streams before decoding them.
 from __future__ import annotations
 
 import zlib
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from functools import lru_cache
 
 from . import _ccitt, _jbig2, _jpeg, _jpx
 from .errors import PdfSyntaxError, PdfUnsupportedError
@@ -58,6 +59,18 @@ def decode(
     Raises :class:`PdfSyntaxError` if any filter would produce more than
     ``max_size`` bytes.
     """
+    def shared(stream: PdfObject | None) -> _jbig2.Shared | None:
+        if not isinstance(stream, PdfStream):
+            return None
+        d = stream.dictionary
+        return _jbig2.Shared(decode(stream.data, d.get("Filter"), d.get("DecodeParms"), max_size), max_size)
+
+    return decode_with(data, filters, parms, max_size, shared)
+
+
+def decode_with(data: bytes, filters: PdfObject | None, parms: PdfObject | None, max_size: int,
+                shared: Callable[[PdfObject | None], _jbig2.Shared | None]) -> bytes:
+    """Like :func:`decode`, with a function for what a ``JBIG2Globals`` entry defines."""
     if isinstance(filters, PdfArray) and len(filters) > MAX_FILTERS:
         raise PdfSyntaxError(f"a stream has more than {MAX_FILTERS} filters")
     names = _as_list(filters)
@@ -66,7 +79,11 @@ def decode(
         if not isinstance(name, PdfName):
             raise PdfSyntaxError(f"filter is not a name: {name!r}")
         parm = parm_list[i] if i < len(parm_list) else None
-        data = _decode_one(data, name.value, parm if isinstance(parm, PdfDictionary) else None, max_size)
+        parm = parm if isinstance(parm, PdfDictionary) else None
+        if _ALIASES.get(name.value, name.value) == "JBIG2Decode":  # 7.4.7, Table 12
+            data = _jbig2.decode(data, shared(parm.get("JBIG2Globals")) if parm is not None else None, max_size)
+        else:
+            data = _decode_one(data, name.value, parm, max_size)
     return data
 
 
@@ -101,11 +118,6 @@ def _decode_one(data: bytes, name: str, parms: PdfDictionary | None, max_size: i
     if name == "DCTDecode":  # 7.4.8, Table 13
         transform = parms.get("ColorTransform") if parms is not None else None
         return _jpeg.decode(data, transform.value if isinstance(transform, PdfInteger) else None, max_size)
-    if name == "JBIG2Decode":  # 7.4.7, Table 12
-        shared = parms.get("JBIG2Globals") if parms is not None else None
-        return _jbig2.decode(data, decode(shared.data, shared.dictionary.get("Filter"),
-                                          shared.dictionary.get("DecodeParms"), max_size)
-                             if isinstance(shared, PdfStream) else b"", max_size)
     if name == "JPXDecode":  # 7.4.9
         return _jpx.decode(data, max_size)
     raise PdfUnsupportedError(f"the {name} filter is not supported yet")
@@ -240,48 +252,115 @@ def apply_predictor(data: bytes, parms: PdfDictionary | None) -> bytes:
 def _tiff_predictor(data: bytes, row_length: int, colors: int, bits: int) -> bytes:
     if bits != 8:
         raise PdfUnsupportedError(f"TIFF predictor with {bits} bits per component is not supported yet")
-    out = bytearray(data[: len(data) - len(data) % row_length])
-    for row in range(0, len(out), row_length):
-        for i in range(row + colors, row + row_length):
-            out[i] = (out[i] + out[i - colors]) & 0xFF
-    return bytes(out)
+    if len(data) < row_length:  # Columns may be huge, so allocate nothing
+        return b""
+    low, high = _masks(row_length)
+    return b"".join([_running(data[start:start + row_length], colors, low, high)
+                     for start in range(0, len(data) - row_length + 1, row_length)])
+
+
+# Bytes are added many at once, as the digits of a large number, to base 256 but without carrying: the low
+# 7 bits of each are added, and then the highest.
+
+def _masks(size: int) -> tuple[int, int]:
+    """The low 7 bits, and the highest, of so many bytes."""
+    return int.from_bytes(b"\x7f" * size, "big"), int.from_bytes(b"\x80" * size, "big")
+
+
+def _running(row: bytes, step: int, low: int, high: int) -> bytes:
+    """Each byte plus all those a multiple of ``step`` before it: first one, then 2, 4 and so on at once."""
+    value = int.from_bytes(row, "big")
+    shift, size = 8 * step, 8 * len(row)
+    while shift < size:
+        before = value >> shift
+        value = (value & low) + (before & low) ^ (value ^ before) & high
+        shift *= 2
+    return value.to_bytes(len(row), "big")
+
+
+def _short_row(kind: int, row: bytearray, previous: bytes, bpp: int) -> bytearray:
+    """A row of a few bytes, one after the other."""
+    left = before = 0
+    for i in range(1, len(row)):
+        if i > bpp:
+            left, before = row[i - bpp], previous[i - bpp]
+        up = previous[i]
+        if kind == 1:  # Sub
+            predicted = left
+        elif kind == 2:  # Up
+            predicted = up
+        elif kind == 3:  # Average
+            predicted = left + up >> 1
+        else:  # Paeth: of the three, the nearest to left + up - before
+            a, b, c = abs(up - before), abs(left - before), abs(left + up - 2 * before)
+            predicted = left if a <= b and a <= c else up if b <= c else before
+        row[i] = row[i] + predicted & 0xFF
+    return row
+
+
+#: Rows that are added to those before are done together, about so many bytes at once.
+_BLOCK = 4096
 
 
 def _png_predictor(data: bytes, row_length: int, bpp: int) -> bytes:
     """Each row starts with a byte naming its PNG filter type (0-4)."""
     stride = row_length + 1
-    if len(data) < stride:  # not one complete row; Columns may be huge, so allocate nothing
+    count = len(data) // stride
+    if count == 0:  # not one complete row; Columns may be huge, so allocate nothing
         return b""
-    out = bytearray()
-    previous = bytearray(row_length)
-    for start in range(0, len(data) - stride + 1, stride):
-        kind = data[start]
-        row = bytearray(data[start + 1 : start + stride])
+    kinds = data[:count * stride:stride]
+    if max(kinds) > 4:
+        raise PdfSyntaxError(f"unknown PNG filter type {next(kind for kind in kinds if kind > 4)}")
+    out = bytearray()  # the rows, with the byte before each until the end
+    masks = lru_cache(4)(_masks)
+    block = max(1, _BLOCK // stride)
+    y = 0
+    while y < count:
+        kind, start, end = kinds[y], y * stride, y * stride + stride
+        if kind == 0 or kind == 2 and kinds[y + 1:y + 2] == b"\2":  # as many as are the same
+            same = kinds[y:y + (block if kind else 256)]
+            end = start + (len(same) - len(same.lstrip(same[:1]))) * stride
+        y = end // stride
+        row = data[start:end]
         if kind == 0:
-            pass
-        elif kind == 1:  # Sub
-            for i in range(bpp, row_length):
-                row[i] = (row[i] + row[i - bpp]) & 0xFF
-        elif kind == 2:  # Up
-            for i in range(row_length):
-                row[i] = (row[i] + previous[i]) & 0xFF
-        elif kind == 3:  # Average
-            for i in range(row_length):
-                left = row[i - bpp] if i >= bpp else 0
-                row[i] = (row[i] + ((left + previous[i]) >> 1)) & 0xFF
-        elif kind == 4:  # Paeth
-            for i in range(row_length):
-                a = row[i - bpp] if i >= bpp else 0
-                b = previous[i]
-                c = previous[i - bpp] if i >= bpp else 0
-                p = a + b - c
-                pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
-                predicted = a if pa <= pb and pa <= pc else (b if pb <= pc else c)
-                row[i] = (row[i] + predicted) & 0xFF
-        else:
-            raise PdfSyntaxError(f"unknown PNG filter type {kind}")
-        out += row
-        previous = row
+            out += row
+            continue
+        previous = bytes(out[-stride:]) or bytes(stride)
+        if kind == 2 and (row_length > 31 or len(row) > stride):  # Up
+            out += _running(previous + row, stride, *masks(stride + len(row)))[stride:]
+            continue
+        if row_length < 32:
+            out += _short_row(kind, bytearray(row), previous, bpp)
+            continue
+        if kind == 1:  # Sub
+            out += row[:1] + _running(row[1:], bpp, *masks(row_length))
+            continue
+        line = bytearray(row)
+        for i in range(1, bpp + 1):  # each byte of a pixel
+            left = before = 0
+            values = []
+            if kind == 3:  # Average
+                for value, up in zip(row[i::bpp], previous[i::bpp]):
+                    left = value + (left + up >> 1) & 0xFF
+                    values.append(left)
+            else:  # Paeth
+                for value, up in zip(row[i::bpp], previous[i::bpp]):
+                    a, b = up - before, left - before
+                    c = a + b
+                    if a < 0:
+                        a = -a
+                    if b < 0:
+                        b = -b
+                    if c < 0:
+                        c = -c
+                    if a > b or a > c:
+                        left = up if b <= c else before
+                    left = left + value & 0xFF
+                    values.append(left)
+                    before = up
+            line[i::bpp] = bytes(values)
+        out += line
+    del out[::stride]
     return bytes(out)
 
 
