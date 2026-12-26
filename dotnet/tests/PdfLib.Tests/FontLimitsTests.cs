@@ -248,6 +248,7 @@ public class FontLimitsTests
     [InlineData("/F2 9 Tf /F4 9 Tf", 110 + 1 + 100 + (1 + 1 + 2 / 2) + 7)] // a CMap and the one that it is based on
     [InlineData("/F6 9 Tf /F7 9 Tf", 1 + 100 + 20 / 8 + 1 + 100 + 256 / 8)] // the widths of codes say how large type is
     [InlineData("/F8 9 Tf", 1 + 100)]
+    [InlineData("/F8 9 Tf (AB\\201\\201CD\\201E) Tj", 101 + 1 + 8 / 4 + 2)] // each piece before glyphs without a text is work
     [InlineData("BI /W 1 /H 1 /D [0 1 2 3 4] ID x EI", 1 + 1)]
     public void TheWorkForAPage(string content, int work)
     {

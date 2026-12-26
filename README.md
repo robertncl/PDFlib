@@ -156,6 +156,7 @@ extractor reads the encoding and the glyph names of Type 1 and CFF fonts, and th
 `cmap` and `post` tables of TrueType and OpenType ones (with `CIDToGIDMap`, if the
 font has one). What a simple font still does not say is read by the code, as if it
 were text, and a font that the page lacks is read as Helvetica, as viewers show it.
+A glyph that is still not known leaves a gap between the texts on its two sides.
 
 Text shown two or more times at the same place, to look bold, is there once in
 `extract_text`, and marks that a file shows before their letter follow it.

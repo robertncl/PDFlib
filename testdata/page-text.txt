@@ -35,7 +35,7 @@
 21 <</Type/Font/Subtype/Type1/BaseFont/ZapfDingbats/Encoding<</Differences[65/a20/a1/A/a999]>>>>
 22 <</Type/Font/Subtype/Type1/BaseFont/X/Encoding<</Differences[65/a20]>>>>
 5 stream BT /F0 9 Tf (4!n\254\200) Tj /F1 9 Tf (ABCD) Tj /F2 9 Tf (A) Tj ET
-> ✔✁■①❨✔✁AA
+> ✔✁■①❨✔✁A A
 
 = Symbol: its own encoding, with nothing for the codes that it does not have
 20 <</Type/Font/Subtype/Type1/BaseFont/Symbol>>
@@ -46,7 +46,7 @@
 20 <</Type/Font/Subtype/Type0/Encoding/Identity-H/ToUnicode 30 0 R/DescendantFonts[<<>>]>>
 30 stream 6 beginbfrange <0100> <02FF> <0041> <1000> <10FF> <00610062> <2000> <2FFF> <00FE> <3000> <3001> <D7FF> <3100> <3110> <FFFE> <3200> <3210> <D83DDFFF> endbfrange
 5 stream BT /F0 9 Tf <010001010201 10001001 20012002 30003001 31003101310232003201> Tj ET
-> ABłabacÿĀ퟿\uFFFD\uFFFE\uFFFF🟿🠀
+> ABłabacÿĀ퟿\uFFFD\uFFFE\uFFFF 🟿🠀
 
 = ToUnicode: an array shorter than its range, a range that ends before it starts, and one of two lengths
 20 <</Type/Font/Subtype/Type3/Encoding<<>>/ToUnicode 30 0 R>>
@@ -66,7 +66,7 @@
 30 stream 2 beginbfchar <01> <0041> <0002> <0042> endbfchar 1 beginbfrange <02> <04> <0061> endbfrange
 31 stream 1 beginbfrange <0041> <0043> <0061> endbfrange
 5 stream BT /F0 9 Tf <0001000200030103> Tj /F1 9 Tf (ABCD) Tj ET
-> ABbabcD
+> ABb abcD
 
 = ToUnicode: U+0000 is no text, so the font's encoding counts
 20 <</Type/Font/Subtype/Type1/BaseFont/X/ToUnicode 30 0 R>>
@@ -79,7 +79,7 @@
 21 <</Type/Font/Subtype/Type1/BaseFont/X/Encoding/WinAnsiEncoding/ToUnicode/Identity-H>>
 22 <</Type/Font/Subtype/Type0/Encoding/Identity-H/ToUnicode/Other/DescendantFonts[<<>>]>>
 5 stream BT /F0 9 Tf <00410000D83D0416> Tj /F1 9 Tf (\351) Tj /F2 9 Tf <0041> Tj ET
-> A\uFFFDЖé
+> A \uFFFDЖé
 
 = codes that are in no code space: as long as the shortest range that has the most of their bytes
 20 <</Type/Font/Subtype/Type0/Encoding 30 0 R/ToUnicode 31 0 R/DescendantFonts[<<>>]>>
@@ -128,7 +128,7 @@
 21 <</Type/Font/Subtype/Type0/Encoding/Identity-V/DescendantFonts[<</CIDSystemInfo<</Registry(Adobe)/Ordering(Korea1)>>>>]>>
 22 <</Type/Font/Subtype/Type0/Encoding/Identity-H/DescendantFonts[<</CIDSystemInfo<</Registry(Adobe)/Ordering(Identity)>>>>]>>
 5 stream BT /F0 9 Tf <034B 04B0 00E7 0022 0000 2067 EA60 046D> Tj /F1 9 Tf <1000> Tj /F2 9 Tf <1000> Tj ET
-> あ一\u0020AXIII逢琪
+> あ一\u0020A XIII 逢琪
 
 = predefined CMaps by the widths of their CIDs, which tell where there is space
 20 <</Type/Font/Subtype/Type0/Encoding/90ms-RKSJ-H/DescendantFonts[<</W[231 632 500]>>]>>
@@ -171,7 +171,7 @@
 34 <</UseCMap 35 0 R>> stream 1 beginbfchar <0001> <0061> endbfchar
 35 stream 2 beginbfchar <0001> <0062> <0002> <0063> endbfchar
 5 stream BT /F0 9 Tf <0001 0002 0003> Tj /F1 9 Tf <0001> Tj /F2 9 Tf <0001 0002> Tj ET
-> ABAac
+> AB Aac
 
 = an encoding with the operators for text: these are the CIDs, whose widths count
 20 <</Type/Font/Subtype/Type0/Encoding 30 0 R/ToUnicode/Identity-H/DescendantFonts[<</W[3 [250 300 400]]>>]>>
@@ -253,10 +253,24 @@
 5 stream BT /F0 10 Tf [(A) -120 (A) -130 (B)] TJ 0 -20 Td /F1 10 Tf [(A) -120 (A) -130 (B)] TJ 0 -20 Td /F2 10 Tf [(A) -120 (A) -130 (B)] TJ ET
 > AA B\nAA B\nAA B
 
-= .notdef is a space where the space should be, and nothing elsewhere
+= .notdef is a space where the space should be, and elsewhere nothing but the room that it takes
 20 <</Type/Font/Subtype/Type1/BaseFont/X/FirstChar 32/LastChar 33/Widths[250 250]/Encoding<</Differences[32/.notdef/.notdef]>>>>
-5 stream BT /F0 10 Tf (a b!c) Tj ET
-> a bc
+21 <</Type/Font/Subtype/Type1/BaseFont/X/FirstChar 32/LastChar 33/Widths[250 120]/Encoding<</Differences[32/.notdef/.notdef]>>>>
+5 stream BT /F0 10 Tf (a b!c) Tj 0 -20 Td /F1 10 Tf (a b!c) Tj ET
+> a b c\na bc
+
+= a glyph leaves a gap if nothing says what it is, but not if the PDF says that it has no text
+20 <</Type/Font/Subtype/Type1/BaseFont/X/FirstChar 1/LastChar 6/Widths[250 250 500 -300 120 0]/FontDescriptor<</MissingWidth 500>>/ToUnicode 30 0 R>>
+21 <</Type/Font/Subtype/Type0/Encoding/Identity-V/ToUnicode 31 0 R/DescendantFonts[<<>>]>>
+30 stream 2 beginbfchar <03> <> <2A> <00660069> endbfchar
+31 stream 1 beginbfrange <0041> <005A> <0061> endbfrange
+5 stream BT /F0 10 Tf (one\001two\002) Tj (three) Tj 0 -20 Td (\001*\003nd) Tj 0 -20 Td (go\004back \005small\006none) Tj 0 -20 Td (a\001\002b) Tj 5 Tc (c\003d) Tj 0 Tc 60 Tz (e\002f) Tj /F1 10 Tf 1 0 0 1 300 700 Tm <0041 0001 0042> Tj ET
+> one two three\nfind\ngoback smallnone\na bcde f\na b
+
+= a glyph that nothing says what it is, in text that stands for other text
+20 <</Type/Font/Subtype/Type1/BaseFont/X/FirstChar 1/LastChar 1/Widths[250]/FontDescriptor<</MissingWidth 500>>>>
+5 stream BT /F0 10 Tf /Span <</ActualText(ab cd)>> BDC (one\001two) Tj EMC (x) Tj ET
+> ab cdx
 
 = a large initial does not draw the small lines beside it into one, but raised text and large words stay on their line
 20 <</Type/Font/Subtype/Type1/BaseFont/Helvetica>>

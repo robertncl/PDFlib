@@ -165,6 +165,7 @@ def test_the_work_for_a_page():
         "/F2 9 Tf /F4 9 Tf": 110 + 1 + 100 + (1 + 1 + 2 // 2) + 7,  # a CMap and the one that it is based on
         "/F6 9 Tf /F7 9 Tf": 1 + 100 + 20 // 8 + 1 + 100 + 256 // 8,  # the widths of codes say how large type is
         "/F8 9 Tf": 1 + 100,
+        "/F8 9 Tf (AB\\201\\201CD\\201E) Tj": 101 + 1 + 8 // 4 + 2,  # each piece before glyphs without a text is work
         "BI /W 1 /H 1 /D [0 1 2 3 4] ID x EI": 1 + 1,
     }
     assert {content: text_module._extract(r := page(content, FONTS, 9), r.pages[0]).operations for content in work} == work

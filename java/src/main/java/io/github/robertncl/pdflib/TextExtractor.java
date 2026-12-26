@@ -467,11 +467,29 @@ public final class TextExtractor {
             count(data.length / 4);
             StringBuilder parts = new StringBuilder();
             long units = 0; // of long texts that single codes stand for
-            double[] sizeMatrix = {ts.size * ts.scale, 0, 0, ts.size, 0, ts.rise};
-            double[] start = multiply(multiply(sizeMatrix, tm), ctm);
+            double gap = actual == null ? Math.min(font.space * 0.5, font.em * 0.125) : Double.POSITIVE_INFINITY;
+            double[] start = tm;
+            double[] end = tm;
+            boolean whole = true;
             PageFont.Glyphs glyphs = font.glyphs(data);
             while (glyphs.next()) {
                 String shown = glyphs.text();
+                double spacing = ts.charSpacing + (glyphs.isSpace() ? ts.wordSpacing : 0.0);
+                double[] next = ts.moved(glyphs.advance() * ts.size + spacing, end);
+                if (shown == null) {
+                    if (Math.abs(glyphs.advance()) > gap) {
+                        // Nothing says what this glyph stands for, but it leaves a gap: what follows is another piece.
+                        if (parts.length() > 0) {
+                            count(1);
+                            add(parts.toString(), ts, start, end, ctm);
+                            parts.setLength(0);
+                            whole = false;
+                        }
+                        start = next;
+                    }
+                    end = next;
+                    continue;
+                }
                 if (shown.length() > 1) {
                     units += shown.length();
                     if (units / 4 > maxOperations) {
@@ -480,26 +498,35 @@ public final class TextExtractor {
                     shown = UnicodeText.toVisual(shown);
                 }
                 parts.append(shown);
-                double spacing = ts.charSpacing + (glyphs.isSpace() ? ts.wordSpacing : 0.0);
-                tm = ts.moved(glyphs.advance() * ts.size + spacing, tm);
+                end = next;
             }
             count(units / 4);
-            double[] end = multiply(multiply(sizeMatrix, tm), ctm);
+            if (parts.length() > 0 || whole) {
+                add(parts.toString(), ts, parts.length() > 0 ? start : tm, end, ctm);
+            }
+            return end;
+        }
+
+        /** Keeps text that starts at one text matrix, and ends at the other. */
+        private void add(String text, TextState ts, double[] tm, double[] endTm, double[] ctm) {
+            PageFont font = ts.font;
+            double[] sizeMatrix = {ts.size * ts.scale, 0, 0, ts.size, 0, ts.rise};
+            double[] start = multiply(multiply(sizeMatrix, tm), ctm);
+            double[] end = multiply(multiply(sizeMatrix, endTm), ctm);
             // The size on the page: the length of the text space's vertical unit.
             double size = length(start[2], start[3]) * font.em;
             double dx = font.isVertical() ? -start[2] : start[0]; // the line, but for its length
             double dy = font.isVertical() ? -start[3] : start[1];
             double spaceWidth = font.space * length(dx, dy);
             if (!Double.isFinite(start[4] + start[5] + end[4] + end[5] + size + spaceWidth)) {
-                return tm; // so far out, or so large, that numbers cannot say where it is
+                return; // so far out, or so large, that numbers cannot say where it is
             }
-            String text = parts.toString();
             double riseX = ts.rise * (tm[2] * ctm[0] + tm[3] * ctm[2]);
             double riseY = ts.rise * (tm[2] * ctm[1] + tm[3] * ctm[3]);
             if (actual != null) {
                 if (actualChunk >= 0) { // the text is there already
                     widen(actualChunk, start[4] - riseX, start[5] - riseY, end[4] - riseX, end[5] - riseY);
-                    return tm;
+                    return;
                 }
                 text = UnicodeText.toVisual(actual);
                 actualChunk = chunks.size();
@@ -513,7 +540,6 @@ public final class TextExtractor {
                 length = Math.sqrt(dx * dx + dy * dy);
             }
             places.add(new Place(line, riseX, riseY, length == 0 ? 0 : dx / length, length == 0 ? 0 : dy / length));
-            return tm;
         }
 
         /**

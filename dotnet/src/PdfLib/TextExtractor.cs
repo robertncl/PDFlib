@@ -480,12 +480,32 @@ public static class TextExtractor
             Count(data.Length / 4);
             var parts = new StringBuilder();
             long units = 0; // of long texts that single codes stand for
-            double[] sizeMatrix = { ts.Size * ts.Scale, 0, 0, ts.Size, 0, ts.Rise };
-            double[] start = Multiply(Multiply(sizeMatrix, tm), ctm);
+            double gap = _actual is null ? Math.Min(font.Space * 0.5, font.Em * 0.125) : double.PositiveInfinity;
+            double[] start = tm, end = tm;
+            bool whole = true;
             PageFont.Glyphs glyphs = font.GlyphsOf(data);
             while (glyphs.Next())
             {
-                string shown = glyphs.Text;
+                string? shown = glyphs.Text;
+                double advance = glyphs.Advance;
+                double[] next = ts.Moved(advance * ts.Size + (ts.CharSpacing + (glyphs.IsSpace ? ts.WordSpacing : 0.0)), end);
+                if (shown is null)
+                {
+                    if (Math.Abs(advance) > gap)
+                    {
+                        // Nothing says what this glyph stands for, but it leaves a gap: what follows is another piece.
+                        if (parts.Length > 0)
+                        {
+                            Count(1);
+                            Add(parts.ToString(), ts, start, end, ctm);
+                            parts.Clear();
+                            whole = false;
+                        }
+                        start = next;
+                    }
+                    end = next;
+                    continue;
+                }
                 if (shown.Length > 1)
                 {
                     units += shown.Length;
@@ -496,20 +516,30 @@ public static class TextExtractor
                     shown = UnicodeText.ToVisual(shown);
                 }
                 parts.Append(shown);
-                double spacing = ts.CharSpacing + (glyphs.IsSpace ? ts.WordSpacing : 0.0);
-                tm = ts.Moved(glyphs.Advance * ts.Size + spacing, tm);
+                end = next;
             }
             Count(units / 4);
-            double[] end = Multiply(Multiply(sizeMatrix, tm), ctm);
+            if (parts.Length > 0 || whole)
+            {
+                Add(parts.ToString(), ts, parts.Length > 0 ? start : tm, end, ctm);
+            }
+            return end;
+        }
+
+        /// <summary>Keeps text that starts at one text matrix, and ends at the other.</summary>
+        private void Add(string text, TextState ts, double[] tm, double[] endTm, double[] ctm)
+        {
+            PageFont font = ts.Font!;
+            double[] sizeMatrix = { ts.Size * ts.Scale, 0, 0, ts.Size, 0, ts.Rise };
+            double[] start = Multiply(Multiply(sizeMatrix, tm), ctm), end = Multiply(Multiply(sizeMatrix, endTm), ctm);
             // The size on the page: the length of the text space's vertical unit.
             double size = Length(start[2], start[3]) * font.Em;
             (double dx, double dy) = font.IsVertical ? (-start[2], -start[3]) : (start[0], start[1]); // the line, but for its length
             double spaceWidth = font.Space * Length(dx, dy);
             if (!double.IsFinite(start[4] + start[5] + end[4] + end[5] + size + spaceWidth))
             {
-                return tm; // so far out, or so large, that numbers cannot say where it is
+                return; // so far out, or so large, that numbers cannot say where it is
             }
-            string text = parts.ToString();
             double riseX = ts.Rise * (tm[2] * ctm[0] + tm[3] * ctm[2]);
             double riseY = ts.Rise * (tm[2] * ctm[1] + tm[3] * ctm[3]);
             if (_actual is not null)
@@ -517,7 +547,7 @@ public static class TextExtractor
                 if (_actualChunk >= 0) // the text is there already
                 {
                     Widen(_actualChunk, start[4] - riseX, start[5] - riseY, end[4] - riseX, end[5] - riseY);
-                    return tm;
+                    return;
                 }
                 text = UnicodeText.ToVisual(_actual);
                 _actualChunk = Chunks.Count;
@@ -532,7 +562,6 @@ public static class TextExtractor
                 length = Math.Sqrt(dx * dx + dy * dy);
             }
             _places.Add((_line, riseX, riseY, length == 0 ? 0 : dx / length, length == 0 ? 0 : dy / length));
-            return tm;
         }
 
         /// <summary>

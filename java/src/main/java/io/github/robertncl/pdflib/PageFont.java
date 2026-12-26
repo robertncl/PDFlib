@@ -285,7 +285,7 @@ final class PageFont {
             return true;
         }
 
-        /** Its text, in the order it is read. */
+        /** Its text, in the order it is read; null if nothing says what it is. */
         String text() {
             return PageFont.this.text(size, code);
         }
@@ -314,9 +314,14 @@ final class PageFont {
         if (toUnicode != null) {
             String text = toUnicode.text(size, code);
             if (text != null) {
-                return text;
+                return text; // which may be empty
             }
         }
+        String text = textByEncoding(size, code);
+        return text.isEmpty() ? null : text;
+    }
+
+    private String textByEncoding(int size, long code) {
         if (!composite) {
             FontProgram own = differences.containsKey((int) code) ? null : embedded();
             String text = own != null ? own.encoded((int) code, dingbats) : "";

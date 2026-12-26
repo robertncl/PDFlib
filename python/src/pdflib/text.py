@@ -401,16 +401,26 @@ class _Extractor:
         if font is None or not data:
             return tm
         self.count(len(data) // 4)
-        size_matrix = (ts.size * ts.scale, 0.0, 0.0, ts.size, 0.0, ts.rise)
-        start = _multiply(_multiply(size_matrix, tm), ctm)
         parts = []
         units = 0  # of long texts that single codes stand for
         size, scale, char_spacing, word_spacing = ts.size, ts.scale, ts.char_spacing, ts.word_spacing
         vertical = font.vertical
-        a, b, c, d, e, f = tm
+        gap = min(font.space * 0.5, font.em * 0.125) if self._actual is None else math.inf
+        start = a, b, c, d, e, f = tm
+        whole = True
         for _, text, advance, space, long, _ in font.glyphs(data):
-            parts.append(text)
-            units += long
+            if text:
+                parts.append(text)
+                units += long
+            elif text is None and abs(advance) > gap:
+                # Nothing says what this glyph stands for, but it leaves a gap: what follows is another piece.
+                here = (a, b, c, d, e, f)
+                if parts:
+                    self.count(1)
+                    self._add("".join(parts), ts, start, here, ctm)
+                    parts, whole = [], False
+                start = a, b, c, d, e, f = ts.moved(advance * size + (char_spacing + (word_spacing if space else 0.0)), here)
+                continue
             tx, ty = advance * size + (char_spacing + (word_spacing if space else 0.0)), 0.0
             if vertical:
                 tx, ty = 0.0, tx
@@ -420,20 +430,27 @@ class _Extractor:
             a, b, c, d, e, f = (1.0 * a + 0.0 * c, 1.0 * b + 0.0 * d, 0.0 * a + 1.0 * c, 0.0 * b + 1.0 * d,
                                 tx * a + ty * c + e, tx * b + ty * d + f)
         self.count(units // 4)
-        tm = (a, b, c, d, e, f)
-        end = _multiply(_multiply(size_matrix, tm), ctm)
+        end = (a, b, c, d, e, f)
+        if parts or whole:
+            self._add("".join(parts), ts, start if parts else tm, end, ctm)
+        return end
+
+    def _add(self, text: str, ts: _TextState, tm: Matrix, end_tm: Matrix, ctm: Matrix) -> None:
+        """Keep text that starts at one text matrix, and ends at the other."""
+        font = ts.font
+        size_matrix = (ts.size * ts.scale, 0.0, 0.0, ts.size, 0.0, ts.rise)
+        start, end = _multiply(_multiply(size_matrix, tm), ctm), _multiply(_multiply(size_matrix, end_tm), ctm)
         # The size on the page: the length of the text space's vertical unit.
         size = _length(start[2], start[3]) * font.em
-        along = (-start[2], -start[3]) if vertical else (start[0], start[1])  # the line, but for its length
+        along = (-start[2], -start[3]) if font.vertical else (start[0], start[1])  # the line, but for its length
         space_width = font.space * _length(*along)
         if not math.isfinite(start[4] + start[5] + end[4] + end[5] + size + space_width):
-            return tm  # so far out, or so large, that numbers cannot say where it is
-        text = "".join(parts)
+            return  # so far out, or so large, that numbers cannot say where it is
         rise_x, rise_y = ts.rise * (tm[2] * ctm[0] + tm[3] * ctm[2]), ts.rise * (tm[2] * ctm[1] + tm[3] * ctm[3])
         if self._actual is not None:
             if self._actual_chunk >= 0:  # the text is there already
                 self._widen(self._actual_chunk, start[4] - rise_x, start[5] - rise_y, end[4] - rise_x, end[5] - rise_y)
-                return tm
+                return
             text = to_visual(self._actual[1])
             self._actual_chunk = len(self.chunks)
         self.chunks.append(TextChunk(text, start[4], start[5], end[4], end[5], size, space_width))
@@ -441,7 +458,6 @@ class _Extractor:
         # Text without a size has the direction in which it goes.
         direction = _direction(*along) or _direction(end[4] - start[4], end[5] - start[5]) or (0.0, 0.0)
         self.places.append((self._line, rise_x, rise_y, direction))
-        return tm
 
     def _widen(self, index: int, x: float, y: float, end_x: float, end_y: float) -> None:
         """Make a chunk reach from (x, y) to (end_x, end_y) too, places on the line itself, if they are on its line."""

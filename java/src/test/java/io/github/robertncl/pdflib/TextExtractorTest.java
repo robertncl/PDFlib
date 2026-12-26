@@ -244,6 +244,21 @@ class TextExtractorTest {
                 pdf.open().extractChunks(0));
     }
 
+    @Test
+    void glyphsThatNothingSaysWhatTheyAre() {
+        // Between pieces of text they leave a gap. A string without any other glyphs is one piece without text.
+        String content = "BT /F0 10 Tf (\\001AB\\001\\001C\\001) Tj 0 -20 Td (\\001\\001) Tj 0 -20 Td (A\\002B) Tj"
+                + " 0 -20 Td (\\002A\\001) Tj ET";
+        SharedObjectsTest.Pdf pdf = new SharedObjectsTest.Pdf()
+                .put(5, "<</Length " + content.length() + ">>stream\n" + content + "\nendstream")
+                .put(20, "<</Type/Font/Subtype/Type1/BaseFont/X/FirstChar 1/Widths[250 100]"
+                        + "/FontDescriptor<</MissingWidth 500>>>>");
+        pdf.page = "/Contents 5 0 R/Resources<</Font<</F0 20 0 R>>>>";
+        assertEquals(List.of(new TextChunk("AB", 2.5, 0, 12.5, 0, 10, 5), new TextChunk("C", 17.5, 0, 22.5, 0, 10, 5),
+                new TextChunk("", 0, -20, 5, -20, 10, 5), new TextChunk("AB", 0, -40, 11, -40, 10, 5),
+                new TextChunk("A", 0, -60, 6, -60, 10, 5)), pdf.open().extractChunks(0));
+    }
+
     private static PdfReader pageWith(PdfWriter writer, PdfObject contents, PdfDictionary resources) {
         PdfReference pages = writer.reserve();
         PdfReference page = writer.add(new PdfDictionary().put("Type", new PdfName("Page")).put("Parent", pages)

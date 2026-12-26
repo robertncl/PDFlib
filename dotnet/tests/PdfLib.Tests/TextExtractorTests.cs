@@ -241,6 +241,26 @@ public sealed class TextExtractorTests : IDisposable
             reader.ExtractChunks(0));
     }
 
+    [Fact]
+    public void GlyphsThatNothingSaysWhatTheyAre()
+    {
+        // Between pieces of text they leave a gap. A string without any other glyphs is one piece without text.
+        const string content = "BT /F0 10 Tf (\\001AB\\001\\001C\\001) Tj 0 -20 Td (\\001\\001) Tj 0 -20 Td (A\\002B) Tj"
+            + " 0 -20 Td (\\002A\\001) Tj ET";
+        PdfReader reader = new SharedObjectsTests.Pdf { Page = "/Contents 5 0 R/Resources<</Font<</F0 20 0 R>>>>" }
+            .Put(5, $"<</Length {content.Length}>>stream\n{content}\nendstream")
+            .Put(20, "<</Type/Font/Subtype/Type1/BaseFont/X/FirstChar 1/Widths[250 100]"
+                + "/FontDescriptor<</MissingWidth 500>>>>").Open();
+        Assert.Equal(
+            new[]
+            {
+                new TextChunk("AB", 2.5, 0, 12.5, 0, 10, 5), new TextChunk("C", 17.5, 0, 22.5, 0, 10, 5),
+                new TextChunk("", 0, -20, 5, -20, 10, 5), new TextChunk("AB", 0, -40, 11, -40, 10, 5),
+                new TextChunk("A", 0, -60, 6, -60, 10, 5),
+            },
+            reader.ExtractChunks(0));
+    }
+
     private static PdfReader PageWith(PdfWriter writer, PdfObject contents, PdfDictionary resources)
     {
         PdfReference pages = writer.Reserve();

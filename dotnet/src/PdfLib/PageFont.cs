@@ -323,8 +323,8 @@ internal sealed class PageFont
             return true;
         }
 
-        /// <summary>Its text, in the order it is read.</summary>
-        internal readonly string Text => _font.Text(Size, _code);
+        /// <summary>Its text, in the order it is read; null if nothing says what it is.</summary>
+        internal readonly string? Text => _font.Text(Size, _code);
 
         /// <summary>How far it goes along the line in text space, before the font size: up, in vertical writing.</summary>
         internal readonly double Advance => _font.Advance(Size, _code);
@@ -338,12 +338,11 @@ internal sealed class PageFont
 
     internal Glyphs GlyphsOf(byte[] data) => new(this, data);
 
-    private string Text(int size, long code)
+    private string? Text(int size, long code) => _toUnicode?.TextOf(size, code) // which may be empty
+        ?? (TextByEncoding(size, code) is { Length: > 0 } text ? text : null);
+
+    private string TextByEncoding(int size, long code)
     {
-        if (_toUnicode?.TextOf(size, code) is { } text)
-        {
-            return text;
-        }
         if (!_composite)
         {
             string own = _differences.ContainsKey((int)code) ? "" : Embedded()?.Encoded((int)code, _dingbats) ?? "";

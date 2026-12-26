@@ -47,12 +47,12 @@ _OWN_TABLES = {name: tuple(chr(cp) if cp else "" for cp in ENCODINGS[name]) for 
 _NO_TABLE = ("",) * 256
 
 Box = tuple[float, float, float, float]  # left, bottom, right, top
-#: A code's number of bytes, its text as seen from left to right, how far it
-#: goes along the line in text space before the font size, whether word spacing
-#: applies to it (9.3.3), the length of its text in UTF-16 if that is more than
-#: one, else 0, and where its glyph is around the text position, also before the
-#: font size: only if the page wants no texts, else None.
-Glyph = tuple[int, str, float, bool, int, "Box | None"]
+#: A code's number of bytes, its text as seen from left to right (None if nothing
+#: says what it is), how far it goes along the line in text space before the font
+#: size, whether word spacing applies to it (9.3.3), the length of its text in
+#: UTF-16 if that is more than one, else 0, and where its glyph is around the text
+#: position, also before the font size: only if the page wants no texts, else None.
+Glyph = tuple[int, "str | None", float, bool, int, "Box | None"]
 
 # How far a glyph reaches below and above its baseline, and Chinese characters in the middle of vertical lines.
 _BOTTOM, _TOP = -0.2, 0.8
@@ -280,7 +280,7 @@ class Font:
     def _glyph(self, size: int, code: int, key: int) -> Glyph:
         text = self._text(size, code) if self._page.texts else ""
         units = 0
-        if len(text) > 1 or text > "\uffff":
+        if text and (len(text) > 1 or text > "\uffff"):
             units = len(text.encode("utf-16-be", "surrogatepass")) // 2
             text = to_visual(text)
         advance, box = self._measure(size, code)
@@ -290,11 +290,15 @@ class Font:
             self._known[key] = glyph
         return glyph
 
-    def _text(self, size: int, code: int) -> str:
+    def _text(self, size: int, code: int) -> str | None:
+        """The text of a code; None if nothing says what it is."""
         if self._to_unicode is not None:
             text = self._to_unicode.text(size, code)
             if text is not None:
-                return text
+                return text  # which may be empty
+        return self._text_by_encoding(size, code) or None
+
+    def _text_by_encoding(self, size: int, code: int) -> str:
         if not self.composite:
             program = self._embedded() if code not in self._differences else None
             return program is not None and program.encoded(code, self._dingbats) or self._encoded(code)
