@@ -110,29 +110,42 @@ public sealed class TextExtractorTests : IDisposable
             "2 begincodespacerange <00> <80> <8140> <FFFF> endcodespacerange\n"
             + "1 beginbfrange <8141> <8143> [<0041> <0042>] endbfrange\n"
             + "1 beginbfrange <20> <22> <0061> endbfrange\n"
-            + "1 beginbfrange <0000> <FFFF> <0041> endbfrange\n" // spans more than its last byte: ignored
+            + "1 beginbfrange <0002> <0001> <0041> endbfrange\n" // ends before it starts: ignored
             + "1 begincidrange <8140> <817F> 633 endcidrange\n"));
         byte[] data = { 0x20, 0x81, 0x41, 0x21 };
         Assert.Equal(1, cmap.Spaces.Size(data, 0));
         Assert.Equal(2, cmap.Spaces.Size(data, 1));
-        Assert.Equal("A", cmap.TextOf(CMap.Key(2, 0x8141)));
-        Assert.Equal("B", cmap.TextOf(CMap.Key(2, 0x8142)));
-        Assert.Null(cmap.TextOf(CMap.Key(2, 0x8143)));
-        Assert.Equal("a", cmap.TextOf(CMap.Key(1, 0x20)));
-        Assert.Equal("c", cmap.TextOf(CMap.Key(1, 0x22)));
-        Assert.Null(cmap.TextOf(CMap.Key(2, 0)));
+        Assert.Equal("A", cmap.TextOf(2, 0x8141));
+        Assert.Equal("B", cmap.TextOf(2, 0x8142));
+        Assert.Null(cmap.TextOf(2, 0x8143)); // the array is shorter than the range
+        Assert.Equal("a", cmap.TextOf(1, 0x20));
+        Assert.Equal("c", cmap.TextOf(1, 0x22));
+        Assert.Null(cmap.TextOf(2, 1));
+        Assert.Null(cmap.TextOf(2, 2));
         Assert.Equal(634, cmap.CidOf(CMap.Key(2, 0x8141)));
     }
 
     [Fact]
     public void GlyphNames()
     {
-        Assert.Equal("Á", PdfLib.GlyphNames.Text("Aacute"));
-        Assert.Equal("a", PdfLib.GlyphNames.Text("a.sc"));
-        Assert.Equal("AB", PdfLib.GlyphNames.Text("uni00410042"));
-        Assert.Equal("\U0001F600", PdfLib.GlyphNames.Text("u1F600"));
-        Assert.Null(PdfLib.GlyphNames.Text("uniD800"));
-        Assert.Null(PdfLib.GlyphNames.Text("nonsense"));
+        Assert.Equal("Á", PdfLib.GlyphNames.Text("Aacute", false));
+        Assert.Equal("a", PdfLib.GlyphNames.Text("a.sc", false));
+        Assert.Equal("AB", PdfLib.GlyphNames.Text("uni00410042", false));
+        Assert.Equal("\U0001F600", PdfLib.GlyphNames.Text("u1F600", false));
+        Assert.Null(PdfLib.GlyphNames.Text("uniD800", false));
+        Assert.Null(PdfLib.GlyphNames.Text("nonsense", false));
+        Assert.Equal("fi", PdfLib.GlyphNames.Text("f_nonsense_i", false));
+        Assert.Equal("ab", PdfLib.GlyphNames.Text("_a__b_", false));
+        // Each glyph shown can ask again, so names have limits: 127 characters, and four parts that are not known.
+        static string Times(string text, int count) => string.Concat(Enumerable.Repeat(text, count));
+        Assert.Equal(Times("A", 31), PdfLib.GlyphNames.Text("uni" + Times("0041", 31), false));
+        Assert.Null(PdfLib.GlyphNames.Text("uni" + Times("0041", 32), false));
+        Assert.Equal(Times("a", 64), PdfLib.GlyphNames.Text("a" + Times("_a", 63), false));
+        Assert.Null(PdfLib.GlyphNames.Text("a" + Times("_a", 63) + ".", false));
+        Assert.Equal("a", PdfLib.GlyphNames.Text("a" + Times("_?", 4), false));
+        Assert.Null(PdfLib.GlyphNames.Text("a" + Times("_?", 5), false));
+        Assert.Equal("a", PdfLib.GlyphNames.Text("a_uniD800_uD800_u41_?", false));
+        Assert.Null(PdfLib.GlyphNames.Text("a_uniD800_uD800_u41_?_uni", false));
     }
 
     private static PdfDictionary Form(PdfDictionary? resources)
@@ -201,6 +214,51 @@ public sealed class TextExtractorTests : IDisposable
         TextChunk chunk = new PdfReader(data).ExtractChunks(0)[0];
         Assert.Equal("AB", chunk.Text);
         Assert.Equal(20.0, chunk.EndX, 9); // two glyphs, each 100 * 0.01 * 10 points wide
+    }
+
+    [Fact]
+    public void HowLargeTypeAndItsSpacesAre()
+    {
+        // The matrix of a Type 3 font may be any, so the widths of its glyphs say how large they look. In the third
+        // font code 32 is another glyph, so its width is not that of a space.
+        const string content = "BT /F0 .125 Tf (AB) Tj 0 -20 Td /F1 10 Tf (!) Tj 0 -20 Td /F2 10 Tf ( ) Tj 0 -20 Td"
+            + " /F3 160 Tf (A) Tj ET";
+        PdfReader reader = new SharedObjectsTests.Pdf
+        {
+            Page = "/Contents 5 0 R/Resources<</Font<</F0 20 0 R/F1 21 0 R/F2 22 0 R/F3 23 0 R>>>>",
+        }
+            .Put(5, $"<</Length {content.Length}>>stream\n{content}\nendstream")
+            .Put(20, "<</Type/Font/Subtype/Type3/FontMatrix[1 0 0 1 0 0]/FirstChar 65/Widths[32 64 0 (x) 48]>>")
+            .Put(21, "<</Type/Font/Subtype/Type3/FontMatrix[.0078125 0 0 .0078125 0 0]/FirstChar 32/Widths[48 96]>>")
+            .Put(22, "<</Type/Font/Subtype/Type1/BaseFont/X/FirstChar 32/Widths[875]/Encoding<</Differences[32/Lslash]>>>>")
+            .Put(23, "<</Type/Font/Subtype/Type3/FontMatrix[-.0009765625 0 0 1 0 0]/FirstChar 65/Widths[64]>>").Open();
+        Assert.Equal(
+            new[]
+            {
+                new TextChunk("AB", 0, 0, 12, 0, 12, 3), new TextChunk("!", 0, -20, 7.5, -20, 10, 3.75),
+                new TextChunk("\u0141", 0, -40, 8.75, -40, 10, 2.5), new TextChunk("A", 0, -60, -10, -60, 20, 5),
+            },
+            reader.ExtractChunks(0));
+    }
+
+    [Fact]
+    public void GlyphsThatNothingSaysWhatTheyAre()
+    {
+        // Between pieces of text they leave a gap. A string without any other glyphs is one piece without text.
+        const string content = "BT /F0 10 Tf (\\001AB\\001\\001C\\001) Tj 0 -20 Td (\\001\\001) Tj 0 -20 Td (A\\002B) Tj"
+            + " 0 -20 Td (\\002A\\001) Tj ET";
+        PdfReader reader = new SharedObjectsTests.Pdf { Page = "/Contents 5 0 R/Resources<</Font<</F0 20 0 R>>>>" }
+            .Put(5, $"<</Length {content.Length}>>stream\n{content}\nendstream")
+            .Put(20, "<</Type/Font/Subtype/Type1/BaseFont/X/FirstChar 1/Widths[250 100]"
+                + "/FontDescriptor<</MissingWidth 500>>>>").Open();
+        Assert.Equal(
+            new[]
+            {
+                new TextChunk("AB", 2.5, 0, 12.5, 0, 10, 5), new TextChunk("C", 17.5, 0, 22.5, 0, 10, 5),
+                new TextChunk("", 0, -20, 5, -20, 10, 5), new TextChunk("AB", 0, -40, 11, -40, 10, 5),
+                new TextChunk("A", 0, -60, 6, -60, 10, 5),
+            },
+            reader.ExtractChunks(0));
     }
 
     private static PdfReader PageWith(PdfWriter writer, PdfObject contents, PdfDictionary resources)

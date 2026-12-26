@@ -121,6 +121,57 @@ public class RedactionTests
         Assert.True(Contains(content, "/Fm1 Do"));
     }
 
+    [Theory]
+    [InlineData("[(AAA) Tj (BBB)] TJ", 42, 60, "AAA")]
+    [InlineData("[(AAA) Tj (BBB)] TJ", 10, 25, "BBB")]
+    [InlineData("(D) Tj /F9 10 Tf 20 0 Td (AAABBB) Tj", 45, 2, "D")]
+    public void TextOfDamagedOperatorsAndMissingFonts(string content, double x, double width, string left)
+    {
+        // Viewers leave out the operator in the array, and show another font for the one that the page lacks.
+        content = $"BT /F0 10 Tf 20 90 Td {content} ET";
+        var editor = new Editor(new SharedObjectsTests.Pdf { Page = "/Contents 5 0 R/Resources<</Font<</F0 20 0 R>>>>" }
+            .Put(5, $"<</Length {content.Length}>>stream\n{content}\nendstream")
+            .Put(20, "<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>").Open());
+        editor.Page(0).Redact(x, 85, width, 15);
+        Assert.Equal(left, new PdfReader(editor.ToBytes()).ExtractText(0));
+    }
+
+    [Fact]
+    public void TextOfACjkFontLiesWhereTheWidthsOfItsCidsSay()
+    {
+        const string content = "BT /F0 10 Tf 20 90 Td (AB 12345 CD) Tj ET"; // each letter is 5 wide, and not 10, as the default is
+        var editor = new Editor(new SharedObjectsTests.Pdf { Page = "/Contents 5 0 R/Resources<</Font<</F0 20 0 R>>>>" }
+            .Put(5, $"<</Length {content.Length}>>stream\n{content}\nendstream")
+            .Put(20, "<</Type/Font/Subtype/Type0/Encoding/90ms-RKSJ-H/DescendantFonts[<</W[231 632 500]>>]>>").Open());
+        editor.Page(0).Redact(35.5, 85, 24, 15);
+        Assert.Equal("AB  CD", new PdfReader(editor.ToBytes()).ExtractText(0));
+    }
+
+    private const string Vertical = "<004100420043004400450046> Tj"; // the letters are 10 high, each under the one before it
+
+    [Theory]
+    [InlineData("", Vertical, 44, 60.5, 4, 19, "A DEF", "[<0041> 2000 <004400450046>] TJ")]
+    [InlineData("", Vertical, 56, 0, 20, 100, "ABCDEF", Vertical)] // where they would be in a horizontal line
+    [InlineData("/W[66[0]]", Vertical, 54.5, 70.5, 3, 9, "A CDEF", "[<0041> 1000 <0043004400450046>] TJ")]
+    [InlineData("/W2[66 67 -500 800 900]", Vertical, 41, 70.5, 3, 9, "A DEF", "[<0041> 1000 <004400450046>] TJ")]
+    [InlineData("/W2[66[-500 800 900 -500 800 900]]", Vertical, 53, 70.5, 3, 9, "ABCDEF", Vertical)]
+    [InlineData("/DW2[880 500]", Vertical, 40, 109, 20, 2, "ABC", "[<004100420043> -1500] TJ")] // from bottom to top
+    [InlineData("/DW2[880 0]", Vertical, 40, 78, 20, 2, "", "[0] TJ")]
+    [InlineData("/DW 500", "50 Tz -5 Tc " + Vertical, 48.6, 46, 2, 13, "AB DEF", "[<00410042> 1500 <004400450046>] TJ")]
+    [InlineData("", "[<0041> 500 <00420043> -500 <0044>] TJ", 40, 66, 20, 2, "A CD", "[<0041> 1500 <0043> -500 <0044>] TJ")]
+    public void VerticalText(string font, string content, double x, double y, double width, double height, string left,
+        string written)
+    {
+        content = $"BT /F0 10 Tf 50 90 Td {content} ET";
+        var editor = new Editor(new SharedObjectsTests.Pdf { Page = "/Contents 5 0 R/Resources<</Font<</F0 20 0 R>>>>" }
+            .Put(5, $"<</Length {content.Length}>>stream\n{content}\nendstream")
+            .Put(20, $"<</Type/Font/Subtype/Type0/Encoding/Identity-V/ToUnicode/Identity-H/DescendantFonts[<<{font}>>]>>").Open());
+        editor.Page(0).Redact(x, y, width, height);
+        var reader = new PdfReader(editor.ToBytes());
+        Assert.Equal(left, reader.ExtractText(0));
+        Assert.Contains(written, Encoding.Latin1.GetString(TextExtractor.PageContent(reader, reader.Pages[0])).Split('\n'));
+    }
+
     [Fact]
     public void HostileContent()
     {

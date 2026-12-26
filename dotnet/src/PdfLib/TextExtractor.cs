@@ -2,15 +2,23 @@ using System.Text;
 
 namespace PdfLib;
 
-/// <summary>A run of text as placed on a page, in default user space (points).</summary>
+/// <summary>A run of text as placed on a page, in default user space (points). In lines from top to bottom,
+/// the points are in the middle of the line: where the first glyph starts, and where the last one ends.</summary>
 /// <param name="Text">The characters from left to right, so right-to-left text starts with its end.</param>
 /// <param name="X">Where the first glyph's baseline starts.</param>
 /// <param name="Y">Where the first glyph's baseline starts.</param>
 /// <param name="EndX">Where the last glyph's advance ends.</param>
 /// <param name="EndY">Where the last glyph's advance ends.</param>
-/// <param name="Size">The font size as it appears on the page.</param>
+/// <param name="Size">The font size as it appears on the page; that of a Type 3 font may be a guess from its glyphs.</param>
 /// <param name="SpaceWidth">The width of a space in the chunk's font, on the page.</param>
-public sealed record TextChunk(string Text, double X, double Y, double EndX, double EndY, double Size, double SpaceWidth);
+public sealed record TextChunk(string Text, double X, double Y, double EndX, double EndY, double Size, double SpaceWidth)
+{
+    /// <summary>
+    /// How much room before the chunk stands for a space: half as much as a space has, but no more than an eighth
+    /// of the size, as the font may have wide spaces, or another glyph where the space should be.
+    /// </summary>
+    internal double Gap => Math.Min(SpaceWidth * 0.5, Size * 0.125);
+}
 
 /// <summary>One operation of a content stream: an operator and its operands.</summary>
 /// <param name="Operator">The operator, such as <c>Tj</c>.</param>
@@ -50,9 +58,20 @@ public static class TextExtractor
     internal static long ContentByteLimit = MaxContentBytes; // tests lower it
     internal const int MaxFormDepth = 16;
     internal const int MaxStateDepth = 256;
+    /// <summary>For the font programs of a page: their codes and glyphs, and a part of the bytes that are decoded and kept.</summary>
+    private const int MaxProgramWork = 1 << 23;
     private const int FontWork = 100;
+    private const double Near = 0.1; // of the font size: text shown again this near is the same, made to look bold
     internal static readonly double[] Identity = { 1, 0, 0, 1, 0, 0 };
     private static readonly PdfName Form = new("Form");
+    /// <summary>Shown for a font that the resources do not have, as viewers do.</summary>
+    private static readonly PdfDictionary DefaultFont = new()
+    {
+        ["Type"] = new PdfName("Font"),
+        ["Subtype"] = new PdfName("Type1"),
+        ["BaseFont"] = new PdfName("Helvetica"),
+        ["Encoding"] = new PdfName("WinAnsiEncoding"),
+    };
 
     // -- content streams ---------------------------------------------------
 
@@ -91,6 +110,11 @@ public static class TextExtractor
         internal double Leading;
         internal double Rise;
 
+        /// <summary>The text matrix <paramref name="distance"/> further on: along the line, but up in vertical
+        /// writing (9.4.4).</summary>
+        internal double[] Moved(double distance, double[] tm) =>
+            Multiply(Font is { IsVertical: true } ? Translate(0, distance) : Translate(distance * Scale, 0), tm);
+
         internal TextState Copy() => (TextState)MemberwiseClone();
     }
 
@@ -114,7 +138,8 @@ public static class TextExtractor
         internal readonly List<(int Form, long Mcid)?> Marks = new();
         // And the line it is shown on, a number for each time the content moves to one; and how far text rise
         // moves it from that line.
-        private readonly List<(int Line, double RiseX, double RiseY)> _places = new();
+        // The line of each chunk, how far it is above that, and the direction of the line.
+        private readonly List<(int Line, double RiseX, double RiseY, double Dx, double Dy)> _places = new();
         private int _line;
         // The replacement text in force (14.9.4), and how many marks were open before its own; and the chunk that
         // has it, once something is shown.
@@ -125,13 +150,17 @@ public static class TextExtractor
         internal long Operations { get; private set; }
         private readonly Stack<int> _formStack = new();
         private long _contentBytes;
+        internal long ProgramWork { get; private set; } // for the programs of fonts, on top of the content's
         // What was read for the page, by the object it was read from: fonts, decoded streams, CMaps, and arrays
         // that fonts share. Null for what cannot be read.
         private readonly Dictionary<PdfDictionary, PageFont?> _fonts = new(ReferenceEqualityComparer.Instance);
         private readonly Dictionary<PdfStream, byte[]?> _decoded = new(ReferenceEqualityComparer.Instance);
         private readonly Dictionary<PdfStream, CMap?> _cmaps = new(ReferenceEqualityComparer.Instance);
         private readonly Dictionary<PdfArray, Dictionary<int, string>> _differences = new(ReferenceEqualityComparer.Instance);
-        private readonly Dictionary<PdfArray, PageFont.CidWidths> _cidWidths = new(ReferenceEqualityComparer.Instance);
+        private readonly Dictionary<PdfArray, PageFont.CidMetrics> _cidWidths = new(ReferenceEqualityComparer.Instance);
+        private readonly Dictionary<PdfArray, PageFont.CidMetrics> _cidHeights = new(ReferenceEqualityComparer.Instance);
+        private readonly Dictionary<PdfStream, FontProgram?> _programs = new(ReferenceEqualityComparer.Instance);
+        private readonly Dictionary<PdfStream, byte[]?> _glyphNumbers = new(ReferenceEqualityComparer.Instance);
 
         internal Extractor(PdfReader reader)
         {
@@ -197,15 +226,58 @@ public static class TextExtractor
             return names;
         }
 
-        internal PageFont.CidWidths GetCidWidths(PdfArray array)
+        /// <summary>What an array has for CIDs: their widths, or the three numbers of each for vertical lines.</summary>
+        internal PageFont.CidMetrics GetCidMetrics(PdfArray array, int count)
         {
-            if (!_cidWidths.TryGetValue(array, out PageFont.CidWidths? widths))
+            Dictionary<PdfArray, PageFont.CidMetrics> known = count == 1 ? _cidWidths : _cidHeights;
+            if (!known.TryGetValue(array, out PageFont.CidMetrics? metrics))
             {
                 Count(array.Count / 8);
-                widths = new PageFont.CidWidths(_reader, array);
-                _cidWidths[array] = widths;
+                metrics = new PageFont.CidMetrics(_reader, array, count);
+                known[array] = metrics;
             }
-            return widths;
+            return metrics;
+        }
+
+        /// <summary>
+        /// What the program of a font says; null if it cannot be read. Text can be read without it, so
+        /// once the page has done much work for programs, the others count as if they could not be.
+        /// </summary>
+        internal FontProgram? GetProgram(PdfStream stream)
+        {
+            if (!_programs.TryGetValue(stream, out FontProgram? program))
+            {
+                if (ProgramWork < MaxProgramWork)
+                {
+                    (program, int work) = _reader.Programs.Get(stream);
+                    ProgramWork += work;
+                }
+                _programs[stream] = program;
+            }
+            return program;
+        }
+
+        /// <summary>The glyphs of the CIDs in a <c>CIDToGIDMap</c> (9.7.4.2), of two bytes each; null if it cannot be read.</summary>
+        internal byte[]? GlyphNumbers(PdfStream stream)
+        {
+            if (!_glyphNumbers.TryGetValue(stream, out byte[]? data))
+            {
+                if (ProgramWork < MaxProgramWork)
+                {
+                    try
+                    {
+                        data = _reader.DecodeStream(stream);
+                        ProgramWork += data.Length / 32;
+                        data = data.Length > 1 << 17 ? data[..(1 << 17)] : data;
+                    }
+                    catch (PdfException)
+                    {
+                        ProgramWork += FontProgram.DamagedWork;
+                    }
+                }
+                _glyphNumbers[stream] = data;
+            }
+            return data;
         }
 
         internal void Run(byte[] data, PdfDictionary? resources, double[] ctm)
@@ -252,7 +324,7 @@ public static class TextExtractor
                     case "Tf":
                         if (args.Count >= 2 && args[^2] is PdfName fontName)
                         {
-                            ts.Font = GetFont(resources, fontName.Value);
+                            ts.Font = GetFont(resources, fontName.Value, DefaultFont);
                             ts.Size = Number(args[^1]) ?? 0.0;
                         }
                         break;
@@ -322,8 +394,7 @@ public static class TextExtractor
                                 }
                                 else if (Number(item) is double adjust && ts.Font is not null)
                                 {
-                                    double tx = -adjust / 1000 * ts.Size * ts.Scale;
-                                    tm = Multiply(Translate(tx, 0), tm);
+                                    tm = ts.Moved(-adjust / 1000 * ts.Size, tm);
                                 }
                             }
                         }
@@ -409,12 +480,32 @@ public static class TextExtractor
             Count(data.Length / 4);
             var parts = new StringBuilder();
             long units = 0; // of long texts that single codes stand for
-            double[] sizeMatrix = { ts.Size * ts.Scale, 0, 0, ts.Size, 0, ts.Rise };
-            double[] start = Multiply(Multiply(sizeMatrix, tm), ctm);
+            double gap = _actual is null ? Math.Min(font.Space * 0.5, font.Em * 0.125) : double.PositiveInfinity;
+            double[] start = tm, end = tm;
+            bool whole = true;
             PageFont.Glyphs glyphs = font.GlyphsOf(data);
             while (glyphs.Next())
             {
-                string shown = glyphs.Text;
+                string? shown = glyphs.Text;
+                double advance = glyphs.Advance;
+                double[] next = ts.Moved(advance * ts.Size + (ts.CharSpacing + (glyphs.IsSpace ? ts.WordSpacing : 0.0)), end);
+                if (shown is null)
+                {
+                    if (Math.Abs(advance) > gap)
+                    {
+                        // Nothing says what this glyph stands for, but it leaves a gap: what follows is another piece.
+                        if (parts.Length > 0)
+                        {
+                            Count(1);
+                            Add(parts.ToString(), ts, start, end, ctm);
+                            parts.Clear();
+                            whole = false;
+                        }
+                        start = next;
+                    }
+                    end = next;
+                    continue;
+                }
                 if (shown.Length > 1)
                 {
                     units += shown.Length;
@@ -425,16 +516,30 @@ public static class TextExtractor
                     shown = UnicodeText.ToVisual(shown);
                 }
                 parts.Append(shown);
-                double spacing = ts.CharSpacing + (glyphs.IsSpace ? ts.WordSpacing : 0.0);
-                double tx = (glyphs.Width * ts.Size + spacing) * ts.Scale;
-                tm = Multiply(Translate(tx, 0), tm);
+                end = next;
             }
             Count(units / 4);
-            double[] end = Multiply(Multiply(sizeMatrix, tm), ctm);
+            if (parts.Length > 0 || whole)
+            {
+                Add(parts.ToString(), ts, parts.Length > 0 ? start : tm, end, ctm);
+            }
+            return end;
+        }
+
+        /// <summary>Keeps text that starts at one text matrix, and ends at the other.</summary>
+        private void Add(string text, TextState ts, double[] tm, double[] endTm, double[] ctm)
+        {
+            PageFont font = ts.Font!;
+            double[] sizeMatrix = { ts.Size * ts.Scale, 0, 0, ts.Size, 0, ts.Rise };
+            double[] start = Multiply(Multiply(sizeMatrix, tm), ctm), end = Multiply(Multiply(sizeMatrix, endTm), ctm);
             // The size on the page: the length of the text space's vertical unit.
-            double size = double.Hypot(start[2], start[3]);
-            double spaceWidth = font.Space * double.Hypot(start[0], start[1]);
-            string text = parts.ToString();
+            double size = Length(start[2], start[3]) * font.Em;
+            (double dx, double dy) = font.IsVertical ? (-start[2], -start[3]) : (start[0], start[1]); // the line, but for its length
+            double spaceWidth = font.Space * Length(dx, dy);
+            if (!double.IsFinite(start[4] + start[5] + end[4] + end[5] + size + spaceWidth))
+            {
+                return; // so far out, or so large, that numbers cannot say where it is
+            }
             double riseX = ts.Rise * (tm[2] * ctm[0] + tm[3] * ctm[2]);
             double riseY = ts.Rise * (tm[2] * ctm[1] + tm[3] * ctm[3]);
             if (_actual is not null)
@@ -442,15 +547,21 @@ public static class TextExtractor
                 if (_actualChunk >= 0) // the text is there already
                 {
                     Widen(_actualChunk, start[4] - riseX, start[5] - riseY, end[4] - riseX, end[5] - riseY);
-                    return tm;
+                    return;
                 }
                 text = UnicodeText.ToVisual(_actual);
                 _actualChunk = Chunks.Count;
             }
             Chunks.Add(new TextChunk(text, start[4], start[5], end[4], end[5], size, spaceWidth));
             Marks.Add(Innermost);
-            _places.Add((_line, riseX, riseY));
-            return tm;
+            double length = Math.Sqrt(dx * dx + dy * dy);
+            if (length == 0) // text without a size has the direction in which it goes
+            {
+                dx = end[4] - start[4];
+                dy = end[5] - start[5];
+                length = Math.Sqrt(dx * dx + dy * dy);
+            }
+            _places.Add((_line, riseX, riseY, length == 0 ? 0 : dx / length, length == 0 ? 0 : dy / length));
         }
 
         /// <summary>
@@ -460,7 +571,7 @@ public static class TextExtractor
         private void Widen(int index, double x, double y, double endX, double endY)
         {
             TextChunk chunk = Chunks[index];
-            var (_, riseX, riseY) = _places[index];
+            var (_, riseX, riseY, _, _) = _places[index];
             x += riseX;
             y += riseY;
             endX += riseX;
@@ -494,43 +605,42 @@ public static class TextExtractor
         /// </summary>
         internal List<(TextChunk Chunk, (int Form, long Mcid)? Mark)> Pieces()
         {
+            HashSet<int> repeated = Repeated();
             var output = new List<(TextChunk Chunk, (int, long)? Mark)>();
             var texts = new List<StringBuilder>(); // of each piece
             var waiting = new List<int>(); // marks shown before the letter they are on
             int last = -1; // a chunk with the line and marked content of the last piece
-            double end = 0; // where that ends, along the line from where it started
+            double ox = 0, oy = 0; // its direction
+            double end = 0; // where it ends, in that direction from where it started
             for (int i = 0; i <= Chunks.Count; i++)
             {
                 if (waiting.Count > 0 && !Together(waiting[0], i)) // no letter came
                 {
                     output.Add((OnLine(waiting[0]), Marks[waiting[0]]));
-                    texts.Add(Taken(waiting));
+                    texts.Add(new StringBuilder(string.Concat(Taken(waiting))));
                     last = -1;
                 }
-                if (i == Chunks.Count || Chunks[i].Text.Length == 0)
+                if (i == Chunks.Count || Chunks[i].Text.Length == 0 || repeated.Contains(i))
                 {
                     continue;
                 }
                 TextChunk chunk = OnLine(i);
-                double dx = chunk.EndX - chunk.X, dy = chunk.EndY - chunk.Y;
-                double width = Math.Sqrt(dx * dx + dy * dy);
-                bool isMark = width <= 1e-9 || UnicodeText.IsMarks(chunk.Text);
+                double dx = _places[i].Dx, dy = _places[i].Dy;
+                double width = dx * (chunk.EndX - chunk.X) + dy * (chunk.EndY - chunk.Y);
+                bool isMark = width <= 1e-9 || UnicodeText.IsMarks(chunk.Text); // or it goes back
                 if (last >= 0 && Together(last, i))
                 {
                     TextChunk first = output[^1].Chunk;
-                    dx = first.EndX - first.X;
-                    dy = first.EndY - first.Y;
-                    double length = Math.Sqrt(dx * dx + dy * dy);
-                    double ox = dx / length, oy = dy / length;
                     double start = ox * (chunk.X - first.X) + oy * (chunk.Y - first.Y);
-                    if (0.0 <= start && start <= end + chunk.SpaceWidth * 0.5)
+                    if (0.0 <= start && start <= end + chunk.Gap)
                     {
-                        if (start + width > end && !isMark)
+                        double stop = ox * (chunk.EndX - first.X) + oy * (chunk.EndY - first.Y);
+                        if (stop > end && !isMark)
                         {
-                            end = start + width;
+                            end = stop;
                             output[^1] = (first with { EndX = chunk.EndX, EndY = chunk.EndY }, Marks[i]);
                         }
-                        texts[^1].Append(Taken(waiting)).Append(chunk.Text);
+                        texts[^1].Append(Marked(Taken(waiting), chunk.Text));
                         continue;
                     }
                 }
@@ -540,8 +650,10 @@ public static class TextExtractor
                     continue;
                 }
                 output.Add((chunk, Marks[i]));
-                texts.Add(Taken(waiting).Append(chunk.Text));
+                texts.Add(new StringBuilder(Marked(Taken(waiting), chunk.Text)));
                 last = i;
+                ox = dx;
+                oy = dy;
                 end = width;
             }
             return output.Select((piece, i) => (piece.Chunk with { Text = texts[i].ToString() }, piece.Mark)).ToList();
@@ -551,29 +663,86 @@ public static class TextExtractor
         private bool Together(int a, int b) => b < Chunks.Count && _places[a].Line == _places[b].Line && Marks[a] == Marks[b];
 
         /// <summary>The texts of the chunks waiting, which then wait no more.</summary>
-        private StringBuilder Taken(List<int> waiting)
+        private List<string> Taken(List<int> waiting)
         {
-            var text = new StringBuilder();
-            foreach (int i in waiting)
-            {
-                text.Append(Chunks[i].Text);
-            }
+            List<string> texts = waiting.Select(i => Chunks[i].Text).ToList();
             waiting.Clear();
-            return text;
+            return texts;
+        }
+
+        /// <summary>The chunks that show the same text as one before them, of the same size and at nearly the same place.</summary>
+        private HashSet<int> Repeated()
+        {
+            var kinds = new Dictionary<(string Text, double Size, double SpaceWidth, (int, long)? Mark), List<int>>();
+            for (int i = 0; i < Chunks.Count; i++)
+            {
+                var kind = (Chunks[i].Text, Chunks[i].Size, Chunks[i].SpaceWidth, Marks[i]);
+                if (!kinds.TryGetValue(kind, out List<int>? which))
+                {
+                    kinds[kind] = which = new List<int>(1);
+                }
+                which.Add(i);
+            }
+            var repeated = new HashSet<int>();
+            var before = new int[Chunks.Count]; // for a chunk that counts, the one before it in its square of the page
+            foreach (var ((_, size, spaceWidth, _), which) in kinds)
+            {
+                double near = Near * Math.Min(size, 4 * spaceWidth);
+                double side = 4 * near;
+                if (which.Count == 1 || !(size > 0 && spaceWidth > 0 && side < double.PositiveInfinity))
+                {
+                    continue;
+                }
+                var last = new Dictionary<(int Across, int Down), int>(); // in each square
+                foreach (int i in which)
+                {
+                    double x = Chunks[i].X, y = Chunks[i].Y;
+                    if (!(Math.Abs(x) < 1e9 * side && Math.Abs(y) < 1e9 * side))
+                    {
+                        continue;
+                    }
+                    bool found = false;
+                    for (int p = (int)Math.Floor((x - near) / side); p <= (int)Math.Floor((x + near) / side); p++)
+                    {
+                        for (int q = (int)Math.Floor((y - near) / side); q <= (int)Math.Floor((y + near) / side); q++)
+                        {
+                            for (int k = last.GetValueOrDefault((p, q), -1); k >= 0 && !found; k = before[k])
+                            {
+                                double dx = x - Chunks[k].X, dy = y - Chunks[k].Y;
+                                found = dx * dx + dy * dy <= near * near;
+                            }
+                        }
+                    }
+                    if (found)
+                    {
+                        repeated.Add(i);
+                        continue;
+                    }
+                    var square = ((int)Math.Floor(x / side), (int)Math.Floor(y / side));
+                    before[i] = last.GetValueOrDefault(square, -1);
+                    last[square] = i;
+                }
+            }
+            return repeated;
         }
 
         /// <summary>A chunk as it would be without text rise.</summary>
         private TextChunk OnLine(int index)
         {
             TextChunk c = Chunks[index];
-            var (_, x, y) = _places[index];
+            var (_, x, y, _, _) = _places[index];
             return x == 0 && y == 0 ? c : c with { X = c.X - x, Y = c.Y - y, EndX = c.EndX - x, EndY = c.EndY - y };
         }
 
-        internal PageFont? GetFont(PdfDictionary? resources, string name)
+        /// <summary>
+        /// The font with a name in the resources, or <paramref name="missing"/> if it is not there;
+        /// null if it cannot be read.
+        /// </summary>
+        internal PageFont? GetFont(PdfDictionary? resources, string name, PdfDictionary? missing)
         {
-            if (resources is null || _reader.Resolve(resources.Get("Font")) is not PdfDictionary fonts
-                || _reader.Resolve(fonts.Get(name)) is not PdfDictionary font)
+            var fonts = _reader.Resolve(resources?.Get("Font")) as PdfDictionary;
+            PdfDictionary? font = _reader.Resolve(fonts?.Get(name)) as PdfDictionary ?? missing;
+            if (font is null)
             {
                 return null;
             }
@@ -629,6 +798,25 @@ public static class TextExtractor
         }
     }
 
+    /// <summary>
+    /// <paramref name="text"/> with the marks that were shown before it, which are on its first letter.
+    /// They follow that letter, but in right-to-left text, as seen from left to right, it follows them.
+    /// </summary>
+    private static string Marked(List<string> before, string text)
+    {
+        if (before.Count == 0)
+        {
+            return text;
+        }
+        if (UnicodeText.IsRtl(text))
+        {
+            return string.Concat(before) + text;
+        }
+        int letter = char.IsSurrogatePair(text, 0) ? 2 : 1;
+        return string.Concat(before.Where(other => !UnicodeText.IsMarks(other))) + text[..letter]
+            + string.Concat(before.Where(UnicodeText.IsMarks)) + text[letter..];
+    }
+
     internal static double[]? Numbers(IReadOnlyList<PdfObject> args, int count)
     {
         if (args.Count < count)
@@ -653,6 +841,13 @@ public static class TextExtractor
 
     private static int CompareDoubles(double a, double b) => a.CompareTo(b);
 
+    /// <summary>The length of a vector, to the last digit the same in every language, as double.Hypot is not.</summary>
+    internal static double Length(double x, double y) => Math.Sqrt(x * x + y * y);
+
+    /// <summary>A place on a line, to a millionth of a point: what starts at the same place in slanted text must not
+    /// get another order by what is lost in turning it.</summary>
+    private static double Along(double place) => Math.Abs(place) < 1e9 ? Math.Floor(place * 1e6 + 0.5) / 1e6 : place;
+
     /// <summary>Puts chunks in reading order: by direction, then lines top to bottom, then left to right.</summary>
     internal static string Layout(IReadOnlyList<TextChunk> chunks)
     {
@@ -666,7 +861,7 @@ public static class TextExtractor
             }
             double dx = chunk.EndX - chunk.X;
             double dy = chunk.EndY - chunk.Y;
-            double length = double.Hypot(dx, dy);
+            double length = Length(dx, dy);
             double ox = 1.0;
             double oy = 0.0;
             if (length > 1e-9)
@@ -679,8 +874,8 @@ public static class TextExtractor
             direction = ((direction % 360) + 360) % 360;
             // Distance from the line through the origin, perpendicular to the text: lines.
             double perpendicular = ox * chunk.Y - oy * chunk.X;
-            double start = ox * chunk.X + oy * chunk.Y + 0.0;
-            double end = ox * chunk.EndX + oy * chunk.EndY + 0.0;
+            double start = Along(ox * chunk.X + oy * chunk.Y);
+            double end = Along(ox * chunk.EndX + oy * chunk.EndY);
             placed.Add(new Placed(direction, 0.0 - perpendicular + 0.0, start, index, end, chunk));
         }
         // The index makes the order total, so the unstable sort gives the same order as Python's.
@@ -704,7 +899,8 @@ public static class TextExtractor
         double lineSize = 0;
         foreach (Placed item in placed)
         {
-            double tolerance = Math.Max(lineSize, item.Chunk.Size) * 0.5;
+            // Half of the larger size, as for raised text, but a large initial does not draw in the lines beside it.
+            double tolerance = Math.Min(Math.Max(lineSize, item.Chunk.Size) * 0.5, Math.Min(lineSize, item.Chunk.Size));
             if (lines.Count > 0 && item.Direction == lineDirection && item.Position - linePosition <= tolerance)
             {
                 lines[^1].Add(item);
@@ -729,17 +925,28 @@ public static class TextExtractor
                 return c != 0 ? c : a.Index.CompareTo(b.Index);
             });
             var text = new StringBuilder();
+            var marks = new List<string>(); // that the letter after them is under
             double? previousEnd = null;
-            foreach (Placed item in line)
+            for (int i = 0; i < line.Count; i++)
             {
+                Placed item = line[i];
                 string chunkText = item.Chunk.Text;
                 if (previousEnd is double prev && text.Length > 0 && text[^1] != ' ' && !chunkText.StartsWith(' ')
-                    && item.Start - prev > item.Chunk.SpaceWidth * 0.5
+                    && item.Start - prev > item.Chunk.Gap
                     && !UnicodeText.IsSign(char.ConvertToUtf32(chunkText, 0)))
                 {
                     text.Append(' ');
                 }
-                text.Append(chunkText);
+                double? next = i + 1 < line.Count ? line[i + 1].Start : null;
+                if ((next < item.End || text.Length == 0 && next == item.End) && UnicodeText.IsMarks(chunkText))
+                {
+                    marks.Add(chunkText);
+                }
+                else
+                {
+                    text.Append(Marked(marks, chunkText));
+                    marks.Clear();
+                }
                 previousEnd = previousEnd is double p ? Math.Max(p, item.End) : item.End;
             }
             if (lineIndex > 0)

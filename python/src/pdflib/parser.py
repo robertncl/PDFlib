@@ -46,7 +46,9 @@ LengthResolver = Callable[[PdfReference], PdfObject]
 # white space and comments; a token's regular characters; a name's characters up
 # to a '#' escape; a literal string's bytes up to the next one that needs care;
 # a hexadecimal string's digits and white space.
-_SKIP_RUN = re.compile(rb"(?:[\x00\t\n\x0c\r ]+|%[^\r\n]*)*")
+_SKIP_RUN = re.compile(  # some comments at a time: each takes memory
+    rb"[\x00\t\n\x0c\r ]*(?:%[^\r\n]*[\x00\t\n\x0c\r ]*){0,500}")
+_SKIPPED = b"\x00\t\n\x0c\r %"
 _REGULAR_RUN = re.compile(rb"[^\x00\t\n\x0c\r ()<>\[\]{}/%]*")
 _NAME_RUN = re.compile(rb"[^\x00\t\n\x0c\r ()<>\[\]{}/%#]*")
 _STRING_RUN = re.compile(rb"[^\\()\r]*")
@@ -74,8 +76,11 @@ class Parser:
         self.resolve = resolve
         self.end = len(data) if limit is None else max(0, min(limit, len(data)))
         self._depth = 0
-        #: How many more objects there may be in arrays and dictionaries.
+        #: How many more objects there may be in arrays and dictionaries, and escapes and parentheses in
+        #: strings and names: what has to be read piece by piece.
         self.left = 1 << 62
+        #: Whether this is a content stream, or a CMap: words in an array that are not objects are left out.
+        self.content = False
 
     # -- lexical level ---------------------------------------------------
 
@@ -84,8 +89,9 @@ class Parser:
 
     def skip_whitespace(self) -> None:
         """Skip white-space characters and comments (a '%' to the end of the line)."""
-        if self.pos < self.end:
-            self.pos = _SKIP_RUN.match(self.data, self.pos, self.end).end()
+        data, end = self.data, self.end
+        while self.pos < end and data[self.pos] in _SKIPPED:
+            self.pos = _SKIP_RUN.match(data, self.pos, end).end()  # type: ignore[union-attr]
 
     def at_end(self) -> bool:
         self.skip_whitespace()
@@ -164,6 +170,15 @@ class Parser:
                 return ref
         return number
 
+    def _parse_word(self) -> PdfObject | None:
+        """An object in an array of a content stream, or None for a word that is
+        not one: an operator, or a sign alone. There are no references."""
+        token = self.read_token()
+        if token in (b"true", b"false", b"null"):
+            return TRUE if token == b"true" else FALSE if token == b"false" else NULL
+        number = _parse_number(token)
+        return PdfReal(0.0) if number is _OUT_OF_RANGE else number
+
     def _try_reference(self, number: int) -> PdfReference | None:
         """After an integer, look ahead for ``g R``; rewind if it is not there."""
         saved = self.pos
@@ -185,6 +200,7 @@ class Parser:
             self.pos = end
             if end >= n or data[end] != 0x23:
                 break
+            self._count()
             if end + 2 < n and data[end + 1] in _HEX and data[end + 2] in _HEX:  # '#' and two hex digits
                 raw.append(int(data[end + 1 : end + 3], 16))
                 self.pos += 3
@@ -210,6 +226,9 @@ class Parser:
                 raise self.error("unterminated string", start)
             c = data[self.pos]
             self.pos += 1
+            if c == 0x29 and depth == 1:
+                return PdfString(bytes(out))
+            self._count()
             if c == 0x5C:  # backslash
                 if self.pos >= n:
                     raise self.error("unterminated string", start)
@@ -238,8 +257,6 @@ class Parser:
                 out.append(c)
             elif c == 0x29:
                 depth -= 1
-                if depth == 0:
-                    return PdfString(bytes(out))
                 out.append(c)
             elif c == 0x0D:  # any end-of-line marker reads as a single LF
                 if self.pos < n and data[self.pos] == 0x0A:
@@ -268,7 +285,7 @@ class Parser:
     def _count(self) -> None:
         self.left -= 1
         if self.left < 0:
-            raise self.error("too many objects")
+            raise self.error("too much to read piece by piece")
 
     def _enter(self) -> None:
         self._depth += 1
@@ -284,12 +301,20 @@ class Parser:
             self.skip_whitespace()
             if self.pos >= self.end:
                 raise self.error("unterminated array", start)
-            if self.data[self.pos] == 0x5D:  # ]
+            c = self.data[self.pos]
+            if c == 0x5D:  # ]
                 self.pos += 1
                 self._depth -= 1
                 return array
             self._count()
-            array.append(self.parse_object())
+            if not self.content or c in b"/(<[":
+                array.append(self.parse_object())
+            elif c in DELIMITERS:
+                self.pos += 1
+            else:
+                word = self._parse_word()
+                if word is not None:
+                    array.append(word)
 
     def _parse_dictionary(self) -> PdfDictionary:
         self._enter()

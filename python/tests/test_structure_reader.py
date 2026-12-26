@@ -6,6 +6,7 @@ import pytest
 
 from pdflib import Document, PdfReader, StructureContent, StructureElement, TrueTypeFont
 from pdflib import structure_reader
+from test_shared_objects import pdf, stream
 
 DATA = Path(__file__).resolve().parents[2] / "testdata"
 
@@ -123,6 +124,21 @@ def test_untagged_and_deep(monkeypatch):
     while element.children:
         element, depth = element.children[0], depth + 1
     assert depth < 50
+
+
+def test_spaces_between_pieces():
+    # The widths of the glyphs of a Type 3 font say how much room is a space, as its matrix may be any; and in the
+    # other font code 32 has a width that no space has.
+    content = "/P <</MCID 0>> BDC BT /F0 .125 Tf (AB) Tj 13 0 Td (C) Tj 9 0 Td (D) Tj 10 -20 Td " \
+              "/F1 10 Tf (AB) Tj 11 0 Td (C) Tj 7 0 Td (D) Tj ET EMC"
+    reader = PdfReader(pdf({
+        5: stream("", content), 6: "<</Type/StructTreeRoot/K 7 0 R/ParentTree<</Nums[0[7 0 R]]>>>>",
+        7: "<</Type/StructElem/S/P/P 6 0 R/Pg 10 0 R/K 0>>",
+        20: "<</Type/Font/Subtype/Type3/FontMatrix[1 0 0 1 0 0]/FirstChar 65/Widths[48 48 48 48]>>",
+        21: "<</Type/Font/Subtype/Type1/BaseFont/X/FirstChar 32/Widths[2000]/FontDescriptor<</MissingWidth 500>>>>"},
+        catalog="/StructTreeRoot 6 0 R/MarkInfo<</Marked true>>",
+        page="/StructParents 0/Contents 5 0 R/Resources<</Font<</F0 20 0 R/F1 21 0 R>>>>"))
+    assert reader.structure_text(reader.structure()[0]) == "ABC D ABC D"
 
 
 def test_layer_marks_do_not_hide_content():

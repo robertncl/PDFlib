@@ -32,7 +32,8 @@ same calls produce byte-identical files in every language.
 | Digital signatures: sign (PAdES B-B; RSA PKCS #1 v1.5, RSA-PSS, or ECDSA on P-256/P-384/P-521) and verify; RFC 3161 time stamps on signatures (B-T) and documents; validation data in a DSS (B-LT, B-LTA); certification (DocMDP) | ✅ | ✅ | ✅ |
 | Tables: wrapped cells, column and row spans, repeated headers, page breaks, rows split across pages | ✅ | ✅ | ✅ |
 | Barcodes: Code 128, QR Code | ✅ | ✅ | ✅ |
-| Text extraction from predefined CJK CMaps (Shift-JIS, EUC, GBK, GB 18030, Big5, UHC, UTF-8/16/32) | ✅ | ✅ | ✅ |
+| Text extraction from Chinese, Japanese and Korean fonts without ToUnicode: Adobe's CMaps and character collections | ✅ | ✅ | ✅ |
+| Text extraction from embedded fonts without ToUnicode: encodings, glyph names and characters in Type 1, CFF, TrueType and OpenType programs | ✅ | ✅ | ✅ |
 | Tagged PDF: structure tree, reading order, alternate text, artifacts, language; links, annotations and form fields | ✅ | ✅ | ✅ |
 | Reading the structure tree and the text of its elements; role maps | ✅ | ✅ | ✅ |
 | Tagging what is added to an existing tagged file | ✅ | ✅ | ✅ |
@@ -83,11 +84,15 @@ objects deep stops being followed, so a hostile file cannot overflow the stack;
 the stream is then read up to its `endstream`. Cross-reference streams and object
 streams may list no more objects than the file has bytes (or 262,144, if that is more),
 since a few hundred compressed bytes could otherwise claim millions of them; and decoded
-object streams are kept for reuse only up to 64 MiB in all. Each object is parsed only up
+object streams are kept for reuse only up to 64 MiB in all. What is read from object streams is
+limited as well, to about a million objects and four more for each byte of the file, where 16
+bytes count as an object, and so does an escape or a parenthesis in a string: many times what
+real files hold. Each object is parsed only up
 to the start of the next one (by the cross-reference offsets, or by the object
 headers found when the file is repaired), so a damaged object such as an
 unterminated string cannot make every object scan the rest of the file; reading
-or repairing a file takes time linear in its size. Malformed input raises
+or repairing a file takes time linear in its size. An object that is too damaged to read is
+tried once, however many others name it. Malformed input raises
 `PdfSyntaxError` (`PdfSyntaxException`), including names containing `#00` and
 numbers too large for a double. A string that many objects share (an outline
 title, a field value) is turned into text once, so every use shares one copy.
@@ -134,38 +139,57 @@ Java: `reader.extractText(0)`, `reader.extractChunks(0)`. .NET: `reader.ExtractT
 
 The extractor runs the page's content stream, places each piece of text on the
 page, and reads the pieces back in lines, top to bottom and left to right; it
-adds a space where a gap is wider than about half a space. It follows form
-XObjects, and handles rotated text, text rise, kerning and word spacing. Text
-comes from ToUnicode maps when a font has one; otherwise from the font's
-encoding (Standard, WinAnsi, MacRoman, the Symbol font's, with `Differences`
-and Adobe glyph names, including `uniXXXX` and `uXXXXX`). Composite (Type 0)
-fonts are read through their embedded CMaps and Identity-H/V.
+adds a space where a gap is wider than about half a space (an eighth of the font
+size at most). It follows form XObjects, and handles rotated text, text rise,
+kerning and word spacing. A Type 3 font may draw its glyphs at any scale, so the
+`size` of its text is judged by how wide they are.
+
+Text comes from ToUnicode maps when a font has one; otherwise from the font's
+encoding (Standard, WinAnsi, MacRoman, those of Symbol and ZapfDingbats, with
+`Differences` and the names of the Adobe Glyph List, of TeX fonts, and made of
+others, such as `f_i`, `a.sc`, `uniXXXX` and `uXXXXX`). Composite (Type 0) fonts
+are read through their CMap, in the file or known by its name, and the text of
+their character collection (see below).
+
+Where the PDF is silent, the program of an embedded font often is not: the
+extractor reads the encoding and the glyph names of Type 1 and CFF fonts, and the
+`cmap` and `post` tables of TrueType and OpenType ones (with `CIDToGIDMap`, if the
+font has one). What a simple font still does not say is read by the code, as if it
+were text, and a font that the page lacks is read as Helvetica, as viewers show it.
+A glyph that is still not known leaves a gap between the texts on its two sides.
+
+Text shown two or more times at the same place, to look bold, is there once in
+`extract_text`, and marks that a file shows before their letter follow it.
 
 `extract_text` gives right-to-left lines in reading order, and uses `ActualText` where a file has
 it. The order is worked out from the letters on the line, as a PDF does not record it, so a line
 that mixes both directions can come out differently from how it was written. `extract_chunks` gives
 the characters from left to right, as they are drawn.
 
-Without a ToUnicode map, text in the predefined CJK CMaps (ISO 32000-1 Table 118) is also read:
+Chinese, Japanese and Korean fonts often have no ToUnicode map, but name a CMap or a character
+collection that readers have to know. The library has tables for these, made from Adobe's files
+(see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)) and the same in all three languages:
 
-- Unicode: UCS-2, UTF-16, UTF-8, UTF-32;
-- Shift-JIS (`90ms-RKSJ-H` and the other RKSJ CMaps) and EUC-JP;
-- the 7-bit JIS, GB and KSC forms (`H`, `GB-H`, `KSC-H`);
-- GBK and GB 18030;
-- Big Five, including HKSCS;
-- Korean EUC and UHC.
+- the CMaps in ISO 32000-1 Table 118 and the others that Adobe has: Unicode (UCS-2, UTF-8, UTF-16
+  and UTF-32), Shift-JIS, EUC, JIS, GB 2312, GBK, GB 18030, Big Five with the characters of Hong
+  Kong, CNS 11643, KS X 1001, UHC and Johab;
+- the text of the characters in the collections Adobe-Japan1, GB1, CNS1, Korea1 and KR, for fonts
+  that have Identity-H, or a CMap in the file.
 
-The codes are split by the encoding's byte structure and decoded with the platform's own codecs:
-Python codecs, Java charsets, .NET code pages. So no Adobe CMap data ships with the library. The
-three languages give the same text, and PDFBox and PdfPig agree on the CMaps they support. .NET
-has no HKSCS code page, so it reads HKSCS CMaps as plain Big Five.
+A CMap in the file may be based on another one (`UseCMap`). Characters for vertical writing, such as
+turned brackets, are read as the ordinary ones. The tables add 0.3 MB to a package, and each is
+loaded when a font first needs it.
 
-The CID of each code is not known without the CMap data, so glyph widths there fall back to the
-font's default width. That only affects how spaces between words are inferred.
+Vertical lines are read from top to bottom, and one after the other from right to left. A font has
+them if its CMap says so (`WMode`), as those with names that end in `-V` do, and its `DW2` and `W2`
+say how far down each character goes. In `extract_chunks`, a vertical chunk goes from the top to the
+bottom of its text, in the middle of the line. Numbers or letters set across a vertical line are
+lines of their own.
 
-Not yet: CNS-EUC and Johab CMaps; Identity-H fonts with neither ToUnicode nor an embedded `cmap`,
-which need Adobe's CID-to-Unicode tables; Type 3 glyph
-procedures, and text in annotations. Marked content with an `ActualText` gives that text in
+Not yet: Type 3 glyph
+procedures, and text in annotations. An Identity-H font gives no text if neither
+ToUnicode, nor its program, nor one of these collections says what its glyphs are. Marked
+content with an `ActualText` gives that text in
 place of what its glyphs map to. For untrusted
 files, the work for one page is capped at two million content operators and
 256 MiB of content (`MAX_CONTENT_BYTES`), counting a form's content each time it
@@ -174,7 +198,9 @@ and neither can a small form of white space drawn again and again. Long operands
 long strings, fonts and CMaps count as more operators, by the work they are. Each
 content stream, form and CMap is decoded once per page, however often the page uses
 it. Of one CMap, at most 262,144 codes are read, and one operator may have about a
-million operands.
+million operands, where escapes in strings and stray delimiters count, too. Font programs
+have a limit of their own for each page, and those beyond it are left unread, as if the
+fonts were not embedded.
 
 ## Extracting images
 
@@ -1254,7 +1280,9 @@ The page's content is rewritten when the document is saved:
 - **Text.** Glyphs whose boxes touch an area (the advance width, and from 0.2
   em below the baseline to 0.8 em above it) are taken out of the string. A
   `TJ` adjustment the width of each glyph removed takes its place, so the
-  text after it stays where it was.
+  text after it stays where it was. In vertical lines, the box is as wide as
+  the character and goes down as far as the next one, and lies where the font's
+  `DW2` and `W2` put the character.
 - **Images.** An 8-bit image in gray, RGB or CMYK (also ICC-based, indexed,
   separation, calibrated or Lab), and a 1-bit image or mask of one component, gets a copy with the pixels under the area set
   to zero, its soft mask or stencil mask too; its alternates are dropped. A JPEG, JPEG 2000, JBIG2 or fax image is decoded for

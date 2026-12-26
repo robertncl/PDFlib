@@ -28,8 +28,13 @@ public final class Parser {
     private final int end;
     private int pos;
     private int depth;
-    /** How many more objects there may be in arrays and dictionaries. */
+    /**
+     * How many more objects there may be in arrays and dictionaries, and escapes and parentheses in
+     * strings and names: what has to be read piece by piece.
+     */
     long left = Long.MAX_VALUE;
+    /** Whether this is a content stream, or a CMap: words in an array that are not objects are left out. */
+    boolean content;
 
     public Parser(byte[] data) {
         this(data, 0, null);
@@ -232,6 +237,23 @@ public final class Parser {
         return number;
     }
 
+    /**
+     * An object in an array of a content stream, or null for a word that is not one: an operator,
+     * or a sign alone. There are no references.
+     */
+    private PdfObject parseWord() {
+        String token = readToken();
+        return switch (token) {
+            case "true" -> PdfBoolean.TRUE;
+            case "false" -> PdfBoolean.FALSE;
+            case "null" -> PdfNull.INSTANCE;
+            default -> {
+                PdfObject number = parseNumber(token);
+                yield number == OUT_OF_RANGE ? new PdfReal(0) : number;
+            }
+        };
+    }
+
     /** After an integer, looks ahead for {@code g R}; rewinds if it is not there. */
     private PdfReference tryReference(long number) {
         int saved = pos;
@@ -282,6 +304,9 @@ public final class Parser {
         while (pos < end && isRegular(at(pos))) {
             int c = at(pos);
             int value;
+            if (c == '#') {
+                count();
+            }
             if (c == '#' && pos + 2 < end && hexValue(at(pos + 1)) >= 0 && hexValue(at(pos + 2)) >= 0) {
                 value = hexValue(at(pos + 1)) * 16 + hexValue(at(pos + 2));
                 pos += 3;
@@ -325,6 +350,12 @@ public final class Parser {
                 throw new PdfSyntaxException("unterminated string", start);
             }
             int c = at(pos++);
+            if (c == ')' && depthOfParens == 1) {
+                return new PdfString(out.toArray());
+            }
+            if (c == '\\' || c == '(' || c == ')' || c == '\r') {
+                count();
+            }
             if (c == '\\') {
                 if (pos >= n) {
                     throw new PdfSyntaxException("unterminated string", start);
@@ -359,9 +390,7 @@ public final class Parser {
                 depthOfParens++;
                 out.add(c);
             } else if (c == ')') {
-                if (--depthOfParens == 0) {
-                    return new PdfString(out.toArray());
-                }
+                depthOfParens--;
                 out.add(c);
             } else if (c == '\r') { // any end-of-line marker reads as a single LF
                 if (pos < n && at(pos) == '\n') {
@@ -407,7 +436,7 @@ public final class Parser {
 
     void count() {
         if (--left < 0) {
-            throw error("too many objects");
+            throw error("too much to read piece by piece");
         }
     }
 
@@ -427,13 +456,23 @@ public final class Parser {
             if (pos >= end) {
                 throw new PdfSyntaxException("unterminated array", start);
             }
-            if (at(pos) == ']') {
+            int c = at(pos);
+            if (c == ']') {
                 pos++;
                 depth--;
                 return array;
             }
             count();
-            array.add(parseObject());
+            if (!content || c == '/' || c == '(' || c == '<' || c == '[') {
+                array.add(parseObject());
+            } else if (isDelimiter(c)) {
+                pos++;
+            } else {
+                PdfObject word = parseWord();
+                if (word != null) {
+                    array.add(word);
+                }
+            }
         }
     }
 

@@ -127,28 +127,40 @@ class TextExtractorTest {
                 "2 begincodespacerange <00> <80> <8140> <FFFF> endcodespacerange\n"
                 + "1 beginbfrange <8141> <8143> [<0041> <0042>] endbfrange\n"
                 + "1 beginbfrange <20> <22> <0061> endbfrange\n"
-                + "1 beginbfrange <0000> <FFFF> <0041> endbfrange\n" // spans more than its last byte: ignored
+                + "1 beginbfrange <0002> <0001> <0041> endbfrange\n" // ends before it starts: ignored
                 + "1 begincidrange <8140> <817F> 633 endcidrange\n"));
         byte[] data = {0x20, (byte) 0x81, 0x41, 0x21};
         assertEquals(1, cmap.spaces.size(data, 0));
         assertEquals(2, cmap.spaces.size(data, 1));
-        assertEquals("A", cmap.text(CMap.key(2, 0x8141)));
-        assertEquals("B", cmap.text(CMap.key(2, 0x8142)));
-        assertNull(cmap.text(CMap.key(2, 0x8143)));
-        assertEquals("a", cmap.text(CMap.key(1, 0x20)));
-        assertEquals("c", cmap.text(CMap.key(1, 0x22)));
-        assertNull(cmap.text(CMap.key(2, 0)));
+        assertEquals("A", cmap.text(2, 0x8141));
+        assertEquals("B", cmap.text(2, 0x8142));
+        assertNull(cmap.text(2, 0x8143)); // the array is shorter than the range
+        assertEquals("a", cmap.text(1, 0x20));
+        assertEquals("c", cmap.text(1, 0x22));
+        assertNull(cmap.text(2, 1));
+        assertNull(cmap.text(2, 2));
         assertEquals(634, cmap.cid(CMap.key(2, 0x8141)));
     }
 
     @Test
     void glyphNames() {
-        assertEquals("Á", GlyphNames.text("Aacute"));
-        assertEquals("a", GlyphNames.text("a.sc"));
-        assertEquals("AB", GlyphNames.text("uni00410042"));
-        assertEquals("😀", GlyphNames.text("u1F600"));
-        assertNull(GlyphNames.text("uniD800"));
-        assertNull(GlyphNames.text("nonsense"));
+        assertEquals("Á", GlyphNames.text("Aacute", false));
+        assertEquals("a", GlyphNames.text("a.sc", false));
+        assertEquals("AB", GlyphNames.text("uni00410042", false));
+        assertEquals("😀", GlyphNames.text("u1F600", false));
+        assertNull(GlyphNames.text("uniD800", false));
+        assertNull(GlyphNames.text("nonsense", false));
+        assertEquals("fi", GlyphNames.text("f_nonsense_i", false));
+        assertEquals("ab", GlyphNames.text("_a__b_", false));
+        // Each glyph shown can ask again, so names have limits: 127 characters, and four parts that are not known.
+        assertEquals("A".repeat(31), GlyphNames.text("uni" + "0041".repeat(31), false));
+        assertNull(GlyphNames.text("uni" + "0041".repeat(32), false));
+        assertEquals("a".repeat(64), GlyphNames.text("a" + "_a".repeat(63), false));
+        assertNull(GlyphNames.text("a" + "_a".repeat(63) + ".", false));
+        assertEquals("a", GlyphNames.text("a" + "_?".repeat(4), false));
+        assertNull(GlyphNames.text("a" + "_?".repeat(5), false));
+        assertEquals("a", GlyphNames.text("a_uniD800_uD800_u41_?", false));
+        assertNull(GlyphNames.text("a_uniD800_uD800_u41_?_uni", false));
     }
 
     static PdfDictionary form(PdfDictionary resources) {
@@ -211,6 +223,40 @@ class TextExtractorTest {
         TextChunk chunk = new PdfReader(data).extractChunks(0).get(0);
         assertEquals("AB", chunk.text());
         assertEquals(20.0, chunk.endX(), 1e-9); // two glyphs, each 100 * 0.01 * 10 points wide
+    }
+
+    @Test
+    void howLargeTypeAndItsSpacesAre() {
+        // The matrix of a Type 3 font may be any, so the widths of its glyphs say how large they look. In the third
+        // font code 32 is another glyph, so its width is not that of a space.
+        String content = "BT /F0 .125 Tf (AB) Tj 0 -20 Td /F1 10 Tf (!) Tj 0 -20 Td /F2 10 Tf ( ) Tj 0 -20 Td"
+                + " /F3 160 Tf (A) Tj ET";
+        SharedObjectsTest.Pdf pdf = new SharedObjectsTest.Pdf()
+                .put(5, "<</Length " + content.length() + ">>stream\n" + content + "\nendstream")
+                .put(20, "<</Type/Font/Subtype/Type3/FontMatrix[1 0 0 1 0 0]/FirstChar 65/Widths[32 64 0 (x) 48]>>")
+                .put(21, "<</Type/Font/Subtype/Type3/FontMatrix[.0078125 0 0 .0078125 0 0]/FirstChar 32/Widths[48 96]>>")
+                .put(22, "<</Type/Font/Subtype/Type1/BaseFont/X/FirstChar 32/Widths[875]"
+                        + "/Encoding<</Differences[32/Lslash]>>>>")
+                .put(23, "<</Type/Font/Subtype/Type3/FontMatrix[-.0009765625 0 0 1 0 0]/FirstChar 65/Widths[64]>>");
+        pdf.page = "/Contents 5 0 R/Resources<</Font<</F0 20 0 R/F1 21 0 R/F2 22 0 R/F3 23 0 R>>>>";
+        assertEquals(List.of(new TextChunk("AB", 0, 0, 12, 0, 12, 3), new TextChunk("!", 0, -20, 7.5, -20, 10, 3.75),
+                new TextChunk("\u0141", 0, -40, 8.75, -40, 10, 2.5), new TextChunk("A", 0, -60, -10, -60, 20, 5)),
+                pdf.open().extractChunks(0));
+    }
+
+    @Test
+    void glyphsThatNothingSaysWhatTheyAre() {
+        // Between pieces of text they leave a gap. A string without any other glyphs is one piece without text.
+        String content = "BT /F0 10 Tf (\\001AB\\001\\001C\\001) Tj 0 -20 Td (\\001\\001) Tj 0 -20 Td (A\\002B) Tj"
+                + " 0 -20 Td (\\002A\\001) Tj ET";
+        SharedObjectsTest.Pdf pdf = new SharedObjectsTest.Pdf()
+                .put(5, "<</Length " + content.length() + ">>stream\n" + content + "\nendstream")
+                .put(20, "<</Type/Font/Subtype/Type1/BaseFont/X/FirstChar 1/Widths[250 100]"
+                        + "/FontDescriptor<</MissingWidth 500>>>>");
+        pdf.page = "/Contents 5 0 R/Resources<</Font<</F0 20 0 R>>>>";
+        assertEquals(List.of(new TextChunk("AB", 2.5, 0, 12.5, 0, 10, 5), new TextChunk("C", 17.5, 0, 22.5, 0, 10, 5),
+                new TextChunk("", 0, -20, 5, -20, 10, 5), new TextChunk("AB", 0, -40, 11, -40, 10, 5),
+                new TextChunk("A", 0, -60, 6, -60, 10, 5)), pdf.open().extractChunks(0));
     }
 
     private static PdfReader pageWith(PdfWriter writer, PdfObject contents, PdfDictionary resources) {

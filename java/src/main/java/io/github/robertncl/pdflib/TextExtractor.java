@@ -3,6 +3,7 @@ package io.github.robertncl.pdflib;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.BitSet;
 import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -44,9 +45,21 @@ public final class TextExtractor {
     static long maxContentBytes = MAX_CONTENT_BYTES; // tests lower it
     static final int MAX_FORM_DEPTH = 16;
     static final int MAX_STATE_DEPTH = 256;
+    /** For the font programs of a page: their codes and glyphs, and a part of the bytes that are decoded and kept. */
+    private static final int MAX_PROGRAM_WORK = 1 << 23;
     private static final int FONT_WORK = 100;
+    private static final double NEAR = 0.1; // of the font size: text shown again this near is the same, made to look bold
     static final double[] IDENTITY = {1, 0, 0, 1, 0, 0};
     private static final PdfName FORM = new PdfName("Form");
+    /** Shown for a font that the resources do not have, as viewers do. */
+    private static final PdfDictionary DEFAULT_FONT = new PdfDictionary();
+
+    static {
+        DEFAULT_FONT.put("Type", new PdfName("Font"));
+        DEFAULT_FONT.put("Subtype", new PdfName("Type1"));
+        DEFAULT_FONT.put("BaseFont", new PdfName("Helvetica"));
+        DEFAULT_FONT.put("Encoding", new PdfName("WinAnsiEncoding"));
+    }
 
     private TextExtractor() {
     }
@@ -92,6 +105,12 @@ public final class TextExtractor {
         double leading;
         double rise;
 
+        /** The text matrix {@code distance} further on: along the line, but up in vertical writing (9.4.4). */
+        double[] moved(double distance, double[] tm) {
+            boolean vertical = font != null && font.isVertical();
+            return multiply(vertical ? translate(0, distance) : translate(distance * scale, 0), tm);
+        }
+
         TextState copy() {
             TextState other = new TextState();
             other.font = font;
@@ -124,7 +143,8 @@ public final class TextExtractor {
     record Mark(int form, long mcid) {
     }
 
-    private record Place(int line, double riseX, double riseY) {
+    /** The line of a chunk, how far it is above that, and the direction of the line. */
+    private record Place(int line, double riseX, double riseY, double dx, double dy) {
     }
 
     /** Text on one line of the content, with its marked content. */
@@ -151,13 +171,17 @@ public final class TextExtractor {
         long operations;
         final Deque<Integer> formStack = new ArrayDeque<>();
         long contentBytes;
+        long programWork; // for the programs of fonts, on top of the content's
         // What was read for the page, by the object it was read from: fonts, decoded streams, CMaps, and arrays
         // that fonts share. Null for what cannot be read.
         private final Map<PdfDictionary, PageFont> fonts = new IdentityHashMap<>();
         private final Map<PdfStream, byte[]> decoded = new IdentityHashMap<>();
         private final Map<PdfStream, CMap> cmaps = new IdentityHashMap<>();
         private final Map<PdfArray, Map<Integer, String>> differences = new IdentityHashMap<>();
-        private final Map<PdfArray, PageFont.CidWidths> cidWidths = new IdentityHashMap<>();
+        private final Map<PdfArray, PageFont.CidMetrics> cidWidths = new IdentityHashMap<>();
+        private final Map<PdfArray, PageFont.CidMetrics> cidHeights = new IdentityHashMap<>();
+        private final Map<PdfStream, FontProgram> programs = new IdentityHashMap<>();
+        private final Map<PdfStream, byte[]> glyphNumbers = new IdentityHashMap<>();
 
         Extractor(PdfReader reader) {
             this.reader = reader;
@@ -211,14 +235,51 @@ public final class TextExtractor {
             return names;
         }
 
-        PageFont.CidWidths cidWidths(PdfArray array) {
-            PageFont.CidWidths widths = cidWidths.get(array);
-            if (widths == null) {
+        /** What an array has for CIDs: their widths, or the three numbers of each for vertical lines. */
+        PageFont.CidMetrics cidMetrics(PdfArray array, int count) {
+            Map<PdfArray, PageFont.CidMetrics> known = count == 1 ? cidWidths : cidHeights;
+            PageFont.CidMetrics metrics = known.get(array);
+            if (metrics == null) {
                 count(array.size() / 8);
-                widths = new PageFont.CidWidths(reader, array);
-                cidWidths.put(array, widths);
+                metrics = new PageFont.CidMetrics(reader, array, count);
+                known.put(array, metrics);
             }
-            return widths;
+            return metrics;
+        }
+
+        /**
+         * What the program of a font says; null if it cannot be read. Text can be read without it, so
+         * once the page has done much work for programs, the others count as if they could not be.
+         */
+        FontProgram program(PdfStream stream) {
+            if (!programs.containsKey(stream)) {
+                FontProgram program = null;
+                if (programWork < MAX_PROGRAM_WORK) {
+                    FontProgram.Kept.Entry entry = reader.programs.get(stream);
+                    program = entry.program();
+                    programWork += entry.work();
+                }
+                programs.put(stream, program);
+            }
+            return programs.get(stream);
+        }
+
+        /** The glyphs of the CIDs in a {@code CIDToGIDMap} (9.7.4.2), of two bytes each; null if it cannot be read. */
+        byte[] glyphNumbers(PdfStream stream) {
+            if (!glyphNumbers.containsKey(stream)) {
+                byte[] data = null;
+                if (programWork < MAX_PROGRAM_WORK) {
+                    try {
+                        data = reader.decodeStream(stream);
+                        programWork += data.length / 32;
+                        data = Arrays.copyOf(data, Math.min(data.length, 1 << 17));
+                    } catch (PdfException e) {
+                        programWork += FontProgram.DAMAGED_WORK;
+                    }
+                }
+                glyphNumbers.put(stream, data);
+            }
+            return glyphNumbers.get(stream);
         }
 
         void run(byte[] data, PdfDictionary resources, double[] ctm) {
@@ -261,7 +322,7 @@ public final class TextExtractor {
                     }
                     case "Tf" -> {
                         if (args.size() >= 2 && args.get(args.size() - 2) instanceof PdfName name) {
-                            ts.font = font(resources, name.getValue());
+                            ts.font = font(resources, name.getValue(), DEFAULT_FONT);
                             Double size = number(args.get(args.size() - 1));
                             ts.size = size != null ? size : 0.0;
                         }
@@ -327,8 +388,7 @@ public final class TextExtractor {
                                 } else {
                                     Double adjust = number(item);
                                     if (adjust != null && ts.font != null) {
-                                        double tx = -adjust / 1000 * ts.size * ts.scale;
-                                        tm = multiply(translate(tx, 0), tm);
+                                        tm = ts.moved(-adjust / 1000 * ts.size, tm);
                                     }
                                 }
                             }
@@ -407,11 +467,29 @@ public final class TextExtractor {
             count(data.length / 4);
             StringBuilder parts = new StringBuilder();
             long units = 0; // of long texts that single codes stand for
-            double[] sizeMatrix = {ts.size * ts.scale, 0, 0, ts.size, 0, ts.rise};
-            double[] start = multiply(multiply(sizeMatrix, tm), ctm);
+            double gap = actual == null ? Math.min(font.space * 0.5, font.em * 0.125) : Double.POSITIVE_INFINITY;
+            double[] start = tm;
+            double[] end = tm;
+            boolean whole = true;
             PageFont.Glyphs glyphs = font.glyphs(data);
             while (glyphs.next()) {
                 String shown = glyphs.text();
+                double spacing = ts.charSpacing + (glyphs.isSpace() ? ts.wordSpacing : 0.0);
+                double[] next = ts.moved(glyphs.advance() * ts.size + spacing, end);
+                if (shown == null) {
+                    if (Math.abs(glyphs.advance()) > gap) {
+                        // Nothing says what this glyph stands for, but it leaves a gap: what follows is another piece.
+                        if (parts.length() > 0) {
+                            count(1);
+                            add(parts.toString(), ts, start, end, ctm);
+                            parts.setLength(0);
+                            whole = false;
+                        }
+                        start = next;
+                    }
+                    end = next;
+                    continue;
+                }
                 if (shown.length() > 1) {
                     units += shown.length();
                     if (units / 4 > maxOperations) {
@@ -420,30 +498,48 @@ public final class TextExtractor {
                     shown = UnicodeText.toVisual(shown);
                 }
                 parts.append(shown);
-                double spacing = ts.charSpacing + (glyphs.isSpace() ? ts.wordSpacing : 0.0);
-                double tx = (glyphs.width() * ts.size + spacing) * ts.scale;
-                tm = multiply(translate(tx, 0), tm);
+                end = next;
             }
             count(units / 4);
-            double[] end = multiply(multiply(sizeMatrix, tm), ctm);
+            if (parts.length() > 0 || whole) {
+                add(parts.toString(), ts, parts.length() > 0 ? start : tm, end, ctm);
+            }
+            return end;
+        }
+
+        /** Keeps text that starts at one text matrix, and ends at the other. */
+        private void add(String text, TextState ts, double[] tm, double[] endTm, double[] ctm) {
+            PageFont font = ts.font;
+            double[] sizeMatrix = {ts.size * ts.scale, 0, 0, ts.size, 0, ts.rise};
+            double[] start = multiply(multiply(sizeMatrix, tm), ctm);
+            double[] end = multiply(multiply(sizeMatrix, endTm), ctm);
             // The size on the page: the length of the text space's vertical unit.
-            double size = Math.hypot(start[2], start[3]);
-            double spaceWidth = font.space * Math.hypot(start[0], start[1]);
-            String text = parts.toString();
+            double size = length(start[2], start[3]) * font.em;
+            double dx = font.isVertical() ? -start[2] : start[0]; // the line, but for its length
+            double dy = font.isVertical() ? -start[3] : start[1];
+            double spaceWidth = font.space * length(dx, dy);
+            if (!Double.isFinite(start[4] + start[5] + end[4] + end[5] + size + spaceWidth)) {
+                return; // so far out, or so large, that numbers cannot say where it is
+            }
             double riseX = ts.rise * (tm[2] * ctm[0] + tm[3] * ctm[2]);
             double riseY = ts.rise * (tm[2] * ctm[1] + tm[3] * ctm[3]);
             if (actual != null) {
                 if (actualChunk >= 0) { // the text is there already
                     widen(actualChunk, start[4] - riseX, start[5] - riseY, end[4] - riseX, end[5] - riseY);
-                    return tm;
+                    return;
                 }
                 text = UnicodeText.toVisual(actual);
                 actualChunk = chunks.size();
             }
             chunks.add(new TextChunk(text, start[4], start[5], end[4], end[5], size, spaceWidth));
             marks.add(innermost());
-            places.add(new Place(line, riseX, riseY));
-            return tm;
+            double length = Math.sqrt(dx * dx + dy * dy);
+            if (length == 0) { // text without a size has the direction in which it goes
+                dx = end[4] - start[4];
+                dy = end[5] - start[5];
+                length = Math.sqrt(dx * dx + dy * dy);
+            }
+            places.add(new Place(line, riseX, riseY, length == 0 ? 0 : dx / length, length == 0 ? 0 : dy / length));
         }
 
         /**
@@ -487,40 +583,39 @@ public final class TextExtractor {
          * and connected letters may be above the line.
          */
         List<Piece> pieces() {
+            BitSet repeated = repeated();
             List<Piece> out = new ArrayList<>();
             List<StringBuilder> texts = new ArrayList<>(); // of each piece
             List<Integer> waiting = new ArrayList<>(); // marks shown before the letter they are on
             int last = -1; // a chunk with the line and marked content of the last piece
-            double end = 0; // where that ends, along the line from where it started
+            double ox = 0; // its direction
+            double oy = 0;
+            double end = 0; // where it ends, in that direction from where it started
             for (int i = 0; i <= chunks.size(); i++) {
                 if (!waiting.isEmpty() && !together(waiting.get(0), i)) { // no letter came
                     out.add(new Piece(onLine(waiting.get(0)), marks.get(waiting.get(0))));
-                    texts.add(taken(waiting));
+                    texts.add(new StringBuilder(String.join("", taken(waiting))));
                     last = -1;
                 }
-                if (i == chunks.size() || chunks.get(i).text().isEmpty()) {
+                if (i == chunks.size() || chunks.get(i).text().isEmpty() || repeated.get(i)) {
                     continue;
                 }
                 TextChunk chunk = onLine(i);
-                double dx = chunk.endX() - chunk.x();
-                double dy = chunk.endY() - chunk.y();
-                double width = Math.sqrt(dx * dx + dy * dy);
-                boolean isMark = width <= 1e-9 || UnicodeText.isMarks(chunk.text());
+                double dx = places.get(i).dx();
+                double dy = places.get(i).dy();
+                double width = dx * (chunk.endX() - chunk.x()) + dy * (chunk.endY() - chunk.y());
+                boolean isMark = width <= 1e-9 || UnicodeText.isMarks(chunk.text()); // or it goes back
                 if (last >= 0 && together(last, i)) {
                     TextChunk first = out.get(out.size() - 1).chunk();
-                    dx = first.endX() - first.x();
-                    dy = first.endY() - first.y();
-                    double length = Math.sqrt(dx * dx + dy * dy);
-                    double ox = dx / length;
-                    double oy = dy / length;
                     double start = ox * (chunk.x() - first.x()) + oy * (chunk.y() - first.y());
-                    if (0.0 <= start && start <= end + chunk.spaceWidth() * 0.5) {
-                        if (start + width > end && !isMark) {
-                            end = start + width;
+                    if (0.0 <= start && start <= end + chunk.gap()) {
+                        double stop = ox * (chunk.endX() - first.x()) + oy * (chunk.endY() - first.y());
+                        if (stop > end && !isMark) {
+                            end = stop;
                             out.set(out.size() - 1, new Piece(
                                     placed(first, first.x(), first.y(), chunk.endX(), chunk.endY()), marks.get(i)));
                         }
-                        texts.get(texts.size() - 1).append(taken(waiting)).append(chunk.text());
+                        texts.get(texts.size() - 1).append(marked(taken(waiting), chunk.text()));
                         continue;
                     }
                 }
@@ -529,8 +624,10 @@ public final class TextExtractor {
                     continue;
                 }
                 out.add(new Piece(chunk, marks.get(i)));
-                texts.add(taken(waiting).append(chunk.text()));
+                texts.add(new StringBuilder(marked(taken(waiting), chunk.text())));
                 last = i;
+                ox = dx;
+                oy = dy;
                 end = width;
             }
             for (int i = 0; i < out.size(); i++) {
@@ -548,13 +645,61 @@ public final class TextExtractor {
         }
 
         /** The texts of the chunks waiting, which then wait no more. */
-        private StringBuilder taken(List<Integer> waiting) {
-            StringBuilder text = new StringBuilder();
-            for (int i : waiting) {
-                text.append(chunks.get(i).text());
-            }
+        private List<String> taken(List<Integer> waiting) {
+            List<String> texts = waiting.stream().map(i -> chunks.get(i).text()).toList();
             waiting.clear();
-            return text;
+            return texts;
+        }
+
+        private record Kind(String text, double size, double spaceWidth, Mark mark) {
+        }
+
+        /** The chunks that show the same text as one before them, of the same size and at nearly the same place. */
+        private BitSet repeated() {
+            Map<Kind, List<Integer>> kinds = new HashMap<>();
+            for (int i = 0; i < chunks.size(); i++) {
+                TextChunk chunk = chunks.get(i);
+                kinds.computeIfAbsent(new Kind(chunk.text(), chunk.size(), chunk.spaceWidth(), marks.get(i)),
+                        kind -> new ArrayList<>(1)).add(i);
+            }
+            BitSet repeated = new BitSet();
+            int[] before = new int[chunks.size()]; // for a chunk that counts, the one before it in its square of the page
+            kinds.forEach((kind, which) -> {
+                double near = NEAR * Math.min(kind.size(), 4 * kind.spaceWidth());
+                double side = 4 * near;
+                if (which.size() == 1 || !(kind.size() > 0 && kind.spaceWidth() > 0 && side < Double.POSITIVE_INFINITY)) {
+                    return;
+                }
+                Map<Long, Integer> last = new HashMap<>(); // in each square
+                for (int i : which) {
+                    double x = chunks.get(i).x();
+                    double y = chunks.get(i).y();
+                    if (!(Math.abs(x) < 1e9 * side && Math.abs(y) < 1e9 * side)) {
+                        continue;
+                    }
+                    for (int p = (int) Math.floor((x - near) / side); p <= (int) Math.floor((x + near) / side); p++) {
+                        for (int q = (int) Math.floor((y - near) / side); q <= (int) Math.floor((y + near) / side); q++) {
+                            for (int k = last.getOrDefault(square(p, q), -1); k >= 0; k = before[k]) {
+                                double dx = x - chunks.get(k).x();
+                                double dy = y - chunks.get(k).y();
+                                if (dx * dx + dy * dy <= near * near) {
+                                    repeated.set(i);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if (!repeated.get(i)) {
+                        Integer other = last.put(square((int) Math.floor(x / side), (int) Math.floor(y / side)), i);
+                        before[i] = other == null ? -1 : other;
+                    }
+                }
+            });
+            return repeated;
+        }
+
+        private static long square(int across, int down) {
+            return (long) across << 32 | down & 0xFFFFFFFFL;
         }
 
         /** A chunk as it would be without text rise. */
@@ -565,23 +710,26 @@ public final class TextExtractor {
                     : placed(c, c.x() - p.riseX(), c.y() - p.riseY(), c.endX() - p.riseX(), c.endY() - p.riseY());
         }
 
-        PageFont font(PdfDictionary resources, String name) {
-            if (resources == null || !(reader.resolve(resources.get("Font")) instanceof PdfDictionary fontsDict)) {
-                return null;
-            }
-            if (!(reader.resolve(fontsDict.get(name)) instanceof PdfDictionary font)) {
+        /**
+         * The font with a name in the resources, or {@code missing} if it is not there; null if it
+         * cannot be read.
+         */
+        PageFont font(PdfDictionary resources, String name, PdfDictionary missing) {
+            PdfDictionary font = resources != null && reader.resolve(resources.get("Font")) instanceof PdfDictionary fontsDict
+                    && reader.resolve(fontsDict.get(name)) instanceof PdfDictionary found ? found : missing;
+            if (font == null) {
                 return null;
             }
             if (!fonts.containsKey(font)) {
                 count(FONT_WORK);
-                PageFont found = null;
+                PageFont read = null;
                 try {
-                    found = new PageFont(reader, font, this);
+                    read = new PageFont(reader, font, this);
                 } catch (PdfException e) {
                     count(0); // fails again if the font took more than the page may
                     countBytes(0);
                 }
-                fonts.put(font, found);
+                fonts.put(font, read);
             }
             return fonts.get(font);
         }
@@ -613,6 +761,26 @@ public final class TextExtractor {
         }
     }
 
+    /**
+     * {@code text} with the marks that were shown before it, which are on its first letter. They
+     * follow that letter, but in right-to-left text, as seen from left to right, it follows them.
+     */
+    private static String marked(List<String> before, String text) {
+        if (before.isEmpty()) {
+            return text;
+        }
+        StringBuilder out = new StringBuilder();
+        if (UnicodeText.isRtl(text)) {
+            before.forEach(out::append);
+            return out.append(text).toString();
+        }
+        int letter = text.offsetByCodePoints(0, 1);
+        before.stream().filter(other -> !UnicodeText.isMarks(other)).forEach(out::append);
+        out.append(text, 0, letter);
+        before.stream().filter(UnicodeText::isMarks).forEach(out::append);
+        return out.append(text, letter, text.length()).toString();
+    }
+
     static double[] numbers(List<PdfObject> args, int count) {
         if (args.size() < count) {
             return null;
@@ -637,6 +805,19 @@ public final class TextExtractor {
     private record Placed(int direction, double position, double start, int index, double end, TextChunk chunk) {
     }
 
+    /** The length of a vector, to the last digit the same in every language, as Math.hypot is not. */
+    static double length(double x, double y) {
+        return Math.sqrt(x * x + y * y);
+    }
+
+    /**
+     * A place on a line, to a millionth of a point: what starts at the same place in slanted text must not get
+     * another order by what is lost in turning it.
+     */
+    private static double along(double place) {
+        return Math.abs(place) < 1e9 ? Math.floor(place * 1e6 + 0.5) / 1e6 : place;
+    }
+
     /** Puts chunks in reading order: by direction, then lines top to bottom, then left to right. */
     static String layout(List<TextChunk> chunks) {
         List<Placed> placed = new ArrayList<>();
@@ -647,7 +828,7 @@ public final class TextExtractor {
             }
             double dx = chunk.endX() - chunk.x();
             double dy = chunk.endY() - chunk.y();
-            double length = Math.hypot(dx, dy);
+            double length = length(dx, dy);
             double ox = 1.0;
             double oy = 0.0;
             if (length > 1e-9) {
@@ -658,8 +839,8 @@ public final class TextExtractor {
             int direction = Math.floorMod((int) Math.floor(Math.atan2(oy, ox) * 180.0 / Math.PI + 0.5), 360);
             // Distance from the line through the origin, perpendicular to the text: lines.
             double perpendicular = ox * chunk.y() - oy * chunk.x();
-            double start = ox * chunk.x() + oy * chunk.y() + 0.0;
-            double end = ox * chunk.endX() + oy * chunk.endY() + 0.0;
+            double start = along(ox * chunk.x() + oy * chunk.y());
+            double end = along(ox * chunk.endX() + oy * chunk.endY());
             placed.add(new Placed(direction, 0.0 - perpendicular + 0.0, start, index, end, chunk));
         }
         placed.sort((a, b) -> {
@@ -678,7 +859,9 @@ public final class TextExtractor {
         double linePosition = 0;
         double lineSize = 0;
         for (Placed item : placed) {
-            double tolerance = Math.max(lineSize, item.chunk().size()) * 0.5;
+            // Half of the larger size, as for raised text, but a large initial does not draw in the lines beside it.
+            double size = item.chunk().size();
+            double tolerance = Math.min(Math.max(lineSize, size) * 0.5, Math.min(lineSize, size));
             if (!lines.isEmpty() && item.direction() == lineDirection && item.position() - linePosition <= tolerance) {
                 lines.get(lines.size() - 1).add(item);
                 lineSize = Math.max(lineSize, item.chunk().size());
@@ -700,17 +883,26 @@ public final class TextExtractor {
                 return c != 0 ? c : Integer.compare(a.index(), b.index());
             });
             StringBuilder text = new StringBuilder();
+            List<String> marks = new ArrayList<>(); // that the letter after them is under
             Double previousEnd = null;
-            for (Placed item : line) {
+            for (int i = 0; i < line.size(); i++) {
+                Placed item = line.get(i);
                 String chunkText = item.chunk().text();
                 if (previousEnd != null && text.length() > 0 && text.charAt(text.length() - 1) != ' '
                         && !chunkText.startsWith(" ")) {
-                    if (item.start() - previousEnd > item.chunk().spaceWidth() * 0.5
+                    if (item.start() - previousEnd > item.chunk().gap()
                             && !UnicodeText.isSign(item.chunk().text().codePointAt(0))) {
                         text.append(' ');
                     }
                 }
-                text.append(chunkText);
+                Placed next = i + 1 < line.size() ? line.get(i + 1) : null;
+                if (next != null && (next.start() < item.end() || text.isEmpty() && next.start() == item.end())
+                        && UnicodeText.isMarks(chunkText)) {
+                    marks.add(chunkText);
+                } else {
+                    text.append(marked(marks, chunkText));
+                    marks.clear();
+                }
                 previousEnd = previousEnd == null ? item.end() : Math.max(previousEnd, item.end());
             }
             if (lineIndex > 0) {
