@@ -142,6 +142,8 @@ class CMap:
 
     def __init__(self) -> None:
         self.spaces = CodeSpaces()
+        #: Whether text goes from top to bottom (its ``WMode``).
+        self.vertical = False
         #: How much work reading it was: its operations, and one more for every two objects in them.
         self.work = 0
         # Text: single codes, by the place of what they stand for in a list, and ranges: the first and last
@@ -167,9 +169,11 @@ class CMap:
         return self._base.collection if self._base is not None else None
 
     @classmethod
-    def parse(cls, data: bytes, base: "CMap | None" = None) -> "CMap":
-        """Read a CMap, which may be based on another one."""
+    def parse(cls, data: bytes, base: "CMap | None" = None, vertical: bool = False) -> "CMap":
+        """Read a CMap, which may be based on another one. ``vertical`` is what its dictionary says, which
+        counts if the CMap itself does not say it."""
         cmap = cls()
+        cmap.vertical = vertical
         cmap._use(base)
         for operator, operands, _, _, size in operations(data):
             work = cmap.work + 1 + size // 2
@@ -206,6 +210,8 @@ class CMap:
                             cmap._cid_ranges.append((first, last, cid.value))
             elif operator == "usecmap" and operands and isinstance(operands[-1], PdfName):
                 cmap._use(predefined(operands[-1].value))
+            elif operator == "def" and operands[-2:-1] == [PdfName("WMode")] and isinstance(operands[-1], PdfInteger):
+                cmap.vertical = operands[-1].value != 0
         return cmap
 
     def _add_range(self, low: bytes, high: bytes, to: PdfObject) -> None:
@@ -276,6 +282,10 @@ class CMap:
 class _Identity(CMap):
     """Identity-H and Identity-V: codes of two bytes that are CIDs."""
 
+    def __init__(self, vertical: bool) -> None:
+        super().__init__()
+        self.vertical = vertical
+
     def cid(self, key: int) -> int | None:
         return key & 0xFFFFFFFF
 
@@ -285,9 +295,10 @@ class _Predefined(CMap):
 
     def __init__(self, name: str, table: _cjk.Table) -> None:
         super().__init__()
+        self.vertical = name.endswith("V")
         self._table = table
         # What a glyph for vertical writing means is what the horizontal one means: some arrows are drawn turned.
-        self._plain = table.base if name.endswith("V") and table.base is not None else table
+        self._plain = table.base if self.vertical and table.base is not None else table
         self._collection = _cjk.collection(table.collection)
         spaces = table.spaces
         #: The codes are the characters themselves, in this encoding.
@@ -333,8 +344,8 @@ _UNICODE_SPACES = {
     "utf-16-be": [("0000", "D7FF"), ("D800DC00", "DBFFDFFF"), ("E000", "FFFF")],
 }
 #: The CMap for codes of two bytes that are CIDs.
-IDENTITY = _Identity()
-_PREDEFINED: dict[str, CMap] = {"Identity-H": IDENTITY, "Identity-V": IDENTITY}
+IDENTITY = _Identity(False)
+_PREDEFINED: dict[str, CMap] = {"Identity-H": IDENTITY, "Identity-V": _Identity(True)}
 
 
 def predefined(name: str) -> CMap | None:
@@ -415,7 +426,8 @@ class CMaps:
                 base = predefined(use.value)
             elif isinstance(use, PdfStream) and not is_base:
                 base, size = self.get(use, True)
-            cmap = CMap.parse(data, base)
+            mode = self._reader.resolve(stream.dictionary.get("WMode"))
+            cmap = CMap.parse(data, base, isinstance(mode, PdfInteger) and mode.value != 0)
             if base is not None:
                 cmap.work += base.work
             return cmap, len(data) + size

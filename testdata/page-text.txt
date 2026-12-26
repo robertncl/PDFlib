@@ -185,3 +185,50 @@
 21 <</Type/Font/Subtype/Type1/BaseFont/X>>
 5 stream BT /F0 10 Tf <0041 0042> Tj /F1 10 Tf (a) Tj ET
 > a
+
+= vertical writing: from top to bottom, and columns from right to left
+20 <</Type/Font/Subtype/Type0/Encoding/UniJIS-UTF16-V/DescendantFonts[<<>>]>>
+21 <</Type/Font/Subtype/Type0/Encoding/Identity-V/ToUnicode/Identity-H/DescendantFonts[<<>>]>>
+22 <</Type/Font/Subtype/Type0/Encoding/Nonsense-V/ToUnicode 30 0 R/DescendantFonts[<<>>]>>
+30 stream 1 beginbfrange <0041> <005A> <0061> endbfrange
+5 stream BT /F0 10 Tf 1 0 0 1 90 700 Tm <7E26> Tj <66F83004> Tj 1 0 0 1 70 700 Tm <4E8C> Tj 0 -12 Td <884C> Tj /F1 10 Tf 1 0 0 1 50 700 Tm <00410042> Tj 0 -20 Td <0043> Tj /F2 10 Tf 1 0 0 1 30 700 Tm <0041> Tj <0042> Tj ET
+> 縦書〄\n二 行\nABC\nab
+
+= vertical writing: the CMap says it, else its dictionary, but not the CMap that it is based on
+20 <</Type/Font/Subtype/Type0/Encoding 30 0 R/ToUnicode/Identity-H/DescendantFonts[<<>>]>>
+21 <</Type/Font/Subtype/Type0/Encoding 31 0 R/ToUnicode/Identity-H/DescendantFonts[<<>>]>>
+22 <</Type/Font/Subtype/Type0/Encoding 32 0 R/ToUnicode/Identity-H/DescendantFonts[<<>>]>>
+23 <</Type/Font/Subtype/Type0/Encoding 33 0 R/ToUnicode/Identity-H/DescendantFonts[<<>>]>>
+30 stream /WMode 1 def
+31 <</WMode 1>> stream /Name /WMode def
+32 <</WMode 1>> stream /WMode 0 def
+33 <</UseCMap/Identity-V>> stream /Identity-V usecmap
+5 stream BT /F0 10 Tf 1 0 0 1 90 700 Tm <0041> Tj 0 -10 Td <0042> Tj /F1 10 Tf 1 0 0 1 70 700 Tm <0043> Tj 0 -10 Td <0044> Tj /F2 10 Tf 1 0 0 1 50 700 Tm <0045> Tj 0 -10 Td <0046> Tj /F3 10 Tf 1 0 0 1 30 700 Tm <0047> Tj 0 -10 Td <0048> Tj ET
+> G E\nH F\nAB\nCD
+
+= vertical writing: how far down each glyph goes
+20 <</Type/Font/Subtype/Type0/Encoding/Identity-V/ToUnicode/Identity-H/DescendantFonts[<</DW2[880 -2000]/W2[65[-500 440 880]66 67 -1500 440 880]>>]>>
+5 stream BT /F0 10 Tf 1 0 0 1 90 700 Tm <0041> Tj 0 -5 Td <0042> Tj 0 -15 Td <0043> Tj 0 -17 Td <0044> Tj 0 -20 Td <0045> Tj ET
+> ABC DE
+
+= vertical writing: numbers in TJ, and character and word spacing go down or up, but horizontal scaling does nothing
+20 <</Type/Font/Subtype/Type0/Encoding/90ms-RKSJ-V/DescendantFonts[<<>>]>>
+5 stream BT /F0 10 Tf 1 0 0 1 90 700 Tm [<82A0> 100 <82A2> 500 <82A4>] TJ 1 0 0 1 70 700 Tm 50 Tz <82A0> Tj 0 -10 Td <82A2> Tj 1 0 0 1 50 700 Tm -5 Tc <82A0> Tj 0 -15 Td <82A2> Tj 1 0 0 1 30 700 Tm 0 Tc -5 Tw <2082A0> Tj 0 -25 Td <82A2> Tj ET
+> あい う\nあい\nあい\n\u0020あい
+
+= vertical writing: on a page that is turned, and from bottom to top
+20 <</Type/Font/Subtype/Type0/Encoding/Identity-V/ToUnicode/Identity-H/DescendantFonts[<<>>]>>
+21 <</Type/Font/Subtype/Type0/Encoding/Identity-H/ToUnicode/Identity-H/DescendantFonts[<<>>]>>
+22 <</Type/Font/Subtype/Type0/Encoding/Identity-V/ToUnicode/Identity-H/DescendantFonts[<</DW2[880 500]>>]>>
+5 stream BT /F0 10 Tf 0 1 -1 0 30 700 Tm <0041> Tj <0042> Tj /F1 10 Tf 1 0 0 1 52 700 Tm <0043> Tj /F2 10 Tf 1 0 0 1 90 600 Tm <0044> Tj 0 5 Td <0045> Tj ET
+> AB C\nDE
+
+= vertical writing: text that is drawn again beside itself, to look bold, is there once
+20 <</Type/Font/Subtype/Type0/Encoding/Identity-V/ToUnicode/Identity-H/DescendantFonts[<<>>]>>
+5 stream BT /F0 10 Tf 1 0 0 1 90 700 Tm <00410042> Tj 1 0 0 1 90.3 700 Tm <00410042> Tj 1 0 0 1 90 680 Tm <0042> Tj ET
+> ABB
+
+= slanted text: what starts at the same place stays in the order in which it is drawn
+20 <</Type/Font/Subtype/Type1/BaseFont/Helvetica>>
+5 stream BT /F0 10 Tf .8 .3 -.3 .8 50 700 Tm (first) Tj 0 0 Td (A) Tj .8 .3 -.3 .8 57 610 Tm (one) Tj 0 0 Td (BC) Tj .8 .3 -.3 .8 64 520 Tm (slanted) Tj 0 0 Td (DEFG) Tj .8 .3 -.3 .8 71 430 Tm (line) Tj 0 0 Td (H) Tj .8 .3 -.3 .8 78 340 Tm (five) Tj 0 0 Td (IJKLM) Tj .8 .3 -.3 .8 85 250 Tm (on) Tj 0 0 Td (NOP) Tj ET
+> firstA\noneBC\nslantedDEFG\nlineH\nfiveIJKLM\nonNOP

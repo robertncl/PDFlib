@@ -64,13 +64,15 @@ class FontLimitsTest {
         return new Pdf()
                 .put(20, "<</Type/Font/Subtype/Type1/BaseFont/Helvetica/Encoding<</Differences 30 0 R>>>>")
                 .put(21, "<</Type/Font/Subtype/Type1/BaseFont/Times-Roman/Encoding<</Differences 30 0 R>>>>")
-                .put(22, composite("/Encoding/Identity-H/ToUnicode 31 0 R", "32 0 R"))
-                .put(23, composite("/Encoding/Identity-V/ToUnicode 31 0 R", "32 0 R"))
+                .put(22, composite("/Encoding/Identity-H/ToUnicode 31 0 R", "32 0 R/W2 34 0 R"))
+                .put(23, composite("/Encoding/Identity-V/ToUnicode 31 0 R", "32 0 R/W2 34 0 R"))
                 .put(30, "[" + "65/A/B/C/D/E/F/G ".repeat(3) + "]")
                 .put(31, stream(CMAP))
                 .put(32, "[" + "1[500 600] 3 9 700 ".repeat(4) + "]")
                 .put(24, composite("/Encoding 33 0 R", "32 0 R"))
-                .put(33, stream("1 begincidchar <0001> 5 endcidchar").replaceFirst("<<", "<</UseCMap 31 0 R"));
+                .put(33, stream("1 begincidchar <0001> 5 endcidchar").replaceFirst("<<", "<</UseCMap 31 0 R"))
+                .put(34, "[" + "1[-500 440 880] 3 9 -700 440 880 ".repeat(4) + "]")
+                .put(25, composite("/Encoding/Identity-V", "32 0 R/W2 34 0 R"));
     }
 
     @Test
@@ -268,7 +270,8 @@ class FontLimitsTest {
         work.put("/F0 9 Tf /F0 9 Tf", 1 + 100 + 24 / 8 + 1);
         work.put("/F0 9 Tf /F1 9 Tf", 1 + 100 + 24 / 8 + 1 + 100);
         work.put("/F2 9 Tf", 1 + 100 + (1 + 1 + 4 / 2 + 1 + 1 + 3 / 2) + 20 / 8);
-        work.put("/F2 9 Tf /F3 9 Tf", 1 + 100 + 7 + 20 / 8 + 1 + 100);
+        work.put("/F2 9 Tf /F3 9 Tf", 1 + 100 + 7 + 20 / 8 + 1 + 100 + 28 / 8); // only vertical text needs W2
+        work.put("/F3 9 Tf /F5 9 Tf", 1 + 100 + 7 + 20 / 8 + 28 / 8 + 1 + 100);
         work.put("/F0 9 Tf (1234567) Tj", 104 + 1 + 1);
         work.put("/F0 9 Tf (12345678) Tj", 104 + 1 + 2);
         work.put("/F0 9 Tf [(1234) 5 (12345678) (1)] TJ", 104 + 1 + 5 / 8 + 1 + 1 + 1 + 2 + 1);
@@ -276,7 +279,7 @@ class FontLimitsTest {
         work.put("/F2 9 Tf /F4 9 Tf", 110 + 1 + 100 + (1 + 1 + 2 / 2) + 7); // a CMap and the one that it is based on
         work.put("BI /W 1 /H 1 /D [0 1 2 3 4] ID x EI", 1 + 1);
         work.forEach((content, expected) -> {
-            PdfReader reader = page(fonts(), content, 5);
+            PdfReader reader = page(fonts(), content, 6);
             assertEquals(expected.longValue(), TextExtractor.extract(reader, reader.getPages().get(0)).operations, content);
         });
     }
@@ -311,6 +314,24 @@ class FontLimitsTest {
                 join(16, "", cid -> "BT /F0 1000 Tf <%04X> Tj ET ".formatted(cid)), 1);
         assertEquals(List.of(500L, 100L, 200L, 400L, 500L, 500L, 500L, 500L, 500L, 500L, 800L, 700L, 800L, 500L, 500L, 500L),
                 reader.extractChunks(0).stream().map(chunk -> Math.round(chunk.endX())).toList());
+    }
+
+    @Test
+    void heightsOfCids() {
+        String heights = "[1[-100 1 2 -200 1 2] 2[-300 1 2 -400 1 2 -450 1] 2 9 -500 1 2 5 6 -600 1 2 7 8 -650 1 (x)"
+                + " 10[/x 1 2 -700 1 2 -750 1 99 0 R] 10 12 -800 1 2 20 10 -900 1 2 -5[1 1 2 2 1 2] 13[-950 1] 14 14 -970 1]";
+        for (String entries : List.of("Identity-V /DW2[880 -990]", "Unknown-V /DW2[880 -990]", "Identity-V /DW2[880]",
+                "Identity-V /DW2[(x) -990]", "Identity-V /DW2 -990", "Identity-V ")) {
+            String[] parts = entries.split(" ", 2);
+            PdfReader reader = page(new Pdf().put(20,
+                    composite("/Encoding/" + parts[0] + "/ToUnicode/Identity-H", "[]" + parts[1] + "/W2 " + heights)),
+                    join(16, "", cid -> "BT /F0 1000 Tf <%04X> Tj ET ".formatted(cid)), 1);
+            long other = parts[1].equals("/DW2[880 -990]") ? -990 : -1000;
+            List<Long> found = List.of(other, -100L, -200L, -400L, -500L, -500L, -500L, -500L, -500L, -500L, -800L, -700L, -800L,
+                    other, other, other);
+            assertEquals(parts[0].equals("Identity-V") ? found : Collections.nCopies(16, other), // else the CIDs are not known
+                    reader.extractChunks(0).stream().map(chunk -> Math.round(chunk.endY())).toList());
+        }
     }
 
     @Test

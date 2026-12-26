@@ -105,6 +105,12 @@ public final class TextExtractor {
         double leading;
         double rise;
 
+        /** The text matrix {@code distance} further on: along the line, but up in vertical writing (9.4.4). */
+        double[] moved(double distance, double[] tm) {
+            boolean vertical = font != null && font.isVertical();
+            return multiply(vertical ? translate(0, distance) : translate(distance * scale, 0), tm);
+        }
+
         TextState copy() {
             TextState other = new TextState();
             other.font = font;
@@ -172,7 +178,8 @@ public final class TextExtractor {
         private final Map<PdfStream, byte[]> decoded = new IdentityHashMap<>();
         private final Map<PdfStream, CMap> cmaps = new IdentityHashMap<>();
         private final Map<PdfArray, Map<Integer, String>> differences = new IdentityHashMap<>();
-        private final Map<PdfArray, PageFont.CidWidths> cidWidths = new IdentityHashMap<>();
+        private final Map<PdfArray, PageFont.CidMetrics> cidWidths = new IdentityHashMap<>();
+        private final Map<PdfArray, PageFont.CidMetrics> cidHeights = new IdentityHashMap<>();
         private final Map<PdfStream, FontProgram> programs = new IdentityHashMap<>();
         private final Map<PdfStream, byte[]> glyphNumbers = new IdentityHashMap<>();
 
@@ -228,14 +235,16 @@ public final class TextExtractor {
             return names;
         }
 
-        PageFont.CidWidths cidWidths(PdfArray array) {
-            PageFont.CidWidths widths = cidWidths.get(array);
-            if (widths == null) {
+        /** What an array has for CIDs: their widths, or the three numbers of each for vertical lines. */
+        PageFont.CidMetrics cidMetrics(PdfArray array, int count) {
+            Map<PdfArray, PageFont.CidMetrics> known = count == 1 ? cidWidths : cidHeights;
+            PageFont.CidMetrics metrics = known.get(array);
+            if (metrics == null) {
                 count(array.size() / 8);
-                widths = new PageFont.CidWidths(reader, array);
-                cidWidths.put(array, widths);
+                metrics = new PageFont.CidMetrics(reader, array, count);
+                known.put(array, metrics);
             }
-            return widths;
+            return metrics;
         }
 
         /**
@@ -379,8 +388,7 @@ public final class TextExtractor {
                                 } else {
                                     Double adjust = number(item);
                                     if (adjust != null && ts.font != null) {
-                                        double tx = -adjust / 1000 * ts.size * ts.scale;
-                                        tm = multiply(translate(tx, 0), tm);
+                                        tm = ts.moved(-adjust / 1000 * ts.size, tm);
                                     }
                                 }
                             }
@@ -473,14 +481,15 @@ public final class TextExtractor {
                 }
                 parts.append(shown);
                 double spacing = ts.charSpacing + (glyphs.isSpace() ? ts.wordSpacing : 0.0);
-                double tx = (glyphs.width() * ts.size + spacing) * ts.scale;
-                tm = multiply(translate(tx, 0), tm);
+                tm = ts.moved(glyphs.advance() * ts.size + spacing, tm);
             }
             count(units / 4);
             double[] end = multiply(multiply(sizeMatrix, tm), ctm);
             // The size on the page: the length of the text space's vertical unit.
-            double size = Math.hypot(start[2], start[3]);
-            double spaceWidth = font.space * Math.hypot(start[0], start[1]);
+            double size = length(start[2], start[3]);
+            double dx = font.isVertical() ? -start[2] : start[0]; // the line, but for its length
+            double dy = font.isVertical() ? -start[3] : start[1];
+            double spaceWidth = font.space * length(dx, dy);
             String text = parts.toString();
             double riseX = ts.rise * (tm[2] * ctm[0] + tm[3] * ctm[2]);
             double riseY = ts.rise * (tm[2] * ctm[1] + tm[3] * ctm[3]);
@@ -494,8 +503,6 @@ public final class TextExtractor {
             }
             chunks.add(new TextChunk(text, start[4], start[5], end[4], end[5], size, spaceWidth));
             marks.add(innermost());
-            double dx = start[0];
-            double dy = start[1];
             double length = Math.sqrt(dx * dx + dy * dy);
             if (length == 0) { // text without a size has the direction in which it goes
                 dx = end[4] - start[4];
@@ -769,6 +776,19 @@ public final class TextExtractor {
     private record Placed(int direction, double position, double start, int index, double end, TextChunk chunk) {
     }
 
+    /** The length of a vector, to the last digit the same in every language, as Math.hypot is not. */
+    static double length(double x, double y) {
+        return Math.sqrt(x * x + y * y);
+    }
+
+    /**
+     * A place on a line, to a millionth of a point: what starts at the same place in slanted text must not get
+     * another order by what is lost in turning it.
+     */
+    private static double along(double place) {
+        return Math.abs(place) < 1e9 ? Math.floor(place * 1e6 + 0.5) / 1e6 : place;
+    }
+
     /** Puts chunks in reading order: by direction, then lines top to bottom, then left to right. */
     static String layout(List<TextChunk> chunks) {
         List<Placed> placed = new ArrayList<>();
@@ -779,7 +799,7 @@ public final class TextExtractor {
             }
             double dx = chunk.endX() - chunk.x();
             double dy = chunk.endY() - chunk.y();
-            double length = Math.hypot(dx, dy);
+            double length = length(dx, dy);
             double ox = 1.0;
             double oy = 0.0;
             if (length > 1e-9) {
@@ -790,8 +810,8 @@ public final class TextExtractor {
             int direction = Math.floorMod((int) Math.floor(Math.atan2(oy, ox) * 180.0 / Math.PI + 0.5), 360);
             // Distance from the line through the origin, perpendicular to the text: lines.
             double perpendicular = ox * chunk.y() - oy * chunk.x();
-            double start = ox * chunk.x() + oy * chunk.y() + 0.0;
-            double end = ox * chunk.endX() + oy * chunk.endY() + 0.0;
+            double start = along(ox * chunk.x() + oy * chunk.y());
+            double end = along(ox * chunk.endX() + oy * chunk.endY());
             placed.add(new Placed(direction, 0.0 - perpendicular + 0.0, start, index, end, chunk));
         }
         placed.sort((a, b) -> {

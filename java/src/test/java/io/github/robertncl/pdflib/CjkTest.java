@@ -1,9 +1,11 @@
 package io.github.robertncl.pdflib;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -78,9 +80,26 @@ class CjkTest {
     }
 
     @Test
+    void whereVerticalTextIs() {
+        // In the middle of the column, from the top of the first glyph to the bottom of the last one. Characters
+        // with a width of their own are in the middle too.
+        String content = "BT /F0 10 Tf 50 90 Td 3 Ts <00410042> Tj 0 2 -4 0 20 30 Tm <0041> Tj ET";
+        SharedObjectsTest.Pdf pdf = new SharedObjectsTest.Pdf()
+                .put(5, "<</Length " + content.length() + ">>stream\n" + content + "\nendstream")
+                .put(20, "<</Type/Font/Subtype/Type0/Encoding/Identity-V/ToUnicode/Identity-H"
+                        + "/DescendantFonts[<</W[65[500]]/W2[66[-500 440 880]]>>]>>");
+        pdf.page = "/Contents 5 0 R/Resources<</Font<</F0 20 0 R>>>>";
+        assertEquals(List.of(new TextChunk("AB", 50, 93, 50, 78, 10, 2.5), new TextChunk("A", 8, 30, 48, 30, 40, 10)),
+                pdf.open().extractChunks(0));
+    }
+
+    @Test
     void names() {
         assertSame(CMap.IDENTITY, CMap.predefined("Identity-H"));
-        assertSame(CMap.IDENTITY, CMap.predefined("Identity-V"));
+        for (String name : List.of("Identity-H", "H", "90ms-RKSJ-H", "UniJIS-UTF16-H")) {
+            assertFalse(CMap.predefined(name).vertical);
+            assertTrue(CMap.predefined(name.substring(0, name.length() - 1) + "V").vertical);
+        }
         for (String name : List.of("Unknown", "Japan1", "UniJIS", "UniJIS-UTF64-H", "Identity", "")) {
             assertNull(CMap.predefined(name));
         }

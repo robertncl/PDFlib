@@ -28,16 +28,18 @@ public class FontLimitsTests
         Page = $"/Contents 5 0 R/Resources<</Font<<{Join(fonts, " ", i => $"/F{i} {20 + i} 0 R")}>>>>", Pages = pages,
     }.Put(5, Stream(content));
 
-    private static PdfReader WithFonts(string content) => Page(content, 5)
+    private static PdfReader WithFonts(string content) => Page(content, 6)
         .Put(20, "<</Type/Font/Subtype/Type1/BaseFont/Helvetica/Encoding<</Differences 30 0 R>>>>")
         .Put(21, "<</Type/Font/Subtype/Type1/BaseFont/Times-Roman/Encoding<</Differences 30 0 R>>>>")
-        .Put(22, Composite("/Encoding/Identity-H/ToUnicode 31 0 R", "32 0 R"))
-        .Put(23, Composite("/Encoding/Identity-V/ToUnicode 31 0 R", "32 0 R"))
+        .Put(22, Composite("/Encoding/Identity-H/ToUnicode 31 0 R", "32 0 R/W2 34 0 R"))
+        .Put(23, Composite("/Encoding/Identity-V/ToUnicode 31 0 R", "32 0 R/W2 34 0 R"))
         .Put(30, "[" + Times("65/A/B/C/D/E/F/G ", 3) + "]")
         .Put(31, Stream(CMapText))
         .Put(32, "[" + Times("1[500 600] 3 9 700 ", 4) + "]")
         .Put(24, Composite("/Encoding 33 0 R", "32 0 R"))
-        .Put(33, Stream("1 begincidchar <0001> 5 endcidchar").Replace("<</", "<</UseCMap 31 0 R/")).Open();
+        .Put(33, Stream("1 begincidchar <0001> 5 endcidchar").Replace("<</", "<</UseCMap 31 0 R/"))
+        .Put(34, "[" + Times("1[-500 440 880] 3 9 -700 440 880 ", 4) + "]")
+        .Put(25, Composite("/Encoding/Identity-V", "32 0 R/W2 34 0 R")).Open();
 
     [Fact]
     public void RangesFindTheFirstThatHoldsANumber()
@@ -233,7 +235,8 @@ public class FontLimitsTests
     [InlineData("/F0 9 Tf /F0 9 Tf", 1 + 100 + 24 / 8 + 1)]
     [InlineData("/F0 9 Tf /F1 9 Tf", 1 + 100 + 24 / 8 + 1 + 100)]
     [InlineData("/F2 9 Tf", 1 + 100 + (1 + 1 + 4 / 2 + 1 + 1 + 3 / 2) + 20 / 8)]
-    [InlineData("/F2 9 Tf /F3 9 Tf", 1 + 100 + 7 + 20 / 8 + 1 + 100)]
+    [InlineData("/F2 9 Tf /F3 9 Tf", 1 + 100 + 7 + 20 / 8 + 1 + 100 + 28 / 8)] // only vertical text needs W2
+    [InlineData("/F3 9 Tf /F5 9 Tf", 1 + 100 + 7 + 20 / 8 + 28 / 8 + 1 + 100)]
     [InlineData("/F0 9 Tf (1234567) Tj", 104 + 1 + 1)]
     [InlineData("/F0 9 Tf (12345678) Tj", 104 + 1 + 2)]
     [InlineData("/F0 9 Tf [(1234) 5 (12345678) (1)] TJ", 104 + 1 + 5 / 8 + 1 + 1 + 1 + 2 + 1)]
@@ -276,6 +279,24 @@ public class FontLimitsTests
             .Put(21, Stream("1 beginbfrange <0000> <000F> <0041> endbfrange")).Open();
         Assert.Equal(new double[] { 500, 100, 200, 400, 500, 500, 500, 500, 500, 500, 800, 700, 800, 500, 500, 500 },
             reader.ExtractChunks(0).Select(chunk => Math.Round(chunk.EndX)));
+    }
+
+    [Theory]
+    [InlineData("Identity-V", "/DW2[880 -990]", -990)]
+    [InlineData("Unknown-V", "/DW2[880 -990]", -990)]
+    [InlineData("Identity-V", "/DW2[880]", -1000)]
+    [InlineData("Identity-V", "/DW2[(x) -990]", -1000)]
+    [InlineData("Identity-V", "/DW2 -990", -1000)]
+    [InlineData("Identity-V", "", -1000)]
+    public void HeightsOfCids(string encoding, string defaults, double other)
+    {
+        const string heights = "[1[-100 1 2 -200 1 2] 2[-300 1 2 -400 1 2 -450 1] 2 9 -500 1 2 5 6 -600 1 2 7 8 -650 1 (x)"
+            + " 10[/x 1 2 -700 1 2 -750 1 99 0 R] 10 12 -800 1 2 20 10 -900 1 2 -5[1 1 2 2 1 2] 13[-950 1] 14 14 -970 1]";
+        PdfReader reader = Page(Join(16, "", cid => $"BT /F0 1000 Tf <{cid:X4}> Tj ET "))
+            .Put(20, Composite($"/Encoding/{encoding}/ToUnicode/Identity-H", $"[]{defaults}/W2 {heights}")).Open();
+        double[] found = { other, -100, -200, -400, -500, -500, -500, -500, -500, -500, -800, -700, -800, other, other, other };
+        Assert.Equal(encoding == "Identity-V" ? found : Enumerable.Repeat(other, 16), // else the CIDs are not known
+            reader.ExtractChunks(0).Select(chunk => Math.Round(chunk.EndY)));
     }
 
     [Theory]

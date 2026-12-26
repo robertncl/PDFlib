@@ -25,10 +25,17 @@ final class PageFont {
             Map.entry("CourierNew,Italic", "Courier-Oblique"), Map.entry("CourierNew,BoldItalic", "Courier-BoldOblique"));
     private static final String NO_TABLE = "\0".repeat(256);
     private static final int NONSYMBOLIC = 1 << 5; // the flag of a font descriptor for the usual Latin letters
+    // How far a glyph reaches below and above its baseline, and Chinese characters in the middle of vertical lines.
+    static final double BOTTOM = -0.2;
+    static final double TOP = 0.8;
+    private static final double FOOT = -120;
+    private static final double HEAD = 880;
 
     private final PdfReader reader;
     private final TextExtractor.Extractor page;
     private final boolean composite;
+    /** Whether text goes from top to bottom (9.7.4.3). */
+    private boolean vertical;
     private final CMap toUnicode;
     private final boolean utf16; // whether the codes are UTF-16, by a name where the ToUnicode stream should be
     /** The width of a space, or what stands for it: a quarter of the font's size. */
@@ -50,7 +57,11 @@ final class PageFont {
     private CMap encoding = CMap.IDENTITY; // null if it is not known
     private Cjk.Collection collection; // of the CIDs, if it is one whose text is known
     private double defaultWidth = 1000;
-    private CidWidths cidWidths;
+    private CidMetrics cidWidths;
+    // In vertical lines: how far the glyphs go up, and how high above their origin the text position is.
+    private double defaultAdvance = -1000;
+    private double defaultHeight = 880;
+    private CidMetrics cidHeights;
     private boolean showsGlyphs; // whether the CIDs are numbers of glyphs, or are made into them by a map
     private byte[] glyphNumbers; // that map
 
@@ -141,7 +152,9 @@ final class PageFont {
             encoding = cmap != null ? cmap : CMap.IDENTITY;
         } else if (enc instanceof PdfName name) {
             encoding = CMap.predefined(name.getValue());
+            vertical = encoding == null && name.getValue().endsWith("-V");
         }
+        vertical |= encoding != null && encoding.vertical;
         collection = encoding != null ? encoding.collection() : null;
         if (reader.resolve(font.get("DescendantFonts")) instanceof PdfArray array && array.size() > 0
                 && reader.resolve(array.get(0)) instanceof PdfDictionary descendant) {
@@ -152,7 +165,20 @@ final class PageFont {
                 defaultWidth = width;
             }
             if (reader.resolve(descendant.get("W")) instanceof PdfArray w) {
-                cidWidths = page.cidWidths(w);
+                cidWidths = page.cidMetrics(w, 1);
+            }
+            if (vertical) {
+                if (reader.resolve(descendant.get("DW2")) instanceof PdfArray heights && heights.size() >= 2) {
+                    Double height = TextExtractor.number(reader.resolve(heights.get(0)));
+                    Double advance = TextExtractor.number(reader.resolve(heights.get(1)));
+                    if (height != null && advance != null) {
+                        defaultAdvance = advance;
+                        defaultHeight = height;
+                    }
+                }
+                if (reader.resolve(descendant.get("W2")) instanceof PdfArray heights) {
+                    cidHeights = page.cidMetrics(heights, 3);
+                }
             }
             if (collection == null && reader.resolve(descendant.get("CIDSystemInfo")) instanceof PdfDictionary system
                     && reader.resolve(system.get("Ordering")) instanceof PdfString ordering) {
@@ -237,9 +263,14 @@ final class PageFont {
             return PageFont.this.text(size, code);
         }
 
-        /** Its width in text space, before the font size. */
-        double width() {
-            return PageFont.this.width(size, code);
+        /** How far it goes along the line in text space, before the font size: up, in vertical writing. */
+        double advance() {
+            return PageFont.this.advance(size, code);
+        }
+
+        /** Where the glyph is around the text position, before the font size: its left, bottom, right and top. */
+        double[] box() {
+            return PageFont.this.box(size, code);
         }
 
         /** Whether word spacing applies to it (9.3.3). */
@@ -299,12 +330,50 @@ final class PageFont {
         return ch == 0 ? "" : String.valueOf(ch);
     }
 
+    boolean isVertical() {
+        return vertical;
+    }
+
     private double width(int size, long code) {
         if (!composite) {
             return simpleWidth((int) code) * scale;
         }
-        Double width = encoding != null && cidWidths != null ? cidWidths.get(cid(size, code)) : null;
-        return (width != null ? width : defaultWidth) * scale;
+        double[] found = cidMetrics(cidWidths, size, code);
+        return (found != null ? found[0] : defaultWidth) * scale;
+    }
+
+    private double[] cidMetrics(CidMetrics metrics, int size, long code) {
+        return metrics != null && encoding != null ? metrics.get(cid(size, code)) : null;
+    }
+
+    private double advance(int size, long code) {
+        if (!vertical) {
+            return width(size, code);
+        }
+        double[] found = cidMetrics(cidHeights, size, code);
+        return (found != null ? found[0] : defaultAdvance) * scale;
+    }
+
+    private double[] box(int size, long code) {
+        double width = width(size, code);
+        if (!vertical) {
+            return new double[] {0, BOTTOM, Math.max(width, 0.0), TOP};
+        }
+        // The glyph's origin is not at the text position but to the left of it and below: the glyph hangs from it.
+        double[] found = cidMetrics(cidHeights, size, code);
+        double advance = found != null ? found[0] : defaultAdvance;
+        double height = found != null ? found[2] : defaultHeight;
+        double left = found != null ? -found[1] * scale : -width / 2;
+        double right = left + width;
+        if (width <= 0) {
+            left = -0.5;
+            right = 0.5;
+        }
+        if (advance < 0) {
+            return new double[] {left, advance * scale, right, 0};
+        }
+        // Glyphs that lie on each other, or go up.
+        return new double[] {left, Math.min(FOOT - height, 0.0) * scale, right, Math.max(HEAD - height, advance) * scale};
     }
 
     private long cid(int size, long code) {
@@ -359,21 +428,24 @@ final class PageFont {
     }
 
     /**
-     * A {@code W} array (9.7.4.3): {@code c [w1 w2 ...]} or {@code c_first c_last w}. Lists count
-     * before ranges, and earlier entries before later ones.
+     * A {@code W} array (9.7.4.3): {@code c [w1 w2 ...]} or {@code c_first c_last w}, or a {@code W2}
+     * array, which has three numbers in place of each width. Lists count before ranges, and earlier
+     * entries before later ones.
      */
-    static final class CidWidths {
+    static final class CidMetrics {
         private static final long FAR = 1L << 40; // beyond any CID
 
         private final PdfReader reader;
+        private final int count;
         private final List<PdfArray> lists = new ArrayList<>();
         private final List<Long> starts = new ArrayList<>(); // the first CID of each
-        private final List<Double> widths = new ArrayList<>(); // of the ranges
+        private final List<double[]> numbers = new ArrayList<>(); // of the ranges
         private final CMap.Ranges inLists;
         private final CMap.Ranges inRanges;
 
-        CidWidths(PdfReader reader, PdfArray array) {
+        CidMetrics(PdfReader reader, PdfArray array, int count) {
             this.reader = reader;
+            this.count = count;
             List<long[]> listed = new ArrayList<>();
             List<long[]> ranges = new ArrayList<>();
             int i = 0;
@@ -384,19 +456,25 @@ final class PageFont {
                 long first = start.getValue();
                 PdfObject following = reader.resolve(array.get(i + 1));
                 if (following instanceof PdfArray list) {
-                    if (list.size() > 0 && Math.abs(first) < FAR) {
+                    if (list.size() >= count && Math.abs(first) < FAR) {
                         lists.add(list);
                         starts.add(first);
-                        listed.add(new long[] {first, first + list.size() - 1});
+                        listed.add(new long[] {first, first + list.size() / count - 1});
                     }
                     i += 2;
-                } else if (i + 2 < array.size() && following instanceof PdfInteger last) {
-                    Double width = TextExtractor.number(reader.resolve(array.get(i + 2)));
-                    if (width != null && first <= last.getValue()) {
-                        widths.add(width);
+                } else if (i + 1 + count < array.size() && following instanceof PdfInteger last) {
+                    double[] given = new double[count];
+                    boolean all = true;
+                    for (int k = 0; k < count; k++) {
+                        Double value = TextExtractor.number(reader.resolve(array.get(i + 2 + k)));
+                        all &= value != null;
+                        given[k] = value != null ? value : 0;
+                    }
+                    if (all && first <= last.getValue()) {
+                        numbers.add(given);
                         ranges.add(new long[] {first, Math.min(last.getValue(), Long.MAX_VALUE - 1)});
                     }
-                    i += 3;
+                    i += 2 + count;
                 } else {
                     break;
                 }
@@ -405,17 +483,24 @@ final class PageFont {
             inRanges = new CMap.Ranges(ranges);
         }
 
-        /** The width of a CID, or null if the array does not give it. */
-        Double get(long cid) {
+        /** The numbers for a CID, or null if the array does not give them. */
+        double[] get(long cid) {
             int i = inLists.find(cid);
             if (i >= 0) {
-                Double width = number(reader, lists.get(i).get((int) (cid - starts.get(i))));
-                if (width != null) {
-                    return width;
+                int start = (int) (cid - starts.get(i)) * count;
+                double[] given = new double[count];
+                boolean all = true;
+                for (int k = 0; k < count && all; k++) {
+                    Double value = number(reader, lists.get(i).get(start + k));
+                    all = value != null;
+                    given[k] = all ? value : 0;
+                }
+                if (all) {
+                    return given;
                 }
             }
             i = inRanges.find(cid);
-            return i >= 0 ? widths.get(i) : null;
+            return i >= 0 ? numbers.get(i) : null;
         }
     }
 }

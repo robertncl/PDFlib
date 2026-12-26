@@ -68,10 +68,28 @@ public class CjkTests
     }
 
     [Fact]
+    public void WhereVerticalTextIs()
+    {
+        // In the middle of the column, from the top of the first glyph to the bottom of the last one. Characters
+        // with a width of their own are in the middle too.
+        const string content = "BT /F0 10 Tf 50 90 Td 3 Ts <00410042> Tj 0 2 -4 0 20 30 Tm <0041> Tj ET";
+        PdfReader reader = new SharedObjectsTests.Pdf { Page = "/Contents 5 0 R/Resources<</Font<</F0 20 0 R>>>>" }
+            .Put(5, $"<</Length {content.Length}>>stream\n{content}\nendstream")
+            .Put(20, "<</Type/Font/Subtype/Type0/Encoding/Identity-V/ToUnicode/Identity-H"
+                + "/DescendantFonts[<</W[65[500]]/W2[66[-500 440 880]]>>]>>").Open();
+        Assert.Equal(new[] { new TextChunk("AB", 50, 93, 50, 78, 10, 2.5), new TextChunk("A", 8, 30, 48, 30, 40, 10) },
+            reader.ExtractChunks(0));
+    }
+
+    [Fact]
     public void Names()
     {
         Assert.Same(CMap.Identity, CMap.Predefined("Identity-H"));
-        Assert.Same(CMap.Identity, CMap.Predefined("Identity-V"));
+        foreach (string name in new[] { "Identity-H", "H", "90ms-RKSJ-H", "UniJIS-UTF16-H" })
+        {
+            Assert.False(CMap.Predefined(name)!.IsVertical);
+            Assert.True(CMap.Predefined(name[..^1] + "V")!.IsVertical);
+        }
         Assert.All(new[] { "Unknown", "Japan1", "UniJIS", "UniJIS-UTF64-H", "Identity", "" }, name => Assert.Null(CMap.Predefined(name)));
         Assert.All(new[] { "Identity", "H", "UCS", "" }, name => Assert.Null(Cjk.GetCollection(name)));
         Assert.Same(CMap.Predefined("H"), CMap.Predefined("H"));

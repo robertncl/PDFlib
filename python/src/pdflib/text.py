@@ -27,7 +27,7 @@ from typing import TYPE_CHECKING, Iterator
 
 from ._cmap import CMap
 from ._content import operations
-from ._fonts import CidWidths, Font, number, read_differences
+from ._fonts import CidMetrics, Font, number, read_differences
 from ._programs import _DAMAGED_WORK, Program
 from ._unicode import is_marks, is_rtl, is_sign, to_logical, to_visual
 from .errors import PdfError, PdfSyntaxError
@@ -112,9 +112,10 @@ class TextChunk:
     """A run of text as placed on the page, in default user space (points).
 
     ``x``, ``y`` is where the first glyph's baseline starts and ``end_x``,
-    ``end_y`` where the last glyph's advance ends. ``size`` is the font size
-    as it appears on the page, and ``space_width`` the width of a space in
-    the chunk's font, also on the page.
+    ``end_y`` where the last glyph's advance ends. In lines from top to bottom,
+    these are the middle of the line where the first glyph starts, and where
+    the last one ends. ``size`` is the font size as it appears on the page, and
+    ``space_width`` the width of a space in the chunk's font, also on the page.
     """
 
     #: The characters from left to right, so right-to-left text starts with its end.
@@ -142,6 +143,12 @@ class _TextState:
         self.scale = 1.0
         self.leading = 0.0
         self.rise = 0.0
+
+    def moved(self, distance: float, tm: Matrix) -> Matrix:
+        """The text matrix ``distance`` further on: along the line, but up in vertical writing (9.4.4)."""
+        if self.font is not None and self.font.vertical:
+            return _multiply((1.0, 0.0, 0.0, 1.0, 0.0, distance), tm)
+        return _multiply((1.0, 0.0, 0.0, 1.0, distance * self.scale, 0.0), tm)
 
     def copy(self) -> "_TextState":
         other = _TextState()
@@ -181,7 +188,7 @@ class _Extractor:
         self._decoded: dict[int, tuple[PdfStream, bytes | None]] = {}
         self._cmaps: dict[int, tuple[PdfStream, CMap | None]] = {}
         self._differences: dict[int, tuple[PdfArray, dict[int, str]]] = {}
-        self._cid_widths: dict[int, tuple[PdfArray, CidWidths]] = {}
+        self._cid_metrics: dict[tuple[int, int], tuple[PdfArray, CidMetrics]] = {}
         self._programs: dict[int, tuple[PdfStream, Program | None]] = {}
         self._glyph_numbers: dict[int, tuple[PdfStream, bytes | None]] = {}
 
@@ -223,11 +230,12 @@ class _Extractor:
             entry = self._differences[id(array)] = (array, read_differences(self.reader, array))
         return entry[1]
 
-    def cid_widths(self, array: PdfArray) -> CidWidths:
-        entry = self._cid_widths.get(id(array))
+    def cid_metrics(self, array: PdfArray, count: int) -> CidMetrics:
+        key = id(array), count
+        entry = self._cid_metrics.get(key)
         if entry is None:
             self.count(len(array) // 8)
-            entry = self._cid_widths[id(array)] = (array, CidWidths(self.reader, array))
+            entry = self._cid_metrics[key] = (array, CidMetrics(self.reader, array, count))
         return entry[1]
 
     def program(self, stream: PdfStream) -> Program | None:
@@ -332,8 +340,7 @@ class _Extractor:
                         else:
                             adjust = number(item)
                             if adjust is not None and ts.font is not None:
-                                tx = -adjust / 1000 * ts.size * ts.scale
-                                tm = _multiply((1.0, 0.0, 0.0, 1.0, tx, 0.0), tm)
+                                tm = ts.moved(-adjust / 1000 * ts.size, tm)
                 elif isinstance(args[-1], PdfString):
                     tm = self._show(args[-1].value, ts, tm, ctm)
             elif op == "Do":
@@ -393,20 +400,26 @@ class _Extractor:
         parts = []
         units = 0  # of long texts that single codes stand for
         size, scale, char_spacing, word_spacing = ts.size, ts.scale, ts.char_spacing, ts.word_spacing
+        vertical = font.vertical
         a, b, c, d, e, f = tm
-        for _, text, width, space, long in font.glyphs(data):
+        for _, text, advance, space, long, _ in font.glyphs(data):
             parts.append(text)
             units += long
-            tx = (width * size + (char_spacing + (word_spacing if space else 0.0))) * scale
-            # tm = _multiply((1, 0, 0, 1, tx, 0), tm), written out: the same arithmetic, without a call a glyph.
+            tx, ty = advance * size + (char_spacing + (word_spacing if space else 0.0)), 0.0
+            if vertical:
+                tx, ty = 0.0, tx
+            else:
+                tx *= scale
+            # tm = ts.moved(tx, tm), written out: the same arithmetic, without a call a glyph.
             a, b, c, d, e, f = (1.0 * a + 0.0 * c, 1.0 * b + 0.0 * d, 0.0 * a + 1.0 * c, 0.0 * b + 1.0 * d,
-                                tx * a + 0.0 * c + e, tx * b + 0.0 * d + f)
+                                tx * a + ty * c + e, tx * b + ty * d + f)
         self.count(units // 4)
         tm = (a, b, c, d, e, f)
         end = _multiply(_multiply(size_matrix, tm), ctm)
         # The size on the page: the length of the text space's vertical unit.
-        size = math.hypot(start[2], start[3])
-        space_width = font.space * math.hypot(start[0], start[1])
+        size = _length(start[2], start[3])
+        along = (-start[2], -start[3]) if vertical else (start[0], start[1])  # the line, but for its length
+        space_width = font.space * _length(*along)
         text = "".join(parts)
         rise_x, rise_y = ts.rise * (tm[2] * ctm[0] + tm[3] * ctm[2]), ts.rise * (tm[2] * ctm[1] + tm[3] * ctm[3])
         if self._actual is not None:
@@ -418,7 +431,7 @@ class _Extractor:
         self.chunks.append(TextChunk(text, start[4], start[5], end[4], end[5], size, space_width))
         self.marks.append(self._open[-1] if self._open else None)
         # Text without a size has the direction in which it goes.
-        direction = _direction(start[0], start[1]) or _direction(end[4] - start[4], end[5] - start[5]) or (0.0, 0.0)
+        direction = _direction(*along) or _direction(end[4] - start[4], end[5] - start[5]) or (0.0, 0.0)
         self.places.append((self._line, rise_x, rise_y, direction))
         return tm
 
@@ -613,6 +626,17 @@ def form_matrix(reader: "PdfReader", form: PdfStream) -> Matrix:
 
 # -- reading order ---------------------------------------------------------------------
 
+def _length(x: float, y: float) -> float:
+    """The length of a vector, to the last digit the same in every language, as math.hypot is not."""
+    return math.sqrt(x * x + y * y)
+
+
+def _along(place: float) -> float:
+    """A place on a line, to a millionth of a point: what starts at the same place in slanted text must not get
+    another order by what is lost in turning it."""
+    return math.floor(place * 1e6 + 0.5) / 1e6 if abs(place) < 1e9 else place
+
+
 def _layout(chunks: list[TextChunk]) -> str:
     """Put chunks in reading order: by direction, then lines top to bottom, then left to right."""
     placed = []
@@ -620,16 +644,16 @@ def _layout(chunks: list[TextChunk]) -> str:
         if not chunk.text:
             continue
         dx, dy = chunk.end_x - chunk.x, chunk.end_y - chunk.y
-        length = math.hypot(dx, dy)
+        length = _length(dx, dy)
         ox, oy = (dx / length, dy / length) if length > 1e-9 else (1.0, 0.0)
         # Text direction in whole degrees, so slightly rotated text shares a direction.
-        # (floor(x + 0.5) and the + 0.0 below give the same results in Java and .NET,
+        # (floor(x + 0.5) here and + 0.0 below give the same results in Java and .NET,
         # whose rounding and ordering of -0.0 differ from Python's.)
         direction = math.floor(math.atan2(oy, ox) * 180.0 / math.pi + 0.5) % 360
         # Distance from the line through the origin, perpendicular to the text: lines.
         perpendicular = ox * chunk.y - oy * chunk.x
-        start = ox * chunk.x + oy * chunk.y + 0.0
-        end = ox * chunk.end_x + oy * chunk.end_y + 0.0
+        start = _along(ox * chunk.x + oy * chunk.y)
+        end = _along(ox * chunk.end_x + oy * chunk.end_y)
         placed.append((direction, 0.0 - perpendicular + 0.0, start, index, end, chunk))
     placed.sort(key=lambda p: (p[0], p[1], p[2], p[3]))
 

@@ -128,13 +128,15 @@ CMAP = "2 beginbfchar <0001> <0066> <0002> <00660069006C> endbfchar 1 beginbfran
 FONTS = {
     20: "<</Type/Font/Subtype/Type1/BaseFont/Helvetica/Encoding<</Differences 30 0 R>>>>",
     21: "<</Type/Font/Subtype/Type1/BaseFont/Times-Roman/Encoding<</Differences 30 0 R>>>>",
-    22: composite("/Encoding/Identity-H/ToUnicode 31 0 R", "32 0 R"),
-    23: composite("/Encoding/Identity-V/ToUnicode 31 0 R", "32 0 R"),
+    22: composite("/Encoding/Identity-H/ToUnicode 31 0 R", "32 0 R/W2 34 0 R"),
+    23: composite("/Encoding/Identity-V/ToUnicode 31 0 R", "32 0 R/W2 34 0 R"),
     30: "[" + "65/A/B/C/D/E/F/G " * 3 + "]",
     31: stream("", CMAP),
     32: "[" + "1[500 600] 3 9 700 " * 4 + "]",
     24: composite("/Encoding 33 0 R", "32 0 R"),
     33: stream("/UseCMap 31 0 R", "1 begincidchar <0001> 5 endcidchar"),
+    34: "[" + "1[-500 440 880] 3 9 -700 440 880 " * 4 + "]",
+    25: composite("/Encoding/Identity-V", "32 0 R/W2 34 0 R"),
 }
 
 
@@ -150,7 +152,8 @@ def test_the_work_for_a_page():
         "/F0 9 Tf /F0 9 Tf": 1 + 100 + 24 // 8 + 1,
         "/F0 9 Tf /F1 9 Tf": 1 + 100 + 24 // 8 + 1 + 100,
         "/F2 9 Tf": 1 + 100 + (1 + 1 + 4 // 2 + 1 + 1 + 3 // 2) + 20 // 8,
-        "/F2 9 Tf /F3 9 Tf": 1 + 100 + 7 + 20 // 8 + 1 + 100,
+        "/F2 9 Tf /F3 9 Tf": 1 + 100 + 7 + 20 // 8 + 1 + 100 + 28 // 8,  # only vertical text needs W2
+        "/F3 9 Tf /F5 9 Tf": 1 + 100 + 7 + 20 // 8 + 28 // 8 + 1 + 100,
         "/F0 9 Tf (1234567) Tj": 104 + 1 + 1,
         "/F0 9 Tf (12345678) Tj": 104 + 1 + 2,
         "/F0 9 Tf [(1234) 5 (12345678) (1)] TJ": 104 + 1 + 5 // 8 + 1 + 1 + 1 + 2 + 1,
@@ -158,7 +161,7 @@ def test_the_work_for_a_page():
         "/F2 9 Tf /F4 9 Tf": 110 + 1 + 100 + (1 + 1 + 2 // 2) + 7,  # a CMap and the one that it is based on
         "BI /W 1 /H 1 /D [0 1 2 3 4] ID x EI": 1 + 1,
     }
-    assert {content: text_module._extract(r := page(content, FONTS, 5), r.pages[0]).operations for content in work} == work
+    assert {content: text_module._extract(r := page(content, FONTS, 6), r.pages[0]).operations for content in work} == work
 
 
 def test_too_much_work_for_a_page():
@@ -185,6 +188,19 @@ def test_widths_of_cids():
                    21: stream("", "1 beginbfrange <0000> <000F> <0041> endbfrange")})
     assert [round(chunk.end_x) for chunk in reader.extract_chunks(0)] == [
         500, 100, 200, 400, 500, 500, 500, 500, 500, 500, 800, 700, 800, 500, 500, 500]
+
+
+def test_heights_of_cids():
+    heights = "[1[-100 1 2 -200 1 2] 2[-300 1 2 -400 1 2 -450 1] 2 9 -500 1 2 5 6 -600 1 2 7 8 -650 1 (x)" \
+              " 10[/x 1 2 -700 1 2 -750 1 99 0 R] 10 12 -800 1 2 20 10 -900 1 2 -5[1 1 2 2 1 2] 13[-950 1] 14 14 -970 1]"
+    for encoding, default in (("Identity-V", "/DW2[880 -990]"), ("Unknown-V", "/DW2[880 -990]"), ("Identity-V", "/DW2[880]"),
+                              ("Identity-V", "/DW2[(x) -990]"), ("Identity-V", "/DW2 -990"), ("Identity-V", "")):
+        reader = page("".join(f"BT /F0 1000 Tf <{cid:04X}> Tj ET " for cid in range(16)),
+                      {20: composite(f"/Encoding/{encoding}/ToUnicode/Identity-H", f"[]{default}/W2 {heights}")})
+        other = -990 if default == "/DW2[880 -990]" else -1000
+        found = [other, -100, -200, -400, -500, -500, -500, -500, -500, -500, -800, -700, -800, other, other, other]
+        ends = [round(chunk.end_y) for chunk in reader.extract_chunks(0)]
+        assert ends == (found if encoding == "Identity-V" else [other] * 16)  # else the CIDs are not known
 
 
 def test_widths_of_simple_fonts():
