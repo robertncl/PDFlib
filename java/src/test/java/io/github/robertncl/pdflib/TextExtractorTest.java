@@ -150,6 +150,17 @@ class TextExtractorTest {
         assertEquals("😀", GlyphNames.text("u1F600", false));
         assertNull(GlyphNames.text("uniD800", false));
         assertNull(GlyphNames.text("nonsense", false));
+        assertEquals("fi", GlyphNames.text("f_nonsense_i", false));
+        assertEquals("ab", GlyphNames.text("_a__b_", false));
+        // Each glyph shown can ask again, so names have limits: 127 characters, and four parts that are not known.
+        assertEquals("A".repeat(31), GlyphNames.text("uni" + "0041".repeat(31), false));
+        assertNull(GlyphNames.text("uni" + "0041".repeat(32), false));
+        assertEquals("a".repeat(64), GlyphNames.text("a" + "_a".repeat(63), false));
+        assertNull(GlyphNames.text("a" + "_a".repeat(63) + ".", false));
+        assertEquals("a", GlyphNames.text("a" + "_?".repeat(4), false));
+        assertNull(GlyphNames.text("a" + "_?".repeat(5), false));
+        assertEquals("a", GlyphNames.text("a_uniD800_uD800_u41_?", false));
+        assertNull(GlyphNames.text("a_uniD800_uD800_u41_?_uni", false));
     }
 
     static PdfDictionary form(PdfDictionary resources) {

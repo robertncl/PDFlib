@@ -119,6 +119,12 @@ def test_glyph_names():
     assert glyph_text("u1F600") == "\U0001F600"
     assert glyph_text("uniD800") is None
     assert glyph_text("nonsense") is None
+    assert glyph_text("f_nonsense_i") == "fi" and glyph_text("_a__b_") == "ab"
+    # Each glyph shown can ask again, so names have limits: 127 characters, and four parts that are not known.
+    assert glyph_text("uni" + "0041" * 31) == "A" * 31 and glyph_text("uni" + "0041" * 32) is None
+    assert glyph_text("a" + "_a" * 63) == "a" * 64 and glyph_text("a" + "_a" * 63 + ".") is None
+    assert glyph_text("a" + "_?" * 4) == "a" and glyph_text("a" + "_?" * 5) is None
+    assert glyph_text("a_uniD800_uD800_u41_?") == "a" and glyph_text("a_uniD800_uD800_u41_?_uni") is None
 
 
 def _form_bomb(fan_out: int, depth: int) -> bytes:

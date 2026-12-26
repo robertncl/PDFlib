@@ -134,6 +134,18 @@ public sealed class TextExtractorTests : IDisposable
         Assert.Equal("\U0001F600", PdfLib.GlyphNames.Text("u1F600", false));
         Assert.Null(PdfLib.GlyphNames.Text("uniD800", false));
         Assert.Null(PdfLib.GlyphNames.Text("nonsense", false));
+        Assert.Equal("fi", PdfLib.GlyphNames.Text("f_nonsense_i", false));
+        Assert.Equal("ab", PdfLib.GlyphNames.Text("_a__b_", false));
+        // Each glyph shown can ask again, so names have limits: 127 characters, and four parts that are not known.
+        static string Times(string text, int count) => string.Concat(Enumerable.Repeat(text, count));
+        Assert.Equal(Times("A", 31), PdfLib.GlyphNames.Text("uni" + Times("0041", 31), false));
+        Assert.Null(PdfLib.GlyphNames.Text("uni" + Times("0041", 32), false));
+        Assert.Equal(Times("a", 64), PdfLib.GlyphNames.Text("a" + Times("_a", 63), false));
+        Assert.Null(PdfLib.GlyphNames.Text("a" + Times("_a", 63) + ".", false));
+        Assert.Equal("a", PdfLib.GlyphNames.Text("a" + Times("_?", 4), false));
+        Assert.Null(PdfLib.GlyphNames.Text("a" + Times("_?", 5), false));
+        Assert.Equal("a", PdfLib.GlyphNames.Text("a_uniD800_uD800_u41_?", false));
+        Assert.Null(PdfLib.GlyphNames.Text("a_uniD800_uD800_u41_?_uni", false));
     }
 
     private static PdfDictionary Form(PdfDictionary? resources)
