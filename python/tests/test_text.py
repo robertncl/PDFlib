@@ -4,9 +4,12 @@ from pathlib import Path
 import pytest
 
 from pdflib import Document, PdfName, PdfReader, PdfStream, PdfSyntaxError, PdfWriter
+from pdflib import _fonts as fonts_module
 from pdflib import text as text_module
+from pdflib._cmap import CMap, code_key
+from pdflib._glyph_names import glyph_text
 from pdflib.objects import PdfDictionary, PdfInteger, PdfString
-from pdflib.text import CMap, _glyph_text, parse_content
+from pdflib.text import parse_content
 
 TESTDATA = Path(__file__).resolve().parents[2] / "testdata"
 
@@ -101,21 +104,21 @@ def test_cmap():
         b"1 beginbfrange <0000> <FFFF> <0041> endbfrange\n"  # spans more than its last byte: ignored
         b"1 begincidrange <8140> <817F> 633 endcidrange\n")
     data = b"\x20\x81\x41\x21"
-    assert cmap.code_length(data, 0) == 1 and cmap.code_length(data, 1) == 2
-    assert cmap.unicode[(2, 0x8141)] == "A" and cmap.unicode[(2, 0x8142)] == "B"
-    assert (2, 0x8143) not in cmap.unicode  # the array is shorter than the range
-    assert [cmap.unicode[(1, c)] for c in (0x20, 0x21, 0x22)] == ["a", "b", "c"]
-    assert (2, 0x0000) not in cmap.unicode
-    assert cmap.cid(2, 0x8141) == 634
+    assert cmap.spaces.size(data, 0) == 1 and cmap.spaces.size(data, 1) == 2
+    assert cmap.text(code_key(2, 0x8141)) == "A" and cmap.text(code_key(2, 0x8142)) == "B"
+    assert cmap.text(code_key(2, 0x8143)) is None  # the array is shorter than the range
+    assert [cmap.text(code_key(1, c)) for c in (0x20, 0x21, 0x22)] == ["a", "b", "c"]
+    assert cmap.text(code_key(2, 0x0000)) is None
+    assert cmap.cid(code_key(2, 0x8141)) == 634
 
 
 def test_glyph_names():
-    assert _glyph_text("Aacute") == "Á"
-    assert _glyph_text("a.sc") == "a"
-    assert _glyph_text("uni00410042") == "AB"
-    assert _glyph_text("u1F600") == "\U0001F600"
-    assert _glyph_text("uniD800") is None
-    assert _glyph_text("nonsense") is None
+    assert glyph_text("Aacute") == "Á"
+    assert glyph_text("a.sc") == "a"
+    assert glyph_text("uni00410042") == "AB"
+    assert glyph_text("u1F600") == "\U0001F600"
+    assert glyph_text("uniD800") is None
+    assert glyph_text("nonsense") is None
 
 
 def _form_bomb(fan_out: int, depth: int) -> bytes:
@@ -224,8 +227,8 @@ def test_shared_streams_are_decoded_once(monkeypatch):
 
 
 def test_glyph_memory_is_bounded(monkeypatch):
-    # Each font remembers the first _MAX_GLYPHS codes it shows; the rest are worked out each time.
+    # The fonts of a page remember the first _MAX_GLYPHS codes shown; the rest are worked out each time.
     reader = PdfReader(TESTDATA / "text.pdf")
     expected = reader.extract_chunks(0)
-    monkeypatch.setattr(text_module, "_MAX_GLYPHS", 3)
+    monkeypatch.setattr(fonts_module, "_MAX_GLYPHS", 3)
     assert PdfReader(TESTDATA / "text.pdf").extract_chunks(0) == expected

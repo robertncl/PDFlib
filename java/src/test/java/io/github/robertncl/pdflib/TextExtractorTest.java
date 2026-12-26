@@ -123,32 +123,32 @@ class TextExtractorTest {
 
     @Test
     void cmap() {
-        TextExtractor.CMap cmap = TextExtractor.CMap.parse(b(
+        CMap cmap = CMap.parse(b(
                 "2 begincodespacerange <00> <80> <8140> <FFFF> endcodespacerange\n"
                 + "1 beginbfrange <8141> <8143> [<0041> <0042>] endbfrange\n"
                 + "1 beginbfrange <20> <22> <0061> endbfrange\n"
                 + "1 beginbfrange <0000> <FFFF> <0041> endbfrange\n" // spans more than its last byte: ignored
                 + "1 begincidrange <8140> <817F> 633 endcidrange\n"));
         byte[] data = {0x20, (byte) 0x81, 0x41, 0x21};
-        assertEquals(1, cmap.codeLength(data, 0));
-        assertEquals(2, cmap.codeLength(data, 1));
-        assertEquals("A", cmap.unicode.get(TextExtractor.CMap.key(2, 0x8141)));
-        assertEquals("B", cmap.unicode.get(TextExtractor.CMap.key(2, 0x8142)));
-        assertFalse(cmap.unicode.containsKey(TextExtractor.CMap.key(2, 0x8143)));
-        assertEquals("a", cmap.unicode.get(TextExtractor.CMap.key(1, 0x20)));
-        assertEquals("c", cmap.unicode.get(TextExtractor.CMap.key(1, 0x22)));
-        assertFalse(cmap.unicode.containsKey(TextExtractor.CMap.key(2, 0)));
-        assertEquals(634, cmap.cid(2, 0x8141));
+        assertEquals(1, cmap.spaces.size(data, 0));
+        assertEquals(2, cmap.spaces.size(data, 1));
+        assertEquals("A", cmap.text(CMap.key(2, 0x8141)));
+        assertEquals("B", cmap.text(CMap.key(2, 0x8142)));
+        assertNull(cmap.text(CMap.key(2, 0x8143)));
+        assertEquals("a", cmap.text(CMap.key(1, 0x20)));
+        assertEquals("c", cmap.text(CMap.key(1, 0x22)));
+        assertNull(cmap.text(CMap.key(2, 0)));
+        assertEquals(634, cmap.cid(CMap.key(2, 0x8141)));
     }
 
     @Test
     void glyphNames() {
-        assertEquals("Á", TextExtractor.glyphText("Aacute"));
-        assertEquals("a", TextExtractor.glyphText("a.sc"));
-        assertEquals("AB", TextExtractor.glyphText("uni00410042"));
-        assertEquals("😀", TextExtractor.glyphText("u1F600"));
-        assertNull(TextExtractor.glyphText("uniD800"));
-        assertNull(TextExtractor.glyphText("nonsense"));
+        assertEquals("Á", GlyphNames.text("Aacute"));
+        assertEquals("a", GlyphNames.text("a.sc"));
+        assertEquals("AB", GlyphNames.text("uni00410042"));
+        assertEquals("😀", GlyphNames.text("u1F600"));
+        assertNull(GlyphNames.text("uniD800"));
+        assertNull(GlyphNames.text("nonsense"));
     }
 
     static PdfDictionary form(PdfDictionary resources) {

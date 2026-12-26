@@ -100,6 +100,14 @@ def test_text_in_many_strings():
     assert left == "61" * (count - 1 - removed) and removed == 19 and int(adjust) == 556 * removed
 
 
+def test_long_strings_are_work():
+    # Every four bytes count as an operator, also without a font.
+    assert content(redacted(pdf({5000: stream("", f"BT 99 99 Td ({'a' * 1000}) Tj ET")}, page="/Contents 5000 0 R"))) == \
+        f"BT\n99 99 Td\n({'a' * 1000}) Tj\nET\n"
+    with pytest.raises(PdfSyntaxError, match="more than 2000000 operators"):
+        redacted(pdf({5000: stream("", f"BT 99 99 Td ({'a' * 8_000_000}) Tj ET")}, page="/Contents 5000 0 R"))
+
+
 def test_property_lists_that_are_one_dictionary():
     count = 4000
     marked = "".join(f"/Span/P{i} BDC {SECRET} EMC\n" for i in range(count))

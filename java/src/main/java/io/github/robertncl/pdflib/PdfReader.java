@@ -87,6 +87,7 @@ public final class PdfReader {
 
     private final Map<PdfStream, Globals> globals = new IdentityHashMap<>();
     private long globalsSize;
+    final CMap.Kept cmaps = new CMap.Kept(this);
     private long xrefRows;
     private PdfDictionary trailer = new PdfDictionary();
     // The newest cross-reference section, for incremental updates (7.5.6): its offset (null after

@@ -106,33 +106,33 @@ public sealed class TextExtractorTests : IDisposable
     [Fact]
     public void CMapParsing()
     {
-        var cmap = TextExtractor.CMap.Parse(B(
+        var cmap = CMap.Parse(B(
             "2 begincodespacerange <00> <80> <8140> <FFFF> endcodespacerange\n"
             + "1 beginbfrange <8141> <8143> [<0041> <0042>] endbfrange\n"
             + "1 beginbfrange <20> <22> <0061> endbfrange\n"
             + "1 beginbfrange <0000> <FFFF> <0041> endbfrange\n" // spans more than its last byte: ignored
             + "1 begincidrange <8140> <817F> 633 endcidrange\n"));
         byte[] data = { 0x20, 0x81, 0x41, 0x21 };
-        Assert.Equal(1, cmap.CodeLength(data, 0));
-        Assert.Equal(2, cmap.CodeLength(data, 1));
-        Assert.Equal("A", cmap.Unicode[(2, 0x8141)]);
-        Assert.Equal("B", cmap.Unicode[(2, 0x8142)]);
-        Assert.False(cmap.Unicode.ContainsKey((2, 0x8143)));
-        Assert.Equal("a", cmap.Unicode[(1, 0x20)]);
-        Assert.Equal("c", cmap.Unicode[(1, 0x22)]);
-        Assert.False(cmap.Unicode.ContainsKey((2, 0)));
-        Assert.Equal(634, cmap.Cid(2, 0x8141));
+        Assert.Equal(1, cmap.Spaces.Size(data, 0));
+        Assert.Equal(2, cmap.Spaces.Size(data, 1));
+        Assert.Equal("A", cmap.TextOf(CMap.Key(2, 0x8141)));
+        Assert.Equal("B", cmap.TextOf(CMap.Key(2, 0x8142)));
+        Assert.Null(cmap.TextOf(CMap.Key(2, 0x8143)));
+        Assert.Equal("a", cmap.TextOf(CMap.Key(1, 0x20)));
+        Assert.Equal("c", cmap.TextOf(CMap.Key(1, 0x22)));
+        Assert.Null(cmap.TextOf(CMap.Key(2, 0)));
+        Assert.Equal(634, cmap.CidOf(CMap.Key(2, 0x8141)));
     }
 
     [Fact]
     public void GlyphNames()
     {
-        Assert.Equal("Á", TextExtractor.GlyphText("Aacute"));
-        Assert.Equal("a", TextExtractor.GlyphText("a.sc"));
-        Assert.Equal("AB", TextExtractor.GlyphText("uni00410042"));
-        Assert.Equal("\U0001F600", TextExtractor.GlyphText("u1F600"));
-        Assert.Null(TextExtractor.GlyphText("uniD800"));
-        Assert.Null(TextExtractor.GlyphText("nonsense"));
+        Assert.Equal("Á", PdfLib.GlyphNames.Text("Aacute"));
+        Assert.Equal("a", PdfLib.GlyphNames.Text("a.sc"));
+        Assert.Equal("AB", PdfLib.GlyphNames.Text("uni00410042"));
+        Assert.Equal("\U0001F600", PdfLib.GlyphNames.Text("u1F600"));
+        Assert.Null(PdfLib.GlyphNames.Text("uniD800"));
+        Assert.Null(PdfLib.GlyphNames.Text("nonsense"));
     }
 
     private static PdfDictionary Form(PdfDictionary? resources)

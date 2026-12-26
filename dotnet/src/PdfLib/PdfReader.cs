@@ -61,6 +61,7 @@ public sealed class PdfReader
     private const long GlobalsCache = 1 << 26;
     private readonly Dictionary<PdfStream, (byte[] Data, Jbig2.Shared Shared)> _globals = new(ReferenceEqualityComparer.Instance);
     private long _globalsSize;
+    internal readonly CMap.Kept CMaps;
     private long _xrefRows;
     private SecurityHandler? _security;
     private int _encryptNumber;
@@ -104,6 +105,7 @@ public sealed class PdfReader
         int end = Math.Min(_data.Length, header + 8);
         HeaderVersion = Encoding.Latin1.GetString(_data, header + 5, end - header - 5);
         _bounds = new long[] { _data.Length };
+        CMaps = new CMap.Kept(this);
 
         try
         {

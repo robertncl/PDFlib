@@ -183,6 +183,14 @@ _PDF_DOC = _pdf_doc_encoding()
 _PDF_DOC_TABLE = {code: char for code, char in enumerate(_PDF_DOC) if char != chr(code)}
 
 
+def utf16(data: bytes) -> str:
+    """Decode UTF-16BE. Halves of surrogate pairs on their own and an odd last
+    byte become U+FFFD each."""
+    if len(data) % 2:
+        return data[:-1].decode("utf-16-be", "replace") + "\ufffd"
+    return data.decode("utf-16-be", "replace")
+
+
 class PdfString(PdfObject):
     """A string object (7.3.4): a sequence of bytes.
 
@@ -222,7 +230,7 @@ class PdfString(PdfObject):
         if self._text is not None and self._text[0] is value:
             return self._text[1]
         if value[:2] == b"\xfe\xff":
-            text = value[2:].decode("utf-16-be", "replace")
+            text = utf16(value[2:])
         elif value[:3] == b"\xef\xbb\xbf":
             text = value[3:].decode("utf-8", "replace")
         else:

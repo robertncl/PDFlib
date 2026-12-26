@@ -1,8 +1,6 @@
 package io.github.robertncl.pdflib;
 
 import io.github.robertncl.pdflib.TextExtractor.Extractor;
-import io.github.robertncl.pdflib.TextExtractor.FontInfo;
-import io.github.robertncl.pdflib.TextExtractor.Span;
 import io.github.robertncl.pdflib.TextExtractor.TextState;
 import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
@@ -295,13 +293,12 @@ final class Redactor {
         List<Mark> listed = new ArrayList<>(); // marked content with property lists, in this content
         Set<String> keptLists = new HashSet<>(); // property lists still used as they are
         extractor.countBytes(data.length);
-        for (Span span : TextExtractor.contentOperations(data)) {
-            if (++extractor.operations > TextExtractor.maxOperations) {
-                throw new PdfSyntaxException("page content runs more than " + TextExtractor.maxOperations + " operators");
-            }
-            String op = span.operation().operator();
-            List<PdfObject> args = span.operation().operands();
-            byte[] raw = Arrays.copyOfRange(data, span.start(), span.end());
+        ContentReader operations = new ContentReader(data);
+        while (operations.next()) {
+            extractor.count(1 + operations.size / 8);
+            String op = operations.operator;
+            List<PdfObject> args = operations.operands;
+            byte[] raw = Arrays.copyOfRange(data, operations.start, operations.end);
             switch (op) {
                 case "m", "l", "c", "v", "y", "h", "re" -> {
                     if (op.equals("m") || op.equals("re") || path.isEmpty()) {
@@ -684,7 +681,7 @@ final class Redactor {
 
     /** Shows items as TJ does: {text matrix after it, replacement TJ bytes or null}. */
     private Object[] show(List<PdfObject> items, TextState ts, double[] tm, double[] ctm) {
-        FontInfo font = ts.font;
+        PageFont font = ts.font;
         double size = ts.size;
         double scale = ts.scale;
         double[] sizeMatrix = {size * scale, 0, 0, size, 0, ts.rise};
@@ -700,6 +697,7 @@ final class Redactor {
                 continue;
             }
             byte[] data = string.getValue();
+            extractor.count(1 + data.length / 4);
             if (font == null) { // no widths: the run is taken out if its start is near an area
                 double width = 0.5 * data.length;
                 double[] glyphBox = box(TextExtractor.multiply(TextExtractor.multiply(sizeMatrix, tm), ctm), 0,
@@ -714,12 +712,10 @@ final class Redactor {
             }
             int pos = 0;
             ByteArrayOutputStream run = new ByteArrayOutputStream();
-            for (long[] pair : font.split(data)) {
-                int length = (int) pair[0];
-                long code = pair[1];
-                double width = font.width(length, code);
-                double tx = (width * size + ts.charSpacing + (font.isSpace(length, code) ? ts.wordSpacing : 0.0))
-                        * scale;
+            PageFont.Glyphs glyphs = font.glyphs(data);
+            while (glyphs.next()) {
+                double width = glyphs.width();
+                double tx = (width * size + ts.charSpacing + (glyphs.isSpace() ? ts.wordSpacing : 0.0)) * scale;
                 double[] glyphBox = box(TextExtractor.multiply(TextExtractor.multiply(sizeMatrix, tm), ctm), 0,
                         GLYPH_BOTTOM, Math.max(width, 0.0), GLYPH_TOP);
                 if (hits(glyphBox, areas)) {
@@ -732,10 +728,10 @@ final class Redactor {
                     double adjust = size * scale != 0 ? -tx * 1000 / (size * scale) : 0.0;
                     parts.add(Double.isFinite(adjust) ? adjust : 0.0);
                 } else {
-                    run.write(data, pos, length);
+                    run.write(data, pos, glyphs.size);
                 }
                 tm = TextExtractor.multiply(TextExtractor.translate(tx, 0), tm);
-                pos += length;
+                pos += glyphs.size;
             }
             if (run.size() > 0) {
                 parts.add(run.toByteArray());

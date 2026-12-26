@@ -4420,7 +4420,7 @@ final class Html {
                 i++;
             }
         }
-        return out.toString(StandardCharsets.UTF_8);
+        return PdfString.utf8(out.toByteArray(), 0);
     }
 
     /** A link's address as printable ASCII, other characters percent-encoded; null for script links. */

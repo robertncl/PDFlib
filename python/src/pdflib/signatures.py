@@ -28,7 +28,7 @@ from typing import TYPE_CHECKING, Callable, Sequence
 from . import _asn1 as asn1
 from . import _ec
 from ._asn1 import Asn1Error, Node
-from .objects import NULL, PdfArray, PdfDictionary, PdfInteger, PdfName, PdfString
+from .objects import NULL, PdfArray, PdfDictionary, PdfInteger, PdfName, PdfString, utf16
 
 if TYPE_CHECKING:
     from .reader import PdfReader
@@ -94,8 +94,10 @@ def _hash(name: str, *parts: "bytes | memoryview") -> bytes:
 
 def _text(node: Node) -> str:
     """The text of a directory string (X.520)."""
+    if node.tag == 0x1E:
+        return utf16(node.content)
     codec = {0x0C: "utf-8", 0x13: "latin-1", 0x14: "latin-1", 0x16: "latin-1", 0x1A: "latin-1",
-             0x1E: "utf-16-be", 0x1C: "utf-32-be"}.get(node.tag)
+             0x1C: "utf-32-be"}.get(node.tag)
     if codec is None:
         return "#" + node.raw.hex()
     return node.content.decode(codec, "replace")
