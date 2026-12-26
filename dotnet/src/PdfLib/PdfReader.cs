@@ -43,6 +43,18 @@ public sealed class PdfReader
         public Dictionary<long, long> Positions { get; } = new();
     }
 
+    /// <summary>What an exception said, without its stack trace, which takes much more memory.</summary>
+    private readonly record struct Failure(string Message, long Offset, bool Unsupported)
+    {
+        public Failure(PdfException e)
+            : this(e.Message, (e as PdfSyntaxException)?.Offset ?? -1, e is PdfUnsupportedException)
+        {
+        }
+
+        public PdfException Exception() =>
+            Unsupported ? new PdfUnsupportedException(Message) : PdfSyntaxException.Again(Message, Offset);
+    }
+
     private readonly byte[] _data;
     private readonly Dictionary<int, Entry> _entries = new();
     private readonly Dictionary<int, PdfObject> _cache = new();
@@ -57,11 +69,34 @@ public sealed class PdfReader
     // Decoded object streams are kept to read more objects from them, up to this many bytes in all.
     private const long ObjectStreamCache = 64L * 1024 * 1024;
     private long _objectStreamBytes;
+    // A small file can hold object streams with a hundred million objects, or thousands of objects that are
+    // all the same long string. So there is a limit to what is read from object streams: this many objects,
+    // and so many more for each byte of the file. An escape or a parenthesis in a string counts as an object,
+    // and so do 16 bytes. (Of a thousand files from many programs, none has 25,000 objects by this count, or
+    // one for each byte.)
+    private const long CompressedObjects = 1 << 20;
+    private const int CompressedPerByte = 4;
+    private const int BytesPerObject = 16;
+    // And to the bytes that are decoded for that, where an entry in the header of an object stream counts as 64.
+    private const long DecodedBytes = 1 << 28;
+    private const int DecodedPerByte = 64;
+    private const int BytesPerEntry = 64;
+    private const string TooMuch = "the object streams hold too much for the size of the file";
+    private long _objectsLeft;
+    private long _decodingLeft;
+    // The object streams that were decoded.
+    private readonly HashSet<int> _streamsRead = new();
+    // Why an object, or an object stream, cannot be read. A damaged object can be long, and many can name it.
+    private readonly Dictionary<int, Failure> _failed = new();
+    private readonly Dictionary<int, Failure> _failedStreams = new();
+    // How often one could not be read for a reason that may be gone the next time.
+    private long _notFinal;
     // What JBIG2Globals streams define is kept for other images, up to this many pixels in all.
     private const long GlobalsCache = 1 << 26;
     private readonly Dictionary<PdfStream, (byte[] Data, Jbig2.Shared Shared)> _globals = new(ReferenceEqualityComparer.Instance);
     private long _globalsSize;
     internal readonly CMap.Kept CMaps;
+    internal readonly FontProgram.Kept Programs;
     private long _xrefRows;
     private SecurityHandler? _security;
     private int _encryptNumber;
@@ -104,8 +139,11 @@ public sealed class PdfReader
         }
         int end = Math.Min(_data.Length, header + 8);
         HeaderVersion = Encoding.Latin1.GetString(_data, header + 5, end - header - 5);
+        _objectsLeft = CompressedObjects + CompressedPerByte * (long)_data.Length;
+        _decodingLeft = DecodedBytes + DecodedPerByte * (long)_data.Length;
         _bounds = new long[] { _data.Length };
         CMaps = new CMap.Kept(this);
+        Programs = new FontProgram.Kept(this);
 
         try
         {
@@ -157,11 +195,19 @@ public sealed class PdfReader
         }
         _security = SecurityHandler.Open(encrypt, fileId, credential);
         // Objects read so far (to find the catalog or the encryption dictionary) were not decrypted.
-        _cache.Clear();
-        ClearObjectStreams();
+        ForgetObjects();
         _pages = null;
         _pageList = null;
         _pageReferences = null;
+    }
+
+    private void ForgetObjects()
+    {
+        _cache.Clear();
+        _failed.Clear();
+        _failedStreams.Clear();
+        _streamsRead.Clear();
+        ClearObjectStreams();
     }
 
     private void ClearObjectStreams()
@@ -245,8 +291,13 @@ public sealed class PdfReader
         {
             return cached;
         }
+        if (_failed.TryGetValue(number, out Failure failure))
+        {
+            throw failure.Exception();
+        }
         if (!_resolving.Add(number))
         {
+            _notFinal++;
             throw new PdfSyntaxException($"object {number} refers to itself while being read");
         }
         if (_resolving.Count > MaxNestedLoads)
@@ -254,12 +305,22 @@ public sealed class PdfReader
             // Each indirect /Length or object stream read while another object loads
             // adds a level; a hostile chain would overflow the stack.
             _resolving.Remove(number);
+            _notFinal++;
             throw new PdfSyntaxException("objects refer to each other too deeply while being read");
         }
+        long before = _notFinal;
         PdfObject obj;
         try
         {
             obj = Load(number);
+        }
+        catch (PdfException e)
+        {
+            if (_notFinal == before)
+            {
+                _failed[number] = new Failure(e);
+            }
+            throw;
         }
         finally
         {
@@ -456,6 +517,7 @@ public sealed class PdfReader
         {
             // The offset was wrong: rebuild the table and try once more.
         }
+        _notFinal++;
         Rebuild();
         return Load(number);
     }
@@ -489,7 +551,32 @@ public sealed class PdfReader
 
     private PdfObject LoadCompressed(int number, int streamNumber, int index)
     {
+        bool again = _streamsRead.Contains(streamNumber) && !_objectStreams.ContainsKey(streamNumber);
         ObjectStream stream = GetObjectStream(streamNumber);
+        if (again) // there was no room to keep it: all of it is read now, so that this is the last time
+        {
+            foreach (var (found, _) in stream.Offsets)
+            {
+                int other = (int)Math.Clamp(found, 0, int.MaxValue);
+                if (_entries.TryGetValue(other, out Entry entry) && entry.Kind == 'c' && entry.Stream == streamNumber
+                    && other != number && !_cache.ContainsKey(other) && !_failed.ContainsKey(other))
+                {
+                    try
+                    {
+                        _cache[other] = ParseCompressed(other, stream, entry.Index);
+                    }
+                    catch (PdfException e)
+                    {
+                        _failed[other] = new Failure(e);
+                    }
+                }
+            }
+        }
+        return ParseCompressed(number, stream, index);
+    }
+
+    private PdfObject ParseCompressed(int number, ObjectStream stream, int index)
+    {
         long? position = null;
         if (index < stream.Offsets.Count && stream.Offsets[index].Number == number)
         {
@@ -514,8 +601,22 @@ public sealed class PdfReader
         {
             throw new PdfSyntaxException($"object {number} lies outside its object stream");
         }
-        int limit = (int)NextBound(stream.Bounds, position.Value);
-        return new Parser(stream.Data, (int)position.Value, null, limit).ParseObject();
+        long left = _objectsLeft;
+        long end = NextBound(stream.Bounds, position.Value);
+        long limit = Math.Min(end, position.Value + BytesPerObject * left);
+        var parser = new Parser(stream.Data, (int)position.Value, null, (int)limit) { Left = left };
+        try
+        {
+            return parser.ParseObject();
+        }
+        catch (PdfSyntaxException) when (parser.Left < 0 || (parser.Position >= limit && limit < end))
+        {
+            throw new PdfSyntaxException(TooMuch);
+        }
+        finally
+        {
+            _objectsLeft = Math.Max(0, parser.Left - 1 - (parser.Position - position.Value) / BytesPerObject);
+        }
     }
 
     private ObjectStream GetObjectStream(int number)
@@ -524,6 +625,27 @@ public sealed class PdfReader
         {
             return cached;
         }
+        if (_failedStreams.TryGetValue(number, out Failure failure))
+        {
+            throw failure.Exception();
+        }
+        long before = _notFinal;
+        try
+        {
+            return OpenObjectStream(number);
+        }
+        catch (PdfException e)
+        {
+            if (_notFinal == before)
+            {
+                _failedStreams[number] = new Failure(e);
+            }
+            throw;
+        }
+    }
+
+    private ObjectStream OpenObjectStream(int number)
+    {
         if (Get(number) is not PdfStream stream)
         {
             throw new PdfSyntaxException($"object {number} is not an object stream");
@@ -537,7 +659,13 @@ public sealed class PdfReader
         {
             throw new PdfSyntaxException($"object stream {number} holds more objects than the file can");
         }
+        if (_decodingLeft < 0)
+        {
+            throw new PdfSyntaxException(TooMuch);
+        }
         byte[] decoded = Decode(stream);
+        long size = decoded.Length + BytesPerEntry * Math.Max(0, count.Value);
+        _decodingLeft -= size;
         var parser = new Parser(decoded);
         var offsets = new List<(long, long)>();
         for (long i = 0; i < count.Value; i++)
@@ -550,12 +678,13 @@ public sealed class PdfReader
         var result = new ObjectStream(decoded, offsets, SortedBounds(offsets.Select(o => o.Item2), decoded.Length));
         // Keep decoded streams for the objects still to be read from them, but not without limit:
         // each can be hundreds of megabytes, and a hostile file can have many.
-        if (_objectStreamBytes + decoded.Length > ObjectStreamCache)
+        if (_objectStreamBytes + size > ObjectStreamCache)
         {
             ClearObjectStreams();
         }
         _objectStreams[number] = result;
-        _objectStreamBytes += decoded.Length;
+        _objectStreamBytes += size;
+        _streamsRead.Add(number);
         return result;
     }
 
@@ -783,8 +912,7 @@ public sealed class PdfReader
         IsRepaired = true;
         StartXref = null; // the file's own sections are wrong: nothing to update
         _entries.Clear();
-        _cache.Clear();
-        ClearObjectStreams();
+        ForgetObjects();
         // Pages already found stay as they are: page numbers given out must not change.
         string text = Encoding.Latin1.GetString(_data);
         // Keep first-seen order, so later scans see objects in file order.

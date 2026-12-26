@@ -5,7 +5,8 @@ For each page with areas to redact, the page's content is rewritten:
 * Glyphs that touch an area are taken out of the text, and the text after
   them keeps its place (a ``TJ`` adjustment stands in for each glyph taken out).
   A glyph's box runs from 0.2 em below its baseline to 0.8 em above it, across
-  its advance width.
+  its advance width; in vertical lines it is as wide as the glyph, and as high
+  as its advance.
 * Images under an area have the pixels under it set to zero when they can be
   decoded (8-bit gray, RGB or CMYK, by any filter pdflib decodes, or
   1-bit of one component); others are removed whole. Inline images under an area are
@@ -31,6 +32,7 @@ import math
 from typing import TYPE_CHECKING, Callable, Sequence
 
 from ._content import operations
+from ._fonts import _BOTTOM, _TOP
 from ._fonts import number as _number
 from .content import _num
 from .errors import PdfError, PdfSyntaxError
@@ -52,6 +54,7 @@ from .text import (
     Matrix,
     _IDENTITY,
     _Extractor,
+    _length,
     _matrix,
     _multiply,
     _numbers,
@@ -65,7 +68,6 @@ if TYPE_CHECKING:
 Area = tuple[float, float, float, float]  # x0, y0, x1, y1 in default user space
 _MAX_FORM_DEPTH = 16
 _MAX_STATE_DEPTH = 256
-_GLYPH_BOTTOM, _GLYPH_TOP = -0.2, 0.8
 _PAINT = {"S", "s", "f", "F", "f*", "B", "B*", "b", "b*", "n"}
 
 
@@ -248,6 +250,7 @@ class Redactor:
         self.copied = copied
         self.traces = Traces()
         self.extractor = _Extractor(reader)  # fonts, decoded forms and the limits on work
+        self.extractor.texts = False
         # The images seen, by id (kept, so the id stays its own): None if they cannot be blanked.
         self._pictures: dict[int, tuple[PdfStream, _Picture | None]] = {}
         # The samples of the last image, soft mask and stencil mask; and how much they all decoded to.
@@ -504,7 +507,7 @@ class Redactor:
             margin = 0.0
             if stroke:
                 a, b, c, d, _, _ = sub.ctm
-                margin = line_width / 2 * max(math.hypot(a, b), math.hypot(c, d), 1e-9)
+                margin = line_width / 2 * max(_length(a, b), _length(c, d), 1e-9)
             if math.isfinite(margin) and not _hits((x0 - margin, y0 - margin, x1 + margin, y1 + margin), self.areas):
                 kept.extend(sub.raw)
                 continue
@@ -539,14 +542,14 @@ class Redactor:
             if not isinstance(item, PdfString):
                 adjust = _number(item)
                 if adjust is not None:
-                    tm = _multiply((1.0, 0.0, 0.0, 1.0, -adjust / 1000 * size * scale, 0.0), tm)
+                    tm = ts.moved(-adjust / 1000 * size, tm)
                     parts.append(adjust)
                 continue
             data = item.value
             self.extractor.count(1 + len(data) // 4)
             if font is None:  # no widths: the run is taken out if its start is near an area
                 width = 0.5 * len(data)
-                box = _box(_multiply(_multiply(size_matrix, tm), ctm), 0, _GLYPH_BOTTOM, width, _GLYPH_TOP)
+                box = _box(_multiply(_multiply(size_matrix, tm), ctm), 0, _BOTTOM, width, _TOP)
                 if _hits(box, self.areas):
                     changed = True
                     self._removed()
@@ -555,20 +558,23 @@ class Redactor:
                 continue
             pos = 0
             run = bytearray()
-            for length, _, width, space, _ in font.glyphs(data):
-                tx = (width * size + ts.char_spacing + (ts.word_spacing if space else 0.0)) * scale
-                box = _box(_multiply(_multiply(size_matrix, tm), ctm), 0, _GLYPH_BOTTOM, max(width, 0.0), _GLYPH_TOP)
+            for length, _, advance, space, _, own in font.glyphs(data):
+                distance = advance * size + ts.char_spacing + (ts.word_spacing if space else 0.0)
+                box = _box(_multiply(_multiply(size_matrix, tm), ctm), *own)  # type: ignore[misc]
                 if _hits(box, self.areas):
                     changed = True
                     self._removed()
                     if run:
                         parts.append(bytes(run))
                         run = bytearray()
-                    adjust = -tx * 1000 / (size * scale) if size * scale else 0.0
+                    if font.vertical:
+                        adjust = -distance * 1000 / size if size else 0.0
+                    else:
+                        adjust = -(distance * scale) * 1000 / (size * scale) if size * scale else 0.0
                     parts.append(adjust if math.isfinite(adjust) else 0.0)
                 else:
                     run += data[pos:pos + length]
-                tm = _multiply((1.0, 0.0, 0.0, 1.0, tx, 0.0), tm)
+                tm = ts.moved(distance, tm)
                 pos += length
             if run:
                 parts.append(bytes(run))

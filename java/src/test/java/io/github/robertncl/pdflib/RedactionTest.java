@@ -138,6 +138,68 @@ class RedactionTest {
     }
 
     @Test
+    void textOfDamagedOperatorsAndMissingFonts() {
+        // Viewers leave out the operator in the array, and show another font for the one that the page lacks.
+        record Case(String content, double x, double width, String left) {
+        }
+        for (Case test : List.of(new Case("[(AAA) Tj (BBB)] TJ", 42, 60, "AAA"), new Case("[(AAA) Tj (BBB)] TJ", 10, 25, "BBB"),
+                new Case("(D) Tj /F9 10 Tf 20 0 Td (AAABBB) Tj", 45, 2, "D"))) {
+            String content = "BT /F0 10 Tf 20 90 Td " + test.content() + " ET";
+            SharedObjectsTest.Pdf pdf = new SharedObjectsTest.Pdf()
+                    .put(5, "<</Length " + content.length() + ">>stream\n" + content + "\nendstream")
+                    .put(20, "<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>");
+            pdf.page = "/Contents 5 0 R/Resources<</Font<</F0 20 0 R>>>>";
+            Editor editor = new Editor(pdf.open());
+            editor.page(0).redact(test.x(), 85, test.width(), 15);
+            assertEquals(test.left(), new PdfReader(editor.toBytes()).extractText(0));
+        }
+    }
+
+    @Test
+    void textOfACjkFontLiesWhereTheWidthsOfItsCidsSay() {
+        String content = "BT /F0 10 Tf 20 90 Td (AB 12345 CD) Tj ET"; // each letter is 5 wide, and not 10, as the default is
+        SharedObjectsTest.Pdf pdf = new SharedObjectsTest.Pdf()
+                .put(5, "<</Length " + content.length() + ">>stream\n" + content + "\nendstream")
+                .put(20, "<</Type/Font/Subtype/Type0/Encoding/90ms-RKSJ-H/DescendantFonts[<</W[231 632 500]>>]>>");
+        pdf.page = "/Contents 5 0 R/Resources<</Font<</F0 20 0 R>>>>";
+        Editor editor = new Editor(pdf.open());
+        editor.page(0).redact(35.5, 85, 24, 15);
+        assertEquals("AB  CD", new PdfReader(editor.toBytes()).extractText(0));
+    }
+
+    @Test
+    void verticalText() {
+        String all = "<004100420043004400450046> Tj"; // the letters are 10 high, each under the one before it
+        record Case(String font, String content, double[] area, String left, String written) {
+        }
+        for (Case test : List.of(
+                new Case("", all, new double[] {44, 60.5, 4, 19}, "A DEF", "[<0041> 2000 <004400450046>] TJ"),
+                new Case("", all, new double[] {56, 0, 20, 100}, "ABCDEF", all), // where they would be in a horizontal line
+                new Case("/W[66[0]]", all, new double[] {54.5, 70.5, 3, 9}, "A CDEF", "[<0041> 1000 <0043004400450046>] TJ"),
+                new Case("/W2[66 67 -500 800 900]", all, new double[] {41, 70.5, 3, 9}, "A DEF", "[<0041> 1000 <004400450046>] TJ"),
+                new Case("/W2[66[-500 800 900 -500 800 900]]", all, new double[] {53, 70.5, 3, 9}, "ABCDEF", all),
+                new Case("/DW2[880 500]", all, new double[] {40, 109, 20, 2}, "ABC", "[<004100420043> -1500] TJ"), // from bottom to top
+                new Case("/DW2[880 0]", all, new double[] {40, 78, 20, 2}, "", "[0] TJ"),
+                new Case("/DW 500", "50 Tz -5 Tc " + all, new double[] {48.6, 46, 2, 13}, "AB DEF",
+                        "[<00410042> 1500 <004400450046>] TJ"),
+                new Case("", "[<0041> 500 <00420043> -500 <0044>] TJ", new double[] {40, 66, 20, 2}, "A CD",
+                        "[<0041> 1500 <0043> -500 <0044>] TJ"))) {
+            String content = "BT /F0 10 Tf 50 90 Td " + test.content() + " ET";
+            SharedObjectsTest.Pdf pdf = new SharedObjectsTest.Pdf()
+                    .put(5, "<</Length " + content.length() + ">>stream\n" + content + "\nendstream")
+                    .put(20, "<</Type/Font/Subtype/Type0/Encoding/Identity-V/ToUnicode/Identity-H/DescendantFonts[<<"
+                            + test.font() + ">>]>>");
+            pdf.page = "/Contents 5 0 R/Resources<</Font<</F0 20 0 R>>>>";
+            Editor editor = new Editor(pdf.open());
+            editor.page(0).redact(test.area()[0], test.area()[1], test.area()[2], test.area()[3]);
+            PdfReader reader = new PdfReader(editor.toBytes());
+            assertEquals(test.left(), reader.extractText(0));
+            String written = new String(TextExtractor.pageContent(reader, reader.getPages().get(0)), StandardCharsets.ISO_8859_1);
+            assertTrue(written.lines().toList().contains(test.written()), written);
+        }
+    }
+
+    @Test
     void hostileContent() throws Exception {
         // A form that draws itself, and deep nesting: drawn no more where they reach an area.
         Document doc = new Document();

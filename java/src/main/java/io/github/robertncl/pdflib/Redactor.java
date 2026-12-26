@@ -31,8 +31,6 @@ import java.util.function.Function;
  */
 final class Redactor {
 
-    private static final double GLYPH_BOTTOM = -0.2;
-    private static final double GLYPH_TOP = 0.8;
     private static final double[] EVERYWHERE = {Double.NEGATIVE_INFINITY, Double.NEGATIVE_INFINITY,
         Double.POSITIVE_INFINITY, Double.POSITIVE_INFINITY};
     private static final Set<String> PAINT = Set.of("S", "s", "f", "F", "f*", "B", "B*", "b", "b*", "n");
@@ -380,7 +378,7 @@ final class Redactor {
                 }
                 case "Tf" -> {
                     if (args.size() >= 2 && args.get(args.size() - 2) instanceof PdfName name) {
-                        ts.font = extractor.font(resources, name.getValue());
+                        ts.font = extractor.font(resources, name.getValue(), null);
                         Double size = TextExtractor.number(args.get(args.size() - 1));
                         ts.size = size != null ? size : 0.0;
                     }
@@ -617,7 +615,7 @@ final class Redactor {
             double margin = 0;
             double[] m = sub.ctm;
             if (stroke) {
-                margin = lineWidth / 2 * Math.max(Math.max(Math.hypot(m[0], m[1]), Math.hypot(m[2], m[3])), 1e-9);
+                margin = lineWidth / 2 * Math.max(Math.max(TextExtractor.length(m[0], m[1]), TextExtractor.length(m[2], m[3])), 1e-9);
             }
             if (Double.isFinite(margin) && !hits(new double[] {bounds[0] - margin, bounds[1] - margin,
                 bounds[2] + margin, bounds[3] + margin}, areas)) {
@@ -691,7 +689,7 @@ final class Redactor {
             if (!(item instanceof PdfString string)) {
                 Double adjust = TextExtractor.number(item);
                 if (adjust != null) {
-                    tm = TextExtractor.multiply(TextExtractor.translate(-adjust / 1000 * size * scale, 0), tm);
+                    tm = ts.moved(-adjust / 1000 * size, tm);
                     parts.add(adjust);
                 }
                 continue;
@@ -701,7 +699,7 @@ final class Redactor {
             if (font == null) { // no widths: the run is taken out if its start is near an area
                 double width = 0.5 * data.length;
                 double[] glyphBox = box(TextExtractor.multiply(TextExtractor.multiply(sizeMatrix, tm), ctm), 0,
-                        GLYPH_BOTTOM, width, GLYPH_TOP);
+                        PageFont.BOTTOM, width, PageFont.TOP);
                 if (hits(glyphBox, areas)) {
                     changed = true;
                     removed();
@@ -714,10 +712,10 @@ final class Redactor {
             ByteArrayOutputStream run = new ByteArrayOutputStream();
             PageFont.Glyphs glyphs = font.glyphs(data);
             while (glyphs.next()) {
-                double width = glyphs.width();
-                double tx = (width * size + ts.charSpacing + (glyphs.isSpace() ? ts.wordSpacing : 0.0)) * scale;
-                double[] glyphBox = box(TextExtractor.multiply(TextExtractor.multiply(sizeMatrix, tm), ctm), 0,
-                        GLYPH_BOTTOM, Math.max(width, 0.0), GLYPH_TOP);
+                double distance = glyphs.advance() * size + ts.charSpacing + (glyphs.isSpace() ? ts.wordSpacing : 0.0);
+                double[] own = glyphs.box();
+                double[] glyphBox = box(TextExtractor.multiply(TextExtractor.multiply(sizeMatrix, tm), ctm),
+                        own[0], own[1], own[2], own[3]);
                 if (hits(glyphBox, areas)) {
                     changed = true;
                     removed();
@@ -725,12 +723,13 @@ final class Redactor {
                         parts.add(run.toByteArray());
                         run = new ByteArrayOutputStream();
                     }
-                    double adjust = size * scale != 0 ? -tx * 1000 / (size * scale) : 0.0;
+                    double adjust = font.isVertical() ? size != 0 ? -distance * 1000 / size : 0.0
+                            : size * scale != 0 ? -(distance * scale) * 1000 / (size * scale) : 0.0;
                     parts.add(Double.isFinite(adjust) ? adjust : 0.0);
                 } else {
                     run.write(data, pos, glyphs.size);
                 }
-                tm = TextExtractor.multiply(TextExtractor.translate(tx, 0), tm);
+                tm = ts.moved(distance, tm);
                 pos += glyphs.size;
             }
             if (run.size() > 0) {

@@ -9,12 +9,14 @@ rebuilds it by scanning the file for objects, as other readers do.
 from __future__ import annotations
 
 import bisect
+import copy
 import os
 import re
 from typing import TYPE_CHECKING, BinaryIO, Union
 
 from . import _jbig2, filters
 from ._cmap import CMaps
+from ._programs import Programs
 from .errors import PdfError, PdfSyntaxError
 from .objects import (
     NULL,
@@ -49,6 +51,9 @@ Source = Union[bytes, bytearray, memoryview, str, "os.PathLike[str]", BinaryIO]
 # Cross-reference entries: ("f",) free; ("n", offset) in use;
 # ("c", object stream number, index) compressed in an object stream.
 _Entry = tuple
+# A decoded object stream: its data, the number and offset of each object in it, where they end, and the offsets by
+# number, filled in when they are needed.
+_ObjectStream = tuple[bytes, list[tuple[int, int]], list[int], dict[int, int]]
 
 _OBJECT_HEADER = re.compile(rb"(?<![0-9])([0-9]{1,10})[\x00\t\n\x0c\r ]+([0-9]{1,5})[\x00\t\n\x0c\r ]+obj(?![A-Za-z0-9])")
 _TAIL_SEARCH = 4096
@@ -60,6 +65,19 @@ _MAX_NESTED_LOADS = 32  # objects being read at once; a few suffice for any real
 _MIN_OBJECT_LIMIT = 1 << 18
 #: Decoded object streams are kept to read more objects from them, up to this many bytes in all.
 _OBJECT_STREAM_CACHE = 64 * 1024 * 1024
+# A small file can hold object streams with a hundred million objects, or thousands of objects that are all the same
+# long string. So there is a limit to what is read from object streams: this many objects, and so many more for each
+# byte of the file. An escape or a parenthesis in a string counts as an object, and so do 16 bytes. (Of a thousand files
+# from many programs, none has 25,000 objects by this count, or one for each byte.)
+_COMPRESSED_OBJECTS = 1 << 20
+_COMPRESSED_PER_BYTE = 4
+_BYTES_PER_OBJECT = 16
+# And to the bytes that are decoded for that, where an entry in the header of an object stream counts as 64.
+_DECODED_BYTES = 1 << 28
+_DECODED_PER_BYTE = 64
+_BYTES_PER_ENTRY = 64
+_HEADER_RUN = re.compile(rb"[0-9\t\n\x0c\r ]*")
+_TOO_MUCH = "the object streams hold too much for the size of the file"
 #: What JBIG2Globals streams define is kept for other images, up to this many pixels in all.
 _GLOBALS_CACHE = 1 << 26
 
@@ -94,11 +112,19 @@ class PdfReader:
         self._structure_texts: "PageTexts | None" = None
         self._entries: dict[int, _Entry] = {}
         self._cache: dict[int, PdfObject] = {}
-        self._object_streams: dict[int, tuple[bytes, list[tuple[int, int]], list[int], dict[int, int]]] = {}
+        self._object_streams: dict[int, _ObjectStream] = {}
         self._object_stream_bytes = 0
+        self._streams_read: set[int] = set()  # the object streams that were decoded
+        # Why an object, or an object stream, cannot be read. A damaged object can be long, and many can name it.
+        self._failed: dict[int, PdfError] = {}
+        self._failed_streams: dict[int, PdfError] = {}
+        self._not_final = 0  # how often one could not be read for a reason that may be gone the next time
+        self._objects_left = _COMPRESSED_OBJECTS + _COMPRESSED_PER_BYTE * len(self.data)
+        self._decoding_left = _DECODED_BYTES + _DECODED_PER_BYTE * len(self.data)
         self._globals: dict[int, tuple[PdfStream, bytes, _jbig2.Shared]] = {}
         self._globals_size = 0
         self._cmaps = CMaps(self)
+        self._programs = Programs(self)
         self._max_objects = max(len(self.data), _MIN_OBJECT_LIMIT)
         self._resolving: set[int] = set()
         # Sorted offsets where objects (or cross-reference sections) start. An
@@ -142,10 +168,16 @@ class PdfReader:
         first_id = ids[0] if isinstance(ids, PdfArray) and len(ids) and isinstance(ids[0], PdfString) else None
         self._security = SecurityHandler.open(encrypt, first_id.value if first_id else b"", password)
         # Objects read so far (to find the catalog or the encryption dictionary) were not decrypted.
-        self._cache.clear()
-        self._clear_object_streams()
+        self._forget_objects()
         self._pages = None
         self._page_list = None
+
+    def _forget_objects(self) -> None:
+        self._cache.clear()
+        self._failed.clear()
+        self._failed_streams.clear()
+        self._streams_read.clear()
+        self._clear_object_streams()
 
     def _clear_object_streams(self) -> None:
         self._object_streams.clear()
@@ -203,15 +235,25 @@ class PdfReader:
         cached = self._cache.get(number)
         if cached is not None:
             return cached
+        failed = self._failed.get(number)
+        if failed is not None:
+            raise copy.copy(failed)
         if number in self._resolving:
+            self._not_final += 1
             raise PdfSyntaxError(f"object {number} refers to itself while being read")
         if len(self._resolving) >= _MAX_NESTED_LOADS:
             # Each indirect /Length or object stream being read while another
             # object loads adds a level; a hostile chain would overflow the stack.
+            self._not_final += 1
             raise PdfSyntaxError("objects refer to each other too deeply while being read")
+        not_final = self._not_final
         self._resolving.add(number)
         try:
             obj = self._load(number)
+        except PdfError as error:
+            if self._not_final == not_final:
+                self._failed[number] = copy.copy(error)  # without what it was raised from
+            raise
         finally:
             self._resolving.discard(number)
         self._cache[number] = obj
@@ -398,6 +440,7 @@ class PdfReader:
             if self.repaired:
                 raise
         # The offset was wrong: rebuild the table and try once more.
+        self._not_final += 1
         self._rebuild()
         return self._load(number)
 
@@ -418,7 +461,21 @@ class PdfReader:
             return NULL
 
     def _load_compressed(self, number: int, stream_number: int, index: int) -> PdfObject:
-        data, offsets, bounds, positions = self._object_stream(stream_number)
+        again = stream_number in self._streams_read and stream_number not in self._object_streams
+        stream = self._object_stream(stream_number)
+        if again:  # there was no room to keep it: all of it is read now, so that this is the last time
+            for other, _ in stream[1]:
+                entry = self._entries.get(other, ("f",))
+                if (entry[0] == "c" and entry[1] == stream_number and other != number
+                        and other not in self._cache and other not in self._failed):
+                    try:
+                        self._cache[other] = self._parse_compressed(other, stream, entry[2])
+                    except PdfError as error:
+                        self._failed[other] = copy.copy(error)
+        return self._parse_compressed(number, stream, index)
+
+    def _parse_compressed(self, number: int, stream: _ObjectStream, index: int) -> PdfObject:
+        data, offsets, bounds, positions = stream
         position = None
         if index < len(offsets) and offsets[index][0] == number:
             position = offsets[index][1]
@@ -431,14 +488,35 @@ class PdfReader:
             return NULL
         if not 0 <= position < len(data):
             raise PdfSyntaxError(f"object {number} lies outside its object stream")
-        return Parser(data, position, limit=_next_bound(bounds, position)).parse_object()
+        left = self._objects_left
+        end = _next_bound(bounds, position)
+        parser = Parser(data, position, limit=min(end, position + _BYTES_PER_OBJECT * left))
+        parser.left = left
+        try:
+            return parser.parse_object()
+        except PdfSyntaxError as error:
+            if parser.left < 0 or parser.pos >= parser.end < end:
+                raise PdfSyntaxError(_TOO_MUCH) from error
+            raise
+        finally:
+            self._objects_left = max(0, parser.left - 1 - (parser.pos - position) // _BYTES_PER_OBJECT)
 
-    def _object_stream(self, number: int) -> tuple[bytes, list[tuple[int, int]], list[int], dict[int, int]]:
-        """An object stream's data, the number and offset of each object in it, where they end,
-        and the offsets by number, filled in when they are needed."""
+    def _object_stream(self, number: int) -> _ObjectStream:
         cached = self._object_streams.get(number)
         if cached is not None:
             return cached
+        failed = self._failed_streams.get(number)
+        if failed is not None:
+            raise copy.copy(failed)
+        not_final = self._not_final
+        try:
+            return self._open_object_stream(number)
+        except PdfError as error:
+            if self._not_final == not_final:
+                self._failed_streams[number] = copy.copy(error)
+            raise
+
+    def _open_object_stream(self, number: int) -> _ObjectStream:
         stream = self.get(number)
         if not isinstance(stream, PdfStream):
             raise PdfSyntaxError(f"object {number} is not an object stream")
@@ -448,19 +526,21 @@ class PdfReader:
             raise PdfSyntaxError(f"object stream {number} lacks N or First")
         if count.value > self._max_objects:
             raise PdfSyntaxError(f"object stream {number} holds more objects than the file can")
+        if self._decoding_left < 0:
+            raise PdfSyntaxError(_TOO_MUCH)
         data = self._decode(stream)
-        parser = Parser(data)
-        offsets = []
-        for _ in range(count.value):
-            offsets.append((parser.read_int(), first.value + parser.read_int()))
+        size = len(data) + _BYTES_PER_ENTRY * max(0, count.value)
+        self._decoding_left -= size
+        offsets = _read_header(data, count.value, first.value)
         # Each object ends where the next one starts.
         bounds = sorted({pos for _, pos in offsets} | {len(data)})
         # Keep decoded streams for the objects still to be read from them, but not without limit:
         # each can be hundreds of megabytes, and a hostile file can have many.
-        if self._object_stream_bytes + len(data) > _OBJECT_STREAM_CACHE:
+        if self._object_stream_bytes + size > _OBJECT_STREAM_CACHE:
             self._clear_object_streams()
         found = self._object_streams[number] = (data, offsets, bounds, {})
-        self._object_stream_bytes += len(data)
+        self._object_stream_bytes += size
+        self._streams_read.add(number)
         return found
 
     def _decode(self, stream: PdfStream) -> bytes:
@@ -619,8 +699,7 @@ class PdfReader:
         self.repaired = True
         self._startxref = None  # the file's own sections are wrong: nothing to update
         self._entries.clear()
-        self._cache.clear()
-        self._clear_object_streams()
+        self._forget_objects()
         # Pages already found stay as they are: page numbers given out must not change.
         starts = []
         for match in _OBJECT_HEADER.finditer(self.data):
@@ -664,7 +743,8 @@ class PdfReader:
             for index, (number, _) in enumerate(offsets):
                 if len(self._entries) >= self._max_objects:
                     break
-                self._entries.setdefault(number, ("c", stream_number, index))
+                if 1 <= number <= _MAX_OBJECT_NUMBER:
+                    self._entries.setdefault(number, ("c", stream_number, index))
 
         if trailer is None:
             trailer = PdfDictionary()
@@ -687,6 +767,18 @@ class PdfReader:
             if isinstance(obj, PdfDictionary) and obj.get("Type") == PdfName("Catalog"):
                 return PdfReference(number)
         return None
+
+
+def _read_header(data: bytes, count: int, first: int) -> list[tuple[int, int]]:
+    """The number and the offset in ``data`` of each object of an object stream."""
+    end = _HEADER_RUN.match(data).end()  # type: ignore[union-attr]
+    if end < len(data) and data[end - 1 : end].isdigit():  # not all of the last token
+        end = data.rfind(b" ", 0, end) + 1
+    numbers = data[:end].split(None, 2 * count)[: 2 * count] if count > 0 else []
+    if len(numbers) == 2 * count and max(map(len, numbers), default=0) <= 18:
+        return [(int(number), first + int(offset)) for number, offset in zip(numbers[::2], numbers[1::2])]
+    parser = Parser(data)
+    return [(parser.read_int(), first + parser.read_int()) for _ in range(count)]
 
 
 def _next_bound(bounds: list[int], offset: int) -> int:

@@ -1,7 +1,7 @@
-"""Makes cjk-cmaps.pdf: one page per predefined CJK CMap (ISO 32000-1 Table 118),
-each shown with a Type0 font that names the CMap and has no ToUnicode map, so a
-reader has to decode the codes by the CMap's own encoding. The strings are
-encoded with Python's codecs; the tests decode them with each platform's own.
+"""Makes cjk-cmaps.pdf: one page per predefined CJK CMap (ISO 32000-1 Table 118
+and others of Adobe's), each shown with a Type0 font that names the CMap and has
+no ToUnicode map, so a reader has to know the CMap. The strings are encoded with
+Python's codecs, which know nothing of the tables that this library has.
 
 Run from the repository root: python testdata/make_cjk.py
 """
@@ -13,7 +13,7 @@ sys.path.insert(0, "python/src")
 from pdflib import ContentBuilder, PdfWriter  # noqa: E402
 from pdflib.objects import PdfName, PdfStream, PdfString  # noqa: E402
 
-# (CMap, registry ordering, text, codec); a None codec means the 7-bit form of EUC.
+# (CMap, registry ordering, text, codec); a None codec means the 7-bit form of EUC, and bytes are the codes.
 LINES = [
     ("90ms-RKSJ-H", "Japan1", "日本語テキストabc", "cp932"),
     ("EUC-H", "Japan1", "日本語", "euc_jp"),
@@ -22,11 +22,16 @@ LINES = [
     ("UniJIS-UTF8-H", "Japan1", "日本😀", "utf-8"),
     ("UniJIS-UTF32-H", "Japan1", "日本", "utf-32-be"),
     ("GBK-EUC-H", "GB1", "中文文本", "gbk"),
-    ("GBK2K-H", "GB1", "中文𠀀", "gb18030"),
+    ("GBK2K-H", "GB1", "中文㐂", "gb18030"),
     ("UniGB-UTF16-H", "GB1", "中文😀", "utf-16-be"),
     ("B5pc-H", "CNS1", "繁體中文", "big5"),
     ("KSCms-UHC-H", "Korea1", "한국어", "cp949"),
     ("KSC-EUC-H", "Korea1", "한국", "cp949"),
+    ("90msp-RKSJ-V", "Japan1", "「縦書き」→ｶﾅ", "cp932"),
+    ("ETen-B5-V", "CNS1", "（直排）", "big5"),
+    ("HKscs-B5-H", "CNS1", "香港嘅字㗎", "big5hkscs"),
+    ("CNS-EUC-H", "CNS1", "中文", b"\xc4\xe3\x8e\xa1\xc5\xc6"),
+    ("KSC-Johab-H", "Korea1", "한국어똠방각하", "johab"),
 ]
 
 
@@ -46,7 +51,9 @@ def main() -> None:
                             "FontDescriptor": descriptor, "DW": 1000})
         font = w.add({"Type": PdfName("Font"), "Subtype": PdfName("Type0"), "BaseFont": PdfName("Test"),
                       "Encoding": PdfName(cmap), "DescendantFonts": [descendant]})
-        data = text.encode(codec) if codec else bytes(b & 0x7F for b in text.encode("euc_jp"))
+        data = codec if isinstance(codec, bytes) else text.encode(codec or "euc_jp")
+        if codec is None:
+            data = bytes(b & 0x7F for b in data)
         c = ContentBuilder()
         c.begin_text().set_font("F1", 12).move_text(72, 760).show_text(data).end_text()
         content = w.add(PdfStream(c.data))

@@ -1,7 +1,8 @@
 package io.github.robertncl.pdflib;
 
 /**
- * A run of text as placed on a page, in default user space (points).
+ * A run of text as placed on a page, in default user space (points). In lines from top to bottom,
+ * the points are in the middle of the line: where the first glyph starts, and where the last one ends.
  *
  * @param text the characters from left to right, so right-to-left text starts with its end
  * @param x where the first glyph's baseline starts

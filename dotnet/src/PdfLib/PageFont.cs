@@ -1,3 +1,5 @@
+using System.Text;
+
 namespace PdfLib;
 
 /// <summary>
@@ -19,6 +21,12 @@ internal sealed class PageFont
         ["CourierNew,Bold"] = "Courier-Bold", ["CourierNew,Italic"] = "Courier-Oblique",
         ["CourierNew,BoldItalic"] = "Courier-BoldOblique",
     };
+    private const int Nonsymbolic = 1 << 5; // the flag of a font descriptor for fonts with the usual Latin letters
+    // How far a glyph reaches below and above its baseline, and Chinese characters in the middle of vertical lines.
+    internal const double Bottom = -0.2;
+    internal const double Top = 0.8;
+    private const double Foot = -120;
+    private const double Head = 880;
     private static readonly string NoTable = new('\0', 256);
     private static readonly Dictionary<int, string> NoDifferences = new();
 
@@ -26,30 +34,47 @@ internal sealed class PageFont
     private readonly TextExtractor.Extractor _page;
     private readonly bool _composite;
     private readonly CMap? _toUnicode;
+    private readonly bool _utf16; // whether the codes are UTF-16, by a name where the ToUnicode stream should be
     private readonly double _scale = 0.001; // glyph space to text space; Type 3 fonts give a FontMatrix
+    private PdfDictionary _described; // the dictionary that has the font descriptor
+    private FontProgram? _program; // what the font's own program says, read when a text needs it
+    private bool _programWanted = true;
     // simple fonts
     private int _standard = -1;
     private string _table = NoTable; // the text of the 256 codes of the encoding the font starts from; 0 is none
+    private string _fallback = EncodingData.WinAnsi; // the text of codes that the encoding has none for
     private Dictionary<int, string> _differences = NoDifferences; // the names of the glyphs that are others
+    private bool _dingbats;
     private long _first;
     private PdfArray _widths = new();
     private double _missingWidth;
     // composite fonts
-    private CMap? _encoding;
-    private string? _predefined; // the codes' encoding, for a predefined CJK CMap
-    private bool _hasCids = true; // not known for a predefined CMap
+    private CMap? _encoding = CMap.Identity; // null if it is not known
+    private Cjk.Collection? _collection; // of the CIDs, if it is one whose text is known
     private double _defaultWidth = 1000;
-    private CidWidths? _cidWidths;
+    private CidMetrics? _cidWidths;
+    // In vertical lines: how far the glyphs go up, and how high above their origin the text position is.
+    private double _defaultAdvance = -1000;
+    private double _defaultHeight = 880;
+    private CidMetrics? _cidHeights;
+    private bool _showsGlyphs; // whether the CIDs are numbers of glyphs, or are made into them by a map
+    private byte[]? _glyphNumbers; // that map
 
     /// <summary>The width of a space, or what stands for it: a quarter of the font's size.</summary>
     internal readonly double Space;
+
+    /// <summary>Whether text goes from top to bottom (9.7.4.3).</summary>
+    internal bool IsVertical { get; private set; }
 
     internal PageFont(PdfReader reader, PdfDictionary font, TextExtractor.Extractor page)
     {
         _reader = reader;
         _page = page;
         _composite = new PdfName("Type0").Equals(font.Get("Subtype"));
-        _toUnicode = reader.Resolve(font.Get("ToUnicode")) is PdfStream stream ? page.GetCMap(stream) : null;
+        _described = font;
+        PdfObject codes = reader.Resolve(font.Get("ToUnicode"));
+        _toUnicode = codes is PdfStream stream ? page.GetCMap(stream) : null;
+        _utf16 = codes is PdfName name && name.Value.StartsWith("Identity", StringComparison.Ordinal);
         if (new PdfName("Type3").Equals(font.Get("Subtype"))
             && reader.Resolve(font.Get("FontMatrix")) is PdfArray { Count: 6 } matrix
             && TextExtractor.Number(reader.Resolve(matrix[0])) is double value && double.IsFinite(value))
@@ -80,13 +105,31 @@ internal sealed class PageFont
         string std = StandardAliases.GetValueOrDefault(name, name);
         _standard = Array.IndexOf(Standard14Data.Names, std);
 
-        // The base encoding: the font's own for Symbol and ZapfDingbats, else StandardEncoding.
+        long flags = 0;
+        if (_reader.Resolve(font.Get("FontDescriptor")) is PdfDictionary descriptor)
+        {
+            if (TextExtractor.Number(_reader.Resolve(descriptor.Get("MissingWidth"))) is double missing)
+            {
+                _missingWidth = missing;
+            }
+            flags = _reader.Resolve(descriptor.Get("Flags")) is PdfInteger bits ? bits.Value : 0;
+        }
+
+        // The base encoding: the font's own for Symbol and ZapfDingbats, else StandardEncoding. The glyphs of a
+        // TrueType font are chosen by its program, which is mostly made for WinAnsiEncoding, unless the font is
+        // said to be nonsymbolic (9.6.6.4).
+        bool isTrueType = new PdfName("TrueType").Equals(font.Get("Subtype")) && (flags & Nonsymbolic) == 0;
+        _dingbats = std == "ZapfDingbats";
         _table = std switch
         {
             "Symbol" => EncodingData.Symbol,
-            "ZapfDingbats" => NoTable,
-            _ => EncodingData.Standard,
+            "ZapfDingbats" => EncodingData.ZapfDingbats,
+            _ => isTrueType ? EncodingData.WinAnsi : EncodingData.Standard,
         };
+        if (std is "Symbol" or "ZapfDingbats")
+        {
+            _fallback = NoTable;
+        }
         PdfObject start = _reader.Resolve(font.Get("Encoding"));
         if (start is PdfDictionary dict)
         {
@@ -96,25 +139,19 @@ internal sealed class PageFont
                 _differences = _page.Differences(array);
             }
         }
-        if (start is PdfName encodingName)
+        string? named = (start as PdfName)?.Value switch
         {
-            _table = encodingName.Value switch
-            {
-                "StandardEncoding" => EncodingData.Standard,
-                "WinAnsiEncoding" => EncodingData.WinAnsi,
-                "MacRomanEncoding" => EncodingData.MacRoman,
-                _ => _table,
-            };
-        }
+            "StandardEncoding" => EncodingData.Standard,
+            "WinAnsiEncoding" => EncodingData.WinAnsi,
+            "MacRomanEncoding" => EncodingData.MacRoman,
+            _ => null,
+        };
+        _table = named ?? _table;
+        _programWanted = named is null;
         if (_reader.Resolve(font.Get("FirstChar")) is PdfInteger first && _reader.Resolve(font.Get("Widths")) is PdfArray widths)
         {
             _first = first.Value;
             _widths = widths;
-        }
-        if (_reader.Resolve(font.Get("FontDescriptor")) is PdfDictionary descriptor
-            && TextExtractor.Number(_reader.Resolve(descriptor.Get("MissingWidth"))) is double missing)
-        {
-            _missingWidth = missing;
         }
     }
 
@@ -125,29 +162,109 @@ internal sealed class PageFont
         PdfObject enc = _reader.Resolve(font.Get("Encoding"));
         if (enc is PdfStream stream)
         {
-            _encoding = _page.GetCMap(stream);
+            _encoding = _page.GetCMap(stream) ?? CMap.Identity;
         }
         else if (enc is PdfName name)
         {
-            _hasCids = name.Value is "Identity-H" or "Identity-V";
-            // Other predefined CMaps (9.7.5.2, Table 118): the codes are text in a known encoding.
-            _predefined = _hasCids ? null : Cjk.Kind(name.Value);
+            _encoding = CMap.Predefined(name.Value);
+            IsVertical = _encoding is null && name.Value.EndsWith("-V", StringComparison.Ordinal);
         }
+        IsVertical |= _encoding is { IsVertical: true };
+        _collection = _encoding?.Collection;
         if (_reader.Resolve(font.Get("DescendantFonts")) is PdfArray { Count: > 0 } descendants
             && _reader.Resolve(descendants[0]) is PdfDictionary descendant)
         {
+            _described = descendant;
+            _showsGlyphs = new PdfName("CIDFontType2").Equals(descendant.Get("Subtype"));
             if (TextExtractor.Number(_reader.Resolve(descendant.Get("DW"))) is double width)
             {
                 _defaultWidth = width;
             }
             if (_reader.Resolve(descendant.Get("W")) is PdfArray widths)
             {
-                _cidWidths = _page.GetCidWidths(widths);
+                _cidWidths = _page.GetCidMetrics(widths, 1);
+            }
+            if (IsVertical)
+            {
+                if (_reader.Resolve(descendant.Get("DW2")) is PdfArray { Count: >= 2 } both)
+                {
+                    double? height = TextExtractor.Number(_reader.Resolve(both[0]));
+                    double? advance = TextExtractor.Number(_reader.Resolve(both[1]));
+                    if (height is not null && advance is not null)
+                    {
+                        _defaultAdvance = advance.Value;
+                        _defaultHeight = height.Value;
+                    }
+                }
+                if (_reader.Resolve(descendant.Get("W2")) is PdfArray heights)
+                {
+                    _cidHeights = _page.GetCidMetrics(heights, 3);
+                }
+            }
+            if (_collection is null && _reader.Resolve(descendant.Get("CIDSystemInfo")) is PdfDictionary system
+                && _reader.Resolve(system.Get("Ordering")) is PdfString ordering)
+            {
+                _collection = Cjk.GetCollection(Encoding.Latin1.GetString(ordering.Value.Span));
             }
         }
     }
 
+    /// <summary>The text of a character by the font's own program (9.7.4.2).</summary>
+    private string FromProgram(long cid)
+    {
+        if (Embedded() is not { } program)
+        {
+            return "";
+        }
+        if (_glyphNumbers is { } map)
+        {
+            cid = 2 * cid + 2 <= map.Length ? map[2 * cid] << 8 | map[2 * cid + 1] : 0;
+        }
+        return program.Text(cid, _showsGlyphs);
+    }
+
     // common
+
+    /// <summary>What the program of the font says; null if it is not embedded, or cannot be read.</summary>
+    private FontProgram? Embedded()
+    {
+        if (_programWanted)
+        {
+            _programWanted = false;
+            try
+            {
+                _program = ReadProgram();
+            }
+            catch (PdfException)
+            {
+                // the text is read without it
+            }
+        }
+        return _program;
+    }
+
+    private FontProgram? ReadProgram()
+    {
+        if (_reader.Resolve(_described.Get("FontDescriptor")) is PdfDictionary descriptor)
+        {
+            foreach (string key in new[] { "FontFile", "FontFile2", "FontFile3" })
+            {
+                if (_reader.Resolve(descriptor.Get(key)) is PdfStream stream)
+                {
+                    if (_composite && _showsGlyphs && _reader.Resolve(_described.Get("CIDToGIDMap")) is PdfStream map)
+                    {
+                        _glyphNumbers = _page.GlyphNumbers(map);
+                        if (_glyphNumbers is null)
+                        {
+                            return null; // which glyphs are shown is not known
+                        }
+                    }
+                    return _page.GetProgram(stream);
+                }
+            }
+        }
+        return null;
+    }
 
     /// <summary>The glyphs of a string, one at a time.</summary>
     internal struct Glyphs
@@ -176,10 +293,7 @@ internal sealed class PageFont
             {
                 return false;
             }
-            int size = !_font._composite ? 1
-                : _font._predefined is not null ? Cjk.CodeLength(_font._predefined, _data, _pos)
-                : _font._encoding?.Spaces.Size(_data, _pos) ?? 2;
-            Size = Math.Max(1, Math.Min(size, _data.Length - _pos));
+            Size = !_font._composite ? 1 : Math.Min(_font._encoding?.Spaces.Size(_data, _pos) ?? 2, _data.Length - _pos);
             _code = 0;
             for (int i = 0; i < Size; i++)
             {
@@ -191,8 +305,11 @@ internal sealed class PageFont
         /// <summary>Its text, in the order it is read.</summary>
         internal readonly string Text => _font.Text(Size, _code);
 
-        /// <summary>Its width in text space, before the font size.</summary>
-        internal readonly double Width => _font.Width(Size, _code);
+        /// <summary>How far it goes along the line in text space, before the font size: up, in vertical writing.</summary>
+        internal readonly double Advance => _font.Advance(Size, _code);
+
+        /// <summary>Where the glyph is around the text position, before the font size.</summary>
+        internal readonly (double Left, double Bottom, double Right, double Top) Box => _font.Box(Size, _code);
 
         /// <summary>Whether word spacing applies to it (9.3.3).</summary>
         internal readonly bool IsSpace => Size == 1 && _code == 32;
@@ -202,34 +319,51 @@ internal sealed class PageFont
 
     private string Text(int size, long code)
     {
-        if (_toUnicode?.TextOf(CMap.Key(size, code)) is { } text)
+        if (_toUnicode?.TextOf(size, code) is { } text)
         {
             return text;
         }
         if (!_composite)
         {
-            return Encoded((int)code);
+            string own = _differences.ContainsKey((int)code) ? "" : Embedded()?.Encoded((int)code, _dingbats) ?? "";
+            return own.Length > 0 ? own : Encoded((int)code);
         }
-        if (_predefined is not null)
+        if (_encoding?.EncodedText(size, code) is { } known)
         {
-            var bytes = new byte[size];
-            for (int i = 0; i < size; i++)
-            {
-                bytes[i] = (byte)(code >> (8 * (size - 1 - i)));
-            }
-            return Cjk.Decode(_predefined, bytes);
+            return known;
         }
-        return "";
+        if (_utf16 && size == 2 && code != 0)
+        {
+            return code is >= 0xD800 and <= 0xDFFF ? "\uFFFD" : ((char)code).ToString();
+        }
+        if (_encoding is null)
+        {
+            return "";
+        }
+        long cid = _encoding.CidOf(CMap.Key(size, code)) ?? 0;
+        string shown = FromProgram(cid);
+        return shown.Length > 0 ? shown : _collection?.Text(cid) ?? "";
     }
 
-    /// <summary>The text of a code of a simple font by its encoding.</summary>
+    /// <summary>
+    /// The text of a code of a simple font by the encoding that the PDF gives. Where that says nothing
+    /// the code is taken for text, as other readers do: glyphs made for one document often have just
+    /// numbers for names.
+    /// </summary>
     private string Encoded(int code)
     {
         if (_differences.TryGetValue(code, out string? name))
         {
-            return GlyphNames.Text(name) ?? "";
+            if (name == ".notdef")
+            {
+                return "";
+            }
+            if (GlyphNames.Text(name, _dingbats) is { } text)
+            {
+                return text;
+            }
         }
-        char ch = _table[code];
+        char ch = name is null && _table[code] != 0 ? _table[code] : _fallback[code];
         return ch == 0 ? "" : ch.ToString();
     }
 
@@ -239,13 +373,38 @@ internal sealed class PageFont
         {
             return SimpleWidth((int)code) * _scale;
         }
-        long? cid = _hasCids ? code : null;
-        if (_encoding is not null)
+        return (Metrics(_cidWidths, size, code)?[0] ?? _defaultWidth) * _scale;
+    }
+
+    private double[]? Metrics(CidMetrics? metrics, int size, long code) =>
+        _encoding is not null ? metrics?.Get(_encoding.CidOf(CMap.Key(size, code)) ?? 0) : null;
+
+    private double Advance(int size, long code) =>
+        IsVertical ? (Metrics(_cidHeights, size, code)?[0] ?? _defaultAdvance) * _scale : Width(size, code);
+
+    private (double, double, double, double) Box(int size, long code)
+    {
+        double width = Width(size, code);
+        if (!IsVertical)
         {
-            cid = _encoding.CidOf(CMap.Key(size, code)) ?? 0;
+            return (0, Bottom, Math.Max(width, 0.0), Top);
         }
-        double? width = cid is long known ? _cidWidths?.Get(known) : null;
-        return (width ?? _defaultWidth) * _scale;
+        // The glyph's origin is not at the text position but to the left of it and below: the glyph hangs from it.
+        double[]? found = Metrics(_cidHeights, size, code);
+        double advance = found?[0] ?? _defaultAdvance;
+        double height = found?[2] ?? _defaultHeight;
+        double left = found is not null ? -found[1] * _scale : -width / 2;
+        double right = left + width;
+        if (width <= 0)
+        {
+            (left, right) = (-0.5, 0.5);
+        }
+        if (advance < 0)
+        {
+            return (left, advance * _scale, right, 0);
+        }
+        // Glyphs that lie on each other, or go up.
+        return (left, Math.Min(Foot - height, 0.0) * _scale, right, Math.Max(Head - height, advance) * _scale);
     }
 
     private double SimpleWidth(int code)
@@ -308,22 +467,25 @@ internal sealed class PageFont
     }
 
     /// <summary>
-    /// A <c>W</c> array (9.7.4.3): <c>c [w1 w2 ...]</c> or <c>c_first c_last w</c>. Lists count before
-    /// ranges, and earlier entries before later ones.
+    /// A <c>W</c> array (9.7.4.3): <c>c [w1 w2 ...]</c> or <c>c_first c_last w</c>, or a <c>W2</c> array,
+    /// which has three numbers in place of each width. Lists count before ranges, and earlier entries
+    /// before later ones.
     /// </summary>
-    internal sealed class CidWidths
+    internal sealed class CidMetrics
     {
         private const long Far = 1L << 40; // beyond any CID
 
         private readonly PdfReader _reader;
-        private readonly List<(long First, PdfArray Widths)> _lists = new();
-        private readonly List<double> _widths = new(); // of the ranges
+        private readonly int _count;
+        private readonly List<(long First, PdfArray Numbers)> _lists = new();
+        private readonly List<double[]> _numbers = new(); // of the ranges
         private readonly CMap.Ranges _inLists;
         private readonly CMap.Ranges _inRanges;
 
-        internal CidWidths(PdfReader reader, PdfArray array)
+        internal CidMetrics(PdfReader reader, PdfArray array, int count)
         {
             _reader = reader;
+            _count = count;
             var ranges = new List<(long, long)>();
             int i = 0;
             while (i + 1 < array.Count)
@@ -336,40 +498,60 @@ internal sealed class PageFont
                 PdfObject following = reader.Resolve(array[i + 1]);
                 if (following is PdfArray list)
                 {
-                    if (list.Count > 0 && first is > -Far and < Far)
+                    if (list.Count >= count && first is > -Far and < Far)
                     {
                         _lists.Add((first, list));
                     }
                     i += 2;
                 }
-                else if (i + 2 < array.Count && following is PdfInteger last)
+                else if (i + 1 + count < array.Count && following is PdfInteger last)
                 {
-                    if (TextExtractor.Number(reader.Resolve(array[i + 2])) is double width && first <= last.Value)
+                    var given = new double[count];
+                    bool all = true;
+                    for (int k = 0; k < count; k++)
                     {
-                        _widths.Add(width);
+                        double? value = TextExtractor.Number(reader.Resolve(array[i + 2 + k]));
+                        all &= value is not null;
+                        given[k] = value ?? 0;
+                    }
+                    if (all && first <= last.Value)
+                    {
+                        _numbers.Add(given);
                         ranges.Add((first, Math.Min(last.Value, long.MaxValue - 1)));
                     }
-                    i += 3;
+                    i += 2 + count;
                 }
                 else
                 {
                     break;
                 }
             }
-            _inLists = new CMap.Ranges(_lists.Select(list => (list.First, list.First + list.Widths.Count - 1)).ToList());
+            _inLists = new CMap.Ranges(_lists.Select(list => (list.First, list.First + list.Numbers.Count / count - 1)).ToList());
             _inRanges = new CMap.Ranges(ranges);
         }
 
-        /// <summary>The width of a CID, or null if the array does not give it.</summary>
-        internal double? Get(long cid)
+        /// <summary>The numbers for a CID, or null if the array does not give them.</summary>
+        internal double[]? Get(long cid)
         {
             int i = _inLists.Find(cid);
-            if (i >= 0 && Number(_reader, _lists[i].Widths[(int)(cid - _lists[i].First)]) is double width)
+            if (i >= 0)
             {
-                return width;
+                int start = (int)(cid - _lists[i].First) * _count;
+                var given = new double[_count];
+                bool all = true;
+                for (int k = 0; k < _count && all; k++)
+                {
+                    double? value = Number(_reader, _lists[i].Numbers[start + k]);
+                    all = value is not null;
+                    given[k] = value ?? 0;
+                }
+                if (all)
+                {
+                    return given;
+                }
             }
             i = _inRanges.Find(cid);
-            return i >= 0 ? _widths[i] : null;
+            return i >= 0 ? _numbers[i] : null;
         }
     }
 }

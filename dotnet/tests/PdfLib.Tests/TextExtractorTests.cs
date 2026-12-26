@@ -110,29 +110,42 @@ public sealed class TextExtractorTests : IDisposable
             "2 begincodespacerange <00> <80> <8140> <FFFF> endcodespacerange\n"
             + "1 beginbfrange <8141> <8143> [<0041> <0042>] endbfrange\n"
             + "1 beginbfrange <20> <22> <0061> endbfrange\n"
-            + "1 beginbfrange <0000> <FFFF> <0041> endbfrange\n" // spans more than its last byte: ignored
+            + "1 beginbfrange <0002> <0001> <0041> endbfrange\n" // ends before it starts: ignored
             + "1 begincidrange <8140> <817F> 633 endcidrange\n"));
         byte[] data = { 0x20, 0x81, 0x41, 0x21 };
         Assert.Equal(1, cmap.Spaces.Size(data, 0));
         Assert.Equal(2, cmap.Spaces.Size(data, 1));
-        Assert.Equal("A", cmap.TextOf(CMap.Key(2, 0x8141)));
-        Assert.Equal("B", cmap.TextOf(CMap.Key(2, 0x8142)));
-        Assert.Null(cmap.TextOf(CMap.Key(2, 0x8143)));
-        Assert.Equal("a", cmap.TextOf(CMap.Key(1, 0x20)));
-        Assert.Equal("c", cmap.TextOf(CMap.Key(1, 0x22)));
-        Assert.Null(cmap.TextOf(CMap.Key(2, 0)));
+        Assert.Equal("A", cmap.TextOf(2, 0x8141));
+        Assert.Equal("B", cmap.TextOf(2, 0x8142));
+        Assert.Null(cmap.TextOf(2, 0x8143)); // the array is shorter than the range
+        Assert.Equal("a", cmap.TextOf(1, 0x20));
+        Assert.Equal("c", cmap.TextOf(1, 0x22));
+        Assert.Null(cmap.TextOf(2, 1));
+        Assert.Null(cmap.TextOf(2, 2));
         Assert.Equal(634, cmap.CidOf(CMap.Key(2, 0x8141)));
     }
 
     [Fact]
     public void GlyphNames()
     {
-        Assert.Equal("Á", PdfLib.GlyphNames.Text("Aacute"));
-        Assert.Equal("a", PdfLib.GlyphNames.Text("a.sc"));
-        Assert.Equal("AB", PdfLib.GlyphNames.Text("uni00410042"));
-        Assert.Equal("\U0001F600", PdfLib.GlyphNames.Text("u1F600"));
-        Assert.Null(PdfLib.GlyphNames.Text("uniD800"));
-        Assert.Null(PdfLib.GlyphNames.Text("nonsense"));
+        Assert.Equal("Á", PdfLib.GlyphNames.Text("Aacute", false));
+        Assert.Equal("a", PdfLib.GlyphNames.Text("a.sc", false));
+        Assert.Equal("AB", PdfLib.GlyphNames.Text("uni00410042", false));
+        Assert.Equal("\U0001F600", PdfLib.GlyphNames.Text("u1F600", false));
+        Assert.Null(PdfLib.GlyphNames.Text("uniD800", false));
+        Assert.Null(PdfLib.GlyphNames.Text("nonsense", false));
+        Assert.Equal("fi", PdfLib.GlyphNames.Text("f_nonsense_i", false));
+        Assert.Equal("ab", PdfLib.GlyphNames.Text("_a__b_", false));
+        // Each glyph shown can ask again, so names have limits: 127 characters, and four parts that are not known.
+        static string Times(string text, int count) => string.Concat(Enumerable.Repeat(text, count));
+        Assert.Equal(Times("A", 31), PdfLib.GlyphNames.Text("uni" + Times("0041", 31), false));
+        Assert.Null(PdfLib.GlyphNames.Text("uni" + Times("0041", 32), false));
+        Assert.Equal(Times("a", 64), PdfLib.GlyphNames.Text("a" + Times("_a", 63), false));
+        Assert.Null(PdfLib.GlyphNames.Text("a" + Times("_a", 63) + ".", false));
+        Assert.Equal("a", PdfLib.GlyphNames.Text("a" + Times("_?", 4), false));
+        Assert.Null(PdfLib.GlyphNames.Text("a" + Times("_?", 5), false));
+        Assert.Equal("a", PdfLib.GlyphNames.Text("a_uniD800_uD800_u41_?", false));
+        Assert.Null(PdfLib.GlyphNames.Text("a_uniD800_uD800_u41_?_uni", false));
     }
 
     private static PdfDictionary Form(PdfDictionary? resources)
