@@ -180,6 +180,66 @@ class FontLimitsTest {
     }
 
     @Test
+    void whatIsReadPieceByPieceIsCounted() {
+        Map<String, Integer> sizes = new LinkedHashMap<>();
+        sizes.put(") > ] { } x", 5);
+        sizes.put("(a\\n\\(b\\)(c)\r\r\nd\\\r\ne) x", 1 + 8);
+        sizes.put("/A#20B#C /D x", 2 + 2);
+        sizes.put("[(a\\n)/B#20(b\\))[(\\t)]]) (\\\\) x", 1 + 4 + 1 + 4 + 1 + 1 + 1);
+        sizes.put("<</A#20 (b\\n)/C(())>> x", 1 + 2 + 1 + 1 + 2);
+        sizes.put("%a\n1 %b\n %c\r\n%)>]\n2 x", 2); // but comments do not count
+        sizes.forEach((text, size) -> {
+            ContentReader content = new ContentReader(b(text));
+            assertTrue(content.next());
+            assertEquals(Map.entry("x", size), Map.entry(content.operator, content.size), text);
+            assertFalse(content.next());
+        });
+    }
+
+    @Test
+    void anOperatorHasAtMost1048576Pieces() {
+        int most = ContentReader.MAX_OPERANDS;
+        for (String text : List.of(")".repeat(most + 1), "(" + "\\n".repeat(most) + ")", "/" + "#41".repeat(most),
+                "(".repeat(most / 2 + 2) + ")".repeat(most / 2 + 2))) {
+            assertFalse(new ContentReader(b(text + " n")).next());
+        }
+        ContentReader content = new ContentReader(b("(" + "\\n".repeat(most - 1) + ") n n"));
+        assertTrue(content.next());
+        assertEquals(most, content.size);
+        assertTrue(content.next());
+        assertEquals(0, content.size);
+    }
+
+    @Test
+    void manyComments() {
+        String text = "%\n".repeat(3000) + "1 " + "%\n".repeat(3000) + "[2 " + "% x\r\n".repeat(3000) + "3] n"
+                + " %".repeat(3000) + "\nn";
+        ContentReader content = new ContentReader(b(text));
+        assertTrue(content.next());
+        String where = text.substring(content.start, content.end);
+        assertTrue(where.startsWith("1 ") && where.endsWith(" n"));
+        assertEquals(4, content.size);
+        assertTrue(content.next());
+        assertEquals("n", text.substring(content.start, content.end));
+        assertFalse(content.next());
+    }
+
+    @Test
+    void theEndOfAnInlineImage() {
+        for (String data : List.of(" EI", "  EI", " xEI EIx EI", "\nEIEI EI/\nEI")) {
+            ContentReader content = new ContentReader(b("BI/W 1 ID" + data + " n"));
+            assertTrue(content.next());
+            assertEquals(Map.entry("BI", 9 + data.length()), Map.entry(content.operator, content.end));
+            assertTrue(content.next());
+            assertEquals(Map.entry("n", 11 + data.length()), Map.entry(content.operator, content.end));
+        }
+        ContentReader content = new ContentReader(b("BI ID EIx xEI"));
+        assertTrue(content.next());
+        assertEquals(13, content.end); // to the end of the content
+        assertFalse(content.next());
+    }
+
+    @Test
     void theWorkForAPage() {
         // The same in Python, Java and .NET. Each case: the content, and what it counts as, with 1 for its operator.
         Map<String, Integer> work = new LinkedHashMap<>();

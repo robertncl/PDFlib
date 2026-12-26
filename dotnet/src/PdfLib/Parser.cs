@@ -25,7 +25,10 @@ public sealed class Parser
     private readonly int _end;
     private int _depth;
 
-    /// <summary>How many more objects there may be in arrays and dictionaries.</summary>
+    /// <summary>
+    /// How many more objects there may be in arrays and dictionaries, and escapes and parentheses in
+    /// strings and names: what has to be read piece by piece.
+    /// </summary>
     internal long Left = long.MaxValue;
 
     /// <summary>Makes a parser over <paramref name="data"/>.</summary>
@@ -250,6 +253,10 @@ public sealed class Parser
         while (Position < _end && IsRegular(_data[Position]))
         {
             int c = _data[Position];
+            if (c == '#')
+            {
+                Count();
+            }
             if (c == '#' && Position + 2 < _end && HexValue(_data[Position + 1]) >= 0 && HexValue(_data[Position + 2]) >= 0)
             {
                 raw.Add((byte)(HexValue(_data[Position + 1]) * 16 + HexValue(_data[Position + 2])));
@@ -295,6 +302,14 @@ public sealed class Parser
                 throw new PdfSyntaxException("unterminated string", start);
             }
             int c = _data[Position++];
+            if (c == ')' && parens == 1)
+            {
+                return new PdfString(output.ToArray());
+            }
+            if (c is '\\' or '(' or ')' or '\r')
+            {
+                Count();
+            }
             if (c == '\\')
             {
                 if (Position >= n)
@@ -338,10 +353,7 @@ public sealed class Parser
             }
             else if (c == ')')
             {
-                if (--parens == 0)
-                {
-                    return new PdfString(output.ToArray());
-                }
+                parens--;
                 output.Add((byte)c);
             }
             else if (c == '\r') // any end-of-line marker reads as a single LF
@@ -405,7 +417,7 @@ public sealed class Parser
     {
         if (--Left < 0)
         {
-            throw Error("too many objects");
+            throw Error("too much to read piece by piece");
         }
     }
 
