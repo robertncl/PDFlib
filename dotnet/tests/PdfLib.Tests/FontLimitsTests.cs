@@ -398,6 +398,44 @@ public class FontLimitsTests
         Assert.Equal("R", reader.CMaps.Get(toUnicode).CMap?.TextOf(2, 4)); // as its data is new
     }
 
+    [Fact]
+    public void FontProgramsAreKeptFromPageToPage()
+    {
+        PdfReader reader = Page("BT /F0 9 Tf <0102> Tj ET")
+            .Put(20, "<</Type/Font/Subtype/Type1/BaseFont/X/FontDescriptor<</FontFile 21 0 R>>>>")
+            .Put(21, Stream("/Encoding 256 array dup 1 /A put dup 2 /alpha put def")).Open();
+        Assert.Equal("Aα", reader.ExtractText(0));
+        var file = (PdfStream)reader.Get(21);
+        (FontProgram? program, int work) = reader.Programs.Get(file);
+        Assert.Equal("A", program?.Encoded(1, false));
+        Assert.Equal("", program?.Encoded(3, false));
+        Assert.Equal(53 / 32 + 11 + 1200 / 16, work); // bytes, words, and the memory for two names
+        Assert.Equal("Aα", reader.ExtractText(0));
+        Assert.Same(program, reader.Programs.Get(file).Program);
+        file.Data = B("/Encoding 256 array dup 1 /B put dup 2 /alpha put def");
+        Assert.Equal("B", reader.Programs.Get(file).Program?.Encoded(1, false)); // as its data is new
+        Assert.Equal("Bα", reader.ExtractText(0));
+    }
+
+    [Fact]
+    public void FontsThatShareABigProgram()
+    {
+        // Its cmap table gives glyphs to all characters from U+0020 on, of which the first 65,535 have a number.
+        const string Program = "000100000001000000000000 636D6170000000000000001C00000028"
+            + "00000001 0003000A0000000C 000C0000 0000001C 00000000 00000001 000000200010FFFF00000000 >";
+        SharedObjectsTests.Pdf pdf = Page("BT 9 TL " + Join(500, " ", i => $"/F{i} 9 Tf <{i + 0x3000:X4}> Tj T*") + " ET", 500)
+            .Put(1000, Stream(Program).Replace("<</", "<</Filter/ASCIIHexDecode/"));
+        for (int i = 0; i < 500; i++)
+        {
+            pdf.Put(20 + i, "<</Type/Font/Subtype/Type0/Encoding/Identity-H/DescendantFonts[<</Subtype/CIDFontType2"
+                + "/FontDescriptor<</FontFile2 1000 0 R>>>>]>>");
+        }
+        PdfReader reader = pdf.Open();
+        Assert.Equal(Join(500, "\n", i => ((char)(i + 0x3020)).ToString()), reader.ExtractText(0));
+        // Once 65,537 codes, 2 for its 68 bytes, and 16,446 for 4 bytes of each of 65,536 glyphs and 1,000 more.
+        Assert.Equal(65_537 + 2 + 16_446, TextExtractor.Extract(reader, reader.Pages[0]).ProgramWork);
+    }
+
     [Theory] // The same in Python, Java and .NET: U+FFFD for each half of a surrogate pair on its own, and for an odd byte.
     [InlineData("FEFF0041D8000042", "A\ufffdB")]
     [InlineData("FEFFD800D8000042", "\ufffd\ufffdB")]

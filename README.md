@@ -33,6 +33,7 @@ same calls produce byte-identical files in every language.
 | Tables: wrapped cells, column and row spans, repeated headers, page breaks, rows split across pages | ✅ | ✅ | ✅ |
 | Barcodes: Code 128, QR Code | ✅ | ✅ | ✅ |
 | Text extraction from Chinese, Japanese and Korean fonts without ToUnicode: Adobe's CMaps and character collections | ✅ | ✅ | ✅ |
+| Text extraction from embedded fonts without ToUnicode: encodings, glyph names and characters in Type 1, CFF, TrueType and OpenType programs | ✅ | ✅ | ✅ |
 | Tagged PDF: structure tree, reading order, alternate text, artifacts, language; links, annotations and form fields | ✅ | ✅ | ✅ |
 | Reading the structure tree and the text of its elements; role maps | ✅ | ✅ | ✅ |
 | Tagging what is added to an existing tagged file | ✅ | ✅ | ✅ |
@@ -145,9 +146,13 @@ encoding (Standard, WinAnsi, MacRoman, those of Symbol and ZapfDingbats, with
 `Differences` and the names of the Adobe Glyph List, of TeX fonts, and made of
 others, such as `f_i`, `a.sc`, `uniXXXX` and `uXXXXX`). Composite (Type 0) fonts
 are read through their CMap, in the file or known by its name, and the text of
-their character collection (see below). Where the encoding of a
-simple font says nothing, the code is taken for text, and a font that the page
-lacks is read as Helvetica, as viewers show it.
+their character collection (see below).
+
+Where the PDF is silent, the program of an embedded font often is not: the
+extractor reads the encoding and the glyph names of Type 1 and CFF fonts, and the
+`cmap` and `post` tables of TrueType and OpenType ones (with `CIDToGIDMap`, if the
+font has one). What a simple font still does not say is read by the code, as if it
+were text, and a font that the page lacks is read as Helvetica, as viewers show it.
 
 Text shown two or more times at the same place, to look bold, is there once in
 `extract_text`, and marks that a file shows before their letter follow it.
@@ -171,9 +176,11 @@ A CMap in the file may be based on another one (`UseCMap`). Characters for verti
 turned brackets, are read as the ordinary ones. The tables add 0.3 MB to a package, and each is
 loaded when a font first needs it.
 
-Not yet: Identity-H fonts with neither ToUnicode nor one of these collections; vertical lines, whose
+Not yet: vertical lines, whose
 text is read but placed as if it were horizontal; Type 3 glyph
-procedures, and text in annotations. Marked content with an `ActualText` gives that text in
+procedures, and text in annotations. An Identity-H font gives no text if neither
+ToUnicode, nor its program, nor one of these collections says what its glyphs are. Marked
+content with an `ActualText` gives that text in
 place of what its glyphs map to. For untrusted
 files, the work for one page is capped at two million content operators and
 256 MiB of content (`MAX_CONTENT_BYTES`), counting a form's content each time it
@@ -182,7 +189,9 @@ and neither can a small form of white space drawn again and again. Long operands
 long strings, fonts and CMaps count as more operators, by the work they are. Each
 content stream, form and CMap is decoded once per page, however often the page uses
 it. Of one CMap, at most 262,144 codes are read, and one operator may have about a
-million operands, where escapes in strings and stray delimiters count, too.
+million operands, where escapes in strings and stray delimiters count, too. Font programs
+have a limit of their own for each page, and those beyond it are left unread, as if the
+fonts were not embedded.
 
 ## Extracting images
 

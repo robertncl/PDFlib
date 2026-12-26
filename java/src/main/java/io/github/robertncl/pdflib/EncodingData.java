@@ -105,4 +105,67 @@ final class EncodingData {
             "\u2790\u2791\u2792\u2793\u2794\u2192\u2194\u2195\u2798\u2799\u279A\u279B\u279C\u279D\u279E\u279F" +
             "\u27A0\u27A1\u27A2\u27A3\u27A4\u27A5\u27A6\u27A7\u27A8\u27A9\u27AA\u27AB\u27AC\u27AD\u27AE\u27AF" +
             "\u0000\u27B1\u27B2\u27B3\u27B4\u27B5\u27B6\u27B7\u27B8\u27B9\u27BA\u27BB\u27BC\u27BD\u27BE\u0000";
+
+    /** The standard strings of CFF fonts, by their numbers. */
+    static final String[] CFF_NAMES = (
+              ".notdef space exclam quotedbl numbersign dollar percent ampersand quoteright parenleft parenright "
+            + "asterisk plus comma hyphen period slash zero one two three four five six seven eight nine colon "
+            + "semicolon less equal greater question at A B C D E F G H I J K L M N O P Q R S T U V W X Y Z "
+            + "bracketleft backslash bracketright asciicircum underscore quoteleft a b c d e f g h i j k l m n o "
+            + "p q r s t u v w x y z braceleft bar braceright asciitilde exclamdown cent sterling fraction yen "
+            + "florin section currency quotesingle quotedblleft guillemotleft guilsinglleft guilsinglright fi fl "
+            + "endash dagger daggerdbl periodcentered paragraph bullet quotesinglbase quotedblbase quotedblright "
+            + "guillemotright ellipsis perthousand questiondown grave acute circumflex tilde macron breve "
+            + "dotaccent dieresis ring cedilla hungarumlaut ogonek caron emdash AE ordfeminine Lslash Oslash OE "
+            + "ordmasculine ae dotlessi lslash oslash oe germandbls onesuperior logicalnot mu trademark Eth "
+            + "onehalf plusminus Thorn onequarter divide brokenbar degree thorn threequarters twosuperior "
+            + "registered minus eth multiply threesuperior copyright Aacute Acircumflex Adieresis Agrave Aring "
+            + "Atilde Ccedilla Eacute Ecircumflex Edieresis Egrave Iacute Icircumflex Idieresis Igrave Ntilde "
+            + "Oacute Ocircumflex Odieresis Ograve Otilde Scaron Uacute Ucircumflex Udieresis Ugrave Yacute "
+            + "Ydieresis Zcaron aacute acircumflex adieresis agrave aring atilde ccedilla eacute ecircumflex "
+            + "edieresis egrave iacute icircumflex idieresis igrave ntilde oacute ocircumflex odieresis ograve "
+            + "otilde scaron uacute ucircumflex udieresis ugrave yacute ydieresis zcaron exclamsmall "
+            + "Hungarumlautsmall dollaroldstyle dollarsuperior ampersandsmall Acutesmall parenleftsuperior "
+            + "parenrightsuperior twodotenleader onedotenleader zerooldstyle oneoldstyle twooldstyle "
+            + "threeoldstyle fouroldstyle fiveoldstyle sixoldstyle sevenoldstyle eightoldstyle nineoldstyle "
+            + "commasuperior threequartersemdash periodsuperior questionsmall asuperior bsuperior centsuperior "
+            + "dsuperior esuperior isuperior lsuperior msuperior nsuperior osuperior rsuperior ssuperior "
+            + "tsuperior ff ffi ffl parenleftinferior parenrightinferior Circumflexsmall hyphensuperior "
+            + "Gravesmall Asmall Bsmall Csmall Dsmall Esmall Fsmall Gsmall Hsmall Ismall Jsmall Ksmall Lsmall "
+            + "Msmall Nsmall Osmall Psmall Qsmall Rsmall Ssmall Tsmall Usmall Vsmall Wsmall Xsmall Ysmall Zsmall "
+            + "colonmonetary onefitted rupiah Tildesmall exclamdownsmall centoldstyle Lslashsmall Scaronsmall "
+            + "Zcaronsmall Dieresissmall Brevesmall Caronsmall Dotaccentsmall Macronsmall figuredash "
+            + "hypheninferior Ogoneksmall Ringsmall Cedillasmall questiondownsmall oneeighth threeeighths "
+            + "fiveeighths seveneighths onethird twothirds zerosuperior foursuperior fivesuperior sixsuperior "
+            + "sevensuperior eightsuperior ninesuperior zeroinferior oneinferior twoinferior threeinferior "
+            + "fourinferior fiveinferior sixinferior seveninferior eightinferior nineinferior centinferior "
+            + "dollarinferior periodinferior commainferior Agravesmall Aacutesmall Acircumflexsmall Atildesmall "
+            + "Adieresissmall Aringsmall AEsmall Ccedillasmall Egravesmall Eacutesmall Ecircumflexsmall "
+            + "Edieresissmall Igravesmall Iacutesmall Icircumflexsmall Idieresissmall Ethsmall Ntildesmall "
+            + "Ogravesmall Oacutesmall Ocircumflexsmall Otildesmall Odieresissmall OEsmall Oslashsmall "
+            + "Ugravesmall Uacutesmall Ucircumflexsmall Udieresissmall Yacutesmall Thornsmall Ydieresissmall "
+            + "001.000 001.001 001.002 001.003 Black Bold Book Light Medium Regular Roman Semibold").split(" ");
+
+    /** The names in the standard Macintosh glyph order. */
+    static final String[] MAC_NAMES = (
+              ".notdef .null nonmarkingreturn space exclam quotedbl numbersign dollar percent ampersand "
+            + "quotesingle parenleft parenright asterisk plus comma hyphen period slash zero one two three four "
+            + "five six seven eight nine colon semicolon less equal greater question at A B C D E F G H I J K L "
+            + "M N O P Q R S T U V W X Y Z bracketleft backslash bracketright asciicircum underscore grave a b c "
+            + "d e f g h i j k l m n o p q r s t u v w x y z braceleft bar braceright asciitilde Adieresis Aring "
+            + "Ccedilla Eacute Ntilde Odieresis Udieresis aacute agrave acircumflex adieresis atilde aring "
+            + "ccedilla eacute egrave ecircumflex edieresis iacute igrave icircumflex idieresis ntilde oacute "
+            + "ograve ocircumflex odieresis otilde uacute ugrave ucircumflex udieresis dagger degree cent "
+            + "sterling section bullet paragraph germandbls registered copyright trademark acute dieresis "
+            + "notequal AE Oslash infinity plusminus lessequal greaterequal yen mu partialdiff summation product "
+            + "pi integral ordfeminine ordmasculine Omega ae oslash questiondown exclamdown logicalnot radical "
+            + "florin approxequal Delta guillemotleft guillemotright ellipsis nonbreakingspace Agrave Atilde "
+            + "Otilde OE oe endash emdash quotedblleft quotedblright quoteleft quoteright divide lozenge "
+            + "ydieresis Ydieresis fraction currency guilsinglleft guilsinglright fi fl daggerdbl periodcentered "
+            + "quotesinglbase quotedblbase perthousand Acircumflex Ecircumflex Aacute Edieresis Egrave Iacute "
+            + "Icircumflex Idieresis Igrave Oacute Ocircumflex apple Ograve Uacute Ucircumflex Ugrave dotlessi "
+            + "circumflex tilde macron breve dotaccent ring cedilla hungarumlaut ogonek caron Lslash lslash "
+            + "Scaron scaron Zcaron zcaron brokenbar Eth eth Yacute yacute Thorn thorn minus multiply "
+            + "onesuperior twosuperior threesuperior onehalf onequarter threequarters franc Gbreve gbreve "
+            + "Idotaccent Scedilla scedilla Cacute cacute Ccaron ccaron dcroat").split(" ");
 }

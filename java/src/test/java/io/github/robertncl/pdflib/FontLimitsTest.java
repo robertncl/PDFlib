@@ -424,6 +424,41 @@ class FontLimitsTest {
     }
 
     @Test
+    void fontProgramsAreKeptFromPageToPage() {
+        PdfReader reader = page(new Pdf()
+                .put(20, "<</Type/Font/Subtype/Type1/BaseFont/X/FontDescriptor<</FontFile 21 0 R>>>>")
+                .put(21, stream("/Encoding 256 array dup 1 /A put dup 2 /alpha put def")), "BT /F0 9 Tf <0102> Tj ET", 1);
+        assertEquals("Aα", reader.extractText(0));
+        PdfStream file = (PdfStream) reader.get(21);
+        FontProgram.Kept.Entry entry = reader.programs.get(file);
+        assertEquals("A", entry.program().encoded(1, false));
+        assertEquals("", entry.program().encoded(3, false));
+        assertEquals(53 / 32 + 11 + 1200 / 16, entry.work()); // bytes, words, and the memory for two names
+        assertEquals("Aα", reader.extractText(0));
+        assertSame(entry.program(), reader.programs.get(file).program());
+        file.setData(b("/Encoding 256 array dup 1 /B put dup 2 /alpha put def"));
+        assertEquals("B", reader.programs.get(file).program().encoded(1, false)); // as its data is new
+        assertEquals("Bα", reader.extractText(0));
+    }
+
+    @Test
+    void fontsThatShareABigProgram() {
+        // Its cmap table gives glyphs to all characters from U+0020 on, of which the first 65,535 have a number.
+        String program = "000100000001000000000000 636D6170000000000000001C00000028"
+                + "00000001 0003000A0000000C 000C0000 0000001C 00000000 00000001 000000200010FFFF00000000 >";
+        Pdf pdf = new Pdf().put(1000, stream(program).replaceFirst("<<", "<</Filter/ASCIIHexDecode"));
+        for (int i = 0; i < 500; i++) {
+            pdf.put(20 + i, "<</Type/Font/Subtype/Type0/Encoding/Identity-H/DescendantFonts[<</Subtype/CIDFontType2"
+                    + "/FontDescriptor<</FontFile2 1000 0 R>>>>]>>");
+        }
+        PdfReader reader = page(pdf, "BT 9 TL " + join(500, " ", i -> String.format("/F%d 9 Tf <%04X> Tj T*", i, i + 0x3000))
+                + " ET", 500);
+        assertEquals(join(500, "\n", i -> Character.toString(i + 0x3020)), reader.extractText(0));
+        // Once 65,537 codes, 2 for its 68 bytes, and 16,446 for 4 bytes of each of 65,536 glyphs and 1,000 more.
+        assertEquals(65_537 + 2 + 16_446, TextExtractor.extract(reader, reader.getPages().get(0)).programWork);
+    }
+
+    @Test
     void damagedTextStrings() {
         // The same in Python, Java and .NET: U+FFFD for each half of a surrogate pair on its own, and for an odd byte.
         String[][] cases = {{"FEFF0041D8000042", "A\ufffdB"}, {"FEFFD800D8000042", "\ufffd\ufffdB"},

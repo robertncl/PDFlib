@@ -248,6 +248,7 @@ class Redactor:
         self.copied = copied
         self.traces = Traces()
         self.extractor = _Extractor(reader)  # fonts, decoded forms and the limits on work
+        self.extractor.texts = False
         # The images seen, by id (kept, so the id stays its own): None if they cannot be blanked.
         self._pictures: dict[int, tuple[PdfStream, _Picture | None]] = {}
         # The samples of the last image, soft mask and stencil mask; and how much they all decoded to.
