@@ -1240,7 +1240,8 @@ final class Forms {
                 ? a : new PdfDictionary();
         PdfObject daObject = node.inherited.containsKey("DA") ? node.inherited.get("DA") : reader.resolve(acro.get("DA"));
         Da da = parseDa(daObject);
-        String fontName = da.fontName() != null ? da.fontName() : "Helv";
+        // An empty name is allowed, but some readers do not find it.
+        String fontName = da.fontName() != null && !da.fontName().isEmpty() ? da.fontName() : "Helv";
         Font font = embedded != null ? embedded : standardFor(reader, acro, fontName);
         PdfObject q = node.inherited.containsKey("Q") ? node.inherited.get("Q") : reader.resolve(acro.get("Q"));
         int align = q instanceof PdfInteger i && i.getValue() >= 0 && i.getValue() <= 2 ? (int) i.getValue() : 0;

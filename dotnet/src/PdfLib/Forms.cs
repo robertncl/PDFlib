@@ -1240,7 +1240,8 @@ internal static class Forms
         int flags = Flags(node.Get("Ff"));
         PdfDictionary acro = reader.Resolve(reader.Catalog.Get("AcroForm")) as PdfDictionary ?? new PdfDictionary();
         var (daFont, daSize, daColor) = ParseDa(node.Inherited.ContainsKey("DA") ? node.Get("DA") : reader.Resolve(acro.Get("DA")));
-        string fontName = daFont ?? "Helv";
+        // An empty name is allowed, but some readers do not find it.
+        string fontName = string.IsNullOrEmpty(daFont) ? "Helv" : daFont;
         Font font = embedded is not null ? embedded : StandardFor(reader, acro, fontName);
         PdfObject? q = node.Inherited.ContainsKey("Q") ? node.Get("Q") : reader.Resolve(acro.Get("Q"));
         int align = q is PdfInteger qi && qi.Value is >= 0 and <= 2 ? (int)qi.Value : 0;

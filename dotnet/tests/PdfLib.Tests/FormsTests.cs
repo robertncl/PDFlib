@@ -191,6 +191,23 @@ public class FormsTests
     }
 
     [Fact]
+    public void AnEmptyFontName()
+    {
+        string data = string.Join("\n",
+            "%PDF-1.7",
+            "1 0 obj <</Type/Catalog/Pages 2 0 R/AcroForm<</Fields[4 0 R]>>>> endobj",
+            "2 0 obj <</Type/Pages/Kids[3 0 R]/Count 1>> endobj",
+            "3 0 obj <</Type/Page/Parent 2 0 R/MediaBox[0 0 99 99]/Annots[4 0 R]>> endobj",
+            "4 0 obj <</Subtype/Widget/FT/Tx/T(a)/Rect[9 9 90 30]/DA(/ 12 Tf 0 g)>> endobj",
+            "trailer <</Root 1 0 R>>");
+        var editor = new Editor(new PdfReader(System.Text.Encoding.Latin1.GetBytes(data)));
+        editor.SetField("a", "text");
+        string filled = System.Text.Encoding.Latin1.GetString(editor.ToBytes());
+        Assert.Contains("/Font << /Helv ", filled);
+        Assert.Contains("/Helv 12 Tf", filled);
+    }
+
+    [Fact]
     public void ManyFieldsAreQuick()
     {
         var doc = new Document();
