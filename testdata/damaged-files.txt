@@ -1,0 +1,147 @@
+Damaged files, and what is read of them: for the Python, Java and .NET suites.
+"= name" starts a case, "| line" is a line of the file (with \uXXXX for a byte), "? number object" is what an object
+is read as, and "> text" the text of a page: there are as many pages as such lines.
+
+= no header, and no cross-reference table
+| %\u00E2\u00E3\u00CF\u00D3
+| 1 0 obj <</Type/Catalog/Pages 2 0 R>> endobj
+| 2 0 obj <</Type/Pages/Kids[3 0 R]/Count 1>> endobj
+| 3 0 obj <</Type/Page/Parent 2 0 R/MediaBox[0 0 99 99]/Contents 4 0 R/Resources<</Font<</F 5 0 R>>>>>> endobj
+| 4 0 obj <</Length 29>>stream
+| BT /F 9 Tf 9 9 Td (Hi) Tj ET
+| endstream endobj
+| 5 0 obj <</Type/Font/Subtype/Type1/BaseFont/Helvetica>> endobj
+| trailer <</Root 1 0 R>>
+> Hi
+
+= the end of an object against its value
+| 1 0 obj <</Pages 2 0 R>> endobj
+| 2 0 obj <</Kids[3 0 R]/Count 1>> endobj
+| 3 0 obj <</Contents 4 0 R/Resources<</Font<</F<</Subtype/Type1/BaseFont/Helvetica>>>>>>>> endobj
+| 4 0 obj <</Length 6 0 R>>stream
+| BT /F 9 Tf 9 9 Td (Hi) Tj ET
+| endstream endobj
+| 6 0 obj
+| 29endobj
+| 8 0 obj
+| -4.5endobj
+| trailer <</Root 1 0 R>>
+? 6 29
+? 8 -4.5
+> Hi
+
+= what is not an object in an array or a dictionary
+| 1 0 obj <</Pages 2 0 R>> endobj
+| 2 0 obj <</Kids[]/Count 0>> endobj
+| 3 0 obj <</A 1)/B 2/C(x)>/D[1)2 x } 3]/E{5}/F 6>> endobj
+| 4 0 obj <</Name/Arial,Unicode MS/Next true>> endobj
+| 5 0 obj <</A/B/C>> endobj
+| 6 0 obj <</A 1 2 3/B 4 0 R 5/C>> endobj
+| 7 0 obj [1 ) null (a) <</K ] 1>> 6 0 R 7 0 R] endobj
+| 8 0 obj ) endobj
+| 9 0 obj [/A#00B )] endobj
+| 10 0 obj endobj
+| trailer <</Root 1 0 R>>
+? 3 << /A 1 /B 2 /C (x) /D [1 2 3] /F 6 >>
+? 4 << /Name /Arial,Unicode /Next true >>
+? 5 << /A /B >>
+? 6 << /A 1 /B 4 0 R >>
+? 7 [1 null (a) << >> 6 0 R 7 0 R]
+? 8 null
+? 9 [/AB]
+? 10 null
+
+= numbers
+| 1 0 obj <</Type/Catalog/Pages 2 0 R>> endobj
+| 2 0 obj <</Kids[]/Count 0>> endobj
+| 3 0 obj [--5 +-7 -+8 1.2.3 5-3 . - 6..5 -.5 12abc 3 0 R4 0 R] endobj
+| 4 0 obj [--5 1 0 R 1 0  R 1 99999 R 1 0 r 99999999999 0 R] endobj
+? 3 [-5 -7 -8 1.2 5 6 -0.5 12 3 0 R 4 0 R]
+? 4 [-5 1 0 R 1 0 R 1 99999 1 0 99999999999 0]
+
+= strings in hexadecimal
+| 1 0 obj <</Type/Catalog/Pages 2 0 R>> endobj
+| 2 0 obj <</Kids[]/Count 0>> endobj
+| 3 0 obj [<41 4x2 4> <> <zz> <7F->] endobj
+? 3 [<414240> <> <> <7F>]
+
+= arrays and dictionaries without an end
+| 1 0 obj <</Type/Catalog/Pages 2 0 R>> endobj
+| 2 0 obj <</Kids[]/Count 0>> endobj
+| 3 0 obj <</A 1/B[2 3 endobj
+| 4 0 obj <</A[1 2/B 3>> endobj
+| 5 0 obj <</A[1 2>>/B 3 endobj
+| 6 0 obj <</Length 3/A[1 stream
+| abc
+| endstream endobj
+| 7 0 obj [1 <</A
+| 8 0 obj [1 2
+? 3 << /A 1 /B [2 3] >>
+? 4 << /A [1 2 /B 3] >>
+? 5 << /A [1 2] >>
+? 7 [1 << >>]
+? 8 [1 2]
+
+= a damaged trailer
+| 1 0 obj <</Pages 2 0 R>> endobj
+| 2 0 obj <</Kids[]/Count 0>> endobj
+| 9 0 obj <</Type/Catalog/Pages 3 0 R>> endobj
+| trailer <</Size 9)/Root 1 0 R>>
+
+= a trailer that names another object
+| 1 0 obj <</Creator(x)>> endobj
+| 2 0 obj <</Type/Catalog>> endobj
+| 3 0 obj <</Type/Catalog/Pages 4 0 R>> endobj
+| 4 0 obj <</Type/Pages/Kids[5 0 R]/Count 1>> endobj
+| 5 0 obj <</Type/Page/Parent 4 0 R>> endobj
+| trailer <</Root 1 0 R>>
+>
+
+= a page tree that is lost
+| 1 0 obj <</Type/Catalog/Pages 2 0 R>> endobj
+| 7 0 obj <</Type/Page/Contents 8 0 R/Resources<</Font<</F<</Subtype/Type1/BaseFont/Helvetica>>>>>>>> endobj
+| 8 0 obj <<>>stream
+| BT /F 9 Tf 9 9 Td (Second) Tj ET
+| endstream endobj
+| 3 0 obj <</Type/Page/Contents 4 0 R/Resources<</Font<</F<</Subtype/Type1/BaseFont/Helvetica>>>>>>>> endobj
+| 4 0 obj <<>>stream
+| BT /F 9 Tf 9 9 Td (First) Tj ET
+| endstream endobj
+| trailer <</Root 1 0 R>>
+> First
+> Second
+
+= a page tree that says it is empty
+| 1 0 obj <</Type/Catalog/Pages 2 0 R>> endobj
+| 2 0 obj <</Type/Pages/Kids[]/Count 0>> endobj
+| 3 0 obj <</Type/Page>> endobj
+| trailer <</Root 1 0 R>>
+
+= an offset that is wrong, and then a page tree that has no pages
+| %PDF-1.7
+| 1 0 obj <</Type/Catalog/Pages 2 0 R>> endobj
+| 2 0 obj <</Type/Pages/Kids[3 0 R]/Count 1>> endobj
+| 3 0 obj <</Type/Page/Parent 2 0 R>> endobj
+| xref
+| 0 3
+| 0000000000 65535 f 
+| 0000000009 00000 n 
+| 0000000054 00000 n 
+| trailer <</Root 1 0 R/Size 3>>
+| startxref
+| 149
+| %%EOF
+>
+
+= an object stream with a damaged object
+| 1 0 obj <</Type/Catalog/Pages 2 0 R>> endobj
+| 2 0 obj <</Type/Pages/Kids[]/Count 0>> endobj
+| 3 0 obj <</Type/ObjStm/N 5/First 23/Length 63>>stream
+| 4 0 5 8 6 13 7 25 8 27 [1 ) 2] ) /A <</A 1)/B[2 5 <</B 6/C-->> 
+| endstream endobj
+| trailer <</Root 1 0 R>>
+? 4 [1 2]
+? 5 null
+? 6 << /A 1 /B [2] >>
+? 7 5
+? 8 << /B 6 >>

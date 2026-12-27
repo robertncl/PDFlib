@@ -5,9 +5,11 @@ Reading supports revisions 2-6: RC4 with 40 to 128-bit keys, AES-128 and
 AES-256. Writing uses revision 6 (AES-256), the only one ISO 32000-2 does not
 deprecate.
 
-Passwords for revisions 2-4 are encoded as Latin-1 when possible and UTF-8
-otherwise; for revisions 5 and 6 as UTF-8 (without SASLprep normalization).
-Both are cut to the lengths the spec allows.
+Passwords for revisions 2-4 are encoded as PDFDocEncoding; for revisions 5 and 6
+they are normalized as SASLprep (RFC 4013) does, and encoded as UTF-8. Programs
+differ in this, so a document is also opened by a password that fits when it is
+encoded as Latin-1, or as UTF-8 just as it is given. Passwords are cut to the
+lengths the spec allows.
 """
 
 from __future__ import annotations
@@ -16,12 +18,14 @@ import enum
 import hashlib
 import hmac
 import os
+import unicodedata
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Callable
 
 from ._aes import AES, cbc_decrypt, cbc_encrypt
 from .errors import PdfPasswordError, PdfSyntaxError, PdfUnsupportedError
 from .objects import (
+    _PDF_DOC,
     PdfArray,
     PdfBoolean,
     PdfDictionary,
@@ -106,13 +110,27 @@ def _aes_encrypt(key: bytes, data: bytes) -> bytes:
     return iv + cbc_encrypt(key, iv, data + bytes([pad]) * pad)
 
 
-def _password_bytes(password: str, revision: int) -> bytes:
+_PDF_DOC_CODES = {char: code for code, char in enumerate(_PDF_DOC) if char != "\ufffd"}
+# SASLprep: spaces that become a plain one, and characters that are left out (RFC 3454, C.1.2 and B.1).
+_SPACES = dict.fromkeys([0xA0, 0x1680, *range(0x2000, 0x200C), 0x202F, 0x205F, 0x3000], " ")
+_LEFT_OUT = dict.fromkeys([0xAD, 0x34F, 0x1806, *range(0x180B, 0x180E), 0x200C, 0x200D, 0x2060,
+                           *range(0xFE00, 0xFE10), 0xFEFF])
+
+
+def _password_forms(password: str, revision: int) -> list[bytes]:
+    """The bytes that ``password`` can stand for; the first are those the spec wants."""
+    raw = password.encode("utf-8")
     if revision >= 5:
-        return password.encode("utf-8")[:127]
-    try:
-        return password.encode("latin-1")[:32]
-    except UnicodeEncodeError:
-        return password.encode("utf-8")[:32]
+        prepared = unicodedata.normalize("NFKC", password.translate({**_SPACES, **_LEFT_OUT}))
+        forms = [prepared.encode("utf-8")[:127], raw[:127]]
+    else:
+        forms = []
+        if all(char in _PDF_DOC_CODES for char in password):
+            forms.append(bytes(_PDF_DOC_CODES[char] for char in password)[:32])
+        if all(char <= "\xff" for char in password):
+            forms.append(password.encode("latin-1")[:32])
+        forms.append(raw[:32])
+    return list(dict.fromkeys(forms))
 
 
 def _hash_r6(password: bytes, salt: bytes, user_key: bytes, revision: int) -> bytes:
@@ -150,12 +168,13 @@ def _int(d: PdfDictionary, key: str, default: int | None = None) -> int:
 class SecurityHandler:
     """The keys of one encrypted document, for decrypting or encrypting its objects."""
 
-    def __init__(self, key: bytes, revision: int, string_method: str, stream_method: str,
+    def __init__(self, key: bytes | None, revision: int, string_method: str, stream_method: str,
                  crypt_filters: dict[str, str], permissions: int, encrypt_metadata: bool) -> None:
-        self.key = key
+        self.key = key  # None if only attachments are encrypted, and there was no password
         self.revision = revision
         self.string_method = string_method  # "None", "V2" (RC4), "AESV2" or "AESV3"
         self.stream_method = stream_method
+        self.attachment_method = stream_method
         self.crypt_filters = crypt_filters
         self.permissions = permissions
         self.encrypt_metadata = encrypt_metadata
@@ -170,7 +189,8 @@ class SecurityHandler:
     def open(cls, encrypt: PdfDictionary, file_id: bytes, password: "str | CertificateKey") -> "SecurityHandler":
         """Check ``password`` against the encryption dictionary and return the handler.
 
-        Raises PdfPasswordError if the password is neither the user nor the owner password.
+        Raises PdfPasswordError if the password is neither the user nor the owner password,
+        unless it is empty and only attachments are encrypted: then they cannot be read.
         ``password`` is a CertificateKey for a document encrypted for certificates.
         """
         handler_name = encrypt.get("Filter")
@@ -201,20 +221,36 @@ class SecurityHandler:
             raise PdfUnsupportedError(f"standard security handler version {version} revision {revision} is not supported")
 
         string_method, stream_method, filters = methods
+        key, owner = None, False
+        for pw in _password_forms(password, revision):
+            key, owner = cls._open_with(pw, encrypt, p, file_id, revision, n, encrypt_metadata)
+            if key is not None:
+                break
+        if key is not None and version == 4:  # Adobe's programs fill up a shorter key with zeros
+            key = key.ljust(16, b"\0")
+        if key is None and (password or string_method != "None" or stream_method != "None"):
+            raise PdfPasswordError("the password does not open this document")
+        permissions = int(Permission.ALL) if owner else p & int(Permission.ALL)
+        handler = cls(key, revision, string_method, stream_method, filters, permissions, encrypt_metadata)
+        attachments = encrypt.get("EFF")
+        if version >= 4 and isinstance(attachments, PdfName):
+            handler.attachment_method = filters.get(attachments.value, stream_method)
+        return handler
+
+    @classmethod
+    def _open_with(cls, pw: bytes, encrypt: PdfDictionary, p: int, file_id: bytes, revision: int, n: int,
+                   encrypt_metadata: bool) -> tuple[bytes | None, bool]:
+        """The file key, or None if ``pw`` is no password of the document; and whether it is the owner's."""
         if revision <= 4:
             o = _string_bytes(encrypt, "O", 32)[:32]
             u = _string_bytes(encrypt, "U", 32)[:32]
-            pw = _password_bytes(password, revision)
             key = cls._owner_key(pw, o, u, p, file_id, revision, n, encrypt_metadata)
-            owner = key is not None
-            if key is None:
-                key = cls._user_key(pw, o, u, p, file_id, revision, n, encrypt_metadata)
-            if key is None:
-                raise PdfPasswordError("the password does not open this document")
+            if key is not None:
+                return key, True
+            return cls._user_key(pw, o, u, p, file_id, revision, n, encrypt_metadata), False
         else:
             o = _string_bytes(encrypt, "O", 48)[:48]
             u = _string_bytes(encrypt, "U", 48)[:48]
-            pw = _password_bytes(password, revision)
             if hmac.compare_digest(_hash_r6(pw, o[32:40], u, revision), o[:32]):
                 owner = True
                 intermediate = _hash_r6(pw, o[40:48], u, revision)
@@ -224,10 +260,8 @@ class SecurityHandler:
                 intermediate = _hash_r6(pw, u[40:48], b"", revision)
                 wrapped = _string_bytes(encrypt, "UE", 32)[:32]
             else:
-                raise PdfPasswordError("the password does not open this document")
-            key = cbc_decrypt(intermediate, bytes(16), wrapped)
-        permissions = int(Permission.ALL) if owner else p & int(Permission.ALL)
-        return cls(key, revision, string_method, stream_method, filters, permissions, encrypt_metadata)
+                return None, False
+            return cbc_decrypt(intermediate, bytes(16), wrapped), owner
 
     @classmethod
     def _open_public_key(cls, encrypt: PdfDictionary, key: "str | CertificateKey") -> "SecurityHandler":
@@ -368,8 +402,8 @@ class SecurityHandler:
         Without an owner password, a random one is used, so nobody can open
         the document as its owner.
         """
-        owner_pw = random_bytes(32) if owner_password is None else _password_bytes(owner_password, 6)
-        user_pw = _password_bytes(user_password, 6)
+        owner_pw = random_bytes(32) if owner_password is None else _password_forms(owner_password, 6)[0]
+        user_pw = _password_forms(user_password, 6)[0]
         key = random_bytes(32)
         u_salts = random_bytes(16)
         u = _hash_r6(user_pw, u_salts[:8], b"", 6) + u_salts
@@ -433,6 +467,8 @@ class SecurityHandler:
 
     def _object_key(self, method: str, number: int, generation: int) -> bytes:
         """Algorithm 1: the key for one object's strings and streams."""
+        if self.key is None:
+            raise PdfPasswordError("this attachment is encrypted: open the document with its password")
         if method == "AESV3":
             return self.key
         data = self.key + number.to_bytes(4, "little")[:3] + generation.to_bytes(4, "little")[:2]
@@ -476,7 +512,7 @@ class SecurityHandler:
             kind = d.get("Type")
             if kind == PdfName("XRef") or (kind == PdfName("Metadata") and not self.encrypt_metadata):
                 return PdfStream(obj.data, dictionary)
-            method = self.stream_method
+            method = self.attachment_method if kind == PdfName("EmbeddedFile") else self.stream_method
             stream_filter = d.get("Filter")
             first = stream_filter[0] if isinstance(stream_filter, PdfArray) and len(stream_filter) else stream_filter
             if first == PdfName("Crypt"):  # the stream names its own crypt filter (7.4.10)

@@ -2,6 +2,7 @@
 file only claims to hold does not cost as if it did."""
 
 import hashlib
+import re
 import struct
 import zlib
 from pathlib import Path
@@ -141,3 +142,42 @@ def test_damaged_jpeg_2000_data():
     data[4735] = 255
     assert hashlib.sha256(filters.decode(bytes(data), PdfName("JPXDecode"))).hexdigest() == \
         "a569d350d853114d7b570881bc01f8d3e609d5ffd9a68ae1751e5358586887b4"
+
+
+def cases():
+    """Those of testdata/damaged-files.txt, which says how they are written."""
+    case = None
+    for line in (DATA / "damaged-files.txt").read_text("utf-8").split("\n"):
+        key, _, rest = line.partition(" ")
+        if key == "=":
+            case = ["", [], []]
+            yield pytest.param(case, id=rest)
+        elif case and key == "|":
+            case[0] += re.sub(r"\\u([0-9A-F]{4})", lambda match: chr(int(match[1], 16)), rest) + "\n"
+        elif case and key == "?":
+            number, _, value = rest.partition(" ")
+            case[1].append((int(number), value))
+        elif case and key == ">":
+            case[2].append(rest)
+
+
+@pytest.mark.parametrize("case", [*cases()])
+def test_damaged_files(case):
+    data, objects, pages = case
+    reader = PdfReader(data.encode("latin-1"))
+    assert [reader.extract_text(i) for i in range(len(reader.pages))] == pages
+    for number, value in objects:
+        out = bytearray()
+        reader.get(number).write_to(out)
+        assert (number, out.decode("latin-1")) == (number, value)
+    assert reader.repaired
+    saved = PdfReader(Editor(reader).to_bytes())
+    assert [saved.extract_text(i) for i in range(len(saved.pages))] == pages
+    assert not (saved.repaired and pages)
+
+
+def test_a_file_without_a_header():
+    assert PdfReader(b"1 0 obj<</Type/Catalog/Pages<<>>>>endobj").version == "1.7"
+    for data in (b"", b"no PDF", b"1 0 object", b" " * 1025 + b"%PDF-1.7"):
+        with pytest.raises(PdfSyntaxError, match="not a PDF file"):
+            PdfReader(data)

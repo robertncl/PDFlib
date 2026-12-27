@@ -204,4 +204,62 @@ public class SecurityTests
             SecurityHandler.RandomBytes = original;
         }
     }
+
+    /// <summary>testdata/make_encrypted_variants.py says what each of them is.</summary>
+    [Theory]
+    [InlineData("saslprep.pdf", "\u2168 \u00aa\u00a0b\u00adc", "IX a bc", "owner")]
+    [InlineData("indirect-entries.pdf", "", "owner")]
+    [InlineData("attachments-only.pdf", "user", "owner")]
+    [InlineData("rc4-short-key.pdf", "", "owner")]
+    [InlineData("pdfdoc-password.pdf", "\u20ac5 \u201cx\u201d", "\u00a05 \u008dx\u008e", "owner")]
+    public void UnusualEncryption(string name, params string[] passwords)
+    {
+        byte[] data = File.ReadAllBytes(TestData("encrypted/" + name));
+        foreach (string password in passwords)
+        {
+            var reader = new PdfReader(data, password);
+            Assert.Equal("Secret", reader.ExtractText(0));
+            Assert.Equal("Secret title", ((PdfString)reader.Info!["Title"]).ToText());
+            Assert.False(reader.IsRepaired);
+            var editor = new Editor(reader);
+            editor.Page(0).AddNote(9, 9, "More");
+            var saved = new PdfReader(editor.ToBytes(incremental: true), password);
+            Assert.Equal("Secret", saved.ExtractText(0));
+            Assert.Equal("More", saved.GetAnnotations(0)[0].Contents);
+        }
+        Assert.Equal("the password does not open this document",
+            Assert.Throws<PdfPasswordException>(() => new PdfReader(data, "wrong")).Message);
+    }
+
+    [Fact]
+    public void EncryptedAttachments()
+    {
+        byte[] data = File.ReadAllBytes(TestData("encrypted/attachments-only.pdf"));
+        foreach (string password in new[] { "user", "owner" })
+        {
+            Assert.Equal("0.txt its own filter, 1.txt the filter of EFF, 2.txt not encrypted", string.Join(", ",
+                new PdfReader(data, password).GetAttachments().Select(file => $"{file.Name} {Encoding.Latin1.GetString(file.Data)}")));
+        }
+        var reader = new PdfReader(data);
+        foreach (Func<object> refused in new Func<object>[]
+            { reader.GetAttachments, reader.GetAttachments, () => new Editor(reader).ToBytes() })
+        {
+            Assert.Equal("this attachment is encrypted: open the document with its password",
+                Assert.Throws<PdfPasswordException>(refused).Message);
+        }
+        Assert.Equal("Secret", reader.ExtractText(0));
+        Assert.False(reader.IsRepaired);
+    }
+
+    /// <summary>So that programs that prepare it open the file, and those that do not, with the plain characters.</summary>
+    [Fact]
+    public void APasswordIsWrittenAsSaslprepMakesIt()
+    {
+        byte[] data = SecretDocument("\u2168\u00ad\u3000\u00aa", null, Permission.All).ToBytes();
+        foreach (string password in new[] { "\u2168\u00ad\u3000\u00aa", "IX a", "\u2168 a" })
+        {
+            Assert.True(new PdfReader(data, password).IsEncrypted);
+        }
+        Assert.Throws<PdfPasswordException>(() => new PdfReader(data, "IX  a"));
+    }
 }

@@ -2,13 +2,12 @@ package io.github.robertncl.pdflib;
 
 import java.io.ByteArrayOutputStream;
 import java.math.BigInteger;
-import java.nio.charset.CharacterCodingException;
-import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.security.SecureRandom;
+import java.text.Normalizer;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
@@ -24,9 +23,12 @@ import javax.crypto.spec.SecretKeySpec;
  * ISO 32000-2:2020, 7.6.4).
  *
  * <p>Reading supports revisions 2-6: RC4 with 40 to 128-bit keys, AES-128 and AES-256. Writing
- * uses revision 6 (AES-256), the only one ISO 32000-2 does not deprecate. Passwords for
- * revisions 2-4 are encoded as Latin-1 when possible and UTF-8 otherwise; for revisions 5 and 6
- * as UTF-8 (without SASLprep normalization).
+ * uses revision 6 (AES-256), the only one ISO 32000-2 does not deprecate.
+ *
+ * <p>Passwords for revisions 2-4 are encoded as PDFDocEncoding; for revisions 5 and 6 they are
+ * normalized as SASLprep (RFC 4013) does, and encoded as UTF-8. Programs differ in this, so a
+ * document is also opened by a password that fits when it is encoded as Latin-1, or as UTF-8 just
+ * as it is given. Passwords are cut to the lengths the spec allows.
  */
 final class SecurityHandler {
 
@@ -44,10 +46,11 @@ final class SecurityHandler {
         return out;
     };
 
-    final byte[] key;
+    final byte[] key; // null if only attachments are encrypted, and there was no password
     final int revision;
     final String stringMethod; // "None", "V2" (RC4), "AESV2" or "AESV3"
     final String streamMethod;
+    String attachmentMethod;
     final Map<String, String> cryptFilters;
     final int permissions;
     final boolean encryptMetadata;
@@ -62,6 +65,7 @@ final class SecurityHandler {
         this.revision = revision;
         this.stringMethod = stringMethod;
         this.streamMethod = streamMethod;
+        this.attachmentMethod = streamMethod;
         this.cryptFilters = cryptFilters;
         this.permissions = permissions;
         this.encryptMetadata = encryptMetadata;
@@ -179,22 +183,46 @@ final class SecurityHandler {
         return concat(iv, cbcEncrypt(key, iv, padded));
     }
 
-    static byte[] passwordBytes(String password, int revision) {
+    /** The bytes that {@code password} can stand for; the first are those the spec wants. */
+    static List<byte[]> passwordForms(String password, int revision) {
+        List<byte[]> forms = new ArrayList<>();
+        int length = revision >= 5 ? 127 : 32;
         if (revision >= 5) {
-            byte[] utf8 = password.getBytes(StandardCharsets.UTF_8);
-            return Arrays.copyOf(utf8, Math.min(utf8.length, 127));
+            addForm(forms, saslprep(password).getBytes(StandardCharsets.UTF_8), length);
+        } else {
+            addForm(forms, PdfString.pdfDoc(password), length);
+            if (password.chars().allMatch(c -> c <= 0xFF)) {
+                addForm(forms, password.getBytes(StandardCharsets.ISO_8859_1), length);
+            }
         }
-        byte[] bytes;
-        try {
-            var buffer = StandardCharsets.ISO_8859_1.newEncoder()
-                    .onUnmappableCharacter(CodingErrorAction.REPORT)
-                    .encode(java.nio.CharBuffer.wrap(password));
-            bytes = new byte[buffer.remaining()];
-            buffer.get(bytes);
-        } catch (CharacterCodingException e) {
-            bytes = password.getBytes(StandardCharsets.UTF_8);
+        addForm(forms, password.getBytes(StandardCharsets.UTF_8), length);
+        return forms;
+    }
+
+    private static void addForm(List<byte[]> forms, byte[] bytes, int length) {
+        if (bytes != null) {
+            byte[] form = Arrays.copyOf(bytes, Math.min(bytes.length, length));
+            if (forms.stream().noneMatch(other -> Arrays.equals(other, form))) {
+                forms.add(form);
+            }
         }
-        return Arrays.copyOf(bytes, Math.min(bytes.length, 32));
+    }
+
+    /**
+     * What SASLprep does to {@code password}: some spaces become a plain one, some characters are
+     * left out (RFC 3454, C.1.2 and B.1), and the rest is normalized (NFKC).
+     */
+    private static String saslprep(String password) {
+        StringBuilder out = new StringBuilder();
+        for (char c : password.toCharArray()) {
+            if (c == 0xA0 || c == 0x1680 || c >= 0x2000 && c <= 0x200B || c == 0x202F || c == 0x205F || c == 0x3000) {
+                out.append(' ');
+            } else if (!(c == 0xAD || c == 0x34F || c == 0x1806 || c >= 0x180B && c <= 0x180D || c == 0x200C
+                    || c == 0x200D || c == 0x2060 || c >= 0xFE00 && c <= 0xFE0F || c == 0xFEFF)) {
+                out.append(c);
+            }
+        }
+        return Normalizer.normalize(out, Normalizer.Form.NFKC);
     }
 
     /** Algorithm 2.B (ISO 32000-2), or plain SHA-256 for revision 5. */
@@ -243,7 +271,8 @@ final class SecurityHandler {
     /**
      * Checks {@code password} against the encryption dictionary and returns the handler.
      *
-     * @throws PdfPasswordException if the password is neither the user nor the owner password
+     * @throws PdfPasswordException if the password is neither the user nor the owner password,
+     *     unless it is empty and only attachments are encrypted: then they cannot be read
      */
     static SecurityHandler open(PdfDictionary encrypt, byte[] fileId, Object credential) {
         PdfObject handlerName = encrypt.get("Filter");
@@ -286,24 +315,48 @@ final class SecurityHandler {
                     + revision + " is not supported");
         }
 
-        byte[] key;
-        boolean owner;
+        Opened opened = null;
+        for (byte[] pw : passwordForms(password, revision)) {
+            opened = openWith(pw, encrypt, p, fileId, revision, n, encryptMetadata);
+            if (opened != null) {
+                break;
+            }
+        }
+        if (opened == null && !(password.isEmpty() && methods[0].equals("None") && methods[1].equals("None"))) {
+            throw new PdfPasswordException("the password does not open this document");
+        }
+        byte[] key = opened == null ? null : opened.key;
+        if (key != null && version == 4 && key.length < 16) { // Adobe's programs fill up a shorter key with zeros
+            key = Arrays.copyOf(key, 16);
+        }
+        int granted = opened != null && opened.owner ? Permission.ALL : (int) (p & Permission.ALL);
+        SecurityHandler handler = new SecurityHandler(key, revision, methods[0], methods[1], filters, granted, encryptMetadata);
+        if (version >= 4 && encrypt.get("EFF") instanceof PdfName attachments) {
+            handler.attachmentMethod = filters.getOrDefault(attachments.getValue(), methods[1]);
+        }
+        return handler;
+    }
+
+    /** The file key, and whether it was found with the owner's password. */
+    private record Opened(byte[] key, boolean owner) {
+    }
+
+    /** What {@code pw} opens the document with, or null if it is no password of it. */
+    private static Opened openWith(byte[] pw, PdfDictionary encrypt, long p, byte[] fileId, int revision, int n,
+            boolean encryptMetadata) {
         if (revision <= 4) {
             byte[] o = stringBytes(encrypt, "O", 32);
             byte[] u = stringBytes(encrypt, "U", 32);
-            byte[] pw = passwordBytes(password, revision);
-            key = ownerKey(pw, o, u, p, fileId, revision, n, encryptMetadata);
-            owner = key != null;
-            if (key == null) {
-                key = userKey(pw, o, u, p, fileId, revision, n, encryptMetadata);
+            byte[] key = ownerKey(pw, o, u, p, fileId, revision, n, encryptMetadata);
+            if (key != null) {
+                return new Opened(key, true);
             }
-            if (key == null) {
-                throw new PdfPasswordException("the password does not open this document");
-            }
+            key = userKey(pw, o, u, p, fileId, revision, n, encryptMetadata);
+            return key == null ? null : new Opened(key, false);
         } else {
+            boolean owner;
             byte[] o = stringBytes(encrypt, "O", 48);
             byte[] u = stringBytes(encrypt, "U", 48);
-            byte[] pw = passwordBytes(password, revision);
             byte[] intermediate;
             byte[] wrapped;
             if (MessageDigest.isEqual(hashR6(pw, Arrays.copyOfRange(o, 32, 40), u, revision), Arrays.copyOf(o, 32))) {
@@ -315,12 +368,10 @@ final class SecurityHandler {
                 intermediate = hashR6(pw, Arrays.copyOfRange(u, 40, 48), new byte[0], revision);
                 wrapped = stringBytes(encrypt, "UE", 32);
             } else {
-                throw new PdfPasswordException("the password does not open this document");
+                return null;
             }
-            key = cbcDecrypt(intermediate, new byte[16], wrapped);
+            return new Opened(cbcDecrypt(intermediate, new byte[16], wrapped), owner);
         }
-        int granted = owner ? Permission.ALL : (int) (p & Permission.ALL);
-        return new SecurityHandler(key, revision, methods[0], methods[1], filters, granted, encryptMetadata);
     }
 
     /**
@@ -577,8 +628,8 @@ final class SecurityHandler {
      * random one is used, so nobody can open the document as its owner.
      */
     static SecurityHandler create(String userPassword, String ownerPassword, int permissions) {
-        byte[] ownerPw = ownerPassword == null ? randomBytes.apply(32) : passwordBytes(ownerPassword, 6);
-        byte[] userPw = passwordBytes(userPassword == null ? "" : userPassword, 6);
+        byte[] ownerPw = ownerPassword == null ? randomBytes.apply(32) : passwordForms(ownerPassword, 6).get(0);
+        byte[] userPw = passwordForms(userPassword == null ? "" : userPassword, 6).get(0);
         byte[] key = randomBytes.apply(32);
         byte[] uSalts = randomBytes.apply(16);
         byte[] u = concat(hashR6(userPw, Arrays.copyOf(uSalts, 8), new byte[0], 6), uSalts);
@@ -618,6 +669,9 @@ final class SecurityHandler {
 
     /** Algorithm 1: the key for one object's strings and streams. */
     private byte[] objectKey(String method, int number, int generation) {
+        if (key == null) {
+            throw new PdfPasswordException("this attachment is encrypted: open the document with its password");
+        }
         if (method.equals("AESV3")) {
             return key;
         }
@@ -688,7 +742,7 @@ final class SecurityHandler {
         if (new PdfName("XRef").equals(kind) || (new PdfName("Metadata").equals(kind) && !encryptMetadata)) {
             return new PdfStream(stream.getData(), dictionary);
         }
-        String method = streamMethod;
+        String method = new PdfName("EmbeddedFile").equals(kind) ? attachmentMethod : streamMethod;
         PdfObject filter = d.get("Filter");
         PdfObject first = filter instanceof PdfArray a ? (a.items().isEmpty() ? null : a.items().get(0)) : filter;
         if (new PdfName("Crypt").equals(first)) { // the stream names its own crypt filter (7.4.10)

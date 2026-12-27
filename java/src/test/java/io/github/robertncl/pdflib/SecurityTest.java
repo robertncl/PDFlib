@@ -18,6 +18,7 @@ import org.apache.pdfbox.pdmodel.PDDocument;
 import org.apache.pdfbox.pdmodel.encryption.InvalidPasswordException;
 import org.apache.pdfbox.text.PDFTextStripper;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.function.Executable;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 
@@ -211,5 +212,60 @@ class SecurityTest {
         } finally {
             SecurityHandler.randomBytes = original;
         }
+    }
+
+    /** testdata/make_encrypted_variants.py says what each of them is. */
+    @ParameterizedTest
+    @CsvSource(textBlock = """
+        saslprep.pdf, \u2168 \u00aa\u00a0b\u00adc|IX a bc|owner
+        indirect-entries.pdf, |owner
+        attachments-only.pdf, user|owner
+        rc4-short-key.pdf, |owner
+        pdfdoc-password.pdf, \u20ac5 \u201cx\u201d|\u00a05 \u008dx\u008e|owner
+        """)
+    void unusualEncryption(String name, String passwords) throws Exception {
+        byte[] data = Files.readAllBytes(TESTDATA.resolve("encrypted").resolve(name));
+        for (String password : passwords.split("\\|", -1)) {
+            PdfReader reader = new PdfReader(data, password);
+            assertEquals("Secret", reader.extractText(0));
+            assertEquals("Secret title", ((PdfString) reader.getInfo().get("Title")).toText());
+            assertFalse(reader.isRepaired());
+            Editor editor = new Editor(reader);
+            editor.page(0).addNote(9, 9, "More");
+            PdfReader saved = new PdfReader(editor.toBytes(true), password);
+            assertEquals("Secret", saved.extractText(0));
+            assertEquals("More", saved.getAnnotations(0).get(0).contents());
+        }
+        assertEquals("the password does not open this document",
+                assertThrows(PdfPasswordException.class, () -> new PdfReader(data, "wrong")).getMessage());
+    }
+
+    @Test
+    void encryptedAttachments() throws Exception {
+        byte[] data = Files.readAllBytes(TESTDATA.resolve("encrypted").resolve("attachments-only.pdf"));
+        for (String password : new String[] {"user", "owner"}) {
+            assertEquals("0.txt its own filter, 1.txt the filter of EFF, 2.txt not encrypted",
+                    new PdfReader(data, password).getAttachments().stream()
+                            .map(file -> file.name() + " " + new String(file.data(), StandardCharsets.ISO_8859_1))
+                            .collect(java.util.stream.Collectors.joining(", ")));
+        }
+        PdfReader reader = new PdfReader(data);
+        for (Executable refused : new Executable[] {
+            reader::getAttachments, reader::getAttachments, () -> new Editor(reader).toBytes()}) {
+            assertEquals("this attachment is encrypted: open the document with its password",
+                    assertThrows(PdfPasswordException.class, refused).getMessage());
+        }
+        assertEquals("Secret", reader.extractText(0));
+        assertFalse(reader.isRepaired());
+    }
+
+    /** So that programs that prepare it open the file, and those that do not, with the plain characters. */
+    @Test
+    void aPasswordIsWrittenAsSaslprepMakesIt() {
+        byte[] data = secretDocument("\u2168\u00ad\u3000\u00aa", null, Permission.ALL).toBytes();
+        for (String password : new String[] {"\u2168\u00ad\u3000\u00aa", "IX a", "\u2168 a"}) {
+            assertTrue(new PdfReader(data, password).isEncrypted());
+        }
+        assertThrows(PdfPasswordException.class, () -> new PdfReader(data, "IX  a"));
     }
 }

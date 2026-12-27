@@ -10,7 +10,8 @@ public sealed record IndirectObject(int Number, int Generation, PdfObject Object
 /// Parses PDF objects from bytes (ISO 32000-1:2008, sections 7.2 and 7.3).
 /// The parser accepts a few common deviations from the spec, as other readers do:
 /// a stream keyword followed by a lone CR, a stream whose Length is wrong, and a
-/// missing <c>endobj</c>.
+/// missing <c>endobj</c>. An object that is damaged otherwise is an error; the reader then
+/// reads it once more and leaves out what makes no sense.
 /// </summary>
 public sealed class Parser
 {
@@ -35,6 +36,20 @@ public sealed class Parser
     /// Whether this is a content stream, or a CMap: words in an array that are not objects are left out.
     /// </summary>
     internal bool Content;
+
+    /// <summary>Whether to leave out what is not an object, for an object that cannot be read otherwise.</summary>
+    internal bool Lenient { get; private set; }
+
+    /// <summary>Whether <see cref="ParseIndirect"/> came past the object's header.</summary>
+    internal bool InObject { get; private set; }
+
+    /// <summary>Reads again from <paramref name="position"/>, in lenient mode. What may still be read stays what is left.</summary>
+    internal void Reset(int position)
+    {
+        Position = position;
+        _depth = 0;
+        Lenient = true;
+    }
 
     /// <summary>Makes a parser over <paramref name="data"/>.</summary>
     /// <param name="data">The bytes to parse.</param>
@@ -228,11 +243,128 @@ public sealed class Parser
         return ReferenceEquals(number, OutOfRange) ? new PdfReal(0) : number;
     }
 
+    /// <summary>Whether <paramref name="token"/> is a word that an array or a dictionary cannot go on after.</summary>
+    private static bool IsEndWord(string token) => token is "endobj" or "stream" or "endstream";
+
+    private static int Digits(string token, int from)
+    {
+        while (from < token.Length && token[from] is >= '0' and <= '9')
+        {
+            from++;
+        }
+        return from;
+    }
+
+    /// <summary>
+    /// In lenient mode: the object here, or null for something that is not one, which is passed over
+    /// unless it is a word that ends the object.
+    /// </summary>
+    internal PdfObject? ParseDamaged()
+    {
+        SkipWhitespace();
+        if (Position >= _end)
+        {
+            throw Error("unexpected end of data");
+        }
+        int c = _data[Position];
+        if (c is '/' or '(' or '<' or '[')
+        {
+            return ParseObject();
+        }
+        if (IsDelimiter(c))
+        {
+            Position++;
+            return null;
+        }
+        int start = Position;
+        string token = ReadToken();
+        switch (token)
+        {
+            case "true":
+                return PdfBoolean.True;
+            case "false":
+                return PdfBoolean.False;
+            case "null":
+                return PdfNull.Instance;
+        }
+        if (IsEndWord(token))
+        {
+            Position = start;
+            return null;
+        }
+        PdfObject? number = ParseNumber(token);
+        if (number is null) // one with something else around it, such as --5, 1.2.3 or 20endobj
+        {
+            int from = 0;
+            while (from < token.Length && token[from] is '+' or '-')
+            {
+                from++;
+            }
+            int to = Digits(token, from);
+            if (to < token.Length && token[to] == '.')
+            {
+                to = Digits(token, to + 1);
+            }
+            string digits = token[from..to];
+            if (digits is "" or ".")
+            {
+                return null;
+            }
+            if (to < token.Length && token[to] is (>= 'a' and <= 'z') or (>= 'A' and <= 'Z')) // a word without white space before it
+            {
+                Position = start + to;
+            }
+            number = ParseNumber((token[..from].Contains('-') ? "-" : "") + digits);
+        }
+        else if (number is PdfInteger { Value: > 0 } integer)
+        {
+            return TryReference(integer.Value) ?? number;
+        }
+        return ReferenceEquals(number, OutOfRange) ? new PdfReal(0) : number;
+    }
+
+    /// <summary>In lenient mode, whether an array or a dictionary ends here for want of its own end.</summary>
+    private bool CutOff()
+    {
+        if (Position >= _end)
+        {
+            return true;
+        }
+        int saved = Position;
+        string token = _data[saved] is (byte)'e' or (byte)'s' ? ReadToken() : "";
+        Position = saved;
+        return IsEndWord(token);
+    }
+
+    private bool AtDictionaryEnd() => _data[Position] == '>' && Position + 1 < _end && _data[Position + 1] == '>';
+
     /// <summary>After an integer, looks ahead for <c>g R</c>; rewinds if it is not there.</summary>
     private PdfReference? TryReference(long number)
     {
         int saved = Position;
         string generation = ReadToken();
+        if (Lenient) // the R may stick to the generation, or to what follows it
+        {
+            int to = Math.Min(5, Digits(generation, 0));
+            bool attached = to < generation.Length && generation[to] == 'R';
+            if (to > 0 && (attached || to == generation.Length) && number <= int.MaxValue
+                && int.Parse(generation[..to], CultureInfo.InvariantCulture) is var value and <= 65535)
+            {
+                if (attached)
+                {
+                    Position += to + 1 - generation.Length;
+                    return new PdfReference((int)number, value);
+                }
+                SkipWhitespace();
+                if (Position < _end && _data[Position] == 'R')
+                {
+                    Position++;
+                    return new PdfReference((int)number, value);
+                }
+            }
+            Position = saved;
+            return null;
+        }
         if (IsDigits(generation) && generation.Length <= 5 && int.Parse(generation, CultureInfo.InvariantCulture) <= 65535
             && ReadToken() == "R" && number <= int.MaxValue)
         {
@@ -292,6 +424,10 @@ public sealed class Parser
                 raw.Add((byte)c);
                 Position++;
             }
+        }
+        if (Lenient)
+        {
+            raw.RemoveAll(b => b == 0);
         }
         if (raw.Contains(0))
         {
@@ -426,7 +562,7 @@ public sealed class Parser
                     high = -1;
                 }
             }
-            else if (!IsWhitespace(c))
+            else if (!IsWhitespace(c) && !Lenient)
             {
                 throw new PdfSyntaxException($"invalid character '{(char)c}' in hex string", Position - 1);
             }
@@ -463,6 +599,11 @@ public sealed class Parser
         while (true)
         {
             SkipWhitespace();
+            if (Lenient && (CutOff() || AtDictionaryEnd()))
+            {
+                _depth--;
+                return array;
+            }
             if (Position >= _end)
             {
                 throw new PdfSyntaxException("unterminated array", start);
@@ -475,7 +616,14 @@ public sealed class Parser
                 return array;
             }
             Count();
-            if (!Content || c is '/' or '(' or '<' or '[')
+            if (Lenient)
+            {
+                if (ParseDamaged() is { } item)
+                {
+                    array.Add(item);
+                }
+            }
+            else if (!Content || c is '/' or '(' or '<' or '[')
             {
                 array.Add(ParseObject());
             }
@@ -499,15 +647,26 @@ public sealed class Parser
         while (true)
         {
             SkipWhitespace();
+            if (Lenient && CutOff())
+            {
+                _depth--;
+                return dictionary;
+            }
             if (Position >= _end)
             {
                 throw new PdfSyntaxException("unterminated dictionary", start);
             }
-            if (_data[Position] == '>' && Position + 1 < _end && _data[Position + 1] == '>')
+            if (AtDictionaryEnd())
             {
                 Position += 2;
                 _depth--;
                 return dictionary;
+            }
+            if (_data[Position] != '/' && Lenient)
+            {
+                Count();
+                ParseDamaged();
+                continue;
             }
             if (_data[Position] != '/')
             {
@@ -515,6 +674,14 @@ public sealed class Parser
             }
             Count();
             PdfName key = ParseName();
+            if (Lenient)
+            {
+                if (!AtEnd() && !AtDictionaryEnd() && ParseDamaged() is { } value)
+                {
+                    dictionary.Set(key.Value, value);
+                }
+                continue;
+            }
             dictionary.Set(key.Value, ParseObject());
         }
     }
@@ -537,7 +704,8 @@ public sealed class Parser
             throw new PdfSyntaxException($"expected object {expected}, found {number}", start);
         }
         ExpectKeyword("obj");
-        PdfObject obj = ParseObject();
+        InObject = true;
+        PdfObject obj = !Lenient ? ParseObject() : (AtEnd() ? null : ParseDamaged()) ?? PdfNull.Instance;
         int saved = Position;
         string token = ReadToken();
         if (token == "stream")

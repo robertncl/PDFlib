@@ -68,8 +68,11 @@ print(reader.decode_stream(content))
 
 The reader handles cross-reference tables and streams, object streams,
 incremental updates and hybrid files. When a file's cross-reference information
-is damaged or missing, it rebuilds it by scanning the file (`reader.repaired`
-tells you this happened). Supported stream filters: FlateDecode and LZWDecode
+is damaged or missing, or leads to no page, it rebuilds it by scanning the file (`reader.repaired`
+tells you this happened). A damaged object is then read as far as it makes sense: words and brackets
+that do not belong in an array or a dictionary are left out, and one that lacks its end stops where
+the object does. The pages of a file whose page tree is lost come in the order of their object numbers.
+A file may lack its `%PDF-` header. Supported stream filters: FlateDecode and LZWDecode
 (both with PNG and TIFF predictors), ASCIIHexDecode, ASCII85Decode,
 RunLengthDecode, and the image codecs CCITTFaxDecode, DCTDecode, JBIG2Decode and
 JPXDecode. A FlateDecode stream that is damaged or cut off gives what comes before the damage,
@@ -1657,8 +1660,11 @@ Notes:
   through cache timing to code running on the same machine. That rarely matters
   for files at rest; avoid it where an attacker shares the CPU, or install
   `cryptography`.
-- Passwords are UTF-8 for AES-256. The SASLprep normalization in the spec is not
-  applied, so use the same Unicode form to open a file as to create it.
+- Passwords for AES-256 are normalized as the spec says (SASLprep, without its checks for characters
+  that are not allowed), so any Unicode form opens the file; the older methods take them in
+  PDFDocEncoding. Not all programs do this, so a password is also tried as plain UTF-8 and Latin-1.
+- A document in which only the attachments are encrypted opens without a password, but its
+  attachments cannot be read then, nor can it be edited.
 - Signature `Contents`, cross-reference streams and Identity crypt filters are
   left unencrypted, as the spec requires.
 

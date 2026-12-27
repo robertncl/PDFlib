@@ -44,15 +44,17 @@ public sealed class PdfReader
     }
 
     /// <summary>What an exception said, without its stack trace, which takes much more memory.</summary>
-    private readonly record struct Failure(string Message, long Offset, bool Unsupported)
+    private readonly record struct Failure(string Message, long Offset, bool Unsupported, bool Password)
     {
         public Failure(PdfException e)
-            : this(e.Message, (e as PdfSyntaxException)?.Offset ?? -1, e is PdfUnsupportedException)
+            : this(e.Message, (e as PdfSyntaxException)?.Offset ?? -1, e is PdfUnsupportedException, e is PdfPasswordException)
         {
         }
 
         public PdfException Exception() =>
-            Unsupported ? new PdfUnsupportedException(Message) : PdfSyntaxException.Again(Message, Offset);
+            Password ? new PdfPasswordException(Message)
+            : Unsupported ? new PdfUnsupportedException(Message)
+            : PdfSyntaxException.Again(Message, Offset);
     }
 
     private readonly byte[] _data;
@@ -133,12 +135,13 @@ public sealed class PdfReader
         _ = unused;
         _data = (byte[])data.Clone();
         int header = Parser.IndexOf(_data, Encoding.ASCII.GetBytes("%PDF-"), 0);
-        if (header is < 0 or > 1024)
+        bool found = header is >= 0 and <= 1024;
+        if (!found && !ObjectHeader.IsMatch(Encoding.Latin1.GetString(_data)))
         {
             throw new PdfSyntaxException("not a PDF file: no %PDF- header");
         }
         int end = Math.Min(_data.Length, header + 8);
-        HeaderVersion = Encoding.Latin1.GetString(_data, header + 5, end - header - 5);
+        HeaderVersion = found ? Encoding.Latin1.GetString(_data, header + 5, end - header - 5) : "1.7";
         _objectsLeft = CompressedObjects + CompressedPerByte * (long)_data.Length;
         _decodingLeft = DecodedBytes + DecodedPerByte * (long)_data.Length;
         _bounds = new long[] { _data.Length };
@@ -184,7 +187,7 @@ public sealed class PdfReader
         {
             _encryptNumber = reference.Number;
         }
-        if (Resolve(encryptRef) is not PdfDictionary encrypt)
+        if (Direct(encryptRef, 5, new Dictionary<(int, int), PdfObject>()) is not PdfDictionary encrypt)
         {
             throw new PdfSyntaxException("the encryption dictionary is missing");
         }
@@ -196,9 +199,51 @@ public sealed class PdfReader
         _security = SecurityHandler.Open(encrypt, fileId, credential);
         // Objects read so far (to find the catalog or the encryption dictionary) were not decrypted.
         ForgetObjects();
+        if (IsRepaired) // nor were the object streams, so what is in them was not found
+        {
+            Rebuild();
+        }
         _pages = null;
         _pageList = null;
         _pageReferences = null;
+    }
+
+    /// <summary>
+    /// <paramref name="obj"/> with what it refers to in place of the references, down to
+    /// <paramref name="depth"/> levels. <paramref name="done"/> keeps each object that was looked up,
+    /// as many can refer to one.
+    /// </summary>
+    private PdfObject Direct(PdfObject? obj, int depth, Dictionary<(int, int), PdfObject> done)
+    {
+        var reference = obj as PdfReference;
+        if (reference is not null && done.TryGetValue((reference.Number, depth), out PdfObject? known))
+        {
+            return known;
+        }
+        PdfObject value = Resolve(obj);
+        if (depth > 0 && value is PdfDictionary dictionary)
+        {
+            var copy = new PdfDictionary();
+            foreach (var (name, item) in dictionary)
+            {
+                copy.Set(name, Direct(item, depth - 1, done));
+            }
+            value = copy;
+        }
+        else if (depth > 0 && value is PdfArray array)
+        {
+            var copy = new PdfArray();
+            foreach (PdfObject item in array)
+            {
+                copy.Add(Direct(item, depth - 1, done));
+            }
+            value = copy;
+        }
+        if (reference is not null)
+        {
+            done[(reference.Number, depth)] = value;
+        }
+        return value;
     }
 
     private void ForgetObjects()
@@ -267,8 +312,22 @@ public sealed class PdfReader
             : HeaderVersion;
 
     /// <summary>The document catalog.</summary>
-    public PdfDictionary Catalog =>
-        Resolve(Trailer.Get("Root")) as PdfDictionary ?? throw new PdfSyntaxException("the document catalog is missing");
+    public PdfDictionary Catalog
+    {
+        get
+        {
+            PdfObject root = Resolve(Trailer.Get("Root"));
+            if (!(root is PdfDictionary dictionary && dictionary.ContainsKey("Pages")))
+            {
+                if (!IsRepaired)
+                {
+                    Rebuild();
+                }
+                root = Resolve(Trailer.Get("Root")); // another, if the file was repaired just now
+            }
+            return root as PdfDictionary ?? throw new PdfSyntaxException("the document catalog is missing");
+        }
+    }
 
     /// <summary>The document information dictionary, or null.</summary>
     public PdfDictionary? Info => Resolve(Trailer.Get("Info")) as PdfDictionary;
@@ -460,6 +519,67 @@ public sealed class PdfReader
 
     private List<PageEntry> FindPages()
     {
+        bool before = IsRepaired;
+        List<PageEntry> pages = ReadPageTree();
+        if (pages.Count > 0)
+        {
+            return pages;
+        }
+        PdfObject? count = Resolve(Catalog.Get("Pages")) is PdfDictionary tree ? Resolve(tree.Get("Count")) : null;
+        if (count is PdfInteger { Value: <= 0 })
+        {
+            return pages; // none, as the file says
+        }
+        if (!before)
+        {
+            if (!IsRepaired)
+            {
+                Rebuild();
+            }
+            pages = ReadPageTree();
+        }
+        return pages.Count > 0 ? pages : PagesWithoutTree();
+    }
+
+    /// <summary>
+    /// The pages of a file whose page tree is lost, by their object numbers. They get a tree again, for
+    /// what goes by that, such as saving the file.
+    /// </summary>
+    private List<PageEntry> PagesWithoutTree()
+    {
+        var pages = new List<PageEntry>();
+        var kids = new PdfArray();
+        var type = new PdfName("Page");
+        foreach (int number in ObjectNumbers)
+        {
+            PdfObject obj;
+            try
+            {
+                obj = Get(number);
+            }
+            catch (PdfException)
+            {
+                continue;
+            }
+            if (obj is PdfDictionary page && type.Equals(page.Get("Type")))
+            {
+                pages.Add(new PageEntry(new PdfReference(number), page));
+                kids.Add(new PdfReference(number));
+            }
+        }
+        long next = _entries.Keys.Select(number => (long)number).DefaultIfEmpty(0).Max() + 1;
+        if (pages.Count > 0 && next <= int.MaxValue)
+        {
+            _entries[(int)next] = Entry.InUse(0);
+            _cache[(int)next] = new PdfDictionary().Set("Type", new PdfName("Pages")).Set("Kids", kids)
+                .Set("Count", pages.Count);
+            Catalog.Set("Pages", new PdfReference((int)next));
+        }
+        return pages;
+    }
+
+    private List<PageEntry> ReadPageTree()
+    {
         var pages = new List<PageEntry>();
         var visited = new HashSet<int>();
         var lists = new HashSet<PdfArray>(ReferenceEqualityComparer.Instance); // the Kids arrays read: nodes can share one
@@ -513,7 +633,7 @@ public sealed class PdfReader
         {
             return ParseAt(entry.Offset, number);
         }
-        catch (PdfException) when (!IsRepaired)
+        catch (PdfException e) when (!IsRepaired && e is not PdfPasswordException)
         {
             // The offset was wrong: rebuild the table and try once more.
         }
@@ -529,7 +649,16 @@ public sealed class PdfReader
             throw new PdfSyntaxException($"object {number} offset is outside the file", offset);
         }
         var parser = new Parser(_data, (int)offset, ResolveLength, (int)NextBound(_bounds, offset));
-        IndirectObject found = parser.ParseIndirect(number);
+        IndirectObject found;
+        try
+        {
+            found = parser.ParseIndirect(number);
+        }
+        catch (PdfSyntaxException) when (parser.InObject && IsRepaired) // until then, its end may be a wrong one
+        {
+            parser.Reset((int)offset);
+            found = parser.ParseIndirect(number);
+        }
         if (_security is not null && number != _encryptNumber)
         {
             return _security.DecryptObject(found.Object, number, found.Generation);
@@ -605,17 +734,26 @@ public sealed class PdfReader
         long end = NextBound(stream.Bounds, position.Value);
         long limit = Math.Min(end, position.Value + BytesPerObject * left);
         var parser = new Parser(stream.Data, (int)position.Value, null, (int)limit) { Left = left };
-        try
+        while (true)
         {
-            return parser.ParseObject();
-        }
-        catch (PdfSyntaxException) when (parser.Left < 0 || (parser.Position >= limit && limit < end))
-        {
-            throw new PdfSyntaxException(TooMuch);
-        }
-        finally
-        {
-            _objectsLeft = Math.Max(0, parser.Left - 1 - (parser.Position - position.Value) / BytesPerObject);
+            try
+            {
+                return parser.Lenient ? parser.ParseDamaged() ?? PdfNull.Instance : parser.ParseObject();
+            }
+            catch (PdfSyntaxException) when (parser.Left < 0 || (parser.Position >= limit && limit < end))
+            {
+                throw new PdfSyntaxException(TooMuch);
+            }
+            catch (PdfSyntaxException) when (!parser.Lenient)
+            {
+                // damaged: once more, below
+            }
+            finally
+            {
+                parser.Left -= (parser.Position - position.Value) / BytesPerObject;
+                _objectsLeft = Math.Max(0, parser.Left - 1);
+            }
+            parser.Reset((int)position.Value);
         }
     }
 
@@ -940,17 +1078,28 @@ public sealed class PdfReader
         PdfDictionary? newTrailer = null;
         foreach (long trailerStart in trailers)
         {
-            var parser = new Parser(_data, (int)trailerStart + "trailer".Length, null, (int)NextBound(_bounds, trailerStart));
+            int at = (int)trailerStart + "trailer".Length;
+            var parser = new Parser(_data, at, null, (int)NextBound(_bounds, trailerStart));
+            PdfObject found;
             try
             {
-                if (parser.ParseObject() is PdfDictionary candidate && candidate.ContainsKey("Root"))
-                {
-                    newTrailer = candidate;
-                }
+                found = parser.ParseObject();
             }
             catch (PdfException)
             {
-                // not a usable trailer
+                parser.Reset(at);
+                try
+                {
+                    found = parser.ParseObject();
+                }
+                catch (PdfException)
+                {
+                    continue;
+                }
+            }
+            if (found is PdfDictionary candidate && candidate.ContainsKey("Root"))
+            {
+                newTrailer = candidate;
             }
         }
 
@@ -1004,17 +1153,41 @@ public sealed class PdfReader
             }
         }
 
-        newTrailer ??= new PdfDictionary();
-        if (newTrailer.Get("Root") is not PdfReference)
+        Trailer = new PdfDictionary();
+        foreach (var (key, value) in newTrailer ?? new PdfDictionary())
         {
-            newTrailer.Set("Root", FindCatalog() ?? throw new PdfSyntaxException("cannot find the document catalog"));
+            Trailer.Set(key, value);
         }
-        Trailer = newTrailer;
+        PdfObject? root = Trailer.Get("Root");
+        if (root is not PdfReference reference || !IsCatalog(reference))
+        {
+            if (FindCatalog() is { } catalog)
+            {
+                Trailer.Set("Root", catalog);
+            }
+            else if (root is not PdfReference)
+            {
+                throw new PdfSyntaxException("cannot find the document catalog");
+            }
+        }
+    }
+
+    private bool IsCatalog(PdfReference reference)
+    {
+        try
+        {
+            return Get(reference) is PdfDictionary root && root.ContainsKey("Pages");
+        }
+        catch (PdfException)
+        {
+            return false;
+        }
     }
 
     private PdfReference? FindCatalog()
     {
         var catalog = new PdfName("Catalog");
+        PdfReference? found = null;
         foreach (int number in _entries.Keys.OrderBy(n => n).ToList())
         {
             PdfObject obj;
@@ -1028,10 +1201,14 @@ public sealed class PdfReader
             }
             if (obj is PdfDictionary dict && catalog.Equals(dict.Get("Type")))
             {
-                return new PdfReference(number);
+                if (dict.ContainsKey("Pages"))
+                {
+                    return new PdfReference(number);
+                }
+                found ??= new PdfReference(number);
             }
         }
-        return null;
+        return found;
     }
 
     private static int CompareVersions(string a, string b)
