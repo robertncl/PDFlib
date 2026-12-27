@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Callable, Mapping, Sequence
 
-from .barcodes import Barcode
+from .barcodes import Barcode, LinearBarcode
 from .annotations import _Ink, _Line, _Markup, _New, _Note, _Shape, _Text, _box, _color, write_annotations
 from .content import ContentBuilder
 from .forms import (
@@ -535,29 +535,74 @@ class Page:
         svg.draw(self, x, y, width, height)
 
     def draw_barcode(self, barcode: Barcode, x: float, y: float, width: float, height: float | None = None,
-                     color: Paint = (0, 0, 0), alt: str | None = None) -> None:
-        """Draw ``barcode`` (a :class:`Code128` or :class:`QRCode`) with its
-        lower-left corner at (x, y), ``width`` points wide. ``height`` is, by
-        default, the width for a QR Code, and 15% of the width (at least 18
-        points) for Code 128. ``color`` is the dark modules' paint: a color or
-        a :class:`Pattern`. Leave the quiet zone around it clear: 10 modules on
-        either side of Code 128, 4 all round a QR Code.
+                     color: Paint = (0, 0, 0), alt: str | None = None, *,
+                     font: str | TrueTypeFont | None = None, font_size: float | None = None) -> None:
+        """Draw ``barcode`` (such as a :class:`Code128`, :class:`EAN13` or
+        :class:`QRCode`) with its lower-left corner at (x, y), ``width`` points
+        wide. ``height`` is, by default, the width for a QR Code, the nominal
+        height for EAN and UPC, and 15% of the width (at least 18 points) for
+        other linear barcodes. ``color`` is the dark modules' paint: a color or
+        a :class:`Pattern`. Leave the quiet zone around it clear: 11 modules on
+        either side of EAN and UPC, 10 beside other linear barcodes, 4 all round
+        a QR Code.
+
+        With ``font``, the text of a linear barcode is written below its bars,
+        ``font_size`` points high (by default, as large as is usual and fits).
+        It is part of ``height``, or added to the default height. EAN-13 and
+        UPC have digits in the quiet zone, beside the bars.
 
         In a tagged document the barcode is a ``Figure`` whose alternate
         description is ``alt``, by default the text it encodes."""
         if not isinstance(barcode, Barcode):
-            raise TypeError("barcode must be a Code128 or a QRCode")
-        if height is None:
-            height = width if barcode.rows > 1 else max(0.15 * width, 18)
-        shape = barcode.shape(x, y, width, height)
+            raise TypeError("barcode must be a Barcode, such as a Code128 or a QRCode")
         fill = _check_fill(color)
         c = self.content
+        if font is not None:
+            if not isinstance(barcode, LinearBarcode):
+                raise ValueError("only linear barcodes are written with their text")
+            self._draw_barcode_with_text(barcode, x, y, width, height, fill, alt, _font(font), font_size)
+            return
+        shape = barcode.shape(x, y, width, barcode._default_height(width) if height is None else height)
         with marked(self, "Figure", alt if alt is not None else barcode.text):
             c.save_state()
             self._paint(fill, stroke=False)
             shape.write(c)
             c.fill()
             c.restore_state()
+
+    def _draw_barcode_with_text(self, barcode: LinearBarcode, x: float, y: float, width: float,
+                                height: float | None, fill: "tuple[float, ...] | Pattern", alt: str | None, font: StandardFont | TrueTypeFont,
+                                size: float | None) -> None:
+        for value, name in ((width, "width"), (1 if height is None else height, "height")):
+            if not isinstance(value, (int, float)) or not value > 0 or value == float("inf"):
+                raise ValueError(f"{name} must be a positive finite number")
+        module = width / barcode.columns
+        lines = [(font.line(text), center, columns, above) for text, center, columns, above in barcode._pieces]
+        if size is None:
+            size = barcode._default_size(width)
+            for line, _, columns, _ in lines:
+                if line.width > 0:
+                    size = min(size, columns * module * 1000 / line.width)
+        _check_size(size)
+        room = 1.1 * size
+        if height is None:
+            height = barcode._default_height(width) + room
+        if height <= 2 * room:
+            raise ValueError("the text leaves no room for the bars")
+        shape = barcode._shape_above_text(x, y, width, height, room)
+        c = self.content
+        with marked(self, "Figure", alt if alt is not None else barcode.text):
+            c.save_state()
+            self._paint(fill, stroke=False)
+            shape.write(c)
+            c.fill()
+            c.begin_text()
+            for (text, _, _, _), (line, center, _, above) in zip(barcode._pieces, lines):
+                c.set_font(self._use_font(font, text), size)
+                baseline = y + 0.25 * size + (height - room if above else 0)
+                c.set_text_matrix(1, 0, 0, 1, x + center * module - line.width * size / 2000, baseline)
+                line.show(c, size)
+            c.end_text().restore_state()
 
     def draw_line(self, x1: float, y1: float, x2: float, y2: float, width: float = 1,
                   color: Paint | None = None, *, dash: Sequence[float] | None = None, dash_phase: float = 0,

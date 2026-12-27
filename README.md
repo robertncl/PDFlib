@@ -31,7 +31,7 @@ same calls produce byte-identical files in every language.
 | Redaction: text, images, paths, forms and annotations removed from areas of a page | ✅ | ✅ | ✅ |
 | Digital signatures: sign (PAdES B-B; RSA PKCS #1 v1.5, RSA-PSS, or ECDSA on P-256/P-384/P-521) and verify; RFC 3161 time stamps on signatures (B-T) and documents; validation data in a DSS (B-LT, B-LTA); certification (DocMDP) | ✅ | ✅ | ✅ |
 | Tables: wrapped cells, column and row spans, repeated headers, page breaks, rows split across pages | ✅ | ✅ | ✅ |
-| Barcodes: Code 128, QR Code | ✅ | ✅ | ✅ |
+| Barcodes: EAN-13, EAN-8, UPC-A, UPC-E (with add-ons), Code 128, GS1-128, Code 39, Interleaved 2 of 5, Codabar, QR Code | ✅ | ✅ | ✅ |
 | Text extraction from Chinese, Japanese and Korean fonts without ToUnicode: Adobe's CMaps and character collections | ✅ | ✅ | ✅ |
 | Text extraction from embedded fonts without ToUnicode: encodings, glyph names and characters in Type 1, CFF, TrueType and OpenType programs | ✅ | ✅ | ✅ |
 | Tagged PDF: structure tree, reading order, alternate text, artifacts, language; links, annotations and form fields | ✅ | ✅ | ✅ |
@@ -781,8 +781,9 @@ taller than a page, and fixed row heights.
 ## Barcodes
 
 ```python
-from pdflib import Code128, QRCode
+from pdflib import EAN13, Code128, QRCode
 
+page.draw_barcode(EAN13("978030640615", "51299"), 72, 740, 150, font="Helvetica")  # with its digits
 page.draw_barcode(Code128("PDFlib-128"), 72, 700, 200)              # 30 points tall by default
 page.draw_barcode(QRCode("https://example.com", "Q"), 72, 520, 120)  # 120 by 120 points
 ```
@@ -790,27 +791,42 @@ page.draw_barcode(QRCode("https://example.com", "Q"), 72, 520, 120)  # 120 by 12
 Java: `page.drawBarcode(new QRCode("https://example.com", QRCode.Level.Q), 72, 520, 120)`. .NET:
 `page.DrawBarcode(new QRCode("https://example.com", QRLevel.Q), 72, 520, 120)`.
 
-The encoders are written from ISO/IEC 15417 (Code 128) and ISO/IEC 18004 (QR Code).
+The encoders are written from ISO/IEC 15420 (EAN and UPC), ISO/IEC 15417 (Code 128), ISO/IEC 16388
+(Code 39), ISO/IEC 16390 (Interleaved 2 of 5), EN 798 (Codabar) and ISO/IEC 18004 (QR Code).
+
+- **EAN and UPC**: `EAN13`, `EAN8`, `UPCA` and `UPCE` add the check digit, or check it if it is
+  given. `UPCE` also takes a UPC-A number that has a short form. A second argument of two or five
+  digits is the add-on symbol of magazines and books.
 
 - **Code 128** encodes ASCII text. The code sets are chosen for the shortest symbol: digits go
   in pairs in code set C, and a lone character of the other set is shifted.
+- **GS1-128**: `Code128.gs1("(01)09501101530003(17)271231(10)AB-123")` (`Code128.Gs1` in .NET) takes
+  the application identifiers in parentheses, and puts the function characters where they belong.
+  Lengths fixed by GS1 are checked, and the check digits of (00), (01) and (02).
+- **Code 39** (`Code39`) can encode all of ASCII (`full_ascii`) and add a check character.
+  **Interleaved 2 of 5** (`ITF`) can add the GS1 check digit, for ITF-14. **Codabar** has a choice of
+  start and stop characters. Wide elements are 3 modules, or 2.
 - **QR Code** has the four error correction levels (`L`, `M`, `Q`, `H`) and versions 1–40; the
   smallest version that holds the data is used. Text goes in numeric, alphanumeric or byte mode,
   whichever fits all of it. Text outside ISO 8859-1 is encoded as UTF-8 with an ECI saying so.
   Bytes are encoded as they are. The mask is chosen by the standard's penalty rules.
 - `draw_barcode(code, x, y, width, height=None, color=..., alt=None)` fills the dark modules
-  with a color or a pattern. A QR Code is square by default; Code 128 is 15% of its width tall,
-  and at least 18 points. Leave the quiet zone clear: 10 modules either side of Code 128, 4 all
+  with a color or a pattern. By default a QR Code is square, EAN and UPC have their nominal
+  proportions, and other linear barcodes are 15% of their width tall, and at least 18 points. Leave
+  the quiet zone clear: 11 modules either side of EAN and UPC, 10 beside other linear barcodes, 4 all
   round a QR Code. In a tagged document the barcode is a `Figure`, described by the text it
   encodes unless `alt` says otherwise.
+- With `font` (and `font_size`), the text of a linear barcode is written below its bars, in the
+  arrangement usual for EAN and UPC. Java and .NET: `drawBarcode(barcode, x, y, width, font)`.
 - `code.shape(x, y, width, height)` gives the modules as a `Shape`, to draw or clip with in
   any other way.
 
 The symbols are the same in all three languages: the tests share SHA-256 digests of the QR
-modules and of a sample file. While writing the encoders, every version, level and mode was
-checked by decoding with an independent reader (zxing-cpp), which is not part of the tests.
-Not yet: GS1-128 (FNC1), Code 128 beyond ASCII, mixed-mode QR segments, Kanji mode, structured
-append, Micro QR and other symbologies (EAN, PDF417, Data Matrix).
+modules and of a sample file, and the bars of the linear barcodes. While writing the encoders, every
+version, level and mode, and random data in every kind of linear barcode, were checked by decoding
+with an independent reader (zxing-cpp), which is not part of the tests.
+Not yet: Code 128 beyond ASCII, bearer bars round ITF-14, mixed-mode QR segments, Kanji mode,
+structured append, Micro QR and other symbologies (PDF417, Data Matrix).
 
 ## Tagged PDF
 

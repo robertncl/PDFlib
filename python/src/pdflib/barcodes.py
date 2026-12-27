@@ -1,4 +1,4 @@
-"""Barcodes: Code 128 (ISO/IEC 15417) and QR Code (ISO/IEC 18004).
+"""Barcodes: what they share, Code 128 (ISO/IEC 15417) and QR Code (ISO/IEC 18004).
 
 A barcode is computed once, as modules: the bars and spaces of a Code 128
 symbol, or the dark and light squares of a QR Code. :meth:`Barcode.shape`
@@ -8,6 +8,8 @@ Code 128 symbol, 4 around a QR Code) are not drawn: leave them clear.
 """
 
 from __future__ import annotations
+
+import re
 
 from .graphics import Shape
 
@@ -31,6 +33,10 @@ class Barcode:
         """The dark modules as runs: (row from the top, first column, length)."""
         raise NotImplementedError
 
+    def _default_height(self, width: float) -> float:
+        """The height of a symbol ``width`` points wide, if none is given."""
+        return width
+
     def shape(self, x: float, y: float, width: float, height: float) -> Shape:
         """The dark modules as rectangles, the symbol's lower-left corner at
         (x, y), ``width`` by ``height`` points."""
@@ -44,6 +50,85 @@ class Barcode:
             shape.rect(x + column * module_width, y + (self.rows - 1 - row) * module_height,
                        length * module_width, module_height)
         return shape
+
+
+NORMAL, GUARD, ADDON = 0, 1, 2  # how far a bar reaches when there is text: guards go down into it
+
+
+class LinearBarcode(Barcode):
+    """A barcode of one row: bars and spaces of different widths."""
+
+    def __init__(self) -> None:
+        self.widths: list[int] = []  # bars and spaces, alternately, from a bar, in modules
+        self._reach: list[int] = []  # NORMAL, GUARD or ADDON for each of them
+        self._columns = 0
+        # The text to write: what, the column of its center, the columns it has room in, and whether
+        # it goes above the bars.
+        self._pieces: list[tuple[str, float, int, bool]] = []
+
+    def _add(self, widths: str, reach: int = NORMAL) -> None:
+        for w in map(int, widths):
+            self.widths.append(w)
+            self._reach.append(reach)
+            self._columns += w
+
+    def _add_elements(self, pattern: str, wide: int) -> None:
+        """Add narrow (0) and wide (1) elements."""
+        self._add("".join(str(wide) if c == "1" else "1" for c in pattern))
+
+    def _caption(self) -> None:
+        """The whole text in the middle; what cannot be written is a space."""
+        written = "".join(c if 32 <= ord(c) < 127 else " " for c in self.text)
+        self._pieces.append((written, self.columns / 2, self.columns, False))
+
+    @property
+    def columns(self) -> int:
+        return self._columns
+
+    @property
+    def rows(self) -> int:
+        return 1
+
+    def _runs(self) -> list[tuple[int, int, int]]:
+        return [(0, column, w) for column, w, _ in self._bars()]
+
+    def _bars(self) -> list[tuple[int, int, int]]:
+        """Each bar: its first column, its width and its reach."""
+        bars = []
+        column = 0
+        for i, w in enumerate(self.widths):
+            if i % 2 == 0:
+                bars.append((column, w, self._reach[i]))
+            column += w
+        return bars
+
+    def _default_height(self, width: float) -> float:
+        return max(0.15 * width, 18)
+
+    def _default_size(self, width: float) -> float:
+        """The font size of the text, if none is given and there is room for it."""
+        return 10
+
+    def _shape_above_text(self, x: float, y: float, width: float, height: float, room: float) -> Shape:
+        """The bars with ``room`` points left for the text: below them, and above those of an add-on."""
+        module = width / self.columns
+        shape = Shape()
+        for column, w, reach in self._bars():
+            bottom, top = y + room, y + height
+            if reach != NORMAL:
+                bottom -= min(5 * module, room)
+            if reach == ADDON:
+                top -= room
+            shape.rect(x + column * module, bottom, w * module, top - bottom)
+        return shape
+
+
+def gs1_check_digit(digits: str) -> str:
+    """The check digit of all GS1 numbers: weights 3 and 1 from the right, modulo 10."""
+    total = 0
+    for i, c in enumerate(reversed(digits)):
+        total += int(c) * (3 if i % 2 == 0 else 1)
+    return str(-total % 10)
 
 
 # -- Code 128 ------------------------------------------------------------------
@@ -66,6 +151,8 @@ _PATTERNS = (
 _START = {"A": 103, "B": 104, "C": 105}
 _STOP = 106
 _SHIFT = 98
+_FNC1 = 102  # in all three code sets
+_FNC1_CODE = 128  # stands for it among the character codes
 _SWITCH = {("A", "B"): 100, ("A", "C"): 99, ("B", "A"): 101, ("B", "C"): 99, ("C", "A"): 101, ("C", "B"): 100}
 
 
@@ -78,7 +165,7 @@ def _value(code_set: str, ch: int) -> int | None:
     return ch - 32 if 32 <= ch <= 127 else None
 
 
-class Code128(Barcode):
+class Code128(LinearBarcode):
     """A Code 128 barcode of ``data``: ASCII characters (0 to 127).
 
     The code sets are chosen to make the symbol as short as possible: runs of
@@ -86,6 +173,7 @@ class Code128(Barcode):
     shifted rather than switched to."""
 
     def __init__(self, data: str) -> None:
+        super().__init__()
         if not isinstance(data, str):
             raise TypeError("Code 128 data is a string")
         if not data:
@@ -95,29 +183,66 @@ class Code128(Barcode):
         codes = [ord(c) for c in data]
         if any(c > 127 for c in codes):
             raise ValueError("Code 128 encodes ASCII characters only")
-        self.text = data
+        self._encode(data, codes)
+
+    def _encode(self, text: str, codes: list[int]) -> None:
+        self.text = text
         self.values = _encode128(codes)
-        widths: list[int] = []
         for value in self.values:
-            widths.extend(int(w) for w in _PATTERNS[value])
-        self.widths = widths  # bars and spaces, alternately, from a bar
+            self._add(_PATTERNS[value])
+        self._caption()
 
-    @property
-    def columns(self) -> int:
-        return sum(self.widths)
+    @classmethod
+    def gs1(cls, data: str) -> "Code128":
+        """A GS1-128 barcode, as on cartons and pallets. ``data`` is written as
+        people read it, with the application identifiers in parentheses:
+        ``"(01)09501101530003(17)271231(10)AB-123"``."""
+        barcode = cls.__new__(cls)
+        LinearBarcode.__init__(barcode)
+        codes = [_FNC1_CODE]
+        for element, last in gs1_elements(data):
+            codes += map(ord, element)
+            if not last:
+                codes.append(_FNC1_CODE)
+        if len(codes) - codes.count(_FNC1_CODE) > 48:
+            raise ValueError("a GS1-128 barcode holds at most 48 characters")
+        barcode._encode(data, codes)
+        return barcode
 
-    @property
-    def rows(self) -> int:
-        return 1
 
-    def _runs(self) -> list[tuple[int, int, int]]:
-        runs = []
-        column = 0
-        for i, w in enumerate(self.widths):
-            if i % 2 == 0:
-                runs.append((0, column, w))
-            column += w
-        return runs
+# The length of application identifier and value together where it is fixed, by the first two digits
+# (GS1 General Specifications, "Element strings with predefined length"). The others end with FNC1.
+_GS1_LENGTHS = {"00": 20, "01": 16, "02": 16, "03": 16, "04": 18, "20": 4, "41": 16,
+                **{str(i): 8 for i in range(11, 20)}, **{str(i): 10 for i in range(31, 37)}}
+_GS1_CHARACTERS = frozenset("!\"%&'()*+,-./0123456789:;<=>?ABCDEFGHIJKLMNOPQRSTUVWXYZ_abcdefghijklmnopqrstuvwxyz")
+
+
+def gs1_elements(data: str) -> list[tuple[str, bool]]:
+    """The element strings of GS1 data, without the parentheses, each with
+    whether nothing need separate it from the next."""
+    if not isinstance(data, str):
+        raise TypeError("GS1 data is a string")
+    if len(data) > 10000:
+        raise ValueError("GS1 data is limited to 10,000 characters")
+    found = re.split(r"\(([0-9]{2,4})\)", data)
+    if found[0] or len(found) < 3:
+        raise ValueError('GS1 data starts with an application identifier in parentheses, such as "(01)"')
+    elements = []
+    for i in range(1, len(found), 2):
+        identifier, value = found[i], found[i + 1]
+        if not value:
+            raise ValueError(f"the application identifier ({identifier}) has no value")
+        if any(c not in _GS1_CHARACTERS for c in value):
+            raise ValueError(f"the value of ({identifier}) has a character that GS1 does not allow")
+        element = identifier + value
+        length = _GS1_LENGTHS.get(identifier[:2])
+        if length is not None:
+            if len(element) != length or any(c not in "0123456789" for c in value):
+                raise ValueError(f"the value of ({identifier}) needs {length - len(identifier)} digits")
+            if identifier in ("00", "01", "02") and value[-1] != gs1_check_digit(value[:-1]):
+                raise ValueError(f"the check digit of ({identifier}) should be {gs1_check_digit(value[:-1])}")
+        elements.append((element, length is not None or i + 2 == len(found)))
+    return elements
 
 
 def _encode128(codes: list[int]) -> list[int]:
@@ -136,7 +261,9 @@ def _encode128(codes: list[int]) -> list[int]:
     for i in range(n - 1, -1, -1):
         for s in sets:
             best, kind = inf, ""
-            if s == "C":
+            if codes[i] == _FNC1_CODE:
+                best, kind = 1 + cost[i + 1][s], "fnc1"
+            elif s == "C":
                 if i + 1 < n and digit[i] and digit[i + 1]:
                     best, kind = 1 + cost[i + 2]["C"], "pair"
             elif _value(s, codes[i]) is not None:
@@ -166,6 +293,9 @@ def _encode128(codes: list[int]) -> list[int]:
         if kind == "pair":
             values.append((codes[i] - 48) * 10 + codes[i + 1] - 48)
             i += 2
+        elif kind == "fnc1":
+            values.append(_FNC1)
+            i += 1
         elif kind == "char":
             values.append(_value(current, codes[i]))  # type: ignore[arg-type]
             i += 1
