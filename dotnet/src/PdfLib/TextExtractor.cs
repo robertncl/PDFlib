@@ -2,7 +2,8 @@ using System.Text;
 
 namespace PdfLib;
 
-/// <summary>A run of text as placed on a page, in default user space (points).</summary>
+/// <summary>A run of text as placed on a page, in default user space (points). In lines from top to bottom,
+/// the points are in the middle of the line: where the first glyph starts, and where the last one ends.</summary>
 /// <param name="Text">The characters from left to right, so right-to-left text starts with its end.</param>
 /// <param name="X">Where the first glyph's baseline starts.</param>
 /// <param name="Y">Where the first glyph's baseline starts.</param>
@@ -102,6 +103,11 @@ public static class TextExtractor
         internal double Leading;
         internal double Rise;
 
+        /// <summary>The text matrix <paramref name="distance"/> further on: along the line, but up in vertical
+        /// writing (9.4.4).</summary>
+        internal double[] Moved(double distance, double[] tm) =>
+            Multiply(Font is { IsVertical: true } ? Translate(0, distance) : Translate(distance * Scale, 0), tm);
+
         internal TextState Copy() => (TextState)MemberwiseClone();
     }
 
@@ -144,7 +150,8 @@ public static class TextExtractor
         private readonly Dictionary<PdfStream, byte[]?> _decoded = new(ReferenceEqualityComparer.Instance);
         private readonly Dictionary<PdfStream, CMap?> _cmaps = new(ReferenceEqualityComparer.Instance);
         private readonly Dictionary<PdfArray, Dictionary<int, string>> _differences = new(ReferenceEqualityComparer.Instance);
-        private readonly Dictionary<PdfArray, PageFont.CidWidths> _cidWidths = new(ReferenceEqualityComparer.Instance);
+        private readonly Dictionary<PdfArray, PageFont.CidMetrics> _cidWidths = new(ReferenceEqualityComparer.Instance);
+        private readonly Dictionary<PdfArray, PageFont.CidMetrics> _cidHeights = new(ReferenceEqualityComparer.Instance);
         private readonly Dictionary<PdfStream, FontProgram?> _programs = new(ReferenceEqualityComparer.Instance);
         private readonly Dictionary<PdfStream, byte[]?> _glyphNumbers = new(ReferenceEqualityComparer.Instance);
 
@@ -212,15 +219,17 @@ public static class TextExtractor
             return names;
         }
 
-        internal PageFont.CidWidths GetCidWidths(PdfArray array)
+        /// <summary>What an array has for CIDs: their widths, or the three numbers of each for vertical lines.</summary>
+        internal PageFont.CidMetrics GetCidMetrics(PdfArray array, int count)
         {
-            if (!_cidWidths.TryGetValue(array, out PageFont.CidWidths? widths))
+            Dictionary<PdfArray, PageFont.CidMetrics> known = count == 1 ? _cidWidths : _cidHeights;
+            if (!known.TryGetValue(array, out PageFont.CidMetrics? metrics))
             {
                 Count(array.Count / 8);
-                widths = new PageFont.CidWidths(_reader, array);
-                _cidWidths[array] = widths;
+                metrics = new PageFont.CidMetrics(_reader, array, count);
+                known[array] = metrics;
             }
-            return widths;
+            return metrics;
         }
 
         /// <summary>
@@ -378,8 +387,7 @@ public static class TextExtractor
                                 }
                                 else if (Number(item) is double adjust && ts.Font is not null)
                                 {
-                                    double tx = -adjust / 1000 * ts.Size * ts.Scale;
-                                    tm = Multiply(Translate(tx, 0), tm);
+                                    tm = ts.Moved(-adjust / 1000 * ts.Size, tm);
                                 }
                             }
                         }
@@ -482,14 +490,14 @@ public static class TextExtractor
                 }
                 parts.Append(shown);
                 double spacing = ts.CharSpacing + (glyphs.IsSpace ? ts.WordSpacing : 0.0);
-                double tx = (glyphs.Width * ts.Size + spacing) * ts.Scale;
-                tm = Multiply(Translate(tx, 0), tm);
+                tm = ts.Moved(glyphs.Advance * ts.Size + spacing, tm);
             }
             Count(units / 4);
             double[] end = Multiply(Multiply(sizeMatrix, tm), ctm);
             // The size on the page: the length of the text space's vertical unit.
-            double size = double.Hypot(start[2], start[3]);
-            double spaceWidth = font.Space * double.Hypot(start[0], start[1]);
+            double size = Length(start[2], start[3]);
+            (double dx, double dy) = font.IsVertical ? (-start[2], -start[3]) : (start[0], start[1]); // the line, but for its length
+            double spaceWidth = font.Space * Length(dx, dy);
             string text = parts.ToString();
             double riseX = ts.Rise * (tm[2] * ctm[0] + tm[3] * ctm[2]);
             double riseY = ts.Rise * (tm[2] * ctm[1] + tm[3] * ctm[3]);
@@ -505,7 +513,6 @@ public static class TextExtractor
             }
             Chunks.Add(new TextChunk(text, start[4], start[5], end[4], end[5], size, spaceWidth));
             Marks.Add(Innermost);
-            double dx = start[0], dy = start[1];
             double length = Math.Sqrt(dx * dx + dy * dy);
             if (length == 0) // text without a size has the direction in which it goes
             {
@@ -794,6 +801,13 @@ public static class TextExtractor
 
     private static int CompareDoubles(double a, double b) => a.CompareTo(b);
 
+    /// <summary>The length of a vector, to the last digit the same in every language, as double.Hypot is not.</summary>
+    internal static double Length(double x, double y) => Math.Sqrt(x * x + y * y);
+
+    /// <summary>A place on a line, to a millionth of a point: what starts at the same place in slanted text must not
+    /// get another order by what is lost in turning it.</summary>
+    private static double Along(double place) => Math.Abs(place) < 1e9 ? Math.Floor(place * 1e6 + 0.5) / 1e6 : place;
+
     /// <summary>Puts chunks in reading order: by direction, then lines top to bottom, then left to right.</summary>
     internal static string Layout(IReadOnlyList<TextChunk> chunks)
     {
@@ -807,7 +821,7 @@ public static class TextExtractor
             }
             double dx = chunk.EndX - chunk.X;
             double dy = chunk.EndY - chunk.Y;
-            double length = double.Hypot(dx, dy);
+            double length = Length(dx, dy);
             double ox = 1.0;
             double oy = 0.0;
             if (length > 1e-9)
@@ -820,8 +834,8 @@ public static class TextExtractor
             direction = ((direction % 360) + 360) % 360;
             // Distance from the line through the origin, perpendicular to the text: lines.
             double perpendicular = ox * chunk.Y - oy * chunk.X;
-            double start = ox * chunk.X + oy * chunk.Y + 0.0;
-            double end = ox * chunk.EndX + oy * chunk.EndY + 0.0;
+            double start = Along(ox * chunk.X + oy * chunk.Y);
+            double end = Along(ox * chunk.EndX + oy * chunk.EndY);
             placed.Add(new Placed(direction, 0.0 - perpendicular + 0.0, start, index, end, chunk));
         }
         // The index makes the order total, so the unstable sort gives the same order as Python's.

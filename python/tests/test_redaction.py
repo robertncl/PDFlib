@@ -10,7 +10,7 @@ import pytest
 from pdflib import Document, Editor, Image, PdfReader
 from pdflib.errors import PdfError
 from pdflib.objects import PdfArray, PdfStream
-from pdflib.text import extract_chunks
+from pdflib.text import extract_chunks, page_content
 from test_shared_objects import pdf, stream
 
 SAMPLE = Path(__file__).parent.parent.parent / "testdata" / "redaction" / "sample.pdf"
@@ -158,6 +158,31 @@ def test_text_of_a_cjk_font_lies_where_the_widths_of_its_cids_say():
                                   page="/Contents 5 0 R/Resources<</Font<</F0 20 0 R>>>>")))
     editor.page(0).redact(35.5, 85, 24, 15)
     assert PdfReader(editor.to_bytes()).extract_text(0) == "AB  CD"
+
+
+VERTICAL = "<004100420043004400450046> Tj"  # the letters are 10 high, each under the one before it
+
+
+@pytest.mark.parametrize("font, content, area, left, written", [
+    ("", VERTICAL, (44, 60.5, 4, 19), "A DEF", "[<0041> 2000 <004400450046>] TJ"),
+    ("", VERTICAL, (56, 0, 20, 100), "ABCDEF", VERTICAL),  # where they would be in a horizontal line
+    ("/W[66[0]]", VERTICAL, (54.5, 70.5, 3, 9), "A CDEF", "[<0041> 1000 <0043004400450046>] TJ"),
+    ("/W2[66 67 -500 800 900]", VERTICAL, (41, 70.5, 3, 9), "A DEF", "[<0041> 1000 <004400450046>] TJ"),
+    ("/W2[66[-500 800 900 -500 800 900]]", VERTICAL, (53, 70.5, 3, 9), "ABCDEF", VERTICAL),
+    ("/DW2[880 500]", VERTICAL, (40, 109, 20, 2), "ABC", "[<004100420043> -1500] TJ"),  # from bottom to top
+    ("/DW2[880 0]", VERTICAL, (40, 78, 20, 2), "", "[0] TJ"),
+    ("/DW 500", "50 Tz -5 Tc " + VERTICAL, (48.6, 46, 2, 13), "AB DEF", "[<00410042> 1500 <004400450046>] TJ"),
+    ("", "[<0041> 500 <00420043> -500 <0044>] TJ", (40, 66, 20, 2), "A CD", "[<0041> 1500 <0043> -500 <0044>] TJ"),
+])
+def test_vertical_text(font, content, area, left, written):
+    editor = Editor(PdfReader(pdf({5: stream("", f"BT /F0 10 Tf 50 90 Td {content} ET"),
+                                   20: "<</Type/Font/Subtype/Type0/Encoding/Identity-V/ToUnicode/Identity-H"
+                                       f"/DescendantFonts[<<{font}>>]>>"},
+                                  page="/Contents 5 0 R/Resources<</Font<</F0 20 0 R>>>>")))
+    editor.page(0).redact(*area)
+    reader = PdfReader(editor.to_bytes())
+    assert reader.extract_text(0) == left
+    assert written in page_content(reader, reader.pages[0]).decode().split("\n")
 
 
 def test_no_font_program_is_read():

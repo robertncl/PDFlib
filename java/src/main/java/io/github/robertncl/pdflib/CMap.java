@@ -27,8 +27,11 @@ class CMap {
     private static final int KEPT = 1 << 18; // operations of the CMaps a document keeps from page to page
     private static final int MAX_TEXT = 512; // bytes of text a code may stand for (9.10.3)
     private static final int MAX_CODE_SPACES = 1000;
+    private static final PdfName WMODE = new PdfName("WMode");
 
     final CodeSpaces spaces = new CodeSpaces();
+    /** Whether text goes from top to bottom (its {@code WMode}). */
+    boolean vertical;
     /** How much work reading it was: its operations, and one more for every two objects in them. */
     int work;
     // Text: single codes, by the place of what they stand for in a list, and ranges.
@@ -247,12 +250,16 @@ class CMap {
     }
 
     static CMap parse(byte[] data) {
-        return parse(data, null);
+        return parse(data, null, false);
     }
 
-    /** Reads a CMap, which may be based on another one. */
-    static CMap parse(byte[] data, CMap base) {
+    /**
+     * Reads a CMap, which may be based on another one. {@code vertical} is what its dictionary says,
+     * which counts if the CMap itself does not say it.
+     */
+    static CMap parse(byte[] data, CMap base, boolean vertical) {
         CMap cmap = new CMap();
+        cmap.vertical = vertical;
         cmap.use(base);
         ContentReader content = new ContentReader(data);
         while (content.next()) {
@@ -312,6 +319,12 @@ class CMap {
                 case "usecmap" -> {
                     if (!args.isEmpty() && args.get(args.size() - 1) instanceof PdfName name) {
                         cmap.use(predefined(name.getValue()));
+                    }
+                }
+                case "def" -> {
+                    if (args.size() > 1 && WMODE.equals(args.get(args.size() - 2))
+                            && args.get(args.size() - 1) instanceof PdfInteger mode) {
+                        cmap.vertical = mode.getValue() != 0;
                     }
                 }
                 default -> {
@@ -414,12 +427,19 @@ class CMap {
     }
 
     /** Identity-H and Identity-V: codes of two bytes that are CIDs. */
-    static final CMap IDENTITY = new CMap() {
+    private static final class Identity extends CMap {
+        Identity(boolean vertical) {
+            this.vertical = vertical;
+        }
+
         @Override
         long cid(long key) {
             return key & 0xFFFFFFFFL;
         }
-    };
+    }
+
+    /** The CMap for codes of two bytes that are CIDs. */
+    static final CMap IDENTITY = new Identity(false);
 
     /** A CMap for Chinese, Japanese or Korean that is known by its name (9.7.5.2). */
     private static final class Predefined extends CMap {
@@ -434,9 +454,10 @@ class CMap {
         private final int unit; // the bits of a unit, if the codes are the characters themselves in UTF-8, UTF-16 or UTF-32
 
         Predefined(String name, Cjk.Table table) {
+            vertical = name.endsWith("V");
             this.table = table;
             // What a glyph for vertical writing means is what the horizontal one means: some arrows are drawn turned.
-            plain = name.endsWith("V") && table.base != null ? table.base : table;
+            plain = vertical && table.base != null ? table.base : table;
             collection = Cjk.collection(table.collection);
             unit = !name.startsWith("Uni") ? 0 : name.contains("UTF8") ? 8 : name.contains("UTF32") ? 32 : 16;
             for (String range : unit == 8 ? UTF8 : unit == 16 ? UTF16 : table.spaces) {
@@ -504,7 +525,7 @@ class CMap {
     }
 
     private static final Map<String, CMap> PREDEFINED = new ConcurrentHashMap<>(
-            Map.of("Identity-H", IDENTITY, "Identity-V", IDENTITY));
+            Map.of("Identity-H", IDENTITY, "Identity-V", new Identity(true)));
 
     /** The predefined CMap with this name (9.7.5.2, Table 118), or null if there is none. */
     static CMap predefined(String name) {
@@ -615,7 +636,8 @@ class CMap {
                 if (use instanceof PdfStream other && !isBase) {
                     base = get(other, true);
                 }
-                CMap cmap = parse(data, base.cmap());
+                CMap cmap = parse(data, base.cmap(),
+                        reader.resolve(stream.getDictionary().get("WMode")) instanceof PdfInteger mode && mode.getValue() != 0);
                 cmap.work += base.cmap() != null ? base.cmap().work : 0;
                 return new Entry(stream.raw(), cmap, data.length + base.size());
             } catch (PdfException e) {

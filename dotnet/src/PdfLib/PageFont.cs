@@ -22,6 +22,11 @@ internal sealed class PageFont
         ["CourierNew,BoldItalic"] = "Courier-BoldOblique",
     };
     private const int Nonsymbolic = 1 << 5; // the flag of a font descriptor for fonts with the usual Latin letters
+    // How far a glyph reaches below and above its baseline, and Chinese characters in the middle of vertical lines.
+    internal const double Bottom = -0.2;
+    internal const double Top = 0.8;
+    private const double Foot = -120;
+    private const double Head = 880;
     private static readonly string NoTable = new('\0', 256);
     private static readonly Dictionary<int, string> NoDifferences = new();
 
@@ -47,12 +52,19 @@ internal sealed class PageFont
     private CMap? _encoding = CMap.Identity; // null if it is not known
     private Cjk.Collection? _collection; // of the CIDs, if it is one whose text is known
     private double _defaultWidth = 1000;
-    private CidWidths? _cidWidths;
+    private CidMetrics? _cidWidths;
+    // In vertical lines: how far the glyphs go up, and how high above their origin the text position is.
+    private double _defaultAdvance = -1000;
+    private double _defaultHeight = 880;
+    private CidMetrics? _cidHeights;
     private bool _showsGlyphs; // whether the CIDs are numbers of glyphs, or are made into them by a map
     private byte[]? _glyphNumbers; // that map
 
     /// <summary>The width of a space, or what stands for it: a quarter of the font's size.</summary>
     internal readonly double Space;
+
+    /// <summary>Whether text goes from top to bottom (9.7.4.3).</summary>
+    internal bool IsVertical { get; private set; }
 
     internal PageFont(PdfReader reader, PdfDictionary font, TextExtractor.Extractor page)
     {
@@ -155,7 +167,9 @@ internal sealed class PageFont
         else if (enc is PdfName name)
         {
             _encoding = CMap.Predefined(name.Value);
+            IsVertical = _encoding is null && name.Value.EndsWith("-V", StringComparison.Ordinal);
         }
+        IsVertical |= _encoding is { IsVertical: true };
         _collection = _encoding?.Collection;
         if (_reader.Resolve(font.Get("DescendantFonts")) is PdfArray { Count: > 0 } descendants
             && _reader.Resolve(descendants[0]) is PdfDictionary descendant)
@@ -168,7 +182,24 @@ internal sealed class PageFont
             }
             if (_reader.Resolve(descendant.Get("W")) is PdfArray widths)
             {
-                _cidWidths = _page.GetCidWidths(widths);
+                _cidWidths = _page.GetCidMetrics(widths, 1);
+            }
+            if (IsVertical)
+            {
+                if (_reader.Resolve(descendant.Get("DW2")) is PdfArray { Count: >= 2 } both)
+                {
+                    double? height = TextExtractor.Number(_reader.Resolve(both[0]));
+                    double? advance = TextExtractor.Number(_reader.Resolve(both[1]));
+                    if (height is not null && advance is not null)
+                    {
+                        _defaultAdvance = advance.Value;
+                        _defaultHeight = height.Value;
+                    }
+                }
+                if (_reader.Resolve(descendant.Get("W2")) is PdfArray heights)
+                {
+                    _cidHeights = _page.GetCidMetrics(heights, 3);
+                }
             }
             if (_collection is null && _reader.Resolve(descendant.Get("CIDSystemInfo")) is PdfDictionary system
                 && _reader.Resolve(system.Get("Ordering")) is PdfString ordering)
@@ -274,8 +305,11 @@ internal sealed class PageFont
         /// <summary>Its text, in the order it is read.</summary>
         internal readonly string Text => _font.Text(Size, _code);
 
-        /// <summary>Its width in text space, before the font size.</summary>
-        internal readonly double Width => _font.Width(Size, _code);
+        /// <summary>How far it goes along the line in text space, before the font size: up, in vertical writing.</summary>
+        internal readonly double Advance => _font.Advance(Size, _code);
+
+        /// <summary>Where the glyph is around the text position, before the font size.</summary>
+        internal readonly (double Left, double Bottom, double Right, double Top) Box => _font.Box(Size, _code);
 
         /// <summary>Whether word spacing applies to it (9.3.3).</summary>
         internal readonly bool IsSpace => Size == 1 && _code == 32;
@@ -339,8 +373,38 @@ internal sealed class PageFont
         {
             return SimpleWidth((int)code) * _scale;
         }
-        double? width = _encoding is not null ? _cidWidths?.Get(_encoding.CidOf(CMap.Key(size, code)) ?? 0) : null;
-        return (width ?? _defaultWidth) * _scale;
+        return (Metrics(_cidWidths, size, code)?[0] ?? _defaultWidth) * _scale;
+    }
+
+    private double[]? Metrics(CidMetrics? metrics, int size, long code) =>
+        _encoding is not null ? metrics?.Get(_encoding.CidOf(CMap.Key(size, code)) ?? 0) : null;
+
+    private double Advance(int size, long code) =>
+        IsVertical ? (Metrics(_cidHeights, size, code)?[0] ?? _defaultAdvance) * _scale : Width(size, code);
+
+    private (double, double, double, double) Box(int size, long code)
+    {
+        double width = Width(size, code);
+        if (!IsVertical)
+        {
+            return (0, Bottom, Math.Max(width, 0.0), Top);
+        }
+        // The glyph's origin is not at the text position but to the left of it and below: the glyph hangs from it.
+        double[]? found = Metrics(_cidHeights, size, code);
+        double advance = found?[0] ?? _defaultAdvance;
+        double height = found?[2] ?? _defaultHeight;
+        double left = found is not null ? -found[1] * _scale : -width / 2;
+        double right = left + width;
+        if (width <= 0)
+        {
+            (left, right) = (-0.5, 0.5);
+        }
+        if (advance < 0)
+        {
+            return (left, advance * _scale, right, 0);
+        }
+        // Glyphs that lie on each other, or go up.
+        return (left, Math.Min(Foot - height, 0.0) * _scale, right, Math.Max(Head - height, advance) * _scale);
     }
 
     private double SimpleWidth(int code)
@@ -403,22 +467,25 @@ internal sealed class PageFont
     }
 
     /// <summary>
-    /// A <c>W</c> array (9.7.4.3): <c>c [w1 w2 ...]</c> or <c>c_first c_last w</c>. Lists count before
-    /// ranges, and earlier entries before later ones.
+    /// A <c>W</c> array (9.7.4.3): <c>c [w1 w2 ...]</c> or <c>c_first c_last w</c>, or a <c>W2</c> array,
+    /// which has three numbers in place of each width. Lists count before ranges, and earlier entries
+    /// before later ones.
     /// </summary>
-    internal sealed class CidWidths
+    internal sealed class CidMetrics
     {
         private const long Far = 1L << 40; // beyond any CID
 
         private readonly PdfReader _reader;
-        private readonly List<(long First, PdfArray Widths)> _lists = new();
-        private readonly List<double> _widths = new(); // of the ranges
+        private readonly int _count;
+        private readonly List<(long First, PdfArray Numbers)> _lists = new();
+        private readonly List<double[]> _numbers = new(); // of the ranges
         private readonly CMap.Ranges _inLists;
         private readonly CMap.Ranges _inRanges;
 
-        internal CidWidths(PdfReader reader, PdfArray array)
+        internal CidMetrics(PdfReader reader, PdfArray array, int count)
         {
             _reader = reader;
+            _count = count;
             var ranges = new List<(long, long)>();
             int i = 0;
             while (i + 1 < array.Count)
@@ -431,40 +498,60 @@ internal sealed class PageFont
                 PdfObject following = reader.Resolve(array[i + 1]);
                 if (following is PdfArray list)
                 {
-                    if (list.Count > 0 && first is > -Far and < Far)
+                    if (list.Count >= count && first is > -Far and < Far)
                     {
                         _lists.Add((first, list));
                     }
                     i += 2;
                 }
-                else if (i + 2 < array.Count && following is PdfInteger last)
+                else if (i + 1 + count < array.Count && following is PdfInteger last)
                 {
-                    if (TextExtractor.Number(reader.Resolve(array[i + 2])) is double width && first <= last.Value)
+                    var given = new double[count];
+                    bool all = true;
+                    for (int k = 0; k < count; k++)
                     {
-                        _widths.Add(width);
+                        double? value = TextExtractor.Number(reader.Resolve(array[i + 2 + k]));
+                        all &= value is not null;
+                        given[k] = value ?? 0;
+                    }
+                    if (all && first <= last.Value)
+                    {
+                        _numbers.Add(given);
                         ranges.Add((first, Math.Min(last.Value, long.MaxValue - 1)));
                     }
-                    i += 3;
+                    i += 2 + count;
                 }
                 else
                 {
                     break;
                 }
             }
-            _inLists = new CMap.Ranges(_lists.Select(list => (list.First, list.First + list.Widths.Count - 1)).ToList());
+            _inLists = new CMap.Ranges(_lists.Select(list => (list.First, list.First + list.Numbers.Count / count - 1)).ToList());
             _inRanges = new CMap.Ranges(ranges);
         }
 
-        /// <summary>The width of a CID, or null if the array does not give it.</summary>
-        internal double? Get(long cid)
+        /// <summary>The numbers for a CID, or null if the array does not give them.</summary>
+        internal double[]? Get(long cid)
         {
             int i = _inLists.Find(cid);
-            if (i >= 0 && Number(_reader, _lists[i].Widths[(int)(cid - _lists[i].First)]) is double width)
+            if (i >= 0)
             {
-                return width;
+                int start = (int)(cid - _lists[i].First) * _count;
+                var given = new double[_count];
+                bool all = true;
+                for (int k = 0; k < _count && all; k++)
+                {
+                    double? value = Number(_reader, _lists[i].Numbers[start + k]);
+                    all = value is not null;
+                    given[k] = value ?? 0;
+                }
+                if (all)
+                {
+                    return given;
+                }
             }
             i = _inRanges.Find(cid);
-            return i >= 0 ? _widths[i] : null;
+            return i >= 0 ? _numbers[i] : null;
         }
     }
 }

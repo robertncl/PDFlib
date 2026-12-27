@@ -176,8 +176,13 @@ A CMap in the file may be based on another one (`UseCMap`). Characters for verti
 turned brackets, are read as the ordinary ones. The tables add 0.3 MB to a package, and each is
 loaded when a font first needs it.
 
-Not yet: vertical lines, whose
-text is read but placed as if it were horizontal; Type 3 glyph
+Vertical lines are read from top to bottom, and one after the other from right to left. A font has
+them if its CMap says so (`WMode`), as those with names that end in `-V` do, and its `DW2` and `W2`
+say how far down each character goes. In `extract_chunks`, a vertical chunk goes from the top to the
+bottom of its text, in the middle of the line. Numbers or letters set across a vertical line are
+lines of their own.
+
+Not yet: Type 3 glyph
 procedures, and text in annotations. An Identity-H font gives no text if neither
 ToUnicode, nor its program, nor one of these collections says what its glyphs are. Marked
 content with an `ActualText` gives that text in
@@ -1271,7 +1276,9 @@ The page's content is rewritten when the document is saved:
 - **Text.** Glyphs whose boxes touch an area (the advance width, and from 0.2
   em below the baseline to 0.8 em above it) are taken out of the string. A
   `TJ` adjustment the width of each glyph removed takes its place, so the
-  text after it stays where it was.
+  text after it stays where it was. In vertical lines, the box is as wide as
+  the character and goes down as far as the next one, and lies where the font's
+  `DW2` and `W2` put the character.
 - **Images.** An 8-bit image in gray, RGB or CMYK (also ICC-based, indexed,
   separation, calibrated or Lab), and a 1-bit image or mask of one component, gets a copy with the pixels under the area set
   to zero, its soft mask or stencil mask too; its alternates are dropped. A JPEG, JPEG 2000, JBIG2 or fax image is decoded for

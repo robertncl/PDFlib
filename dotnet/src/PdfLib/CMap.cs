@@ -22,8 +22,12 @@ internal class CMap
     private const int KeptWork = 1 << 18; // operations of the CMaps a document keeps from page to page
     private const int MaxText = 512; // bytes of text a code may stand for (9.10.3)
     private const int MaxCodeSpaces = 1000;
+    private static readonly PdfName WMode = new("WMode");
 
     internal readonly CodeSpaces Spaces = new();
+
+    /// <summary>Whether text goes from top to bottom (its <c>WMode</c>).</summary>
+    internal bool IsVertical { get; private set; }
     // Text: single codes, by the place of what they stand for in a list (byte[] or string), and ranges: the
     // first and last code, how long the list was before (the last entry for a code counts), and what they stand
     // for (an array, or bytes).
@@ -264,10 +268,11 @@ internal class CMap
     /// <summary>The character collection of its CIDs, if it is known by the CMap's name.</summary>
     internal virtual Cjk.Collection? Collection => _base?.Collection;
 
-    /// <summary>Reads a CMap, which may be based on another one.</summary>
-    internal static CMap Parse(byte[] data, CMap? baseMap = null)
+    /// <summary>Reads a CMap, which may be based on another one. <paramref name="isVertical"/> is what its
+    /// dictionary says, which counts if the CMap itself does not say it.</summary>
+    internal static CMap Parse(byte[] data, CMap? baseMap = null, bool isVertical = false)
     {
-        var cmap = new CMap();
+        var cmap = new CMap { IsVertical = isVertical };
         cmap.Use(baseMap);
         var content = new ContentReader(data);
         while (content.Next())
@@ -333,6 +338,12 @@ internal class CMap
                     if (args.Count > 0 && args[^1] is PdfName name)
                     {
                         cmap.Use(Predefined(name.Value));
+                    }
+                    break;
+                case "def":
+                    if (args.Count > 1 && WMode.Equals(args[^2]) && args[^1] is PdfInteger mode)
+                    {
+                        cmap.IsVertical = mode.Value != 0;
                     }
                     break;
             }
@@ -437,6 +448,7 @@ internal class CMap
 
     /// <summary>Identity-H and Identity-V: codes of two bytes that are CIDs.</summary>
     internal static readonly CMap Identity = new IdentityMap();
+    private static readonly CMap IdentityVertical = new IdentityMap { IsVertical = true };
 
     private sealed class IdentityMap : CMap
     {
@@ -457,9 +469,10 @@ internal class CMap
 
         internal PredefinedMap(string name, Cjk.Table table)
         {
+            IsVertical = name.EndsWith('V');
             _table = table;
             // What a glyph for vertical writing means is what the horizontal one means: some arrows are drawn turned.
-            _plain = name.EndsWith('V') ? table.Base ?? table : table;
+            _plain = IsVertical ? table.Base ?? table : table;
             Collection = Cjk.GetCollection(table.Collection);
             _unit = !name.StartsWith("Uni", StringComparison.Ordinal) ? 0
                 : name.Contains("UTF8", StringComparison.Ordinal) ? 8 : name.Contains("UTF32", StringComparison.Ordinal) ? 32 : 16;
@@ -539,7 +552,7 @@ internal class CMap
     }
 
     private static readonly ConcurrentDictionary<string, CMap> PredefinedMaps = new(
-        new Dictionary<string, CMap> { ["Identity-H"] = Identity, ["Identity-V"] = Identity });
+        new Dictionary<string, CMap> { ["Identity-H"] = Identity, ["Identity-V"] = IdentityVertical });
 
     /// <summary>The predefined CMap with this name (9.7.5.2, Table 118), or null if there is none.</summary>
     internal static CMap? Predefined(string name)
@@ -654,7 +667,8 @@ internal class CMap
                 PdfObject use = _reader.Resolve(stream.Dictionary.Get("UseCMap"));
                 (CMap? other, int size) = use is PdfStream based && !isBase ? Get(based, isBase: true)
                     : (use is PdfName name ? Predefined(name.Value) : null, 0);
-                CMap cmap = Parse(data, other);
+                bool isVertical = _reader.Resolve(stream.Dictionary.Get("WMode")) is PdfInteger mode && mode.Value != 0;
+                CMap cmap = Parse(data, other, isVertical);
                 cmap.Work += other?.Work ?? 0;
                 return (cmap, data.Length + size);
             }

@@ -13,8 +13,6 @@ namespace PdfLib;
 /// </summary>
 internal sealed class Redactor
 {
-    private const double GlyphBottom = -0.2;
-    private const double GlyphTop = 0.8;
     private static readonly double[] Everywhere =
         { double.NegativeInfinity, double.NegativeInfinity, double.PositiveInfinity, double.PositiveInfinity };
     private static readonly HashSet<string> Paint = new() { "S", "s", "f", "F", "f*", "B", "B*", "b", "b*", "n" };
@@ -668,7 +666,7 @@ internal sealed class Redactor
             double[] m = sub.Ctm;
             if (stroke)
             {
-                margin = lineWidth / 2 * Math.Max(Math.Max(double.Hypot(m[0], m[1]), double.Hypot(m[2], m[3])), 1e-9);
+                margin = lineWidth / 2 * Math.Max(Math.Max(TextExtractor.Length(m[0], m[1]), TextExtractor.Length(m[2], m[3])), 1e-9);
             }
             if (double.IsFinite(margin)
                 && !Hits(new[] { bounds[0] - margin, bounds[1] - margin, bounds[2] + margin, bounds[3] + margin }, _areas))
@@ -759,7 +757,7 @@ internal sealed class Redactor
             {
                 if (TextExtractor.Number(item) is double adjust)
                 {
-                    tm = TextExtractor.Multiply(TextExtractor.Translate(-adjust / 1000 * size * scale, 0), tm);
+                    tm = ts.Moved(-adjust / 1000 * size, tm);
                     parts.Add(adjust);
                 }
                 continue;
@@ -769,8 +767,8 @@ internal sealed class Redactor
             if (font is null) // no widths: the run is taken out if its start is near an area
             {
                 double width = 0.5 * data.Length;
-                double[] runBox = Box(TextExtractor.Multiply(TextExtractor.Multiply(sizeMatrix, tm), ctm), 0, GlyphBottom,
-                    width, GlyphTop);
+                double[] runBox = Box(TextExtractor.Multiply(TextExtractor.Multiply(sizeMatrix, tm), ctm), 0, PageFont.Bottom,
+                    width, PageFont.Top);
                 if (Hits(runBox, _areas))
                 {
                     changed = true;
@@ -785,10 +783,9 @@ internal sealed class Redactor
             PageFont.Glyphs glyphs = font.GlyphsOf(data);
             while (glyphs.Next())
             {
-                double width = glyphs.Width;
-                double tx = (width * size + ts.CharSpacing + (glyphs.IsSpace ? ts.WordSpacing : 0.0)) * scale;
-                double[] glyphBox = Box(TextExtractor.Multiply(TextExtractor.Multiply(sizeMatrix, tm), ctm), 0, GlyphBottom,
-                    Math.Max(width, 0.0), GlyphTop);
+                double distance = glyphs.Advance * size + ts.CharSpacing + (glyphs.IsSpace ? ts.WordSpacing : 0.0);
+                (double left, double bottom, double right, double top) = glyphs.Box;
+                double[] glyphBox = Box(TextExtractor.Multiply(TextExtractor.Multiply(sizeMatrix, tm), ctm), left, bottom, right, top);
                 if (Hits(glyphBox, _areas))
                 {
                     changed = true;
@@ -798,14 +795,15 @@ internal sealed class Redactor
                         parts.Add(run.ToArray());
                         run = new MemoryStream();
                     }
-                    double adjusted = size * scale != 0 ? -tx * 1000 / (size * scale) : 0.0;
+                    double adjusted = font.IsVertical ? size != 0 ? -distance * 1000 / size : 0.0
+                        : size * scale != 0 ? -(distance * scale) * 1000 / (size * scale) : 0.0;
                     parts.Add(double.IsFinite(adjusted) ? adjusted : 0.0);
                 }
                 else
                 {
                     run.Write(data, pos, glyphs.Size);
                 }
-                tm = TextExtractor.Multiply(TextExtractor.Translate(tx, 0), tm);
+                tm = ts.Moved(distance, tm);
                 pos += glyphs.Size;
             }
             if (run.Length > 0)
