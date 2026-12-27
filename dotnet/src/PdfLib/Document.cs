@@ -703,11 +703,11 @@ public class Page
     /// <summary>
     /// Draws <paramref name="barcode"/> (such as a <see cref="Code128"/>, <see cref="EAN13"/> or
     /// <see cref="QRCode"/>) with its lower-left corner at (x, y), <paramref name="width"/> points
-    /// wide. <paramref name="height"/> is, by default, the width for a QR Code, the nominal height
+    /// wide. <paramref name="height"/> is, by default, what makes a matrix's modules square, the nominal height
     /// for EAN and UPC, and 15% of the width (at least 18 points) for other linear barcodes.
     /// <paramref name="color"/> (black by default) paints the dark modules. Leave the quiet zone
     /// around it clear: 11 modules on either side of EAN and UPC, 10 beside other linear barcodes, 4
-    /// all round a QR Code. In a tagged
+    /// all round a QR Code, 1 round Data Matrix. In a tagged
     /// document the barcode is a Figure whose alternate description is <paramref name="alt"/>, or
     /// the text it encodes.
     /// </summary>

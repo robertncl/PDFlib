@@ -3,11 +3,12 @@ using System.Text;
 namespace PdfLib;
 
 /// <summary>
-/// A barcode's modules, to draw at any size: a <see cref="LinearBarcode"/> or a <see cref="QRCode"/> (ISO/IEC 18004).
+/// A barcode's modules, to draw at any size: a <see cref="LinearBarcode"/>,
+/// a <see cref="QRCode"/> (ISO/IEC 18004) or a <see cref="DataMatrix"/>.
 /// <see cref="Shape(double, double, double, double)"/> turns them into a <see cref="PdfLib.Shape"/>
 /// of rectangles, and <see cref="Page.DrawBarcode(Barcode, double, double, double, double?, Paint?, string?)"/>
 /// fills it. Quiet zones (11 modules beside EAN and UPC, 10 beside other linear barcodes, 4 around a
-/// QR Code) are not drawn: leave them clear.
+/// QR Code, 1 around Data Matrix) are not drawn: leave them clear.
 /// </summary>
 public abstract class Barcode
 {
@@ -26,6 +27,34 @@ public abstract class Barcode
 
     /// <summary>The dark modules as runs: row from the top, first column, length.</summary>
     internal abstract List<(int Row, int Column, int Length)> Runs();
+
+    /// <summary>The dark modules of a matrix as runs.</summary>
+    private protected static List<(int Row, int Column, int Length)> ModuleRuns(bool[,] modules)
+    {
+        var runs = new List<(int, int, int)>();
+        int columns = modules.GetLength(1);
+        for (int row = 0; row < modules.GetLength(0); row++)
+        {
+            int column = 0;
+            while (column < columns)
+            {
+                int start = column;
+                while (column < columns && modules[row, column])
+                {
+                    column++;
+                }
+                if (column > start)
+                {
+                    runs.Add((row, start, column - start));
+                }
+                else
+                {
+                    column++;
+                }
+            }
+        }
+        return runs;
+    }
 
     /// <summary>The height of a symbol <paramref name="width"/> points wide, if none is given.</summary>
     internal virtual double DefaultHeight(double width) => width;
@@ -484,31 +513,7 @@ public sealed class QRCode : Barcode
     /// <inheritdoc/>
     public override int Rows => Size;
 
-    internal override List<(int Row, int Column, int Length)> Runs()
-    {
-        var runs = new List<(int, int, int)>();
-        for (int row = 0; row < Size; row++)
-        {
-            int column = 0;
-            while (column < Size)
-            {
-                if (_modules[row, column])
-                {
-                    int start = column;
-                    while (column < Size && _modules[row, column])
-                    {
-                        column++;
-                    }
-                    runs.Add((row, start, column - start));
-                }
-                else
-                {
-                    column++;
-                }
-            }
-        }
-        return runs;
-    }
+    internal override List<(int Row, int Column, int Length)> Runs() => ModuleRuns(_modules);
 
     /// <summary>All codewords of a version: its modules less the function patterns and the format and version information, in bytes.</summary>
     internal static int TotalCodewords(int version)

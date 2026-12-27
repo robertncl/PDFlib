@@ -1,0 +1,39 @@
+# Data Matrix symbols, the same in all three languages. On each line, separated by tabs: the kind
+# ("rect" for a rectangular symbol), the data (with \r, \x and \u escapes, and {count*character}),
+# and the rows, columns and SHA-256 of the modules (a line of 0 and 1 for each row), or ! and the
+# error message.
+text	123456	10 10 c959d72cc3a5a6b726714c4de021fa3f35e665b714a3fd1635fad739f1e07216
+text	A	10 10 938754e8fb45b56827f3d7d5d43240dca9d9c1678f93bb7c12563ad47afdc2e6
+text	Hello, World!	16 16 3720811d036fe039b225d4f514aba3824897df48e545d2e62bb022acf6bfb73b
+text	AIMAIM	12 12 b1f10514e79e8534e0e922c8f4b04b88b0257a9a31908ef79b040aecd02b7472
+text	ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789	22 22 8b84dd43cf22832cd64f7c9067b9ef60ca9ccfcf121ef1f1cab405bc54515cfc
+text	abcdefghijklmnopqrstuvwxyz 0123456789	22 22 85bce1dbc8e0457987a6abdd457df383620fb31bdc3c46b9aef88aacff4ddce5
+text	AB*CD>EF\r12*XY>Z\r9	18 18 12fe1fe0da031af35074b9d7adea3f89b3d6d59f958bd93dae8fd8d5607e2668
+text	!"#$%&'()*+,-./:;<=>?	18 18 79d8fe99d98a11b14293846d720c3fa50e318e8188d8c49cd209f8c3571da0a2
+text	:;,.-(HI)	14 14 0b8b9b38bbbbab36ced85da1b3a415d88817e4ce74cbe2d707469560376bab7c
+text	A;B;C;D7	14 14 58ac6ee721c2025eba0b24ea6f430234e30b18cb373db5c24507916ed051d706
+text	:,;.!?()x	16 16 b92190449f8d72e1cdec43f56be4a879e437700b86847cd4098a5a0d95242b32
+text	Gr\xfc\xdfe aus K\xf6ln	18 18 dfde2f7f2e0977938abb66e5a4ac4f608c34965c6404b85a38736a180191c355
+text	\u65e5\u672c\u8a9e	18 18 2880af39130003f8b4eff04899fc36f469360a35441c928328677c45d32d7310
+text	\x00\x01\x1b	10 10 42bb46c47bbe3a8c4b50494dc9b6a5741a03a08454079f55c2b034a5988ff911
+text	C40 WITH ONE LEFTa	18 18 279cf24f630405cd611b3c4d4e64584a85d3990164dd2938548e03f01cc7b57a
+text	TWO VALUES	14 14 f6edee1c28a1014bd9ffabbf9bff0348a597ab9fae7f30e7e258fcfc89400a89
+text	abc123456789012	16 16 04d34ff612e603a46046df2649faa5914135d1e18d7ea3262bc6683dcf371fff
+text	{3116*1}	144 144 aea9f07b7e96dfc688c654badfc058a74d20726fb82b6851265b78729e0e70b5
+text	{2335*A}	144 144 113faf516ecca26186d73256684b229931d31da3ef424e7527c2e7520b57692f
+bytes	\x00\xff\x80\x7f	14 14 0512fa980ce13fadefb7f7d276a922b37de68c303fb06a160ff4b45ed1430077
+bytes	{249*\xe9}	64 64 426e5d77b6ea908fab7da84f37d10bfc2af7823f70fafc0519897ead02c0a244
+bytes	{250*\xe9}	64 64 d7d7b0a3e60f633881a8d6bb12135ea514007c505a0ffb03c8fd424e8e6bec85
+bytes	{1555*\xe9}	144 144 c514f9bbbecb4259836893daaf17d5f73e1d7bdb94f5e966e7eb05d4c14480d0
+rect	12345	8 18 903efe4be8a653b441a8e0488e082423abab3b683cd146628f9d5e4f073da5e4
+rect	https://example.com/a?b=1	16 36 3b33500db6f5995d538f2b745a14d8a4bc2a367a06ea9766cd9c9d5ab50430e9
+rect	{98*1}	16 48 14a2b8d0c5f96f9f16199280c1bc66b6de0444e10a634c833aec6a059e31f7f4
+rect gs1	(01)09501101530003(17)271231(10)AB-123	12 36 bc278dda27b63cab02066c1480f07262ac16fd8851663cb2f3a73715d650424a
+gs1	(01)09501101530003(17)271231(10)AB-123(21)XyZ9	22 22 be87fc70aadea49738015699dcd06fe2c762f176f2e2cbdc9577170ddbf6adaf
+gs1	(10)ab(21){80*q}	32 32 53d7f0b2700853325e699609f742274ff0b23b09c7a6ebc9e1b710f8c5597e03
+text		! a Data Matrix symbol needs at least one character
+text	{3117*1}	! too much data for a Data Matrix symbol
+bytes	{1556*\xe9}	! too much data for a Data Matrix symbol
+rect	{99*1}	! too much data for a rectangular Data Matrix symbol
+rect	{80*A}	! too much data for a rectangular Data Matrix symbol
+gs1	0112	! GS1 data starts with an application identifier in parentheses, such as "(01)"

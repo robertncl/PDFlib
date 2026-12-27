@@ -1,14 +1,15 @@
 package io.github.robertncl.pdflib;
 
+import java.util.ArrayList;
 import java.util.List;
 
 /**
- * A barcode's modules, to draw at any size: a {@link LinearBarcode} or a {@link QRCode} (ISO/IEC
- * 18004). {@link #shape} turns them into a {@link Shape} of rectangles, and {@link Page#drawBarcode}
+ * A barcode's modules, to draw at any size: a {@link LinearBarcode}, a {@link QRCode} (ISO/IEC
+ * 18004) or a {@link DataMatrix}. {@link #shape} turns them into a {@link Shape} of rectangles, and {@link Page#drawBarcode}
  * fills it. Quiet zones (11 modules beside EAN and UPC, 10 beside other linear barcodes, 4 around a
- * QR Code) are not drawn: leave them clear.
+ * QR Code, 1 around Data Matrix) are not drawn: leave them clear.
  */
-public abstract sealed class Barcode permits LinearBarcode, QRCode {
+public abstract sealed class Barcode permits LinearBarcode, QRCode, DataMatrix {
 
     Barcode() {
     }
@@ -24,6 +25,27 @@ public abstract sealed class Barcode permits LinearBarcode, QRCode {
 
     /** The dark modules as runs: row from the top, first column, length. */
     abstract List<int[]> runs();
+
+    /** The dark modules of a matrix as runs. */
+    static List<int[]> moduleRuns(boolean[][] modules) {
+        List<int[]> runs = new ArrayList<>();
+        for (int row = 0; row < modules.length; row++) {
+            boolean[] line = modules[row];
+            int column = 0;
+            while (column < line.length) {
+                int start = column;
+                while (column < line.length && line[column]) {
+                    column++;
+                }
+                if (column > start) {
+                    runs.add(new int[] {row, start, column - start});
+                } else {
+                    column++;
+                }
+            }
+        }
+        return runs;
+    }
 
     /** The height of a symbol {@code width} points wide, if none is given. */
     double defaultHeight(double width) {

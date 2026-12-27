@@ -218,22 +218,7 @@ public final class QRCode extends Barcode {
 
     @Override
     List<int[]> runs() {
-        List<int[]> runs = new ArrayList<>();
-        for (int row = 0; row < size; row++) {
-            int column = 0;
-            while (column < size) {
-                if (modules[row][column]) {
-                    int start = column;
-                    while (column < size && modules[row][column]) {
-                        column++;
-                    }
-                    runs.add(new int[] {row, start, column - start});
-                } else {
-                    column++;
-                }
-            }
-        }
-        return runs;
+        return moduleRuns(modules);
     }
 
     /** All codewords of a version: its modules less the function patterns and the format and version information, in bytes. */

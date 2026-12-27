@@ -2,6 +2,7 @@
 
 from .annotations import Annotation
 from .barcodes import Barcode, Code128, LinearBarcode, QRCode
+from .data_matrix import DataMatrix
 from .linear_barcodes import EAN8, EAN13, ITF, UPCA, UPCE, Codabar, Code39
 from .forms import FieldWidget, FormField
 from .signatures import CertificateInfo, Certification, SignatureInfo, Signer, TimestampAuthority, TimestampInfo
@@ -59,6 +60,7 @@ __all__ = [
     "Attachment",
     "Barcode",
     "Codabar",
+    "DataMatrix",
     "Code128",
     "Code39",
     "EAN13",
