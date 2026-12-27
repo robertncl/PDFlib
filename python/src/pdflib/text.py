@@ -27,7 +27,7 @@ from typing import TYPE_CHECKING, Iterator
 
 from ._cmap import CMap
 from ._content import operations
-from ._fonts import CidMetrics, Font, number, read_differences
+from ._fonts import Area, CidMetrics, Font, number, read_differences
 from ._programs import _DAMAGED_WORK, Program
 from ._unicode import is_marks, is_rtl, is_sign, to_logical, to_visual
 from .errors import PdfError, PdfSyntaxError
@@ -197,6 +197,7 @@ class _Extractor:
         self._cid_metrics: dict[tuple[int, int], tuple[PdfArray, CidMetrics]] = {}
         self._programs: dict[int, tuple[PdfStream, Program | None]] = {}
         self._glyph_numbers: dict[int, tuple[PdfStream, bytes | None]] = {}
+        self._painted: dict[int, tuple[PdfStream, Area | None]] = {}
 
     def count(self, work: int) -> None:
         """Count work as a number of operators."""
@@ -242,6 +243,30 @@ class _Extractor:
         if entry is None:
             self.count(len(array) // 8)
             entry = self._cid_metrics[key] = (array, CidMetrics(self.reader, array, count))
+        return entry[1]
+
+    def painted(self, description: PdfObject | None) -> Area | None:
+        """The box that the description of a glyph of a Type 3 font starts with (9.6.5); None if it has none, or
+        one without an area, as some files have for all their glyphs."""
+        try:
+            stream = self.reader.resolve(description)
+        except PdfError:
+            return None
+        if not isinstance(stream, PdfStream):
+            return None
+        entry = self._painted.get(id(stream))
+        if entry is None:
+            box: Area | None = None
+            data = self.decoded(stream) or b""
+            self.count_bytes(len(data))
+            for op, args, _, _, size in operations(data):
+                self.count(1 + size // 8)
+                values = [number(arg) for arg in args[-4:]]
+                if op == "d1" and len(args) >= 6 and None not in values:
+                    x0, y0, x1, y1 = values
+                    box = (x0, y0, x1, y1) if x0 != x1 and y0 != y1 else None  # type: ignore[assignment]
+                break
+            entry = self._painted[id(stream)] = (stream, box)
         return entry[1]
 
     def program(self, stream: PdfStream) -> Program | None:

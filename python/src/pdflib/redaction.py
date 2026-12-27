@@ -29,10 +29,13 @@ from __future__ import annotations
 
 import itertools
 import math
-from typing import TYPE_CHECKING, Callable, Sequence
+from typing import TYPE_CHECKING, Callable
 
 from ._content import operations
-from ._fonts import _BOTTOM, _TOP
+from ._fonts import _BOTTOM, _TOP, Area
+from ._fonts import EVERYWHERE as _EVERYWHERE
+from ._fonts import bounds as _bounds
+from ._fonts import mapped as _box
 from ._fonts import number as _number
 from .content import _num
 from .errors import PdfError, PdfSyntaxError
@@ -65,7 +68,6 @@ from .text import (
 if TYPE_CHECKING:
     from .reader import PdfReader
 
-Area = tuple[float, float, float, float]  # x0, y0, x1, y1 in default user space
 _MAX_FORM_DEPTH = 16
 _MAX_STATE_DEPTH = 256
 _PAINT = {"S", "s", "f", "F", "f*", "B", "B*", "b", "b*", "n"}
@@ -76,21 +78,10 @@ def _apply(m: Matrix, x: float, y: float) -> tuple[float, float]:
     return x * a + y * c + e, x * b + y * d + f
 
 
-_EVERYWHERE = (-math.inf, -math.inf, math.inf, math.inf)
-
-
-def _bounds(xs: Sequence[float], ys: Sequence[float]) -> Area:
-    """The bounding box of some points: everywhere if one of them is too far out for a number."""
-    if not (all(map(math.isfinite, xs)) and all(map(math.isfinite, ys))):
-        return _EVERYWHERE
-    return min(xs), min(ys), max(xs), max(ys)
-
-
-def _box(m: Matrix, x0: float, y0: float, x1: float, y1: float) -> Area:
-    """The bounding box of a rectangle mapped by ``m``."""
-    a, b, c, d, e, f = m
-    return _bounds((x0 * a + y0 * c + e, x1 * a + y0 * c + e, x0 * a + y1 * c + e, x1 * a + y1 * c + e),
-                   (x0 * b + y0 * d + f, x1 * b + y0 * d + f, x0 * b + y1 * d + f, x1 * b + y1 * d + f))
+def _further(loose: Area | None, x: float, y: float) -> Area:
+    """How far from its place text may be, if it was as far as ``loose`` and may be up to (x, y) further on."""
+    x0, y0, x1, y1 = loose or (0.0, 0.0, 0.0, 0.0)
+    return x0 + min(x, 0.0), y0 + min(y, 0.0), x1 + max(x, 0.0), y1 + max(y, 0.0)
 
 
 def _hits(box: Area, areas: list[Area]) -> bool:
@@ -301,6 +292,7 @@ class Redactor:
         stack: list[tuple[Matrix, _TextState, float]] = []
         ts = _TextState()
         tm = tlm = _IDENTITY
+        loose: Area | None = None  # how far from there text may be, if something before it has no known width
         line_width = 1.0
         path: list[_Subpath] = []
         clip = b""
@@ -350,7 +342,8 @@ class Redactor:
                 if value is not None:
                     line_width = value
             elif op == "BT":
-                tm = tlm = _IDENTITY
+                tm, loose = _IDENTITY, None
+                tlm = tm
             elif op == "Tf":
                 if len(args) >= 2 and isinstance(args[-2], PdfName):
                     ts.font = self.extractor._font(resources, args[-2].value)
@@ -375,14 +368,19 @@ class Redactor:
                     if op == "TD":
                         ts.leading = -nums[1]
                     tlm = tm = _multiply((1.0, 0.0, 0.0, 1.0, nums[0], nums[1]), tlm)
+                    loose = None
             elif op == "Tm":
                 m = _matrix(args)
                 if m is not None:
                     tlm = tm = m
+                    loose = None
             elif op == "T*":
                 tlm = tm = _multiply((1.0, 0.0, 0.0, 1.0, 0.0, -ts.leading), tlm)
+                loose = None
             elif op in ("Tj", "'", '"', "TJ"):
                 prefix = b""
+                if op in ("'", '"'):
+                    loose = None
                 if op == "'":
                     tlm = tm = _multiply((1.0, 0.0, 0.0, 1.0, 0.0, -ts.leading), tlm)
                     prefix = b"T*\n"
@@ -398,7 +396,7 @@ class Redactor:
                 items = args[-1] if op == "TJ" else PdfArray([args[-1]])
                 if not isinstance(items, PdfArray):
                     continue
-                tm, replacement = self._show(items, ts, tm, ctm)
+                tm, loose, replacement = self._show(items, ts, tm, loose, ctm)
                 if replacement is None:
                     out += raw + b"\n"
                 else:
@@ -530,12 +528,15 @@ class Redactor:
 
     # -- text ----------------------------------------------------------------------
 
-    def _show(self, items: PdfArray, ts: _TextState, tm: Matrix, ctm: Matrix) -> tuple[Matrix, bytes | None]:
-        """Shows ``items`` as TJ does: the text matrix after it, and the replacement
-        TJ operation if glyphs were taken out (None if not)."""
+    def _show(self, items: PdfArray, ts: _TextState, tm: Matrix, loose: Area | None,
+              ctm: Matrix) -> tuple[Matrix, Area | None, bytes | None]:
+        """Shows ``items`` as TJ does: the text matrix after it, how far from there
+        text may be (None if it is just there), and the replacement TJ operation if
+        glyphs were taken out (None if not)."""
         font = ts.font
         size, scale = ts.size, ts.scale
         size_matrix = (size * scale, 0.0, 0.0, size, 0.0, ts.rise)
+        vertical = font is not None and font.vertical
         parts: list[bytes | float] = []
         changed = False
         for item in items:
@@ -547,21 +548,32 @@ class Redactor:
                 continue
             data = item.value
             self.extractor.count(1 + len(data) // 4)
-            if font is None:  # no widths: the run is taken out if its start is near an area
-                width = 0.5 * len(data)
-                box = _box(_multiply(_multiply(size_matrix, tm), ctm), 0, _BOTTOM, width, _TOP)
-                if _hits(box, self.areas):
+            if not data:
+                continue
+            if font is None or not font.splits:
+                # Its glyphs cannot be told apart, so it is kept or taken out whole. All that is known of its length is
+                # that a glyph takes a byte or more, and is up to 1 em wide.
+                for distance in (len(data) * size * (-1.0 if vertical else 1.0), len(data) * ts.char_spacing,
+                                 data.count(b" ") * ts.word_spacing):
+                    loose = _further(loose, *((0.0, distance) if vertical else (distance * scale, 0.0)))
+                own = (-0.5, 0.0, 0.5, 0.0) if vertical else (0.0, _BOTTOM, 0.0, _TOP)
+                if self._near(own, ts, loose, tm, ctm):  # type: ignore[arg-type]
                     changed = True
                     self._removed()
-                    continue
-                parts.append(data)
+                else:
+                    parts.append(data)
                 continue
             pos = 0
             run = bytearray()
-            for length, _, advance, space, _, own in font.glyphs(data):
+            for length, _, advance, space, _, (left, bottom, right, top, more) in font.glyphs(data):  # type: ignore[misc]
                 distance = advance * size + ts.char_spacing + (ts.word_spacing if space else 0.0)
-                box = _box(_multiply(_multiply(size_matrix, tm), ctm), *own)  # type: ignore[misc]
-                if _hits(box, self.areas):
+                if loose is None:
+                    hit = _hits(_box(_multiply(_multiply(size_matrix, tm), ctm), left, bottom, right, top), self.areas)
+                else:
+                    hit = self._near((left, bottom, right, top), ts, loose, tm, ctm)
+                if more:
+                    loose = _further(loose, more * size * scale, 0.0)
+                if hit:
                     changed = True
                     self._removed()
                     if run:
@@ -579,7 +591,7 @@ class Redactor:
             if run:
                 parts.append(bytes(run))
         if not changed:
-            return tm, None
+            return tm, loose, None
         body: list[bytes] = []
         for text, group in itertools.groupby(parts, lambda part: isinstance(part, bytes)):  # neighbors are joined
             if text:
@@ -589,7 +601,12 @@ class Redactor:
                 for adjust in group:
                     total += adjust  # type: ignore[operator]
                 body.append(_num(total))
-        return tm, b"[" + b" ".join(body) + b"] TJ"
+        return tm, loose, b"[" + b" ".join(body) + b"] TJ"
+
+    def _near(self, box: Area, ts: _TextState, loose: Area, tm: Matrix, ctm: Matrix) -> bool:
+        """Whether a glyph that may be as far from its place as ``loose`` says touches an area."""
+        x0, y0, x1, y1 = _box((ts.size * ts.scale, 0.0, 0.0, ts.size, 0.0, ts.rise), *box)
+        return _hits(_box(_multiply(tm, ctm), x0 + loose[0], y0 + loose[1], x1 + loose[2], y1 + loose[3]), self.areas)
 
     # -- XObjects ------------------------------------------------------------------
 

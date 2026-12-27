@@ -138,6 +138,7 @@ final class Redactor {
         this.add = add;
         this.copied = copied;
         this.extractor = new Extractor(reader);
+        extractor.boxes = true;
     }
 
     static double[] apply(double[] m, double x, double y) {
@@ -165,6 +166,13 @@ final class Redactor {
             maxY = Math.max(maxY, p[1]);
         }
         return new double[] {minX, minY, maxX, maxY};
+    }
+
+    /** How far from its place text may be, if it was as far as {@code loose} and may be up to (x, y) further on. */
+    private static double[] further(double[] loose, double x, double y) {
+        double[] from = loose != null ? loose : new double[4];
+        return new double[] {from[0] + Math.min(x, 0.0), from[1] + Math.min(y, 0.0), from[2] + Math.max(x, 0.0),
+            from[3] + Math.max(y, 0.0)};
     }
 
     static boolean hits(double[] box, List<double[]> areas) {
@@ -284,6 +292,7 @@ final class Redactor {
         TextState ts = new TextState();
         double[] tm = TextExtractor.IDENTITY;
         double[] tlm = TextExtractor.IDENTITY;
+        double[] loose = null; // how far from there text may be, if something before it has no known width
         double lineWidth = 1;
         List<Subpath> path = new ArrayList<>();
         byte[] clip = new byte[0];
@@ -375,6 +384,7 @@ final class Redactor {
                 case "BT" -> {
                     tm = TextExtractor.IDENTITY;
                     tlm = TextExtractor.IDENTITY;
+                    loose = null;
                 }
                 case "Tf" -> {
                     if (args.size() >= 2 && args.get(args.size() - 2) instanceof PdfName name) {
@@ -403,6 +413,7 @@ final class Redactor {
                         }
                         tlm = TextExtractor.multiply(TextExtractor.translate(nums[0], nums[1]), tlm);
                         tm = tlm;
+                        loose = null;
                     }
                 }
                 case "Tm" -> {
@@ -410,14 +421,19 @@ final class Redactor {
                     if (m != null) {
                         tlm = m;
                         tm = m;
+                        loose = null;
                     }
                 }
                 case "T*" -> {
                     tlm = TextExtractor.multiply(TextExtractor.translate(0, -ts.leading), tlm);
                     tm = tlm;
+                    loose = null;
                 }
                 case "Tj", "'", "\"", "TJ" -> {
                     String prefix = "";
+                    if (op.equals("'") || op.equals("\"")) {
+                        loose = null;
+                    }
                     if (op.equals("'")) {
                         tlm = TextExtractor.multiply(TextExtractor.translate(0, -ts.leading), tlm);
                         tm = tlm;
@@ -446,13 +462,14 @@ final class Redactor {
                     } else {
                         items = List.of(last);
                     }
-                    Object[] shown = show(items, ts, tm, ctm);
-                    tm = (double[]) shown[0];
-                    if (shown[1] == null) {
+                    Shown shown = show(items, ts, tm, loose, ctm);
+                    tm = shown.tm;
+                    loose = shown.loose;
+                    if (shown.replacement == null) {
                         out.writeBytes(raw);
                     } else {
                         out.writeBytes(ascii(prefix));
-                        out.writeBytes((byte[]) shown[1]);
+                        out.writeBytes(shown.replacement);
                     }
                     out.write('\n');
                     continue;
@@ -677,8 +694,15 @@ final class Redactor {
 
     // -- text ----------------------------------------------------------------------
 
-    /** Shows items as TJ does: {text matrix after it, replacement TJ bytes or null}. */
-    private Object[] show(List<PdfObject> items, TextState ts, double[] tm, double[] ctm) {
+    /**
+     * What showing text comes to: the text matrix after it, how far from there text may be (null if it is just
+     * there), and the replacement TJ operation if glyphs were taken out (null if not).
+     */
+    private record Shown(double[] tm, double[] loose, byte[] replacement) {
+    }
+
+    /** Shows items as TJ does. */
+    private Shown show(List<PdfObject> items, TextState ts, double[] tm, double[] loose, double[] ctm) {
         PageFont font = ts.font;
         double size = ts.size;
         double scale = ts.scale;
@@ -696,16 +720,28 @@ final class Redactor {
             }
             byte[] data = string.getValue();
             extractor.count(1 + data.length / 4);
-            if (font == null) { // no widths: the run is taken out if its start is near an area
-                double width = 0.5 * data.length;
-                double[] glyphBox = box(TextExtractor.multiply(TextExtractor.multiply(sizeMatrix, tm), ctm), 0,
-                        PageFont.BOTTOM, width, PageFont.TOP);
-                if (hits(glyphBox, areas)) {
+            if (data.length == 0) {
+                continue;
+            }
+            if (font == null || !font.splits()) {
+                // Its glyphs cannot be told apart, so it is kept or taken out whole. All that is known of its length is
+                // that a glyph takes a byte or more, and is up to 1 em wide.
+                boolean vertical = font != null && font.isVertical();
+                int spaces = 0;
+                for (byte b : data) {
+                    spaces += b == ' ' ? 1 : 0;
+                }
+                for (double distance : new double[] {data.length * size * (vertical ? -1 : 1), data.length * ts.charSpacing,
+                    spaces * ts.wordSpacing}) {
+                    loose = vertical ? further(loose, 0, distance) : further(loose, distance * scale, 0);
+                }
+                double[] own = vertical ? new double[] {-0.5, 0, 0.5, 0} : new double[] {0, PageFont.BOTTOM, 0, PageFont.TOP};
+                if (near(own, ts, loose, tm, ctm)) {
                     changed = true;
                     removed();
-                    continue;
+                } else {
+                    parts.add(data);
                 }
-                parts.add(data);
                 continue;
             }
             int pos = 0;
@@ -714,9 +750,13 @@ final class Redactor {
             while (glyphs.next()) {
                 double distance = glyphs.advance() * size + ts.charSpacing + (glyphs.isSpace() ? ts.wordSpacing : 0.0);
                 double[] own = glyphs.box();
-                double[] glyphBox = box(TextExtractor.multiply(TextExtractor.multiply(sizeMatrix, tm), ctm),
-                        own[0], own[1], own[2], own[3]);
-                if (hits(glyphBox, areas)) {
+                boolean hit = loose != null ? near(own, ts, loose, tm, ctm)
+                        : hits(box(TextExtractor.multiply(TextExtractor.multiply(sizeMatrix, tm), ctm),
+                                own[0], own[1], own[2], own[3]), areas);
+                if (own[4] != 0) {
+                    loose = further(loose, own[4] * size * scale, 0);
+                }
+                if (hit) {
                     changed = true;
                     removed();
                     if (run.size() > 0) {
@@ -737,7 +777,7 @@ final class Redactor {
             }
         }
         if (!changed) {
-            return new Object[] {tm, null};
+            return new Shown(tm, loose, null);
         }
         HexFormat hex = HexFormat.of().withUpperCase();
         StringBuilder body = new StringBuilder("[");
@@ -760,7 +800,14 @@ final class Redactor {
             }
         }
         body.append("] TJ");
-        return new Object[] {tm, ascii(body.toString())};
+        return new Shown(tm, loose, ascii(body.toString()));
+    }
+
+    /** Whether a glyph that may be as far from its place as {@code loose} says touches an area. */
+    private boolean near(double[] own, TextState ts, double[] loose, double[] tm, double[] ctm) {
+        double[] b = box(new double[] {ts.size * ts.scale, 0, 0, ts.size, 0, ts.rise}, own[0], own[1], own[2], own[3]);
+        return hits(box(TextExtractor.multiply(tm, ctm), b[0] + loose[0], b[1] + loose[1], b[2] + loose[2],
+                b[3] + loose[3]), areas);
     }
 
     // -- XObjects ------------------------------------------------------------------

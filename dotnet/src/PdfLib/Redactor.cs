@@ -125,7 +125,7 @@ internal sealed class Redactor
         _areas = areas;
         _add = add;
         _copied = copied;
-        _extractor = new TextExtractor.Extractor(reader);
+        _extractor = new TextExtractor.Extractor(reader) { Boxes = true };
     }
 
     private static (double X, double Y) Apply(double[] m, double x, double y) =>
@@ -153,6 +153,19 @@ internal sealed class Redactor
             maxY = Math.Max(maxY, py);
         }
         return new[] { minX, minY, maxX, maxY };
+    }
+
+    /// <summary>
+    /// How far from its place text may be, if it was as far as <paramref name="loose"/> and may be up to (x, y)
+    /// further on.
+    /// </summary>
+    private static double[] Further(double[]? loose, double x, double y)
+    {
+        loose ??= new double[4];
+        return new[]
+        {
+            loose[0] + Math.Min(x, 0.0), loose[1] + Math.Min(y, 0.0), loose[2] + Math.Max(x, 0.0), loose[3] + Math.Max(y, 0.0),
+        };
     }
 
     internal static bool Hits(double[] box, List<double[]> areas)
@@ -286,6 +299,7 @@ internal sealed class Redactor
         var ts = new TextExtractor.TextState();
         double[] tm = TextExtractor.Identity;
         double[] tlm = TextExtractor.Identity;
+        double[]? loose = null; // how far from there text may be, if something before it has no known width
         double lineWidth = 1;
         var path = new List<Subpath>();
         byte[] clip = Array.Empty<byte>();
@@ -385,6 +399,7 @@ internal sealed class Redactor
                 case "BT":
                     tm = TextExtractor.Identity;
                     tlm = TextExtractor.Identity;
+                    loose = null;
                     break;
                 case "Tf":
                     if (args.Count >= 2 && args[^2] is PdfName fontName)
@@ -415,6 +430,7 @@ internal sealed class Redactor
                         }
                         tlm = TextExtractor.Multiply(TextExtractor.Translate(d[0], d[1]), tlm);
                         tm = tlm;
+                        loose = null;
                     }
                     break;
                 case "Tm":
@@ -422,15 +438,21 @@ internal sealed class Redactor
                     {
                         tlm = tmValues;
                         tm = tmValues;
+                        loose = null;
                     }
                     break;
                 case "T*":
                     tlm = TextExtractor.Multiply(TextExtractor.Translate(0, -ts.Leading), tlm);
                     tm = tlm;
+                    loose = null;
                     break;
                 case "Tj" or "'" or "\"" or "TJ":
                 {
                     string prefix = "";
+                    if (op is "'" or "\"")
+                    {
+                        loose = null;
+                    }
                     if (op == "'")
                     {
                         tlm = TextExtractor.Multiply(TextExtractor.Translate(0, -ts.Leading), tlm);
@@ -467,7 +489,7 @@ internal sealed class Redactor
                     {
                         items = new[] { args[^1] };
                     }
-                    (tm, byte[]? replaced) = Show(items, ts, tm, ctm);
+                    (tm, loose, byte[]? replaced) = Show(items, ts, tm, loose, ctm);
                     if (replaced is null)
                     {
                         output.Write(raw);
@@ -741,9 +763,12 @@ internal sealed class Redactor
 
     // -- text ----------------------------------------------------------------------
 
-    /// <summary>Shows items as TJ does: the text matrix after it, and the replacement TJ (null if unchanged).</summary>
-    private (double[] Tm, byte[]? Replaced) Show(IReadOnlyList<PdfObject> items, TextExtractor.TextState ts, double[] tm,
-        double[] ctm)
+    /// <summary>
+    /// Shows items as TJ does: the text matrix after it, how far from there text may be (null if it is just there),
+    /// and the replacement TJ (null if unchanged).
+    /// </summary>
+    private (double[] Tm, double[]? Loose, byte[]? Replaced) Show(IReadOnlyList<PdfObject> items, TextExtractor.TextState ts,
+        double[] tm, double[]? loose, double[] ctm)
     {
         PageFont? font = ts.Font;
         double size = ts.Size;
@@ -764,18 +789,29 @@ internal sealed class Redactor
             }
             byte[] data = text.Value.ToArray();
             _extractor.Count(1 + data.Length / 4);
-            if (font is null) // no widths: the run is taken out if its start is near an area
+            if (data.Length == 0)
             {
-                double width = 0.5 * data.Length;
-                double[] runBox = Box(TextExtractor.Multiply(TextExtractor.Multiply(sizeMatrix, tm), ctm), 0, PageFont.Bottom,
-                    width, PageFont.Top);
-                if (Hits(runBox, _areas))
+                continue;
+            }
+            if (font is not { Splits: true })
+            {
+                // Its glyphs cannot be told apart, so it is kept or taken out whole. All that is known of its length is
+                // that a glyph takes a byte or more, and is up to 1 em wide.
+                bool vertical = font is { IsVertical: true };
+                foreach (double distance in new[] { data.Length * size * (vertical ? -1 : 1), data.Length * ts.CharSpacing,
+                    data.Count(b => b == ' ') * ts.WordSpacing })
+                {
+                    loose = vertical ? Further(loose, 0, distance) : Further(loose, distance * scale, 0);
+                }
+                if (Near(vertical ? (-0.5, 0, 0.5, 0) : (0, PageFont.Bottom, 0, PageFont.Top), ts, loose!, tm, ctm))
                 {
                     changed = true;
                     Removed();
-                    continue;
                 }
-                parts.Add(data);
+                else
+                {
+                    parts.Add(data);
+                }
                 continue;
             }
             int pos = 0;
@@ -784,9 +820,14 @@ internal sealed class Redactor
             while (glyphs.Next())
             {
                 double distance = glyphs.Advance * size + ts.CharSpacing + (glyphs.IsSpace ? ts.WordSpacing : 0.0);
-                (double left, double bottom, double right, double top) = glyphs.Box;
-                double[] glyphBox = Box(TextExtractor.Multiply(TextExtractor.Multiply(sizeMatrix, tm), ctm), left, bottom, right, top);
-                if (Hits(glyphBox, _areas))
+                (double left, double bottom, double right, double top, double further) = glyphs.Box;
+                bool hit = loose is not null ? Near((left, bottom, right, top), ts, loose, tm, ctm)
+                    : Hits(Box(TextExtractor.Multiply(TextExtractor.Multiply(sizeMatrix, tm), ctm), left, bottom, right, top), _areas);
+                if (further != 0)
+                {
+                    loose = Further(loose, further * size * scale, 0);
+                }
+                if (hit)
                 {
                     changed = true;
                     Removed();
@@ -813,7 +854,7 @@ internal sealed class Redactor
         }
         if (!changed)
         {
-            return (tm, null);
+            return (tm, loose, null);
         }
         var body = new StringBuilder("[");
         for (int i = 0; i < parts.Count;) // neighbors of the same kind are joined
@@ -839,7 +880,16 @@ internal sealed class Redactor
             body.Append('>');
         }
         body.Append("] TJ");
-        return (tm, Ascii(body.ToString()));
+        return (tm, loose, Ascii(body.ToString()));
+    }
+
+    /// <summary>Whether a glyph that may be as far from its place as <paramref name="loose"/> says touches an area.</summary>
+    private bool Near((double, double, double, double) own, TextExtractor.TextState ts, double[] loose, double[] tm, double[] ctm)
+    {
+        (double left, double bottom, double right, double top) = own;
+        double[] b = Box(new[] { ts.Size * ts.Scale, 0, 0, ts.Size, 0, ts.Rise }, left, bottom, right, top);
+        return Hits(Box(TextExtractor.Multiply(tm, ctm), b[0] + loose[0], b[1] + loose[1], b[2] + loose[2], b[3] + loose[3]),
+            _areas);
     }
 
     // -- XObjects ------------------------------------------------------------------

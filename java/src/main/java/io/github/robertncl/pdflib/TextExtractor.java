@@ -182,6 +182,8 @@ public final class TextExtractor {
         private final Map<PdfArray, PageFont.CidMetrics> cidHeights = new IdentityHashMap<>();
         private final Map<PdfStream, FontProgram> programs = new IdentityHashMap<>();
         private final Map<PdfStream, byte[]> glyphNumbers = new IdentityHashMap<>();
+        private final Map<PdfStream, double[]> painted = new IdentityHashMap<>();
+        boolean boxes; // whether the places of glyphs are wanted, and not their text
 
         Extractor(PdfReader reader) {
             this.reader = reader;
@@ -245,6 +247,36 @@ public final class TextExtractor {
                 known.put(array, metrics);
             }
             return metrics;
+        }
+
+        /**
+         * The box that the description of a glyph of a Type 3 font starts with (9.6.5); null if it has
+         * none, or one without an area, as some files have for all their glyphs.
+         */
+        double[] painted(PdfObject description) {
+            PdfStream stream;
+            try {
+                stream = reader.resolve(description) instanceof PdfStream found ? found : null;
+            } catch (PdfException e) {
+                return null;
+            }
+            if (stream == null) {
+                return null;
+            }
+            if (!painted.containsKey(stream)) {
+                double[] box = null;
+                byte[] data = decoded(stream);
+                countBytes(data != null ? data.length : 0);
+                ContentReader content = new ContentReader(data != null ? data : new byte[0]);
+                if (content.next()) {
+                    count(1 + content.size / 8);
+                    if (content.operator.equals("d1") && content.operands.size() >= 6) {
+                        box = numbers(content.operands, 4);
+                    }
+                }
+                painted.put(stream, box != null && box[0] != box[2] && box[1] != box[3] ? box : null);
+            }
+            return painted.get(stream);
         }
 
         /**

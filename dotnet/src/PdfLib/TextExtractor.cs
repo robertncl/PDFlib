@@ -161,6 +161,10 @@ public static class TextExtractor
         private readonly Dictionary<PdfArray, PageFont.CidMetrics> _cidHeights = new(ReferenceEqualityComparer.Instance);
         private readonly Dictionary<PdfStream, FontProgram?> _programs = new(ReferenceEqualityComparer.Instance);
         private readonly Dictionary<PdfStream, byte[]?> _glyphNumbers = new(ReferenceEqualityComparer.Instance);
+        private readonly Dictionary<PdfStream, double[]?> _painted = new(ReferenceEqualityComparer.Instance);
+
+        /// <summary>Whether the places of glyphs are wanted, and not their text.</summary>
+        internal bool Boxes { get; init; }
 
         internal Extractor(PdfReader reader)
         {
@@ -237,6 +241,44 @@ public static class TextExtractor
                 known[array] = metrics;
             }
             return metrics;
+        }
+
+        /// <summary>
+        /// The box that the description of a glyph of a Type 3 font starts with (9.6.5); null if it has none,
+        /// or one without an area, as some files have for all their glyphs.
+        /// </summary>
+        internal double[]? Painted(PdfObject? description)
+        {
+            PdfStream? stream;
+            try
+            {
+                stream = _reader.Resolve(description) as PdfStream;
+            }
+            catch (PdfException)
+            {
+                return null;
+            }
+            if (stream is null)
+            {
+                return null;
+            }
+            if (!_painted.TryGetValue(stream, out double[]? box))
+            {
+                byte[] data = Decoded(stream) ?? Array.Empty<byte>();
+                CountBytes(data.Length);
+                var content = new ContentReader(data);
+                if (content.Next())
+                {
+                    Count(1 + content.Size / 8);
+                    if (content.Operator == "d1" && content.Operands.Count >= 6)
+                    {
+                        box = Numbers(content.Operands, 4);
+                    }
+                }
+                box = box is not null && box[0] != box[2] && box[1] != box[3] ? box : null;
+                _painted[stream] = box;
+            }
+            return box;
         }
 
         /// <summary>

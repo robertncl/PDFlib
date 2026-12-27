@@ -1,0 +1,149 @@
+# Small pages and what is left of their text when an area is redacted, the same in Python, Java and .NET.
+#
+# As in page-text.txt, but for "@ x y width height", which is the area. After "> " is the content of the page then,
+# with spaces for new lines. Text of 10 points at 20 90 reaches from 88 to 98.
+
+= a font that the page lacks: a character is up to an em wide
+5 stream BT /F9 10 Tf 20 90 Td (AAAA) Tj ET
+@ 57 90 2 2
+> BT /F9 10 Tf 20 90 Td [] TJ ET
+
+= a font that the page lacks: further on
+5 stream BT /F9 10 Tf 20 90 Td (AAAA) Tj ET
+@ 61 90 2 2
+> BT /F9 10 Tf 20 90 Td (AAAA) Tj ET
+
+= a font that the page lacks: spacing moves its text too
+5 stream BT /F9 10 Tf 3 Tc 8 Tw 20 90 Td (A AA) Tj ET
+@ 78 90 1 2
+> BT /F9 10 Tf 3 Tc 8 Tw 20 90 Td [] TJ ET
+
+= a font that the page lacks: spacing back to the left
+5 stream BT /F9 10 Tf -15 Tc 90 90 Td (AAA) Tj ET
+@ 46 90 2 2
+> BT /F9 10 Tf -15 Tc 90 90 Td [] TJ ET
+
+= what follows text without known widths may be anywhere up to its end
+20 <</Type/Font/Subtype/Type1/BaseFont/Helvetica>>
+5 stream BT /F9 10 Tf 20 90 Td (AAAA) Tj /F0 10 Tf (BB) Tj 0 -30 Td (CC) Tj ET
+@ 71 90 1 2
+> BT /F9 10 Tf 20 90 Td (AAAA) Tj /F0 10 Tf [<42> -667] TJ 0 -30 Td (CC) Tj ET
+
+= its place is known again after Td, Tm, T*, ' and ", and in the next text object
+20 <</Type/Font/Subtype/Type1/BaseFont/Helvetica>>
+5 stream BT 20 90 Td /F0 10 Tf /F9 10 Tf (AAAA) Tj /F0 10 Tf (B) ' /F9 10 Tf (AAAA) Tj /F0 10 Tf 0 0 (C) " /F9 10 Tf (AAAA) Tj /F0 10 Tf T* (D) Tj /F9 10 Tf (AAAA) Tj /F0 10 Tf 1 0 0 1 20 90 Tm (E) Tj ET BT /F0 10 Tf 20 90 Td (F) Tj ET
+@ 45 90 2 2
+> BT 20 90 Td /F0 10 Tf /F9 10 Tf [] TJ /F0 10 Tf (B) ' /F9 10 Tf [] TJ /F0 10 Tf 0 0 (C) " /F9 10 Tf [] TJ /F0 10 Tf T* (D) Tj /F9 10 Tf [] TJ /F0 10 Tf 1 0 0 1 20 90 Tm (E) Tj ET BT /F0 10 Tf 20 90 Td (F) Tj ET
+
+= a font without widths: each glyph may be as far on as the ones before it are wide
+20 <</Type/Font/Subtype/Type1/BaseFont/X>>
+5 stream BT /F0 10 Tf 20 90 Td (ABCDE) Tj ET
+@ 42 90 2 2
+> BT /F0 10 Tf 20 90 Td [<4142> 0] TJ ET
+
+= widths that the font gives for some codes only
+20 <</Type/Font/Subtype/TrueType/BaseFont/X/FirstChar 65/Widths[500 null 500]>>
+5 stream BT /F0 10 Tf 20 90 Td (ABCA) Tj ET
+@ 36 90 3 2
+> BT /F0 10 Tf 20 90 Td [<4142> -1000] TJ ET
+
+= a width for the others in the descriptor
+20 <</Type/Font/Subtype/TrueType/BaseFont/X/FirstChar 65/Widths[500]/FontDescriptor<</MissingWidth 300>>>>
+5 stream BT /F0 10 Tf 20 90 Td (ABCA) Tj ET
+@ 29 90 2 2
+> BT /F0 10 Tf 20 90 Td [<4142> -800] TJ ET
+
+= widths of 0 for all glyphs draw them in one place
+20 <</Type/Font/Subtype/Type1/BaseFont/X/FirstChar 65/Widths[0 0 0]>>
+5 stream BT /F0 10 Tf 20 90 Td (ABC) Tj ET
+@ 27 90 2 2
+> BT /F0 10 Tf 20 90 Td [0] TJ ET
+
+= a glyph 0 wide may be a mark on the one before it, and go with that
+20 <</Type/Font/Subtype/Type1/BaseFont/X/FirstChar 65/Widths[500 0 500]>>
+5 stream BT /F0 10 Tf 20 90 Td (ABC) Tj ET
+@ 21 90 1 2
+> BT /F0 10 Tf 20 90 Td [-500 <43>] TJ ET
+
+= a glyph 0 wide may be drawn to the right of its place, if its width is wrong
+20 <</Type/Font/Subtype/Type1/BaseFont/X/FirstChar 65/Widths[500 0 500]>>
+5 stream BT /F0 10 Tf 20 90 Td (ABC) Tj ET
+@ 27 90 1 2
+> BT /F0 10 Tf 20 90 Td [<41> -500] TJ ET
+
+= negative widths: the glyphs are drawn to the right of where each starts, and go to the left
+20 <</Type/Font/Subtype/Type1/BaseFont/X/FirstChar 65/Widths[-500 -500 -500]>>
+5 stream BT /F0 10 Tf 50 90 Td (ABC) Tj ET
+@ 52 90 1 2
+> BT /F0 10 Tf 50 90 Td [500 <4243>] TJ ET
+
+= a code that a standard font has no width for
+20 <</Type/Font/Subtype/Type1/BaseFont/Symbol/Encoding<</Differences[66/alpha]>>>>
+5 stream BT /F0 10 Tf 20 90 Td (ABA) Tj ET
+@ 44 90 1 2
+> BT /F0 10 Tf 20 90 Td [<4142> -722] TJ ET
+
+= a composite font with widths of 0, for all glyphs or some
+20 <</Type/Font/Subtype/Type0/Encoding/Identity-H/DescendantFonts[<</DW 0>>]>>
+21 <</Type/Font/Subtype/Type0/Encoding/Identity-H/DescendantFonts[<</DW 0/W[65[500 0]]>>]>>
+5 stream BT /F0 10 Tf 20 90 Td <00410042> Tj /F1 10 Tf <00410042> Tj ET
+@ 27 90 2 2
+> BT /F0 10 Tf 20 90 Td [0] TJ /F1 10 Tf [<0041> 0] TJ ET
+
+= a CMap that is not known: which bytes are a code is not known either
+20 <</Type/Font/Subtype/Type0/Encoding/Nope-H/DescendantFonts[<</DW 100>>]>>
+5 stream BT /F0 10 Tf 20 90 Td <0041004200430044> Tj <0045> Tj ET
+@ 97 90 1 2
+> BT /F0 10 Tf 20 90 Td [] TJ [] TJ ET
+
+= a CMap that is not known, in vertical writing
+20 <</Type/Font/Subtype/Type0/Encoding/Nope-V/DescendantFonts[<<>>]>>
+5 stream BT /F0 10 Tf 50 90 Td <00410042> Tj ET BT /F0 10 Tf 90 90 Td <00410042> Tj ET
+@ 53 52 50 1
+> BT /F0 10 Tf 50 90 Td [] TJ ET BT /F0 10 Tf 90 90 Td [] TJ ET
+
+= a CMap that cannot be read
+20 <</Type/Font/Subtype/Type0/Encoding 40 0 R/DescendantFonts[<</DW 100>>]>>
+40 <</Filter/FlateDecode>> stream xyz
+5 stream BT /F0 10 Tf 20 90 Td <00410042> Tj ET
+@ 57 90 1 2
+> BT /F0 10 Tf 20 90 Td [] TJ ET
+
+= Type 3: a glyph is as large as its description says that it paints
+20 <</Type/Font/Subtype/Type3/FontMatrix[.001 0 0 .001 0 0]/FirstChar 65/Widths[500 500]/Encoding<</Differences[65/a/b]>>/CharProcs<</a 40 0 R/b 41 0 R>>>>
+40 stream 500 0 -100 -900 900 700 d1 0 0 500 500 re f
+41 stream 500 0 0 0 500 700 d1 0 0 500 500 re f
+5 stream BT /F0 10 Tf 20 90 Td (AB) Tj ET
+@ 20 82 20 1
+> BT /F0 10 Tf 20 90 Td [-500 <42>] TJ ET
+
+= Type 3: a font whose glyphs do not say what they paint has a box for all of them
+20 <</Type/Font/Subtype/Type3/FontMatrix[.001 0 0 .001 0 0]/FontBBox[0 -300 500 1900]/FirstChar 65/Widths[500 500]/Encoding<</Differences[65/a/b]>>/CharProcs<</a 40 0 R/b 41 0 R>>>>
+40 stream 500 0 d0 0 0 500 500 re f
+41 stream 500 0 0 0 500 700 d1 0 0 500 500 re f
+5 stream BT /F0 10 Tf 20 90 Td (AB) Tj ET
+@ 20 107 20 1
+> BT /F0 10 Tf 20 90 Td [-500 <42>] TJ ET
+
+= Type 3: a box without an area says nothing, so a glyph may be higher and lower than others
+20 <</Type/Font/Subtype/Type3/FontMatrix[.001 0 0 .001 0 0]/FontBBox[0 0 0 0]/FirstChar 65/Widths[500 500]/Encoding<</Differences[65/a/b]>>/CharProcs<</a 40 0 R/b 41 0 R>>>>
+40 stream 500 0 0 0 0 0 d1 0 0 500 500 re f
+41 stream 500 0 0 0 500 700 d1 0 0 500 500 re f
+5 stream BT /F0 10 Tf 20 90 Td (AB) Tj ET
+@ 20 103 20 1
+> BT /F0 10 Tf 20 90 Td [-500 <42>] TJ ET
+
+= Type 3: a matrix that turns the glyphs upside down, and a text matrix that turns them over again
+20 <</Type/Font/Subtype/Type3/FontMatrix[.01 0 0 -.01 0 0]/FirstChar 65/Widths[50 50]/Encoding<</Differences[65/a/b]>>/CharProcs<</a 40 0 R/b 41 0 R>>>>
+40 stream 50 0 0 0 50 70 d1 0 0 50 70 re f
+41 stream 50 0 d0 0 0 50 70 re f
+5 stream BT /F0 10 Tf 1 0 0 -1 20 90 Tm (A) Tj 1 0 0 -1 50 90 Tm (B) Tj ET
+@ 20 96 40 1
+> BT /F0 10 Tf 1 0 0 -1 20 90 Tm [-500] TJ 1 0 0 -1 50 90 Tm [-500] TJ ET
+
+= Type 3: a font without widths, of glyphs drawn at a scale of their own
+20 <</Type/Font/Subtype/Type3/FontMatrix[1 0 0 1 0 0]/Encoding<</Differences[65/a/b]>>/CharProcs<</a 40 0 R/b 40 0 R>>>>
+40 stream 3 0 0 0 3 1 d1 0 0 1 1 re f
+5 stream BT /F0 10 Tf 20 90 Td (AB) Tj ET
+@ 55 90 1 2
+> BT /F0 10 Tf 20 90 Td [<41> 0] TJ ET

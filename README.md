@@ -1283,6 +1283,16 @@ The page's content is rewritten when the document is saved:
   text after it stays where it was. In vertical lines, the box is as wide as
   the character and goes down as far as the next one, and lies where the font's
   `DW2` and `W2` put the character.
+  A glyph of a Type 3 font is as large as its description or the font's box
+  says that it paints; if neither does, it reaches from 0.5 em below the
+  baseline to 1.5 em above it.
+- **Text of unknown width.** If the file does not say how wide a glyph is, it
+  counts as 1 em wide, and what follows it on the line may be anywhere up to
+  that much further on: it goes if any of those places touches an area. If the
+  page lacks the font, or nothing says which bytes of its strings are a
+  character, a string goes whole or stays whole. A glyph 0 wide, such as an
+  accent on the letter before it, reaches from 0.5 em before its place to 1 em
+  after it. So more may be removed than what one sees in the area.
 - **Images.** An 8-bit image in gray, RGB or CMYK (also ICC-based, indexed,
   separation, calibrated or Lab), and a 1-bit image or mask of one component, gets a copy with the pixels under the area set
   to zero, its soft mask or stencil mask too; its alternates are dropped. A JPEG, JPEG 2000, JBIG2 or fax image is decoded for
@@ -1325,8 +1335,10 @@ counts as under the areas.
 Not changed: text in other places that says the same thing, such as
 bookmarks, the document's own attached files (also when a page lists one as an
 associated file), its metadata and information, or form field values elsewhere;
-and what tiling patterns and the soft masks of graphics states draw. Check
-those yourself. All three languages write the same bytes for the same redaction.
+what tiling patterns and the soft masks of graphics states draw; color gradients
+that the content draws itself (`sh`); and annotations that viewers draw outside
+the rectangle that the annotation gives. Check those yourself. All three
+languages write the same bytes for the same redaction.
 
 ## Digital signatures
 
