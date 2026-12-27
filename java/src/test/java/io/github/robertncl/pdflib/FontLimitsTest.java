@@ -17,6 +17,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Random;
 import java.util.function.IntFunction;
+import java.util.function.ToIntFunction;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 import org.junit.jupiter.api.Test;
@@ -107,13 +108,19 @@ class FontLimitsTest {
                 ranges.add(range);
                 spaces.add(range[0], range[1]);
             }
-            int shortest = ranges.stream().mapToInt(range -> range[0].length).min().getAsInt();
             for (int i = 0; i < 50; i++) {
                 byte[] data = random(random, 1 + random.nextInt(5), 9);
-                int expected = ranges.stream()
-                        .filter(range -> range[0].length <= data.length && IntStream.range(0, range[0].length)
-                                .allMatch(k -> range[0][k] <= data[k] && data[k] <= range[1][k]))
-                        .mapToInt(range -> range[0].length).min().orElse(shortest);
+                // How many of the bytes are in a range before one that is not.
+                ToIntFunction<byte[][]> having = range -> {
+                    int length = Math.min(range[0].length, data.length);
+                    return IntStream.range(0, length).filter(k -> data[k] < range[0][k] || range[1][k] < data[k])
+                            .findFirst().orElse(length);
+                };
+                int most = ranges.stream().mapToInt(having).max().getAsInt();
+                int expected = ranges.stream().filter(range -> having.applyAsInt(range) == range[0].length)
+                        .mapToInt(range -> range[0].length).min()
+                        .orElseGet(() -> ranges.stream().filter(range -> having.applyAsInt(range) == most)
+                                .mapToInt(range -> range[0].length).min().getAsInt());
                 assertEquals(expected, spaces.size(data, 0));
             }
         }
@@ -129,20 +136,19 @@ class FontLimitsTest {
         String[] texts = {null, "a", "A", "B", "x", "z", null, null};
         long[] cids = {-1, 10, 11, 12, 31, 22, 23, -1};
         for (int code = 0; code < 8; code++) {
-            assertEquals(texts[code], cmap.text(CMap.key(1, code)));
+            assertEquals(texts[code], cmap.text(1, code));
             assertEquals(cids[code], cmap.cid(CMap.key(1, code)));
         }
-        assertNull(cmap.text(CMap.key(2, 1))); // a code of two bytes is another one
-        assertEquals(-1, cmap.cid(CMap.key(2, 1)));
+        assertEquals(-1, cmap.cid(CMap.key(2, 1))); // a code of two bytes is another one
     }
 
     @Test
     void aTextHasAtMost512Bytes() {
         CMap cmap = CMap.parse(b("3 beginbfchar <01> <" + "0041".repeat(256) + "> <02> <" + "0041".repeat(257)
                 + "> <03> /uni" + "0041".repeat(257) + " endbfchar"));
-        assertEquals("A".repeat(256), cmap.text(CMap.key(1, 1)));
-        assertNull(cmap.text(CMap.key(1, 2)));
-        assertNull(cmap.text(CMap.key(1, 3)));
+        assertEquals("A".repeat(256), cmap.text(1, 1));
+        assertNull(cmap.text(1, 2));
+        assertNull(cmap.text(1, 3));
     }
 
     @Test
@@ -150,8 +156,8 @@ class FontLimitsTest {
         String block = "100 beginbfchar " + join(100, "", i -> "<%02X> <0041> ".formatted(i)) + "endbfchar ";
         CMap cmap = CMap.parse(b("1 beginbfchar <FE> <0061> endbfchar " + block.repeat(2700)
                 + "1 beginbfchar <FF> <0061> endbfchar "));
-        assertEquals("a", cmap.text(CMap.key(1, 0xFE)));
-        assertNull(cmap.text(CMap.key(1, 0xFF)));
+        assertEquals("a", cmap.text(1, 0xFE));
+        assertNull(cmap.text(1, 0xFF));
         assertTrue(CMap.MAX_WORK - 102 < cmap.work && cmap.work <= CMap.MAX_WORK); // each block is 102
     }
 
@@ -187,6 +193,7 @@ class FontLimitsTest {
         sizes.put("/A#20B#C /D x", 2 + 2);
         sizes.put("[(a\\n)/B#20(b\\))[(\\t)]]) (\\\\) x", 1 + 4 + 1 + 4 + 1 + 1 + 1);
         sizes.put("<</A#20 (b\\n)/C(())>> x", 1 + 2 + 1 + 1 + 2);
+        sizes.put("[1 y ) 2 --5 >>] <</A[y]>> x", 1 + 7 + 1 + 1 + 1); // what an array leaves out
         sizes.put("%a\n1 %b\n %c\r\n%)>]\n2 x", 2); // but comments do not count
         sizes.forEach((text, size) -> {
             ContentReader content = new ContentReader(b(text));
@@ -335,16 +342,25 @@ class FontLimitsTest {
     }
 
     @Test
+    void textShownManyTimesNearby() {
+        // The width of the letter is 556, and what is at most 100 from one that counts is the same made to look bold.
+        PdfReader reader = page(new Pdf().put(20, "<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>"),
+                "BT /F0 1000 Tf " + join(50_000, "", x -> "1 0 0 1 " + x + " 90 Tm (a) Tj ") + "ET", 1);
+        assertEquals("a".repeat(496), reader.extractText(0));
+        assertEquals(50_000, reader.extractChunks(0).size());
+    }
+
+    @Test
     void cmapsAreKeptFromPageToPage() {
         PdfReader reader = page(fonts(), "", 4);
         PdfStream toUnicode = (PdfStream) reader.resolve(((PdfDictionary) reader.get(22)).get("ToUnicode"));
         CMap.Kept.Entry entry = reader.cmaps.get(toUnicode);
-        assertEquals("B", entry.cmap().text(CMap.key(2, 4)));
+        assertEquals("B", entry.cmap().text(2, 4));
         assertEquals(CMAP.length(), entry.size());
         assertSame(entry.cmap(), reader.cmaps.get(toUnicode).cmap());
         toUnicode.setData(b(CMAP.replace("<0041>", "<0051>")));
         assertNotSame(entry.cmap(), reader.cmaps.get(toUnicode).cmap()); // as its data is new
-        assertEquals("R", reader.cmaps.get(toUnicode).cmap().text(CMap.key(2, 4)));
+        assertEquals("R", reader.cmaps.get(toUnicode).cmap().text(2, 4));
     }
 
     @Test

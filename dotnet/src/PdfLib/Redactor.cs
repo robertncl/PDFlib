@@ -391,7 +391,7 @@ internal sealed class Redactor
                 case "Tf":
                     if (args.Count >= 2 && args[^2] is PdfName fontName)
                     {
-                        ts.Font = _extractor.GetFont(resources, fontName.Value);
+                        ts.Font = _extractor.GetFont(resources, fontName.Value, null);
                         ts.Size = TextExtractor.Number(args[^1]) ?? 0.0;
                     }
                     break;

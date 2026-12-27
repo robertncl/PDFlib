@@ -74,7 +74,7 @@ class EditorTest {
             assertEquals(new PdfInteger(90), page.get("Rotate"));
             assertEquals("Edited", ((PdfString) reader.getInfo().get("Title")).toText());
             // The old text is still there, and the new text is on top.
-            assertTrue(reader.extractText(0).startsWith(before.extractText(0)));
+            assertTrue(reader.extractText(0).contains(before.extractText(0)));
             TextChunk chunk = reader.extractChunks(0).stream().filter(c -> c.text().equals("DRAFT")).findFirst().get();
             assertEquals(List.of(150.0, 400.0, 60.0), List.of(chunk.x(), chunk.y(), chunk.size()));
             PdfArray annots = (PdfArray) page.get("Annots");

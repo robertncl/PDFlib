@@ -127,28 +127,40 @@ class TextExtractorTest {
                 "2 begincodespacerange <00> <80> <8140> <FFFF> endcodespacerange\n"
                 + "1 beginbfrange <8141> <8143> [<0041> <0042>] endbfrange\n"
                 + "1 beginbfrange <20> <22> <0061> endbfrange\n"
-                + "1 beginbfrange <0000> <FFFF> <0041> endbfrange\n" // spans more than its last byte: ignored
+                + "1 beginbfrange <0002> <0001> <0041> endbfrange\n" // ends before it starts: ignored
                 + "1 begincidrange <8140> <817F> 633 endcidrange\n"));
         byte[] data = {0x20, (byte) 0x81, 0x41, 0x21};
         assertEquals(1, cmap.spaces.size(data, 0));
         assertEquals(2, cmap.spaces.size(data, 1));
-        assertEquals("A", cmap.text(CMap.key(2, 0x8141)));
-        assertEquals("B", cmap.text(CMap.key(2, 0x8142)));
-        assertNull(cmap.text(CMap.key(2, 0x8143)));
-        assertEquals("a", cmap.text(CMap.key(1, 0x20)));
-        assertEquals("c", cmap.text(CMap.key(1, 0x22)));
-        assertNull(cmap.text(CMap.key(2, 0)));
+        assertEquals("A", cmap.text(2, 0x8141));
+        assertEquals("B", cmap.text(2, 0x8142));
+        assertNull(cmap.text(2, 0x8143)); // the array is shorter than the range
+        assertEquals("a", cmap.text(1, 0x20));
+        assertEquals("c", cmap.text(1, 0x22));
+        assertNull(cmap.text(2, 1));
+        assertNull(cmap.text(2, 2));
         assertEquals(634, cmap.cid(CMap.key(2, 0x8141)));
     }
 
     @Test
     void glyphNames() {
-        assertEquals("Á", GlyphNames.text("Aacute"));
-        assertEquals("a", GlyphNames.text("a.sc"));
-        assertEquals("AB", GlyphNames.text("uni00410042"));
-        assertEquals("😀", GlyphNames.text("u1F600"));
-        assertNull(GlyphNames.text("uniD800"));
-        assertNull(GlyphNames.text("nonsense"));
+        assertEquals("Á", GlyphNames.text("Aacute", false));
+        assertEquals("a", GlyphNames.text("a.sc", false));
+        assertEquals("AB", GlyphNames.text("uni00410042", false));
+        assertEquals("😀", GlyphNames.text("u1F600", false));
+        assertNull(GlyphNames.text("uniD800", false));
+        assertNull(GlyphNames.text("nonsense", false));
+        assertEquals("fi", GlyphNames.text("f_nonsense_i", false));
+        assertEquals("ab", GlyphNames.text("_a__b_", false));
+        // Each glyph shown can ask again, so names have limits: 127 characters, and four parts that are not known.
+        assertEquals("A".repeat(31), GlyphNames.text("uni" + "0041".repeat(31), false));
+        assertNull(GlyphNames.text("uni" + "0041".repeat(32), false));
+        assertEquals("a".repeat(64), GlyphNames.text("a" + "_a".repeat(63), false));
+        assertNull(GlyphNames.text("a" + "_a".repeat(63) + ".", false));
+        assertEquals("a", GlyphNames.text("a" + "_?".repeat(4), false));
+        assertNull(GlyphNames.text("a" + "_?".repeat(5), false));
+        assertEquals("a", GlyphNames.text("a_uniD800_uD800_u41_?", false));
+        assertNull(GlyphNames.text("a_uniD800_uD800_u41_?_uni", false));
     }
 
     static PdfDictionary form(PdfDictionary resources) {

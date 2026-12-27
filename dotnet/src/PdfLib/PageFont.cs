@@ -26,11 +26,14 @@ internal sealed class PageFont
     private readonly TextExtractor.Extractor _page;
     private readonly bool _composite;
     private readonly CMap? _toUnicode;
+    private readonly bool _utf16; // whether the codes are UTF-16, by a name where the ToUnicode stream should be
     private readonly double _scale = 0.001; // glyph space to text space; Type 3 fonts give a FontMatrix
     // simple fonts
     private int _standard = -1;
     private string _table = NoTable; // the text of the 256 codes of the encoding the font starts from; 0 is none
+    private string _fallback = EncodingData.WinAnsi; // the text of codes that the encoding has none for
     private Dictionary<int, string> _differences = NoDifferences; // the names of the glyphs that are others
+    private bool _dingbats;
     private long _first;
     private PdfArray _widths = new();
     private double _missingWidth;
@@ -49,7 +52,9 @@ internal sealed class PageFont
         _reader = reader;
         _page = page;
         _composite = new PdfName("Type0").Equals(font.Get("Subtype"));
-        _toUnicode = reader.Resolve(font.Get("ToUnicode")) is PdfStream stream ? page.GetCMap(stream) : null;
+        PdfObject codes = reader.Resolve(font.Get("ToUnicode"));
+        _toUnicode = codes is PdfStream stream ? page.GetCMap(stream) : null;
+        _utf16 = codes is PdfName name && name.Value.StartsWith("Identity", StringComparison.Ordinal);
         if (new PdfName("Type3").Equals(font.Get("Subtype"))
             && reader.Resolve(font.Get("FontMatrix")) is PdfArray { Count: 6 } matrix
             && TextExtractor.Number(reader.Resolve(matrix[0])) is double value && double.IsFinite(value))
@@ -81,12 +86,17 @@ internal sealed class PageFont
         _standard = Array.IndexOf(Standard14Data.Names, std);
 
         // The base encoding: the font's own for Symbol and ZapfDingbats, else StandardEncoding.
+        _dingbats = std == "ZapfDingbats";
         _table = std switch
         {
             "Symbol" => EncodingData.Symbol,
-            "ZapfDingbats" => NoTable,
+            "ZapfDingbats" => EncodingData.ZapfDingbats,
             _ => EncodingData.Standard,
         };
+        if (std is "Symbol" or "ZapfDingbats")
+        {
+            _fallback = NoTable;
+        }
         PdfObject start = _reader.Resolve(font.Get("Encoding"));
         if (start is PdfDictionary dict)
         {
@@ -202,7 +212,7 @@ internal sealed class PageFont
 
     private string Text(int size, long code)
     {
-        if (_toUnicode?.TextOf(CMap.Key(size, code)) is { } text)
+        if (_toUnicode?.TextOf(size, code) is { } text)
         {
             return text;
         }
@@ -219,17 +229,31 @@ internal sealed class PageFont
             }
             return Cjk.Decode(_predefined, bytes);
         }
+        if (_utf16 && size == 2 && code != 0)
+        {
+            return code is >= 0xD800 and <= 0xDFFF ? "\uFFFD" : ((char)code).ToString();
+        }
         return "";
     }
 
-    /// <summary>The text of a code of a simple font by its encoding.</summary>
+    /// <summary>
+    /// The text of a code of a simple font by its encoding. Where that says nothing the code is taken
+    /// for text, as other readers do: glyphs made for one document often have just numbers for names.
+    /// </summary>
     private string Encoded(int code)
     {
         if (_differences.TryGetValue(code, out string? name))
         {
-            return GlyphNames.Text(name) ?? "";
+            if (name == ".notdef")
+            {
+                return "";
+            }
+            if (GlyphNames.Text(name, _dingbats) is { } text)
+            {
+                return text;
+            }
         }
-        char ch = _table[code];
+        char ch = name is null && _table[code] != 0 ? _table[code] : _fallback[code];
         return ch == 0 ? "" : ch.ToString();
     }
 

@@ -21,7 +21,7 @@ from ._standard14 import FONTS as _STANDARD14
 from ._standard14 import WIN_ANSI as _WIN_ANSI_CODES
 from ._unicode import to_visual
 from .errors import PdfError
-from .objects import PdfArray, PdfDictionary, PdfInteger, PdfName, PdfObject, PdfReal, PdfStream
+from .objects import PdfArray, PdfDictionary, PdfInteger, PdfName, PdfObject, PdfReal, PdfStream, utf16
 
 if TYPE_CHECKING:
     from .reader import PdfReader
@@ -41,7 +41,8 @@ _STANDARD_ALIASES = {
 # The text of the 256 codes of each encoding a simple font can start from.
 _TABLES = {name: tuple(chr(cp) if cp else "" for cp in ENCODINGS[key]) for name, key in (
     ("StandardEncoding", "Standard"), ("WinAnsiEncoding", "WinAnsi"), ("MacRomanEncoding", "MacRoman"))}
-_OWN_TABLES = {"Symbol": tuple(chr(cp) if cp else "" for cp in ENCODINGS["Symbol"]), "ZapfDingbats": ("",) * 256}
+_OWN_TABLES = {name: tuple(chr(cp) if cp else "" for cp in ENCODINGS[name]) for name in ("Symbol", "ZapfDingbats")}
+_NO_TABLE = ("",) * 256
 
 #: A code's number of bytes, its text as seen from left to right, its width in
 #: text space before the font size, whether word spacing applies to it (9.3.3),
@@ -68,6 +69,8 @@ class Font:
         self.composite = font.get("Subtype") == PdfName("Type0")
         to_unicode = r(font.get("ToUnicode"))
         self._to_unicode = page.cmap(to_unicode) if isinstance(to_unicode, PdfStream) else None
+        # Some files name a CMap where a stream should be: the codes are UTF-16.
+        self._utf16 = isinstance(to_unicode, PdfName) and to_unicode.value.startswith("Identity")
         # Glyph space to text space: 1/1000, except Type 3 fonts, which give a FontMatrix.
         self.scale = 0.001
         if font.get("Subtype") == PdfName("Type3"):
@@ -99,6 +102,8 @@ class Font:
 
         # The base encoding: the font's own for Symbol and ZapfDingbats, else StandardEncoding.
         table = _OWN_TABLES.get(standard, _TABLES["StandardEncoding"])
+        self._dingbats = standard == "ZapfDingbats"
+        self._fallback = _NO_TABLE if standard in _OWN_TABLES else _TABLES["WinAnsiEncoding"]
         encoding = r(font.get("Encoding"))
         self._differences: dict[int, str] = {}
         if isinstance(encoding, PdfDictionary):
@@ -198,19 +203,26 @@ class Font:
 
     def _text(self, size: int, code: int) -> str:
         if self._to_unicode is not None:
-            text = self._to_unicode.text(size << 32 | code)
+            text = self._to_unicode.text(size, code)
             if text is not None:
                 return text
         if not self.composite:
             return self._encoded(code)
         if self._predefined is not None:
             return _cjk.decode(self._predefined, code.to_bytes(size, "big"))
+        if self._utf16 and size == 2 and code:
+            return utf16(code.to_bytes(2, "big"))
         return ""
 
     def _encoded(self, code: int) -> str:
-        """The text of a code of a simple font by its encoding."""
+        """The text of a code of a simple font by its encoding. Where that says
+        nothing the code is taken for text, as other readers do: glyphs made for
+        one document often have just numbers for names."""
         name = self._differences.get(code)
-        return self._table[code] if name is None else glyph_text(name) or ""
+        if name == ".notdef":
+            return ""
+        text = self._table[code] if name is None else glyph_text(name, self._dingbats)
+        return text or self._fallback[code]
 
     def width(self, size: int, code: int) -> float:
         """A code's advance in text space units (before the font size)."""

@@ -55,6 +55,7 @@ def operations(data: bytes) -> Iterator[tuple[str, list[PdfObject], int, int, in
     image dictionary. Reading stops quietly at malformed data, as viewers do.
     """
     parser = Parser(data)
+    parser.content = True
     operands: list[PdfObject] = []
     items: list[PdfObject] | None = None  # of the array that is open
     opened = 0  # where it starts
@@ -72,7 +73,10 @@ def operations(data: bytes) -> Iterator[tuple[str, list[PdfObject], int, int, in
                 obj = PdfInteger(int(token[1]))
             elif kind == _REAL:
                 obj = PdfReal(float(token[2]))
-            elif kind == _OPERATOR and items is None and token[3] not in _NOT_OPERATORS:
+            elif kind == _OPERATOR and token[3] not in _NOT_OPERATORS:
+                if items is not None:
+                    within += 1  # no place for an operator: left out
+                    continue
                 size = len(operands) + inside
                 if size > MAX_OPERANDS:
                     return
@@ -113,7 +117,10 @@ def operations(data: bytes) -> Iterator[tuple[str, list[PdfObject], int, int, in
                 items = None
                 operands.append(array)
                 continue
-            elif (kind == _STRAY or kind == _CLOSE) and items is None:
+            elif kind == _STRAY and items is not None:
+                within += 1
+                continue
+            elif kind == _STRAY or kind == _CLOSE:
                 inside += 1
                 continue
             else:  # for the parser; an array from its start

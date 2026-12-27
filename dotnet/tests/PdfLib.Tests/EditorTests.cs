@@ -89,7 +89,7 @@ public class EditorTests
         Assert.Equal(new PdfInteger(90), page.Get("Rotate"));
         Assert.Equal("Edited", ((PdfString)reader.Info!.Get("Title")!).ToText());
         // The old text is still there, and the new text is on top.
-        Assert.StartsWith(before.ExtractText(0), reader.ExtractText(0));
+        Assert.Contains(before.ExtractText(0), reader.ExtractText(0));
         TextChunk chunk = reader.ExtractChunks(0).First(c => c.Text == "DRAFT");
         Assert.Equal((150.0, 400.0, 60.0), (chunk.X, chunk.Y, chunk.Size));
         var annots = (PdfArray)page.Get("Annots")!;

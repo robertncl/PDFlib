@@ -44,9 +44,12 @@ def test_codes_of_different_sizes():
             spaces.add(low, high)
         for _ in range(50):
             data = bytes(rnd.randrange(9) for _ in range(rnd.randrange(1, 6)))
-            sizes = [len(low) for low, high in ranges
-                     if len(low) <= len(data) and all(a <= b <= c for a, b, c in zip(low, data, high))]
-            assert spaces.size(data, 0) == (min(sizes) if sizes else min(len(low) for low, _ in ranges))
+            # The size of each range, and how many of the bytes are in it before one that is not.
+            having = [(len(low), next((i for i, (a, b, c) in enumerate(zip(low, data, high)) if not a <= b <= c),
+                                      min(len(low), len(data)))) for low, high in ranges]
+            whole = [size for size, count in having if count == size]
+            most = max(count for _, count in having)
+            assert spaces.size(data, 0) == min(whole or [size for size, count in having if count == most])
 
 
 def test_the_last_text_and_the_first_cid_of_a_code_count():
@@ -55,22 +58,22 @@ def test_the_last_text_and_the_first_cid_of_a_code_count():
                       b"1 beginbfchar <05> <007A> endbfchar "
                       b"2 begincidrange <01> <04> 10 <03> <06> 20 endcidrange "
                       b"2 begincidchar <04> 30 <04> 31 endcidchar")
-    assert [cmap.text(code_key(1, code)) for code in range(8)] == [None, "a", "A", "B", "x", "z", None, None]
+    assert [cmap.text(1, code) for code in range(8)] == [None, "a", "A", "B", "x", "z", None, None]
     assert [cmap.cid(code_key(1, code)) for code in range(8)] == [None, 10, 11, 12, 31, 22, 23, None]
-    assert cmap.text(code_key(2, 1)) is cmap.cid(code_key(2, 1)) is None  # a code of two bytes is another one
+    assert cmap.cid(code_key(2, 1)) is None  # a code of two bytes is another one
 
 
 def test_a_text_has_at_most_512_bytes():
     cmap = CMap.parse(b"3 beginbfchar <01> <%s> <02> <%s> <03> /uni%s endbfchar"
                       % (b"0041" * 256, b"0041" * 257, b"0041" * 257))
-    assert [cmap.text(code_key(1, code)) for code in (1, 2, 3)] == ["A" * 256, None, None]
+    assert [cmap.text(1, code) for code in (1, 2, 3)] == ["A" * 256, None, None]
 
 
 def test_a_cmap_has_at_most_262144_operations():
     block = b"100 beginbfchar " + b"".join(b"<%02X> <0041> " % i for i in range(100)) + b"endbfchar "
     cmap = CMap.parse(b"1 beginbfchar <FE> <0061> endbfchar " + block * 2700 + b"1 beginbfchar <FF> <0061> endbfchar ")
-    assert cmap.text(code_key(1, 0xFE)) == "a"
-    assert cmap.text(code_key(1, 0xFF)) is None
+    assert cmap.text(1, 0xFE) == "a"
+    assert cmap.text(1, 0xFF) is None
     assert MAX_WORK - 102 < cmap.work <= MAX_WORK  # each block is 102
 
 
@@ -91,6 +94,7 @@ def test_operands_are_counted():
     (b"/A#20B#C /D x", 2 + 2),
     (b"[(a\\n)/B#20(b\\))[(\\t)]]) (\\\\) x", 1 + 4 + 1 + 4 + 1 + 1 + 1),
     (b"<</A#20 (b\\n)/C(())>> x", 1 + 2 + 1 + 1 + 2),
+    (b"[1 y ) 2 --5 >>] <</A[y]>> x", 1 + 7 + 1 + 1 + 1),  # what an array leaves out
     (b"%a\n1 %b\n %c\r\n%)>]\n2 x", 2),  # but comments do not count
 ])
 def test_what_is_read_piece_by_piece_is_counted(content, size):
@@ -204,14 +208,21 @@ def test_code_spaces_and_a_long_string():
     assert reader.extract_text(0) == ""
 
 
+def test_text_shown_many_times_nearby():
+    # The width of the letter is 556, and what is at most 100 from one that counts is the same made to look bold.
+    content = "BT /F0 1000 Tf " + "".join(f"1 0 0 1 {x} 90 Tm (a) Tj " for x in range(50_000)) + "ET"
+    reader = page(content, {20: "<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>"})
+    assert reader.extract_text(0) == "a" * 496 and len(reader.extract_chunks(0)) == 50_000
+
+
 def test_cmaps_are_kept_from_page_to_page():
     reader = page("", FONTS, 4, 2)
     to_unicode = reader.resolve(reader.get(22).get("ToUnicode"))
     cmap, size = reader._cmaps.get(to_unicode)
-    assert cmap.text(code_key(2, 4)) == "B" and size == len(CMAP)
+    assert cmap.text(2, 4) == "B" and size == len(CMAP)
     assert reader._cmaps.get(to_unicode)[0] is cmap
     to_unicode.data = to_unicode.data.replace(b"<0041>", b"<0051>")
-    assert reader._cmaps.get(to_unicode)[0].text(code_key(2, 4)) == "R"  # as its data is new
+    assert reader._cmaps.get(to_unicode)[0].text(2, 4) == "R"  # as its data is new
 
 
 def test_damaged_text_strings():

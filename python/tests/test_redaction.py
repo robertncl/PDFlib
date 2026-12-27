@@ -11,6 +11,7 @@ from pdflib import Document, Editor, Image, PdfReader
 from pdflib.errors import PdfError
 from pdflib.objects import PdfArray, PdfStream
 from pdflib.text import extract_chunks
+from test_shared_objects import pdf, stream
 
 SAMPLE = Path(__file__).parent.parent.parent / "testdata" / "redaction" / "sample.pdf"
 AREAS = [(205, 716, 75, 12), (113, 697, 31.5, 10), (200, 590, 180, 105)]
@@ -136,6 +137,18 @@ def test_no_fill_and_nothing_under_the_area():
     content = out.decode_stream(out.resolve(out.pages[1]["Contents"])) if not isinstance(
         out.resolve(out.pages[1]["Contents"]), PdfArray) else b""
     assert b"/Fm1 Do" in content
+
+
+def test_text_of_damaged_operators_and_missing_fonts():
+    # Viewers leave out the operator in the array, and show another font for the one that the page lacks.
+    for content, area, left in (("[(AAA) Tj (BBB)] TJ", (42, 85, 60, 15), "AAA"),
+                                ("[(AAA) Tj (BBB)] TJ", (10, 85, 25, 15), "BBB"),
+                                ("(D) Tj /F9 10 Tf 20 0 Td (AAABBB) Tj", (45, 85, 2, 15), "D")):
+        editor = Editor(PdfReader(pdf({5: stream("", f"BT /F0 10 Tf 20 90 Td {content} ET"),
+                                       20: "<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>"},
+                                      page="/Contents 5 0 R/Resources<</Font<</F0 20 0 R>>>>")))
+        editor.page(0).redact(*area)
+        assert PdfReader(editor.to_bytes()).extract_text(0) == left
 
 
 def test_hostile_content():

@@ -42,7 +42,7 @@ internal sealed class ContentReader
     internal ContentReader(byte[] data)
     {
         _data = data;
-        _parser = new Parser(data);
+        _parser = new Parser(data) { Content = true };
     }
 
     /// <summary>Reads the next operation. False at the end, and quietly at malformed data, as viewers do.</summary>

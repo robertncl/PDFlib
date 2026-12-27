@@ -33,6 +33,8 @@ public final class Parser {
      * strings and names: what has to be read piece by piece.
      */
     long left = Long.MAX_VALUE;
+    /** Whether this is a content stream, or a CMap: words in an array that are not objects are left out. */
+    boolean content;
 
     public Parser(byte[] data) {
         this(data, 0, null);
@@ -233,6 +235,23 @@ public final class Parser {
             }
         }
         return number;
+    }
+
+    /**
+     * An object in an array of a content stream, or null for a word that is not one: an operator,
+     * or a sign alone. There are no references.
+     */
+    private PdfObject parseWord() {
+        String token = readToken();
+        return switch (token) {
+            case "true" -> PdfBoolean.TRUE;
+            case "false" -> PdfBoolean.FALSE;
+            case "null" -> PdfNull.INSTANCE;
+            default -> {
+                PdfObject number = parseNumber(token);
+                yield number == OUT_OF_RANGE ? new PdfReal(0) : number;
+            }
+        };
     }
 
     /** After an integer, looks ahead for {@code g R}; rewinds if it is not there. */
@@ -437,13 +456,23 @@ public final class Parser {
             if (pos >= end) {
                 throw new PdfSyntaxException("unterminated array", start);
             }
-            if (at(pos) == ']') {
+            int c = at(pos);
+            if (c == ']') {
                 pos++;
                 depth--;
                 return array;
             }
             count();
-            array.add(parseObject());
+            if (!content || c == '/' || c == '(' || c == '<' || c == '[') {
+                array.add(parseObject());
+            } else if (isDelimiter(c)) {
+                pos++;
+            } else {
+                PdfObject word = parseWord();
+                if (word != null) {
+                    array.add(word);
+                }
+            }
         }
     }
 

@@ -31,6 +31,11 @@ public sealed class Parser
     /// </summary>
     internal long Left = long.MaxValue;
 
+    /// <summary>
+    /// Whether this is a content stream, or a CMap: words in an array that are not objects are left out.
+    /// </summary>
+    internal bool Content;
+
     /// <summary>Makes a parser over <paramref name="data"/>.</summary>
     /// <param name="data">The bytes to parse.</param>
     /// <param name="position">Where to start.</param>
@@ -201,6 +206,26 @@ public sealed class Parser
             return reference;
         }
         return number;
+    }
+
+    /// <summary>
+    /// An object in an array of a content stream, or null for a word that is not one: an operator,
+    /// or a sign alone. There are no references.
+    /// </summary>
+    private PdfObject? ParseWord()
+    {
+        string token = ReadToken();
+        switch (token)
+        {
+            case "true":
+                return PdfBoolean.True;
+            case "false":
+                return PdfBoolean.False;
+            case "null":
+                return PdfNull.Instance;
+        }
+        PdfObject? number = ParseNumber(token);
+        return ReferenceEquals(number, OutOfRange) ? new PdfReal(0) : number;
     }
 
     /// <summary>After an integer, looks ahead for <c>g R</c>; rewinds if it is not there.</summary>
@@ -442,14 +467,26 @@ public sealed class Parser
             {
                 throw new PdfSyntaxException("unterminated array", start);
             }
-            if (_data[Position] == ']')
+            int c = _data[Position];
+            if (c == ']')
             {
                 Position++;
                 _depth--;
                 return array;
             }
             Count();
-            array.Add(ParseObject());
+            if (!Content || c is '/' or '(' or '<' or '[')
+            {
+                array.Add(ParseObject());
+            }
+            else if (IsDelimiter(c))
+            {
+                Position++;
+            }
+            else if (ParseWord() is { } word)
+            {
+                array.Add(word);
+            }
         }
     }
 

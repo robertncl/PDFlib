@@ -79,6 +79,8 @@ class Parser:
         #: How many more objects there may be in arrays and dictionaries, and escapes and parentheses in
         #: strings and names: what has to be read piece by piece.
         self.left = 1 << 62
+        #: Whether this is a content stream, or a CMap: words in an array that are not objects are left out.
+        self.content = False
 
     # -- lexical level ---------------------------------------------------
 
@@ -167,6 +169,15 @@ class Parser:
             if ref is not None:
                 return ref
         return number
+
+    def _parse_word(self) -> PdfObject | None:
+        """An object in an array of a content stream, or None for a word that is
+        not one: an operator, or a sign alone. There are no references."""
+        token = self.read_token()
+        if token in (b"true", b"false", b"null"):
+            return TRUE if token == b"true" else FALSE if token == b"false" else NULL
+        number = _parse_number(token)
+        return PdfReal(0.0) if number is _OUT_OF_RANGE else number
 
     def _try_reference(self, number: int) -> PdfReference | None:
         """After an integer, look ahead for ``g R``; rewind if it is not there."""
@@ -290,12 +301,20 @@ class Parser:
             self.skip_whitespace()
             if self.pos >= self.end:
                 raise self.error("unterminated array", start)
-            if self.data[self.pos] == 0x5D:  # ]
+            c = self.data[self.pos]
+            if c == 0x5D:  # ]
                 self.pos += 1
                 self._depth -= 1
                 return array
             self._count()
-            array.append(self.parse_object())
+            if not self.content or c in b"/(<[":
+                array.append(self.parse_object())
+            elif c in DELIMITERS:
+                self.pos += 1
+            else:
+                word = self._parse_word()
+                if word is not None:
+                    array.append(word)
 
     def _parse_dictionary(self) -> PdfDictionary:
         self._enter()
