@@ -5,7 +5,7 @@ symbol, or the dark and light squares of a QR Code. :meth:`Barcode.shape`
 turns them into a :class:`~pdflib.graphics.Shape` of rectangles at any size,
 and :meth:`Page.draw_barcode` fills it. Quiet zones (11 modules beside
 EAN and UPC, 10 beside other linear barcodes, 4 around a QR Code, 1 around Data
-Matrix) are not drawn: leave them clear.
+Matrix, 2 around PDF417) are not drawn: leave them clear.
 """
 
 from __future__ import annotations

@@ -1,0 +1,38 @@
+# PDF417 symbols, the same in all three languages. On each line, separated by tabs: the kind (text,
+# bytes, or text with a level or a number of columns), the data (with \r, \x and \u escapes, and
+# {count*character}), and the rows, columns, level and SHA-256 of the modules (a line of 0 and 1 for
+# each row), or ! and the error message.
+text	PDF417	13 86 2 5e5fe6b75c2f442b824721f14cba871b16848855219300d024645f29819426bd
+text	A	10 86 2 7b8830bad7011613dda4b96d8f6ebfd9c829657211879952d698f9688c9cfb61
+text	Hello, World!	18 86 2 2f1fcd4ab01c3b894152d4f3602768b0443991e7e708969086d47f3f333f1ed4
+text	1234567890123	15 86 2 1a947297ddc58472da2d0c10b8124b8f2decc113c8d774d973853aabe67f1c7e
+text	123456789012	15 86 2 3be55961bb795b6e7c7d12e731fd3bab57bafb81511d0640de60d237ba16a6bb
+text	abcXYZdef;123,456 [ok]	13 103 2 9eb1719b44340a4e10c5a824c2b7bd9c1af7711f71fa504aa58a04835c627263
+text	a;B;c	14 86 2 752daf141441dfa93f644723fc22e601715a02fa519a06574b9a69ed1ebe9ad5
+text	aB1;\r\x00	15 86 2 927f600de5f64cb89b5b1bca92667c6e07a9675440a880ced17063dcff82e49d
+text	A\xe9	14 86 2 95d0992bfddda0cb72ab5cf6553b45622c19e49438bdafc5de40678ad86f412b
+text	Gr\xfc\xdfe aus K\xf6ln	12 103 2 7d263eb6676354c01612daa80d45ed4d01a81d0e5c402100f273d7fd10d275d1
+text	\u65e5\u672c\u8a9e\u306e\u30c6\u30ad\u30b9\u30c8	16 103 2 66fe667eab63f0d2bda50db396b95ac173b7ee087d6c1de9170d51e7ad13e64c
+text	M1DOE/JANE            EABC123 LHRJFKBA 0117 361Y021A0012 100	22 103 2 a41a6a7629766cfbaef30b5f50103833bdfc6dbe45f8b68856210595749efa8a
+bytes	\x00\xff\x80\x7f	14 86 2 50110f93b8c7cc67a231838dfcd1aa3456cd7cb9b72d4b3a3397185480e9b4a2
+bytes	\x00\xff\x80\x7f\x01\xfe	15 86 2 60a63b9c67550c90b741e2452fe41bc042121fd44f5fcb3b8446f23f5f22bc44
+bytes	{1108*\xe9}	58 341 0 020e0925b3fc52104c6023cc5ea5f6c64d1ea08ee47869ea9981a31e4ea91139
+text	{2710*1}	58 341 0 6c887f708d117c8c7a0ff4c9a7b15e66bef617894bba7ef58102baedd2e1909f
+text	{1850*A}	58 341 0 ea90b4389515f1f3a596d40b7b43f495467c4196f6e4370825ff3fbe1feb9206
+text	{45*1}	13 103 2 05344dfead295ab3c26de3a8557d3836e3a50ad92f7962c511ee6342c419742f
+bytes	\xff\xfe\xfd1234567890123456abcdefghijklmnop\xff	16 103 2 705b605991a003f8daeca756c6ea47a6139c546557bdebdfcbce653f17f1c8f8
+level=0	level 0	8 86 0 83ab2568a83241c5bedd1f38eda859093fc9036e65d254a9b6ea63e7eb052d80
+level=5	level 5	24 120 5 a568ce84ac76c2295f72fe7131f1db6c326fcc084b482a1c356a456c409db534
+level=8	level 8	44 273 8 15f6ea504eeedc10527ca15994ed22f6f0bb762934e671483a284cc88ed35979
+columns=1	one column	15 86 2 72dacd2d23b2f5df1d1d5d2964e0de1f091b3a6b627a029cfdfae7e5f8c745c2
+columns=30	thirty columns	3 579 2 303afcd3f877cf00f83fcd553271614cd12644229a5e8caf2dac9df3850b6951
+columns=2	{300*1}	61 103 3 09cad17830df65629bbe2da7085e831092185a8cd5c058c4bd9245a7b70dde4f
+text		! a PDF417 symbol needs at least one character
+text	{2711*1}	! too much data for a PDF417 symbol
+bytes	{1109*\xe9}	! too much data for a PDF417 symbol
+level=8	{1000*A}	! too much data for a PDF417 symbol
+columns=1	{200*A}	! too much data for a PDF417 symbol with that number of columns
+level=9	A	! the error correction level is 0 to 8
+level=-1	A	! the error correction level is 0 to 8
+columns=0	A	! a PDF417 symbol has 1 to 30 columns
+columns=31	A	! a PDF417 symbol has 1 to 30 columns

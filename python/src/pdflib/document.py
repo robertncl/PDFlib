@@ -544,7 +544,7 @@ class Page:
         other linear barcodes. ``color`` is the dark modules' paint: a color or
         a :class:`Pattern`. Leave the quiet zone around it clear: 11 modules on
         either side of EAN and UPC, 10 beside other linear barcodes, 4 all round
-        a QR Code, 1 round Data Matrix.
+        a QR Code, 1 round Data Matrix, 2 round PDF417.
 
         With ``font``, the text of a linear barcode is written below its bars,
         ``font_size`` points high (by default, as large as is usual and fits).

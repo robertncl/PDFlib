@@ -5,11 +5,12 @@ import java.util.List;
 
 /**
  * A barcode's modules, to draw at any size: a {@link LinearBarcode}, a {@link QRCode} (ISO/IEC
- * 18004) or a {@link DataMatrix}. {@link #shape} turns them into a {@link Shape} of rectangles, and {@link Page#drawBarcode}
- * fills it. Quiet zones (11 modules beside EAN and UPC, 10 beside other linear barcodes, 4 around a
- * QR Code, 1 around Data Matrix) are not drawn: leave them clear.
+ * 18004), a {@link DataMatrix} or a {@link PDF417}. {@link #shape} turns them into a {@link Shape}
+ * of rectangles, and {@link Page#drawBarcode} fills it. Quiet zones (11 modules beside EAN and UPC,
+ * 10 beside other linear barcodes, 4 around a QR Code, 1 around Data Matrix, 2 around PDF417) are
+ * not drawn: leave them clear.
  */
-public abstract sealed class Barcode permits LinearBarcode, QRCode, DataMatrix {
+public abstract sealed class Barcode permits LinearBarcode, QRCode, DataMatrix, PDF417 {
 
     Barcode() {
     }
