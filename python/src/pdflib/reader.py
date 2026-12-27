@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, BinaryIO, Union
 
 from . import _jbig2, filters
 from ._cmap import CMaps
+from ._programs import Programs
 from .errors import PdfError, PdfSyntaxError
 from .objects import (
     NULL,
@@ -123,6 +124,7 @@ class PdfReader:
         self._globals: dict[int, tuple[PdfStream, bytes, _jbig2.Shared]] = {}
         self._globals_size = 0
         self._cmaps = CMaps(self)
+        self._programs = Programs(self)
         self._max_objects = max(len(self.data), _MIN_OBJECT_LIMIT)
         self._resolving: set[int] = set()
         # Sorted offsets where objects (or cross-reference sections) start. An

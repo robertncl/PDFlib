@@ -9,9 +9,13 @@ import java.nio.file.Path;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
-import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
-/** Small pages and their text: the cases of testdata/page-text.txt, which the Python and .NET suites read too. */
+/**
+ * Small pages and their text: the cases of testdata/page-text.txt and program-text.txt, which the Python and .NET suites
+ * read too.
+ */
 class PageTextTest {
 
     private static final Pattern CHARACTER = Pattern.compile("\\\\u([0-9A-F]{4})");
@@ -23,12 +27,14 @@ class PageTextTest {
         return pdf;
     }
 
-    @Test
-    void pageText() throws Exception {
+    @ParameterizedTest
+    @ValueSource(strings = {"page-text.txt", "program-text.txt"})
+    void pageText(String file) throws Exception {
         String name = "";
         Pdf pdf = empty();
+        PdfReader reader = null;
         int count = 0;
-        for (String line : Files.readAllLines(Path.of("..", "testdata", "page-text.txt"))) {
+        for (String line : Files.readAllLines(Path.of("..", "testdata", file))) {
             String[] parts = line.split(" ", 2);
             String rest = parts.length > 1 ? parts[1] : "";
             if (parts[0].equals("=")) {
@@ -37,8 +43,11 @@ class PageTextTest {
             } else if (parts[0].equals(">")) {
                 String text = CHARACTER.matcher(rest.replace("\\n", "\n"))
                         .replaceAll(found -> Character.toString(Integer.parseInt(found.group(1), 16)));
-                assertEquals(text, pdf.open().extractText(0), name);
+                reader = pdf.open();
+                assertEquals(text, reader.extractText(0), name);
                 count++;
+            } else if (parts[0].equals("!")) { // the work that the programs of the fonts count as
+                assertEquals(Integer.parseInt(rest), TextExtractor.extract(reader, reader.getPages().get(0)).programWork, name);
             } else if (parts[0].matches("[0-9]+")) {
                 int start = rest.indexOf("stream ");
                 String data = start >= 0 ? rest.substring(start + 7) : "";

@@ -4,7 +4,8 @@ using static PdfLib.Tests.TestUtil;
 
 namespace PdfLib.Tests;
 
-/// <summary>Small pages and their text: the cases of testdata/page-text.txt, which the Python and Java suites read too.</summary>
+/// <summary>Small pages and their text: the cases of testdata/page-text.txt and program-text.txt, which the Python and
+/// Java suites read too.</summary>
 [Collection("TextExtractor")]
 public class PageTextTests
 {
@@ -13,13 +14,16 @@ public class PageTextTests
         Page = "/Contents 5 0 R/Resources<</Font<<" + string.Concat(Enumerable.Range(0, 10).Select(i => $"/F{i} {20 + i} 0 R")) + ">>>>",
     };
 
-    [Fact]
-    public void PageText()
+    [Theory]
+    [InlineData("page-text.txt")]
+    [InlineData("program-text.txt")]
+    public void PageText(string file)
     {
         string name = "";
         SharedObjectsTests.Pdf pdf = Empty();
+        PdfReader? reader = null;
         int count = 0;
-        foreach (string line in File.ReadLines(TestData("page-text.txt")))
+        foreach (string line in File.ReadLines(TestData(file)))
         {
             string[] parts = line.Split(' ', 2);
             string rest = parts.Length > 1 ? parts[1] : "";
@@ -32,8 +36,13 @@ public class PageTextTests
             {
                 string text = Regex.Replace(rest.Replace("\\n", "\n"), @"\\u([0-9A-F]{4})",
                     found => ((char)int.Parse(found.Groups[1].Value, NumberStyles.HexNumber)).ToString());
-                Assert.Equal($"{name}: {text}", $"{name}: {pdf.Open().ExtractText(0)}");
+                reader = pdf.Open();
+                Assert.Equal($"{name}: {text}", $"{name}: {reader.ExtractText(0)}");
                 count++;
+            }
+            else if (parts[0] == "!") // the work that the programs of the fonts count as
+            {
+                Assert.Equal($"{name}: {rest}", $"{name}: {TextExtractor.Extract(reader!, reader!.Pages[0]).ProgramWork}");
             }
             else if (int.TryParse(parts[0], out int number))
             {

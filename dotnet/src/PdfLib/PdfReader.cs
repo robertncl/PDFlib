@@ -96,6 +96,7 @@ public sealed class PdfReader
     private readonly Dictionary<PdfStream, (byte[] Data, Jbig2.Shared Shared)> _globals = new(ReferenceEqualityComparer.Instance);
     private long _globalsSize;
     internal readonly CMap.Kept CMaps;
+    internal readonly FontProgram.Kept Programs;
     private long _xrefRows;
     private SecurityHandler? _security;
     private int _encryptNumber;
@@ -142,6 +143,7 @@ public sealed class PdfReader
         _decodingLeft = DecodedBytes + DecodedPerByte * (long)_data.Length;
         _bounds = new long[] { _data.Length };
         CMaps = new CMap.Kept(this);
+        Programs = new FontProgram.Kept(this);
 
         try
         {

@@ -4,11 +4,14 @@ what is read of them, how the work for a page is counted, and that all of it is 
 import random
 
 import pytest
+from fontTools.cffLib import cffStandardStrings
+from fontTools.ttLib.standardGlyphOrder import standardGlyphOrder
 
 from pdflib import PdfReader, PdfString, PdfSyntaxError
 from pdflib import text as text_module
 from pdflib._cmap import MAX_WORK, CMap, CodeSpaces, Ranges, code_key
 from pdflib._content import MAX_OPERANDS, operations
+from pdflib._encodings import CFF_NAMES, MAC_NAMES
 from test_shared_objects import pdf, refs, stream
 
 
@@ -241,6 +244,42 @@ def test_cmaps_are_kept_from_page_to_page():
     assert reader._cmaps.get(to_unicode)[0] is cmap
     to_unicode.data = to_unicode.data.replace(b"<0041>", b"<0051>")
     assert reader._cmaps.get(to_unicode)[0].text(2, 4) == "R"  # as its data is new
+
+
+PROGRAMS = {
+    20: "<</Type/Font/Subtype/Type1/BaseFont/X/FontDescriptor<</FontFile 21 0 R>>>>",
+    21: stream("", "/Encoding 256 array dup 1 /A put dup 2 /alpha put def"),
+}
+
+
+def test_names_that_font_programs_give_by_number():
+    assert list(CFF_NAMES) == cffStandardStrings and list(MAC_NAMES) == standardGlyphOrder
+
+
+def test_font_programs_are_kept_from_page_to_page():
+    reader = page("BT /F0 9 Tf <0102> Tj ET", PROGRAMS, 1, 3)
+    assert reader.extract_text(0) == "Aα"
+    file = reader.resolve(reader.get(21))
+    program, work = reader._programs.get(file)
+    assert (program.encoded(1, False), program.encoded(3, False)) == ("A", "")
+    assert work == 53 // 32 + 11 + 1200 // 16  # bytes, words, and the memory for two names
+    assert reader.extract_text(1) == "Aα" and reader._programs.get(file)[0] is program
+    file.data = file.data.replace(b"/A", b"/B")
+    assert reader._programs.get(file)[0].encoded(1, False) == "B"  # as its data is new
+    assert reader.extract_text(2) == "Bα"
+
+
+def test_fonts_that_share_a_big_program():
+    # Its cmap table gives glyphs to all characters from U+0020 on, of which the first 65,535 have a number.
+    program = ("000100000001000000000000 636D6170000000000000001C00000028"
+               "00000001 0003000A0000000C 000C0000 0000001C 00000000 00000001 000000200010FFFF00000000 >")
+    descendant = "<</Subtype/CIDFontType2/FontDescriptor<</FontFile2 1000 0 R>>>>"
+    fonts = {20 + i: f"<</Type/Font/Subtype/Type0/Encoding/Identity-H/DescendantFonts[{descendant}]>>" for i in range(500)}
+    content = "BT 9 TL " + " ".join(f"/F{i} 9 Tf <{i + 0x3000:04X}> Tj T*" for i in range(500)) + " ET"
+    reader = page(content, {**fonts, 1000: stream("/Filter/ASCIIHexDecode", program)}, 500)
+    assert reader.extract_text(0) == "\n".join(chr(i + 0x3020) for i in range(500))
+    # Once 65,537 codes, 2 for its 68 bytes, and 16,446 for 4 bytes of each of 65,536 glyphs and 1,000 more.
+    assert text_module._extract(reader, reader.pages[0]).program_work == 65_537 + 2 + 16_446
 
 
 def test_damaged_text_strings():

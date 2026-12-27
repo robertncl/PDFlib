@@ -21,6 +21,7 @@ internal sealed class PageFont
         ["CourierNew,Bold"] = "Courier-Bold", ["CourierNew,Italic"] = "Courier-Oblique",
         ["CourierNew,BoldItalic"] = "Courier-BoldOblique",
     };
+    private const int Nonsymbolic = 1 << 5; // the flag of a font descriptor for fonts with the usual Latin letters
     private static readonly string NoTable = new('\0', 256);
     private static readonly Dictionary<int, string> NoDifferences = new();
 
@@ -30,6 +31,9 @@ internal sealed class PageFont
     private readonly CMap? _toUnicode;
     private readonly bool _utf16; // whether the codes are UTF-16, by a name where the ToUnicode stream should be
     private readonly double _scale = 0.001; // glyph space to text space; Type 3 fonts give a FontMatrix
+    private PdfDictionary _described; // the dictionary that has the font descriptor
+    private FontProgram? _program; // what the font's own program says, read when a text needs it
+    private bool _programWanted = true;
     // simple fonts
     private int _standard = -1;
     private string _table = NoTable; // the text of the 256 codes of the encoding the font starts from; 0 is none
@@ -44,6 +48,8 @@ internal sealed class PageFont
     private Cjk.Collection? _collection; // of the CIDs, if it is one whose text is known
     private double _defaultWidth = 1000;
     private CidWidths? _cidWidths;
+    private bool _showsGlyphs; // whether the CIDs are numbers of glyphs, or are made into them by a map
+    private byte[]? _glyphNumbers; // that map
 
     /// <summary>The width of a space, or what stands for it: a quarter of the font's size.</summary>
     internal readonly double Space;
@@ -53,6 +59,7 @@ internal sealed class PageFont
         _reader = reader;
         _page = page;
         _composite = new PdfName("Type0").Equals(font.Get("Subtype"));
+        _described = font;
         PdfObject codes = reader.Resolve(font.Get("ToUnicode"));
         _toUnicode = codes is PdfStream stream ? page.GetCMap(stream) : null;
         _utf16 = codes is PdfName name && name.Value.StartsWith("Identity", StringComparison.Ordinal);
@@ -86,13 +93,26 @@ internal sealed class PageFont
         string std = StandardAliases.GetValueOrDefault(name, name);
         _standard = Array.IndexOf(Standard14Data.Names, std);
 
-        // The base encoding: the font's own for Symbol and ZapfDingbats, else StandardEncoding.
+        long flags = 0;
+        if (_reader.Resolve(font.Get("FontDescriptor")) is PdfDictionary descriptor)
+        {
+            if (TextExtractor.Number(_reader.Resolve(descriptor.Get("MissingWidth"))) is double missing)
+            {
+                _missingWidth = missing;
+            }
+            flags = _reader.Resolve(descriptor.Get("Flags")) is PdfInteger bits ? bits.Value : 0;
+        }
+
+        // The base encoding: the font's own for Symbol and ZapfDingbats, else StandardEncoding. The glyphs of a
+        // TrueType font are chosen by its program, which is mostly made for WinAnsiEncoding, unless the font is
+        // said to be nonsymbolic (9.6.6.4).
+        bool isTrueType = new PdfName("TrueType").Equals(font.Get("Subtype")) && (flags & Nonsymbolic) == 0;
         _dingbats = std == "ZapfDingbats";
         _table = std switch
         {
             "Symbol" => EncodingData.Symbol,
             "ZapfDingbats" => EncodingData.ZapfDingbats,
-            _ => EncodingData.Standard,
+            _ => isTrueType ? EncodingData.WinAnsi : EncodingData.Standard,
         };
         if (std is "Symbol" or "ZapfDingbats")
         {
@@ -107,25 +127,19 @@ internal sealed class PageFont
                 _differences = _page.Differences(array);
             }
         }
-        if (start is PdfName encodingName)
+        string? named = (start as PdfName)?.Value switch
         {
-            _table = encodingName.Value switch
-            {
-                "StandardEncoding" => EncodingData.Standard,
-                "WinAnsiEncoding" => EncodingData.WinAnsi,
-                "MacRomanEncoding" => EncodingData.MacRoman,
-                _ => _table,
-            };
-        }
+            "StandardEncoding" => EncodingData.Standard,
+            "WinAnsiEncoding" => EncodingData.WinAnsi,
+            "MacRomanEncoding" => EncodingData.MacRoman,
+            _ => null,
+        };
+        _table = named ?? _table;
+        _programWanted = named is null;
         if (_reader.Resolve(font.Get("FirstChar")) is PdfInteger first && _reader.Resolve(font.Get("Widths")) is PdfArray widths)
         {
             _first = first.Value;
             _widths = widths;
-        }
-        if (_reader.Resolve(font.Get("FontDescriptor")) is PdfDictionary descriptor
-            && TextExtractor.Number(_reader.Resolve(descriptor.Get("MissingWidth"))) is double missing)
-        {
-            _missingWidth = missing;
         }
     }
 
@@ -146,6 +160,8 @@ internal sealed class PageFont
         if (_reader.Resolve(font.Get("DescendantFonts")) is PdfArray { Count: > 0 } descendants
             && _reader.Resolve(descendants[0]) is PdfDictionary descendant)
         {
+            _described = descendant;
+            _showsGlyphs = new PdfName("CIDFontType2").Equals(descendant.Get("Subtype"));
             if (TextExtractor.Number(_reader.Resolve(descendant.Get("DW"))) is double width)
             {
                 _defaultWidth = width;
@@ -162,7 +178,62 @@ internal sealed class PageFont
         }
     }
 
+    /// <summary>The text of a character by the font's own program (9.7.4.2).</summary>
+    private string FromProgram(long cid)
+    {
+        if (Embedded() is not { } program)
+        {
+            return "";
+        }
+        if (_glyphNumbers is { } map)
+        {
+            cid = 2 * cid + 2 <= map.Length ? map[2 * cid] << 8 | map[2 * cid + 1] : 0;
+        }
+        return program.Text(cid, _showsGlyphs);
+    }
+
     // common
+
+    /// <summary>What the program of the font says; null if it is not embedded, or cannot be read.</summary>
+    private FontProgram? Embedded()
+    {
+        if (_programWanted)
+        {
+            _programWanted = false;
+            try
+            {
+                _program = ReadProgram();
+            }
+            catch (PdfException)
+            {
+                // the text is read without it
+            }
+        }
+        return _program;
+    }
+
+    private FontProgram? ReadProgram()
+    {
+        if (_reader.Resolve(_described.Get("FontDescriptor")) is PdfDictionary descriptor)
+        {
+            foreach (string key in new[] { "FontFile", "FontFile2", "FontFile3" })
+            {
+                if (_reader.Resolve(descriptor.Get(key)) is PdfStream stream)
+                {
+                    if (_composite && _showsGlyphs && _reader.Resolve(_described.Get("CIDToGIDMap")) is PdfStream map)
+                    {
+                        _glyphNumbers = _page.GlyphNumbers(map);
+                        if (_glyphNumbers is null)
+                        {
+                            return null; // which glyphs are shown is not known
+                        }
+                    }
+                    return _page.GetProgram(stream);
+                }
+            }
+        }
+        return null;
+    }
 
     /// <summary>The glyphs of a string, one at a time.</summary>
     internal struct Glyphs
@@ -220,7 +291,8 @@ internal sealed class PageFont
         }
         if (!_composite)
         {
-            return Encoded((int)code);
+            string own = _differences.ContainsKey((int)code) ? "" : Embedded()?.Encoded((int)code, _dingbats) ?? "";
+            return own.Length > 0 ? own : Encoded((int)code);
         }
         if (_encoding?.EncodedText(size, code) is { } known)
         {
@@ -230,12 +302,19 @@ internal sealed class PageFont
         {
             return code is >= 0xD800 and <= 0xDFFF ? "\uFFFD" : ((char)code).ToString();
         }
-        return _encoding is not null && _collection is not null ? _collection.Text(_encoding.CidOf(CMap.Key(size, code)) ?? 0) : "";
+        if (_encoding is null)
+        {
+            return "";
+        }
+        long cid = _encoding.CidOf(CMap.Key(size, code)) ?? 0;
+        string shown = FromProgram(cid);
+        return shown.Length > 0 ? shown : _collection?.Text(cid) ?? "";
     }
 
     /// <summary>
-    /// The text of a code of a simple font by its encoding. Where that says nothing the code is taken
-    /// for text, as other readers do: glyphs made for one document often have just numbers for names.
+    /// The text of a code of a simple font by the encoding that the PDF gives. Where that says nothing
+    /// the code is taken for text, as other readers do: glyphs made for one document often have just
+    /// numbers for names.
     /// </summary>
     private string Encoded(int code)
     {

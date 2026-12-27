@@ -6,6 +6,8 @@ encoding (ISO 32000-1, 9.6.6 and Annex D), and the glyph name gives the
 character. This script writes the base encodings StandardEncoding, WinAnsiEncoding and MacRomanEncoding, and
 the built-in encodings of the Symbol and ZapfDingbats fonts, as code -> Unicode
 tables. gen_glyph_names.py takes the names used here into the table of all names.
+It also writes the glyph names that font programs give by number: the standard
+strings of CFF, and the standard Macintosh order of TrueType.
 
 Sources: glyph names and codes from the Adobe Core 14 AFM files in
 third_party/adobe-core14-afm/ (StandardEncoding is the built-in encoding of
@@ -76,6 +78,55 @@ ACCENTS = {
     "macron": "MACRON", "breve": "BREVE", "ogonek": "OGONEK", "dotaccent": "DOT ABOVE",
     "hungarumlaut": "DOUBLE ACUTE", "slash": "STROKE",
 }
+
+
+# The standard strings of CFF (Adobe Technical Note 5176, appendix A) after those that StandardEncoding has:
+# the other glyphs of the ISOAdobe charset, those of expert fonts, and words that are no glyph names.
+CFF_STRINGS = """onesuperior logicalnot mu trademark Eth onehalf plusminus Thorn onequarter divide brokenbar degree
+thorn threequarters twosuperior registered minus eth multiply threesuperior copyright
+Aacute Acircumflex Adieresis Agrave Aring Atilde Ccedilla Eacute Ecircumflex Edieresis Egrave
+Iacute Icircumflex Idieresis Igrave Ntilde Oacute Ocircumflex Odieresis Ograve Otilde Scaron
+Uacute Ucircumflex Udieresis Ugrave Yacute Ydieresis Zcaron
+aacute acircumflex adieresis agrave aring atilde ccedilla eacute ecircumflex edieresis egrave
+iacute icircumflex idieresis igrave ntilde oacute ocircumflex odieresis ograve otilde scaron
+uacute ucircumflex udieresis ugrave yacute ydieresis zcaron
+exclamsmall Hungarumlautsmall dollaroldstyle dollarsuperior ampersandsmall Acutesmall
+parenleftsuperior parenrightsuperior twodotenleader onedotenleader
+zerooldstyle oneoldstyle twooldstyle threeoldstyle fouroldstyle fiveoldstyle sixoldstyle sevenoldstyle
+eightoldstyle nineoldstyle commasuperior threequartersemdash periodsuperior questionsmall
+asuperior bsuperior centsuperior dsuperior esuperior isuperior lsuperior msuperior nsuperior osuperior
+rsuperior ssuperior tsuperior ff ffi ffl parenleftinferior parenrightinferior Circumflexsmall hyphensuperior
+Gravesmall Asmall Bsmall Csmall Dsmall Esmall Fsmall Gsmall Hsmall Ismall Jsmall Ksmall Lsmall Msmall Nsmall
+Osmall Psmall Qsmall Rsmall Ssmall Tsmall Usmall Vsmall Wsmall Xsmall Ysmall Zsmall
+colonmonetary onefitted rupiah Tildesmall exclamdownsmall centoldstyle Lslashsmall Scaronsmall Zcaronsmall
+Dieresissmall Brevesmall Caronsmall Dotaccentsmall Macronsmall figuredash hypheninferior Ogoneksmall Ringsmall
+Cedillasmall questiondownsmall oneeighth threeeighths fiveeighths seveneighths onethird twothirds
+zerosuperior foursuperior fivesuperior sixsuperior sevensuperior eightsuperior ninesuperior
+zeroinferior oneinferior twoinferior threeinferior fourinferior fiveinferior sixinferior seveninferior
+eightinferior nineinferior centinferior dollarinferior periodinferior commainferior
+Agravesmall Aacutesmall Acircumflexsmall Atildesmall Adieresissmall Aringsmall AEsmall Ccedillasmall
+Egravesmall Eacutesmall Ecircumflexsmall Edieresissmall Igravesmall Iacutesmall Icircumflexsmall Idieresissmall
+Ethsmall Ntildesmall Ogravesmall Oacutesmall Ocircumflexsmall Otildesmall Odieresissmall OEsmall Oslashsmall
+Ugravesmall Uacutesmall Ucircumflexsmall Udieresissmall Yacutesmall Thornsmall Ydieresissmall
+001.000 001.001 001.002 001.003 Black Bold Book Light Medium Regular Roman Semibold""".split()
+
+# The standard Macintosh glyph order (OpenType specification, 'post' table), without the letters and digits.
+MAC_GLYPHS = """.notdef .null nonmarkingreturn space exclam quotedbl numbersign dollar percent ampersand quotesingle
+parenleft parenright asterisk plus comma hyphen period slash zero one two three four five six seven eight nine
+colon semicolon less equal greater question at A-Z bracketleft backslash bracketright asciicircum underscore grave
+a-z braceleft bar braceright asciitilde Adieresis Aring Ccedilla Eacute Ntilde Odieresis Udieresis aacute agrave
+acircumflex adieresis atilde aring ccedilla eacute egrave ecircumflex edieresis iacute igrave icircumflex idieresis
+ntilde oacute ograve ocircumflex odieresis otilde uacute ugrave ucircumflex udieresis dagger degree cent sterling
+section bullet paragraph germandbls registered copyright trademark acute dieresis notequal AE Oslash infinity
+plusminus lessequal greaterequal yen mu partialdiff summation product pi integral ordfeminine ordmasculine Omega ae
+oslash questiondown exclamdown logicalnot radical florin approxequal Delta guillemotleft guillemotright ellipsis
+nonbreakingspace Agrave Atilde Otilde OE oe endash emdash quotedblleft quotedblright quoteleft quoteright divide
+lozenge ydieresis Ydieresis fraction currency guilsinglleft guilsinglright fi fl daggerdbl periodcentered
+quotesinglbase quotedblbase perthousand Acircumflex Ecircumflex Aacute Edieresis Egrave Iacute Icircumflex Idieresis
+Igrave Oacute Ocircumflex apple Ograve Uacute Ucircumflex Ugrave dotlessi circumflex tilde macron breve dotaccent
+ring cedilla hungarumlaut ogonek caron Lslash lslash Scaron scaron Zcaron zcaron brokenbar Eth eth Yacute yacute
+Thorn thorn minus multiply onesuperior twosuperior threesuperior onehalf onequarter threequarters franc Gbreve
+gbreve Idotaccent Scedilla scedilla Cacute cacute Ccaron ccaron dcroat""".split()
 
 
 def afm_glyphs(name):
@@ -177,6 +228,31 @@ def build():
                    "ZapfDingbats": zapf_dingbats}
 
 
+def glyph_names():
+    """The names that font programs give by number: of CFF, and in the Macintosh order."""
+    standard = [name for code, name in sorted(afm_glyphs("Times-Roman")) if code >= 0]
+    letters = "".join(chr(c) for c in range(ord("a"), ord("z") + 1))
+    mac = [name for word in MAC_GLYPHS for name in {"A-Z": letters.upper(), "a-z": letters}.get(word, [word])]
+    cff = [".notdef", *standard, *CFF_STRINGS]
+    if len(cff) != 391 or len(mac) != 258:
+        raise SystemExit("a list of glyph names has the wrong length")
+    return {"CFF": cff, "Mac": mac}
+
+
+NAMES = {"CFF": ("CFF_NAMES", "CffNames", "The standard strings of CFF fonts, by their numbers."),
+         "Mac": ("MAC_NAMES", "MacNames", "The names in the standard Macintosh glyph order.")}
+
+
+def wrapped(names, width):
+    """The names with a space between them, in lines."""
+    lines = [""]
+    for name in names:
+        if len(lines[-1]) + len(name) >= width:
+            lines.append("")
+        lines[-1] += name + " "
+    return lines[:-1] + [lines[-1].rstrip()]
+
+
 HEADER = ("Generated by tools/gen_encodings.py from the AFM files in third_party/adobe-core14-afm/\n"
           "(Copyright Adobe Systems Incorporated; see MustRead.html there), the list of dingbats in\n"
           "third_party/adobe-glyph-list/ (Copyright 2002-2019 Adobe) and the code pages in ISO 32000-1\n"
@@ -193,7 +269,7 @@ def table_string(values):
     return '"' + "".join(plain.get(v, f"\\u{v:04X}") for v in values) + '"'
 
 
-def write_python(encodings):
+def write_python(encodings, names):
     lines = ['"""' + HEADER + '"""', ""]
     lines.append("# Base encodings: code -> Unicode code point (0 where unused).")
     lines.append("ENCODINGS = {")
@@ -203,12 +279,16 @@ def write_python(encodings):
             lines.append("        " + ", ".join(f"0x{v:04X}" for v in table[i:i + 16]) + ",")
         lines.append("    ),")
     lines.append("}")
+    for key, values in names.items():
+        lines += ["", f"# {NAMES[key][2]}", f"{NAMES[key][0]} = ("]
+        lines += [f'    "{line}"' for line in wrapped(values, 108)]
+        lines.append(").split(\" \")")
     path = os.path.join(ROOT, "python", "src", "pdflib", "_encodings.py")
     with open(path, "w", newline="\n") as f:
         f.write("\n".join(lines) + "\n")
 
 
-def write_java(encodings):
+def write_java(encodings, names):
     lines = ["package io.github.robertncl.pdflib;", "", "/*", *(" * " + h for h in HEADER.split("\n")), " */",
              "final class EncodingData {", "", "    private EncodingData() {", "    }"]
     for key, table in encodings.items():
@@ -220,13 +300,18 @@ def write_java(encodings):
         for i in range(0, 256, 16):
             end = ";" if i == 240 else " +"
             lines.append("            " + table_string(table[i:i + 16]) + end)
+    for key, values in names.items():
+        text = wrapped(values, 98)
+        lines += ["", f"    /** {NAMES[key][2]} */", f"    static final String[] {NAMES[key][0]} = ("]
+        lines += [f'            {"  " if i == 0 else "+ "}"{line}"' for i, line in enumerate(text)]
+        lines[-1] += ").split(\" \");"
     lines.append("}")
     path = os.path.join(ROOT, "java", "src", "main", "java", "io", "github", "robertncl", "pdflib", "EncodingData.java")
     with open(path, "w", newline="\n") as f:
         f.write("\n".join(lines) + "\n")
 
 
-def write_dotnet(encodings):
+def write_dotnet(encodings, names):
     lines = ["// " + h for h in HEADER.split("\n")]
     lines += ["", "namespace PdfLib;", "", "internal static class EncodingData", "{"]
     for key, table in encodings.items():
@@ -237,6 +322,12 @@ def write_dotnet(encodings):
         for i in range(0, 256, 16):
             end = ";" if i == 240 else " +"
             lines.append("        " + table_string(table[i:i + 16]) + end)
+    for key, values in names.items():
+        text = wrapped(values, 102)
+        lines += ["", f"    /// <summary>{NAMES[key][2]}</summary>",
+                  f"    internal static readonly string[] {NAMES[key][1]} = ("]
+        lines += [f'        {"  " if i == 0 else "+ "}"{line}"' for i, line in enumerate(text)]
+        lines[-1] += ").Split(' ');"
     lines.append("}")
     path = os.path.join(ROOT, "dotnet", "src", "PdfLib", "EncodingData.cs")
     with open(path, "w", newline="\n") as f:
@@ -245,9 +336,10 @@ def write_dotnet(encodings):
 
 def main():
     _, encodings = build()
-    write_python(encodings)
-    write_java(encodings)
-    write_dotnet(encodings)
+    names = glyph_names()
+    write_python(encodings, names)
+    write_java(encodings, names)
+    write_dotnet(encodings, names)
     print(f"{len(encodings)} encodings")
 
 

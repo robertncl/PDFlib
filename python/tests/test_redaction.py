@@ -160,6 +160,20 @@ def test_text_of_a_cjk_font_lies_where_the_widths_of_its_cids_say():
     assert PdfReader(editor.to_bytes()).extract_text(0) == "AB  CD"
 
 
+def test_no_font_program_is_read():
+    # Where the text lies is in the PDF, and what it says does not matter.
+    reader = PdfReader(pdf({5: stream("", "BT /F0 10 Tf 20 90 Td <0101> Tj <0202> Tj ET"), 21: stream("", "/Encoding[/x/A/B]"),
+                            20: "<</Type/Font/Subtype/Type1/BaseFont/X/FirstChar 1/Widths[500 700]"
+                                "/FontDescriptor<</FontFile 21 0 R>>>>"},
+                           page="/Contents 5 0 R/Resources<</Font<</F0 20 0 R>>>>"))
+    editor = Editor(reader)
+    editor.page(0).redact(31, 85, 10, 15)
+    data = editor.to_bytes()
+    assert not reader._programs._kept
+    assert reader.extract_text(0) == "AABB" and reader._programs._kept
+    assert PdfReader(data).extract_text(0) == "AA"
+
+
 def test_hostile_content():
     # A form that draws itself, and deep nesting: drawn no more where they reach an area.
     doc = Document()

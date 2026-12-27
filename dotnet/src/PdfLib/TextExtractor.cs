@@ -50,6 +50,8 @@ public static class TextExtractor
     internal static long ContentByteLimit = MaxContentBytes; // tests lower it
     internal const int MaxFormDepth = 16;
     internal const int MaxStateDepth = 256;
+    /// <summary>For the font programs of a page: their codes and glyphs, and a part of the bytes that are decoded and kept.</summary>
+    private const int MaxProgramWork = 1 << 23;
     private const int FontWork = 100;
     private const double Near = 0.1; // of the font size: text shown again this near is the same, made to look bold
     internal static readonly double[] Identity = { 1, 0, 0, 1, 0, 0 };
@@ -135,6 +137,7 @@ public static class TextExtractor
         internal long Operations { get; private set; }
         private readonly Stack<int> _formStack = new();
         private long _contentBytes;
+        internal long ProgramWork { get; private set; } // for the programs of fonts, on top of the content's
         // What was read for the page, by the object it was read from: fonts, decoded streams, CMaps, and arrays
         // that fonts share. Null for what cannot be read.
         private readonly Dictionary<PdfDictionary, PageFont?> _fonts = new(ReferenceEqualityComparer.Instance);
@@ -142,6 +145,8 @@ public static class TextExtractor
         private readonly Dictionary<PdfStream, CMap?> _cmaps = new(ReferenceEqualityComparer.Instance);
         private readonly Dictionary<PdfArray, Dictionary<int, string>> _differences = new(ReferenceEqualityComparer.Instance);
         private readonly Dictionary<PdfArray, PageFont.CidWidths> _cidWidths = new(ReferenceEqualityComparer.Instance);
+        private readonly Dictionary<PdfStream, FontProgram?> _programs = new(ReferenceEqualityComparer.Instance);
+        private readonly Dictionary<PdfStream, byte[]?> _glyphNumbers = new(ReferenceEqualityComparer.Instance);
 
         internal Extractor(PdfReader reader)
         {
@@ -216,6 +221,47 @@ public static class TextExtractor
                 _cidWidths[array] = widths;
             }
             return widths;
+        }
+
+        /// <summary>
+        /// What the program of a font says; null if it cannot be read. Text can be read without it, so
+        /// once the page has done much work for programs, the others count as if they could not be.
+        /// </summary>
+        internal FontProgram? GetProgram(PdfStream stream)
+        {
+            if (!_programs.TryGetValue(stream, out FontProgram? program))
+            {
+                if (ProgramWork < MaxProgramWork)
+                {
+                    (program, int work) = _reader.Programs.Get(stream);
+                    ProgramWork += work;
+                }
+                _programs[stream] = program;
+            }
+            return program;
+        }
+
+        /// <summary>The glyphs of the CIDs in a <c>CIDToGIDMap</c> (9.7.4.2), of two bytes each; null if it cannot be read.</summary>
+        internal byte[]? GlyphNumbers(PdfStream stream)
+        {
+            if (!_glyphNumbers.TryGetValue(stream, out byte[]? data))
+            {
+                if (ProgramWork < MaxProgramWork)
+                {
+                    try
+                    {
+                        data = _reader.DecodeStream(stream);
+                        ProgramWork += data.Length / 32;
+                        data = data.Length > 1 << 17 ? data[..(1 << 17)] : data;
+                    }
+                    catch (PdfException)
+                    {
+                        ProgramWork += FontProgram.DamagedWork;
+                    }
+                }
+                _glyphNumbers[stream] = data;
+            }
+            return data;
         }
 
         internal void Run(byte[] data, PdfDictionary? resources, double[] ctm)

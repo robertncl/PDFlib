@@ -45,6 +45,8 @@ public final class TextExtractor {
     static long maxContentBytes = MAX_CONTENT_BYTES; // tests lower it
     static final int MAX_FORM_DEPTH = 16;
     static final int MAX_STATE_DEPTH = 256;
+    /** For the font programs of a page: their codes and glyphs, and a part of the bytes that are decoded and kept. */
+    private static final int MAX_PROGRAM_WORK = 1 << 23;
     private static final int FONT_WORK = 100;
     private static final double NEAR = 0.1; // of the font size: text shown again this near is the same, made to look bold
     static final double[] IDENTITY = {1, 0, 0, 1, 0, 0};
@@ -163,6 +165,7 @@ public final class TextExtractor {
         long operations;
         final Deque<Integer> formStack = new ArrayDeque<>();
         long contentBytes;
+        long programWork; // for the programs of fonts, on top of the content's
         // What was read for the page, by the object it was read from: fonts, decoded streams, CMaps, and arrays
         // that fonts share. Null for what cannot be read.
         private final Map<PdfDictionary, PageFont> fonts = new IdentityHashMap<>();
@@ -170,6 +173,8 @@ public final class TextExtractor {
         private final Map<PdfStream, CMap> cmaps = new IdentityHashMap<>();
         private final Map<PdfArray, Map<Integer, String>> differences = new IdentityHashMap<>();
         private final Map<PdfArray, PageFont.CidWidths> cidWidths = new IdentityHashMap<>();
+        private final Map<PdfStream, FontProgram> programs = new IdentityHashMap<>();
+        private final Map<PdfStream, byte[]> glyphNumbers = new IdentityHashMap<>();
 
         Extractor(PdfReader reader) {
             this.reader = reader;
@@ -231,6 +236,41 @@ public final class TextExtractor {
                 cidWidths.put(array, widths);
             }
             return widths;
+        }
+
+        /**
+         * What the program of a font says; null if it cannot be read. Text can be read without it, so
+         * once the page has done much work for programs, the others count as if they could not be.
+         */
+        FontProgram program(PdfStream stream) {
+            if (!programs.containsKey(stream)) {
+                FontProgram program = null;
+                if (programWork < MAX_PROGRAM_WORK) {
+                    FontProgram.Kept.Entry entry = reader.programs.get(stream);
+                    program = entry.program();
+                    programWork += entry.work();
+                }
+                programs.put(stream, program);
+            }
+            return programs.get(stream);
+        }
+
+        /** The glyphs of the CIDs in a {@code CIDToGIDMap} (9.7.4.2), of two bytes each; null if it cannot be read. */
+        byte[] glyphNumbers(PdfStream stream) {
+            if (!glyphNumbers.containsKey(stream)) {
+                byte[] data = null;
+                if (programWork < MAX_PROGRAM_WORK) {
+                    try {
+                        data = reader.decodeStream(stream);
+                        programWork += data.length / 32;
+                        data = Arrays.copyOf(data, Math.min(data.length, 1 << 17));
+                    } catch (PdfException e) {
+                        programWork += FontProgram.DAMAGED_WORK;
+                    }
+                }
+                glyphNumbers.put(stream, data);
+            }
+            return glyphNumbers.get(stream);
         }
 
         void run(byte[] data, PdfDictionary resources, double[] ctm) {

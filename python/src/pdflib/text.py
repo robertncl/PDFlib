@@ -28,6 +28,7 @@ from typing import TYPE_CHECKING, Iterator
 from ._cmap import CMap
 from ._content import operations
 from ._fonts import CidWidths, Font, number, read_differences
+from ._programs import _DAMAGED_WORK, Program
 from ._unicode import is_marks, is_rtl, is_sign, to_logical, to_visual
 from .errors import PdfError, PdfSyntaxError
 from .objects import (
@@ -54,6 +55,8 @@ MAX_OPERATIONS = 2_000_000
 #: The most bytes of content read to extract one page's text: the page's
 #: content streams, and each form's content every time the form is drawn.
 MAX_CONTENT_BYTES = 256 * 1024 * 1024
+# For the font programs of a page: their codes and glyphs, and a part of the bytes that are decoded and kept.
+_MAX_PROGRAM_WORK = 1 << 23
 _MAX_FORM_DEPTH = 16
 _MAX_STATE_DEPTH = 256
 _FONT_WORK = 100
@@ -169,6 +172,8 @@ class _Extractor:
         self.operations = 0
         self.content_bytes = 0
         self.glyphs = 0  # that the fonts remember
+        self.texts = True  # whether the text of glyphs is wanted, not only their widths
+        self.program_work = 0  # for the programs of fonts, on top of the content's
         self._form_stack: list[int] = []
         # What was read for the page, by the identity of the object it was read from (kept with it, so
         # that the identity stays its own): fonts, decoded streams, CMaps, and arrays that fonts share.
@@ -177,6 +182,8 @@ class _Extractor:
         self._cmaps: dict[int, tuple[PdfStream, CMap | None]] = {}
         self._differences: dict[int, tuple[PdfArray, dict[int, str]]] = {}
         self._cid_widths: dict[int, tuple[PdfArray, CidWidths]] = {}
+        self._programs: dict[int, tuple[PdfStream, Program | None]] = {}
+        self._glyph_numbers: dict[int, tuple[PdfStream, bytes | None]] = {}
 
     def count(self, work: int) -> None:
         """Count work as a number of operators."""
@@ -221,6 +228,33 @@ class _Extractor:
         if entry is None:
             self.count(len(array) // 8)
             entry = self._cid_widths[id(array)] = (array, CidWidths(self.reader, array))
+        return entry[1]
+
+    def program(self, stream: PdfStream) -> Program | None:
+        """What the program of a font says; None if it cannot be read. Text can be read without it, so once
+        the page has done much work for programs, the others count as if they could not be."""
+        entry = self._programs.get(id(stream))
+        if entry is None:
+            program = None
+            if self.program_work < _MAX_PROGRAM_WORK:
+                program, work = self.reader._programs.get(stream)
+                self.program_work += work
+            entry = self._programs[id(stream)] = (stream, program)
+        return entry[1]
+
+    def glyph_numbers(self, stream: PdfStream) -> bytes | None:
+        """The glyphs of the CIDs in a ``CIDToGIDMap`` (9.7.4.2), of two bytes each; None if it cannot be read."""
+        entry = self._glyph_numbers.get(id(stream))
+        if entry is None:
+            data = None
+            if self.program_work < _MAX_PROGRAM_WORK:
+                try:
+                    data = self.reader.decode_stream(stream)
+                    self.program_work += len(data) // 32
+                    data = data[: 1 << 17]
+                except PdfError:
+                    self.program_work += _DAMAGED_WORK
+            entry = self._glyph_numbers[id(stream)] = (stream, data)
         return entry[1]
 
     def run(self, data: bytes, resources: PdfDictionary | None, ctm: Matrix) -> None:

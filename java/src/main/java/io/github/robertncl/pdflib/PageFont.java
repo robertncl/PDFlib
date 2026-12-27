@@ -24,6 +24,7 @@ final class PageFont {
             Map.entry("CourierNew", "Courier"), Map.entry("CourierNew,Bold", "Courier-Bold"),
             Map.entry("CourierNew,Italic", "Courier-Oblique"), Map.entry("CourierNew,BoldItalic", "Courier-BoldOblique"));
     private static final String NO_TABLE = "\0".repeat(256);
+    private static final int NONSYMBOLIC = 1 << 5; // the flag of a font descriptor for the usual Latin letters
 
     private final PdfReader reader;
     private final TextExtractor.Extractor page;
@@ -33,6 +34,9 @@ final class PageFont {
     /** The width of a space, or what stands for it: a quarter of the font's size. */
     final double space;
     private double scale = 0.001; // glyph space to text space; Type 3 fonts give a FontMatrix
+    private PdfDictionary described; // the dictionary that has the font descriptor
+    private FontProgram program; // what the font's own program says, read when a text needs it
+    private boolean programWanted = true;
     // simple fonts
     private int standard = -1;
     private String table; // the text of the 256 codes of the encoding the font starts from; 0 is none
@@ -47,11 +51,14 @@ final class PageFont {
     private Cjk.Collection collection; // of the CIDs, if it is one whose text is known
     private double defaultWidth = 1000;
     private CidWidths cidWidths;
+    private boolean showsGlyphs; // whether the CIDs are numbers of glyphs, or are made into them by a map
+    private byte[] glyphNumbers; // that map
 
     PageFont(PdfReader reader, PdfDictionary font, TextExtractor.Extractor page) {
         this.reader = reader;
         this.page = page;
         composite = new PdfName("Type0").equals(font.get("Subtype"));
+        described = font;
         PdfObject codes = reader.resolve(font.get("ToUnicode"));
         toUnicode = codes instanceof PdfStream stream ? page.cmap(stream) : null;
         utf16 = codes instanceof PdfName name && name.getValue().startsWith("Identity");
@@ -81,11 +88,25 @@ final class PageFont {
         String std = STANDARD_ALIASES.getOrDefault(name, name);
         standard = Arrays.asList(Standard14Data.NAMES).indexOf(std);
 
-        // The base encoding: the font's own for Symbol and ZapfDingbats, else StandardEncoding.
+        long flags = 0;
+        if (reader.resolve(font.get("FontDescriptor")) instanceof PdfDictionary descriptor) {
+            Double value = TextExtractor.number(reader.resolve(descriptor.get("MissingWidth")));
+            if (value != null) {
+                missingWidth = value;
+            }
+            flags = reader.resolve(descriptor.get("Flags")) instanceof PdfInteger bits ? bits.getValue() : 0;
+        }
+
+        // The base encoding: the font's own for Symbol and ZapfDingbats, else StandardEncoding. The glyphs of a
+        // TrueType font are chosen by its program, which is mostly made for WinAnsiEncoding, unless the font is
+        // said to be nonsymbolic (9.6.6.4).
         dingbats = std.equals("ZapfDingbats");
-        table = std.equals("Symbol") ? EncodingData.SYMBOL : dingbats ? EncodingData.ZAPF_DINGBATS : EncodingData.STANDARD;
-        if (table != EncodingData.STANDARD) {
+        if (dingbats || std.equals("Symbol")) {
+            table = dingbats ? EncodingData.ZAPF_DINGBATS : EncodingData.SYMBOL;
             fallback = NO_TABLE;
+        } else {
+            boolean isTrueType = new PdfName("TrueType").equals(font.get("Subtype")) && (flags & NONSYMBOLIC) == 0;
+            table = isTrueType ? EncodingData.WIN_ANSI : EncodingData.STANDARD;
         }
         PdfObject base = reader.resolve(font.get("Encoding"));
         if (base instanceof PdfDictionary dict) {
@@ -94,24 +115,20 @@ final class PageFont {
                 differences = page.differences(array);
             }
         }
-        if (base instanceof PdfName encodingName) {
-            table = switch (encodingName.getValue()) {
-                case "StandardEncoding" -> EncodingData.STANDARD;
-                case "WinAnsiEncoding" -> EncodingData.WIN_ANSI;
-                case "MacRomanEncoding" -> EncodingData.MAC_ROMAN;
-                default -> table;
-            };
+        String named = !(base instanceof PdfName encodingName) ? null : switch (encodingName.getValue()) {
+            case "StandardEncoding" -> EncodingData.STANDARD;
+            case "WinAnsiEncoding" -> EncodingData.WIN_ANSI;
+            case "MacRomanEncoding" -> EncodingData.MAC_ROMAN;
+            default -> null;
+        };
+        if (named != null) {
+            table = named;
+            programWanted = false;
         }
         if (reader.resolve(font.get("FirstChar")) instanceof PdfInteger start
                 && reader.resolve(font.get("Widths")) instanceof PdfArray array) {
             first = start.getValue();
             widths = array;
-        }
-        if (reader.resolve(font.get("FontDescriptor")) instanceof PdfDictionary descriptor) {
-            Double value = TextExtractor.number(reader.resolve(descriptor.get("MissingWidth")));
-            if (value != null) {
-                missingWidth = value;
-            }
         }
     }
 
@@ -128,6 +145,8 @@ final class PageFont {
         collection = encoding != null ? encoding.collection() : null;
         if (reader.resolve(font.get("DescendantFonts")) instanceof PdfArray array && array.size() > 0
                 && reader.resolve(array.get(0)) instanceof PdfDictionary descendant) {
+            described = descendant;
+            showsGlyphs = new PdfName("CIDFontType2").equals(descendant.get("Subtype"));
             Double width = TextExtractor.number(reader.resolve(descendant.get("DW")));
             if (width != null) {
                 defaultWidth = width;
@@ -142,7 +161,51 @@ final class PageFont {
         }
     }
 
+    /** The text of a character by the font's own program (9.7.4.2). */
+    private String fromProgram(long cid) {
+        FontProgram own = embedded();
+        if (own == null) {
+            return "";
+        }
+        long glyph = cid;
+        if (glyphNumbers != null) {
+            int i = (int) Math.min(2 * cid, glyphNumbers.length);
+            glyph = i + 2 <= glyphNumbers.length ? (glyphNumbers[i] & 0xFF) << 8 | glyphNumbers[i + 1] & 0xFF : 0;
+        }
+        return own.text(glyph, showsGlyphs);
+    }
+
     // common
+
+    /** What the program of the font says; null if it is not embedded, or cannot be read. */
+    private FontProgram embedded() {
+        if (programWanted) {
+            programWanted = false;
+            try {
+                program = readProgram();
+            } catch (PdfException e) {
+                // the text is read without it
+            }
+        }
+        return program;
+    }
+
+    private FontProgram readProgram() {
+        if (reader.resolve(described.get("FontDescriptor")) instanceof PdfDictionary descriptor) {
+            for (String key : new String[] {"FontFile", "FontFile2", "FontFile3"}) {
+                if (reader.resolve(descriptor.get(key)) instanceof PdfStream stream) {
+                    if (composite && showsGlyphs && reader.resolve(described.get("CIDToGIDMap")) instanceof PdfStream map) {
+                        glyphNumbers = page.glyphNumbers(map);
+                        if (glyphNumbers == null) {
+                            return null; // which glyphs are shown is not known
+                        }
+                    }
+                    return page.program(stream);
+                }
+            }
+        }
+        return null;
+    }
 
     /** The glyphs of a string, one at a time. */
     final class Glyphs {
@@ -197,7 +260,9 @@ final class PageFont {
             }
         }
         if (!composite) {
-            return encoded((int) code);
+            FontProgram own = differences.containsKey((int) code) ? null : embedded();
+            String text = own != null ? own.encoded((int) code, dingbats) : "";
+            return text.isEmpty() ? encoded((int) code) : text;
         }
         String text = encoding != null ? encoding.encodedText(size, code) : null;
         if (text != null) {
@@ -206,13 +271,18 @@ final class PageFont {
         if (utf16 && size == 2 && code != 0) {
             return code >= 0xD800 && code <= 0xDFFF ? "\uFFFD" : String.valueOf((char) code);
         }
-        return encoding != null && collection != null ? collection.text(cid(size, code)) : "";
+        if (encoding == null) {
+            return "";
+        }
+        long cid = cid(size, code);
+        text = fromProgram(cid);
+        return text.isEmpty() && collection != null ? collection.text(cid) : text;
     }
 
     /**
-     * The text of a code of a simple font by its encoding. Where that says nothing the code is
-     * taken for text, as other readers do: glyphs made for one document often have just numbers
-     * for names.
+     * The text of a code of a simple font by the encoding that the PDF gives. Where that says
+     * nothing the code is taken for text, as other readers do: glyphs made for one document often
+     * have just numbers for names.
      */
     private String encoded(int code) {
         String name = differences.get(code);
