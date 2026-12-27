@@ -3,11 +3,11 @@ using System.Text;
 namespace PdfLib;
 
 /// <summary>
-/// A barcode's modules, to draw at any size: Code 128 (ISO/IEC 15417) or QR Code (ISO/IEC 18004).
+/// A barcode's modules, to draw at any size: a <see cref="LinearBarcode"/> or a <see cref="QRCode"/> (ISO/IEC 18004).
 /// <see cref="Shape(double, double, double, double)"/> turns them into a <see cref="PdfLib.Shape"/>
 /// of rectangles, and <see cref="Page.DrawBarcode(Barcode, double, double, double, double?, Paint?, string?)"/>
-/// fills it. Quiet zones (10 modules beside a Code 128 symbol, 4 around a QR Code) are not drawn:
-/// leave them clear.
+/// fills it. Quiet zones (11 modules beside EAN and UPC, 10 beside other linear barcodes, 4 around a
+/// QR Code) are not drawn: leave them clear.
 /// </summary>
 public abstract class Barcode
 {
@@ -27,20 +27,17 @@ public abstract class Barcode
     /// <summary>The dark modules as runs: row from the top, first column, length.</summary>
     internal abstract List<(int Row, int Column, int Length)> Runs();
 
+    /// <summary>The height of a symbol <paramref name="width"/> points wide, if none is given.</summary>
+    internal virtual double DefaultHeight(double width) => width;
+
     /// <summary>
     /// The dark modules as rectangles, the symbol's lower-left corner at (x, y),
     /// <paramref name="width"/> by <paramref name="height"/> points.
     /// </summary>
     public Shape Shape(double x, double y, double width, double height)
     {
-        if (!(width > 0) || double.IsPositiveInfinity(width))
-        {
-            throw new ArgumentException("width must be a positive finite number", nameof(width));
-        }
-        if (!(height > 0) || double.IsPositiveInfinity(height))
-        {
-            throw new ArgumentException("height must be a positive finite number", nameof(height));
-        }
+        CheckExtent(width, nameof(width));
+        CheckExtent(height, nameof(height));
         var shape = new Shape();
         double moduleWidth = width / Columns;
         double moduleHeight = height / Rows;
@@ -50,6 +47,14 @@ public abstract class Barcode
         }
         return shape;
     }
+
+    internal static void CheckExtent(double value, string name)
+    {
+        if (!(value > 0) || double.IsPositiveInfinity(value))
+        {
+            throw new ArgumentException($"{name} must be a positive finite number", name);
+        }
+    }
 }
 
 /// <summary>
@@ -57,7 +62,7 @@ public abstract class Barcode
 /// make the symbol as short as possible: runs of digits go in pairs in code set C, and a lone
 /// character of the other set is shifted rather than switched to.
 /// </summary>
-public sealed class Code128 : Barcode
+public sealed class Code128 : LinearBarcode
 {
     // The widths of the bars and spaces of each symbol value, alternately, starting with a bar
     // (ISO/IEC 15417, table 1): values 0-102, then Start A, Start B, Start C, and Stop.
@@ -78,17 +83,59 @@ public sealed class Code128 : Barcode
 
     private const int Stop = 106;
     private const int ShiftValue = 98;
+    private const int Fnc1 = 102; // in all three code sets
+    private const int Fnc1Code = 128; // stands for it among the character codes
     private const int SetC = 0, SetB = 1, SetA = 2; // in the order ties are broken in
     private static readonly int[] Start = { 105, 104, 103 };
     private const int Inf = 1 << 30;
-    private const int Pair = 0, Char = 1, Shifted = 2;
+    private const int Pair = 0, Char = 1, Shifted = 2, Function = 3;
 
     private readonly string _text;
     private readonly int[] _values;
-    private readonly int[] _widths;
 
     /// <summary>A Code 128 barcode of <paramref name="data"/>.</summary>
     public Code128(string data)
+        : this(data, CharacterCodes(data))
+    {
+    }
+
+    private Code128(string text, int[] codes)
+    {
+        _text = text;
+        _values = Encode(codes);
+        foreach (int value in _values)
+        {
+            Add(Patterns[value]);
+        }
+        Caption(text);
+    }
+
+    /// <summary>
+    /// A GS1-128 barcode, as on cartons and pallets. <paramref name="data"/> is written as people
+    /// read it, with the application identifiers in parentheses:
+    /// <c>"(01)09501101530003(17)271231(10)AB-123"</c>.
+    /// </summary>
+    public static Code128 Gs1(string data)
+    {
+        var codes = new List<int> { Fnc1Code };
+        int characters = 0;
+        foreach (var (text, last) in PdfLib.Gs1.Elements(data))
+        {
+            characters += text.Length;
+            codes.AddRange(text.Select(c => (int)c));
+            if (!last)
+            {
+                codes.Add(Fnc1Code);
+            }
+        }
+        if (characters > 48)
+        {
+            throw new ArgumentException("a GS1-128 barcode holds at most 48 characters", nameof(data));
+        }
+        return new Code128(data, codes.ToArray());
+    }
+
+    private static int[] CharacterCodes(string data)
     {
         if (data is null)
         {
@@ -106,9 +153,7 @@ public sealed class Code128 : Barcode
         {
             throw new ArgumentException("Code 128 encodes ASCII characters only", nameof(data));
         }
-        _text = data;
-        _values = Encode(data.Select(c => (int)c).ToArray());
-        _widths = _values.SelectMany(v => Patterns[v].Select(c => c - '0')).ToArray();
+        return data.Select(c => (int)c).ToArray();
     }
 
     /// <inheritdoc/>
@@ -116,30 +161,6 @@ public sealed class Code128 : Barcode
 
     /// <summary>The symbol values: start, data, check and stop.</summary>
     public IReadOnlyList<int> Values => _values;
-
-    /// <summary>The widths of the bars and spaces, alternately, from a bar, in modules.</summary>
-    public IReadOnlyList<int> Widths => _widths;
-
-    /// <inheritdoc/>
-    public override int Columns => _widths.Sum();
-
-    /// <inheritdoc/>
-    public override int Rows => 1;
-
-    internal override List<(int Row, int Column, int Length)> Runs()
-    {
-        var runs = new List<(int, int, int)>();
-        int column = 0;
-        for (int i = 0; i < _widths.Length; i++)
-        {
-            if (i % 2 == 0)
-            {
-                runs.Add((0, column, _widths[i]));
-            }
-            column += _widths[i];
-        }
-        return runs;
-    }
 
     /// <summary>The value of the character <paramref name="ch"/> in code set A or B, or -1 if the set lacks it.</summary>
     private static int Value(int set, int ch)
@@ -173,7 +194,12 @@ public sealed class Code128 : Barcode
             for (int s = 0; s < 3; s++)
             {
                 int best = Inf, kind = -1;
-                if (s == SetC)
+                if (codes[i] == Fnc1Code)
+                {
+                    best = 1 + cost[i + 1, s];
+                    kind = Function;
+                }
+                else if (s == SetC)
                 {
                     if (pair)
                     {
@@ -235,6 +261,10 @@ public sealed class Code128 : Barcode
                     break;
                 case Char:
                     values.Add(Value(current, codes[at]));
+                    at++;
+                    break;
+                case Function:
+                    values.Add(Fnc1);
                     at++;
                     break;
                 default:

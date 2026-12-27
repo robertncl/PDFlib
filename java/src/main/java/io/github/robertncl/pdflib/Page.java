@@ -1,5 +1,6 @@
 package io.github.robertncl.pdflib;
 
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -681,11 +682,12 @@ public class Page {
     }
 
     /**
-     * Draws {@code barcode} ({@link Code128} or {@link QRCode}) with its lower-left corner at (x, y),
-     * {@code width} points wide. {@code height} (null for the default) is the width for a QR Code,
-     * and 15% of the width (at least 18 points) for Code 128. {@code color} paints the dark modules.
-     * Leave the quiet zone around it clear: 10 modules on either side of Code 128, 4 all round a QR
-     * Code. In a tagged document the barcode is a Figure whose alternate description is {@code alt},
+     * Draws {@code barcode} (such as a {@link Code128}, {@link EAN13} or {@link QRCode}) with its
+     * lower-left corner at (x, y), {@code width} points wide. {@code height} is, if null, the width
+     * for a QR Code, the nominal height for EAN and UPC, and 15% of the width (at least 18 points)
+     * for other linear barcodes. {@code color} paints the dark modules. Leave the quiet zone around
+     * it clear: 11 modules on either side of EAN and UPC, 10 beside other linear barcodes, 4 all
+     * round a QR Code. In a tagged document the barcode is a Figure whose alternate description is {@code alt},
      * or the text it encodes if that is null.
      */
     public void drawBarcode(Barcode barcode, double x, double y, double width, Double height, Paint color, String alt) {
@@ -698,15 +700,88 @@ public class Page {
         drawBarcodeWith(barcode, x, y, width, height, pattern, alt);
     }
 
-    private void drawBarcodeWith(Barcode barcode, double x, double y, double width, Double height, Object paint,
-            String alt) {
+    /**
+     * Draws a linear barcode like {@link #drawBarcode(Barcode, double, double, double, Double, Paint, String)},
+     * with its text in {@code font} below the bars, {@code fontSize} points high (if null, as large
+     * as is usual and fits). The text is part of {@code height}, or added to the default height.
+     * EAN-13 and UPC have digits in the quiet zone, beside the bars.
+     */
+    public void drawBarcode(LinearBarcode barcode, double x, double y, double width, Double height, Paint color,
+            String alt, Font font, Double fontSize) {
+        drawBarcodeWithText(barcode, x, y, width, height, color, alt, font, fontSize);
+    }
+
+    /** Draws a linear barcode with its text like {@link #drawBarcode(LinearBarcode, double, double, double, Double, Paint, String, Font, Double)}, painted with {@code pattern}. */
+    public void drawBarcode(LinearBarcode barcode, double x, double y, double width, Double height, Pattern pattern,
+            String alt, Font font, Double fontSize) {
+        drawBarcodeWithText(barcode, x, y, width, height, pattern, alt, font, fontSize);
+    }
+
+    /** Draws a linear barcode in black, its default height, with its text in {@code font} below the bars. */
+    public void drawBarcode(LinearBarcode barcode, double x, double y, double width, Font font) {
+        drawBarcodeWithText(barcode, x, y, width, null, Color.BLACK, null, font, null);
+    }
+
+    private void drawBarcodeWithText(LinearBarcode barcode, double x, double y, double width, Double givenHeight,
+            Object paint, String alt, Font font, Double fontSize) {
+        checkBarcode(barcode, paint);
+        java.util.Objects.requireNonNull(font, "font");
+        Barcode.checkExtent(width, "width");
+        if (givenHeight != null) {
+            Barcode.checkExtent(givenHeight, "height");
+        }
+        double module = width / barcode.getColumns();
+        List<TextLine> lines = new ArrayList<>();
+        double size = barcode.defaultSize(width);
+        for (LinearBarcode.Piece piece : barcode.pieces()) {
+            TextLine line = font.line(piece.text());
+            lines.add(line);
+            if (line.width > 0) {
+                size = Math.min(size, piece.columns() * module * 1000 / line.width);
+            }
+        }
+        if (fontSize != null) {
+            size = fontSize;
+        }
+        checkSize(size);
+        double room = 1.1 * size;
+        double height = givenHeight != null ? givenHeight : barcode.defaultHeight(width) + room;
+        if (height <= 2 * room) {
+            throw new IllegalArgumentException("the text leaves no room for the bars");
+        }
+        Shape shape = barcode.shapeAboveText(x, y, width, height, room);
+        boolean marked = Structure.begin(this, "Figure", alt != null ? alt : barcode.getText(), null, null);
+        content.saveState();
+        paint(paint, false);
+        shape.writeTo(content);
+        content.fill();
+        content.beginText();
+        for (int i = 0; i < lines.size(); i++) {
+            LinearBarcode.Piece piece = barcode.pieces().get(i);
+            TextLine line = lines.get(i);
+            content.setFont(fontResource(font, piece.text()), size);
+            double baseline = y + 0.25 * size + (piece.above() ? height - room : 0);
+            content.setTextMatrix(1, 0, 0, 1, x + piece.center() * module - line.width * size / 2000, baseline);
+            line.show(content, size);
+        }
+        content.endText();
+        content.restoreState();
+        Structure.end(this, marked);
+    }
+
+    private static void checkBarcode(Barcode barcode, Object paint) {
         if (barcode == null) {
-            throw new IllegalArgumentException("barcode must be a Code128 or a QRCode");
+            throw new IllegalArgumentException("barcode must be a Barcode, such as a Code128 or a QRCode");
         }
         if (paint == null) {
             throw new IllegalArgumentException("the barcode needs a color");
         }
-        double h = height != null ? height : barcode.getRows() > 1 ? width : Math.max(0.15 * width, 18);
+    }
+
+    private void drawBarcodeWith(Barcode barcode, double x, double y, double width, Double height, Object paint,
+            String alt) {
+        checkBarcode(barcode, paint);
+        double h = height != null ? height : barcode.defaultHeight(width);
         Shape shape = barcode.shape(x, y, width, h);
         boolean marked = Structure.begin(this, "Figure", alt != null ? alt : barcode.getText(), null, null);
         content.saveState();

@@ -1,7 +1,8 @@
 """An MIT-licensed PDF library written from the PDF specification (ISO 32000)."""
 
 from .annotations import Annotation
-from .barcodes import Barcode, Code128, QRCode
+from .barcodes import Barcode, Code128, LinearBarcode, QRCode
+from .linear_barcodes import EAN8, EAN13, ITF, UPCA, UPCE, Codabar, Code39
 from .forms import FieldWidget, FormField
 from .signatures import CertificateInfo, Certification, SignatureInfo, Signer, TimestampAuthority, TimestampInfo
 from .structure import MarkedContent, StructureGroup
@@ -57,8 +58,16 @@ __all__ = [
     "Svg",
     "Attachment",
     "Barcode",
+    "Codabar",
     "Code128",
+    "Code39",
+    "EAN13",
+    "EAN8",
+    "ITF",
+    "LinearBarcode",
     "QRCode",
+    "UPCA",
+    "UPCE",
     "Layer",
     "LayerInfo",
     "LayerScope",

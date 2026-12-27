@@ -8,7 +8,7 @@ import java.util.List;
  * make the symbol as short as possible: runs of digits go in pairs in code set C, and a lone
  * character of the other set is shifted rather than switched to.
  */
-public final class Code128 extends Barcode {
+public final class Code128 extends LinearBarcode {
 
     /**
      * The widths of the bars and spaces of each symbol value, alternately, starting with a bar
@@ -29,6 +29,8 @@ public final class Code128 extends Barcode {
     };
     private static final int STOP = 106;
     private static final int SHIFT = 98;
+    private static final int FNC1 = 102; // in all three code sets
+    private static final int FNC1_CODE = 128; // stands for it among the character codes
     private static final int A = 2;
     private static final int B = 1;
     private static final int C = 0; // the sets, in the order ties are broken in
@@ -37,10 +39,43 @@ public final class Code128 extends Barcode {
 
     private final String text;
     private final int[] values;
-    private final int[] widths;
 
     /** A Code 128 barcode of {@code data}. */
     public Code128(String data) {
+        this(data, characterCodes(data));
+    }
+
+    private Code128(String text, int[] codes) {
+        this.text = text;
+        values = encode(codes);
+        for (int value : values) {
+            add(PATTERNS[value], NORMAL);
+        }
+        caption(text);
+    }
+
+    /**
+     * A GS1-128 barcode, as on cartons and pallets. {@code data} is written as people read it, with
+     * the application identifiers in parentheses: {@code "(01)09501101530003(17)271231(10)AB-123"}.
+     */
+    public static Code128 gs1(String data) {
+        List<Integer> codes = new ArrayList<>();
+        codes.add(FNC1_CODE);
+        int characters = 0;
+        for (Gs1.Element element : Gs1.elements(data)) {
+            characters += element.text().length();
+            element.text().chars().forEach(codes::add);
+            if (!element.last()) {
+                codes.add(FNC1_CODE);
+            }
+        }
+        if (characters > 48) {
+            throw new IllegalArgumentException("a GS1-128 barcode holds at most 48 characters");
+        }
+        return new Code128(data, codes.stream().mapToInt(Integer::intValue).toArray());
+    }
+
+    private static int[] characterCodes(String data) {
         if (data == null) {
             throw new IllegalArgumentException("Code 128 data is a string");
         }
@@ -57,15 +92,7 @@ public final class Code128 extends Barcode {
                 throw new IllegalArgumentException("Code 128 encodes ASCII characters only");
             }
         }
-        text = data;
-        values = encode(codes);
-        List<Integer> w = new ArrayList<>();
-        for (int value : values) {
-            for (char c : PATTERNS[value].toCharArray()) {
-                w.add(c - '0');
-            }
-        }
-        widths = w.stream().mapToInt(Integer::intValue).toArray();
+        return codes;
     }
 
     @Override
@@ -76,38 +103,6 @@ public final class Code128 extends Barcode {
     /** The symbol values: start, data, check and stop. */
     public int[] getValues() {
         return values.clone();
-    }
-
-    /** The widths of the bars and spaces, alternately, from a bar, in modules. */
-    public int[] getWidths() {
-        return widths.clone();
-    }
-
-    @Override
-    public int getColumns() {
-        int sum = 0;
-        for (int w : widths) {
-            sum += w;
-        }
-        return sum;
-    }
-
-    @Override
-    public int getRows() {
-        return 1;
-    }
-
-    @Override
-    List<int[]> runs() {
-        List<int[]> runs = new ArrayList<>();
-        int column = 0;
-        for (int i = 0; i < widths.length; i++) {
-            if (i % 2 == 0) {
-                runs.add(new int[] {0, column, widths[i]});
-            }
-            column += widths[i];
-        }
-        return runs;
     }
 
     /** The value of the character {@code ch} in code set A or B, or -1 if the set lacks it. */
@@ -134,6 +129,7 @@ public final class Code128 extends Barcode {
     private static final int PAIR = 0;
     private static final int CHAR = 1;
     private static final int SHIFTED = 2;
+    private static final int FUNCTION = 3;
 
     /** The symbol values with the fewest symbols, as the Python and .NET versions choose them. */
     private static int[] encode(int[] codes) {
@@ -149,7 +145,10 @@ public final class Code128 extends Barcode {
             for (int s = 0; s < 3; s++) {
                 int best = INF;
                 int kind = -1;
-                if (s == C) {
+                if (codes[i] == FNC1_CODE) {
+                    best = 1 + cost[i + 1][s];
+                    kind = FUNCTION;
+                } else if (s == C) {
                     if (pair) {
                         best = 1 + cost[i + 2][C];
                         kind = PAIR;
@@ -198,6 +197,10 @@ public final class Code128 extends Barcode {
                 }
                 case CHAR -> {
                     values.add(value(current, codes[i]));
+                    i++;
+                }
+                case FUNCTION -> {
+                    values.add(FNC1);
                     i++;
                 }
                 default -> {

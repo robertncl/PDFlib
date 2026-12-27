@@ -701,11 +701,13 @@ public class Page
     }
 
     /// <summary>
-    /// Draws <paramref name="barcode"/> (<see cref="Code128"/> or <see cref="QRCode"/>) with its
-    /// lower-left corner at (x, y), <paramref name="width"/> points wide. <paramref name="height"/>
-    /// is, by default, the width for a QR Code, and 15% of the width (at least 18 points) for Code
-    /// 128. <paramref name="color"/> (black by default) paints the dark modules. Leave the quiet zone
-    /// around it clear: 10 modules on either side of Code 128, 4 all round a QR Code. In a tagged
+    /// Draws <paramref name="barcode"/> (such as a <see cref="Code128"/>, <see cref="EAN13"/> or
+    /// <see cref="QRCode"/>) with its lower-left corner at (x, y), <paramref name="width"/> points
+    /// wide. <paramref name="height"/> is, by default, the width for a QR Code, the nominal height
+    /// for EAN and UPC, and 15% of the width (at least 18 points) for other linear barcodes.
+    /// <paramref name="color"/> (black by default) paints the dark modules. Leave the quiet zone
+    /// around it clear: 11 modules on either side of EAN and UPC, 10 beside other linear barcodes, 4
+    /// all round a QR Code. In a tagged
     /// document the barcode is a Figure whose alternate description is <paramref name="alt"/>, or
     /// the text it encodes.
     /// </summary>
@@ -721,10 +723,80 @@ public class Page
         string? alt = null) =>
         DrawBarcodeWith(barcode, x, y, width, height, pattern ?? throw new ArgumentNullException(nameof(pattern)), alt);
 
+    /// <summary>
+    /// Draws a linear barcode like <see cref="DrawBarcode(Barcode, double, double, double, double?, Paint?, string?)"/>,
+    /// with its text in <paramref name="font"/> below the bars, <paramref name="fontSize"/> points
+    /// high (by default, as large as is usual and fits). The text is part of
+    /// <paramref name="height"/>, or added to the default height. EAN-13 and UPC have digits in the
+    /// quiet zone, beside the bars.
+    /// </summary>
+    public void DrawBarcode(LinearBarcode barcode, double x, double y, double width, Font font, double? fontSize = null,
+        double? height = null, Paint? color = null, string? alt = null) =>
+        DrawBarcodeWithText(barcode, x, y, width, height, color ?? Color.Black, alt, font, fontSize);
+
+    /// <summary>
+    /// Draws a linear barcode with its text like <see cref="DrawBarcode(LinearBarcode, double, double, double, Font, double?, double?, Paint?, string?)"/>,
+    /// painted with <paramref name="pattern"/>.
+    /// </summary>
+    public void DrawBarcode(LinearBarcode barcode, double x, double y, double width, Font font, double? fontSize,
+        double? height, Pattern pattern, string? alt = null) =>
+        DrawBarcodeWithText(barcode, x, y, width, height, pattern ?? throw new ArgumentNullException(nameof(pattern)), alt, font, fontSize);
+
+    private void DrawBarcodeWithText(LinearBarcode barcode, double x, double y, double width, double? givenHeight,
+        object paint, string? alt, Font font, double? fontSize)
+    {
+        ArgumentNullException.ThrowIfNull(barcode);
+        ArgumentNullException.ThrowIfNull(font);
+        Barcode.CheckExtent(width, nameof(width));
+        if (givenHeight is { } given)
+        {
+            Barcode.CheckExtent(given, "height");
+        }
+        double module = width / barcode.Columns;
+        var lines = new List<TextLine>();
+        double size = barcode.DefaultSize(width);
+        foreach (var piece in barcode.Pieces)
+        {
+            TextLine line = font.Line(piece.Text);
+            lines.Add(line);
+            if (line.Width > 0)
+            {
+                size = Math.Min(size, piece.Columns * module * 1000 / line.Width);
+            }
+        }
+        size = fontSize ?? size;
+        CheckSize(size);
+        double room = 1.1 * size;
+        double height = givenHeight ?? barcode.DefaultHeight(width) + room;
+        if (height <= 2 * room)
+        {
+            throw new ArgumentException("the text leaves no room for the bars", nameof(givenHeight));
+        }
+        Shape shape = barcode.ShapeAboveText(x, y, width, height, room);
+        bool marked = Structure.Begin(this, "Figure", alt ?? barcode.Text);
+        Content.SaveState();
+        SetPaint(paint, false);
+        shape.WriteTo(Content);
+        Content.Fill();
+        Content.BeginText();
+        for (int i = 0; i < lines.Count; i++)
+        {
+            var (text, center, _, above) = barcode.Pieces[i];
+            TextLine line = lines[i];
+            Content.SetFont(FontResource(font, text), size);
+            double baseline = y + 0.25 * size + (above ? height - room : 0);
+            Content.SetTextMatrix(1, 0, 0, 1, x + center * module - line.Width * size / 2000, baseline);
+            line.Show(Content, size);
+        }
+        Content.EndText();
+        Content.RestoreState();
+        Structure.End(this, marked);
+    }
+
     private void DrawBarcodeWith(Barcode barcode, double x, double y, double width, double? height, object paint, string? alt)
     {
         ArgumentNullException.ThrowIfNull(barcode);
-        double h = height ?? (barcode.Rows > 1 ? width : Math.Max(0.15 * width, 18));
+        double h = height ?? barcode.DefaultHeight(width);
         Shape shape = barcode.Shape(x, y, width, h);
         bool marked = Structure.Begin(this, "Figure", alt ?? barcode.Text);
         Content.SaveState();
