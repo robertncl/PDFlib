@@ -683,11 +683,11 @@ public class Page {
 
     /**
      * Draws {@code barcode} (such as a {@link Code128}, {@link EAN13} or {@link QRCode}) with its
-     * lower-left corner at (x, y), {@code width} points wide. {@code height} is, if null, the width
-     * for a QR Code, the nominal height for EAN and UPC, and 15% of the width (at least 18 points)
+     * lower-left corner at (x, y), {@code width} points wide. {@code height} is, if null, what makes
+     * the modules of a matrix square, the nominal height for EAN and UPC, and 15% of the width (at least 18 points)
      * for other linear barcodes. {@code color} paints the dark modules. Leave the quiet zone around
      * it clear: 11 modules on either side of EAN and UPC, 10 beside other linear barcodes, 4 all
-     * round a QR Code. In a tagged document the barcode is a Figure whose alternate description is {@code alt},
+     * round a QR Code, 1 round Data Matrix. In a tagged document the barcode is a Figure whose alternate description is {@code alt},
      * or the text it encodes if that is null.
      */
     public void drawBarcode(Barcode barcode, double x, double y, double width, Double height, Paint color, String alt) {

@@ -31,7 +31,7 @@ same calls produce byte-identical files in every language.
 | Redaction: text, images, paths, forms and annotations removed from areas of a page | ✅ | ✅ | ✅ |
 | Digital signatures: sign (PAdES B-B; RSA PKCS #1 v1.5, RSA-PSS, or ECDSA on P-256/P-384/P-521) and verify; RFC 3161 time stamps on signatures (B-T) and documents; validation data in a DSS (B-LT, B-LTA); certification (DocMDP) | ✅ | ✅ | ✅ |
 | Tables: wrapped cells, column and row spans, repeated headers, page breaks, rows split across pages | ✅ | ✅ | ✅ |
-| Barcodes: EAN-13, EAN-8, UPC-A, UPC-E (with add-ons), Code 128, GS1-128, Code 39, Interleaved 2 of 5, Codabar, QR Code | ✅ | ✅ | ✅ |
+| Barcodes: EAN-13, EAN-8, UPC-A, UPC-E (with add-ons), Code 128, GS1-128, Code 39, Interleaved 2 of 5, Codabar, QR Code, Data Matrix, GS1 DataMatrix | ✅ | ✅ | ✅ |
 | Text extraction from Chinese, Japanese and Korean fonts without ToUnicode: Adobe's CMaps and character collections | ✅ | ✅ | ✅ |
 | Text extraction from embedded fonts without ToUnicode: encodings, glyph names and characters in Type 1, CFF, TrueType and OpenType programs | ✅ | ✅ | ✅ |
 | Tagged PDF: structure tree, reading order, alternate text, artifacts, language; links, annotations and form fields | ✅ | ✅ | ✅ |
@@ -792,7 +792,8 @@ Java: `page.drawBarcode(new QRCode("https://example.com", QRCode.Level.Q), 72, 5
 `page.DrawBarcode(new QRCode("https://example.com", QRLevel.Q), 72, 520, 120)`.
 
 The encoders are written from ISO/IEC 15420 (EAN and UPC), ISO/IEC 15417 (Code 128), ISO/IEC 16388
-(Code 39), ISO/IEC 16390 (Interleaved 2 of 5), EN 798 (Codabar) and ISO/IEC 18004 (QR Code).
+(Code 39), ISO/IEC 16390 (Interleaved 2 of 5), EN 798 (Codabar), ISO/IEC 18004 (QR Code) and
+ISO/IEC 16022 (Data Matrix).
 
 - **EAN and UPC**: `EAN13`, `EAN8`, `UPCA` and `UPCE` add the check digit, or check it if it is
   given. `UPCE` also takes a UPC-A number that has a short form. A second argument of two or five
@@ -810,12 +811,16 @@ The encoders are written from ISO/IEC 15420 (EAN and UPC), ISO/IEC 15417 (Code 1
   smallest version that holds the data is used. Text goes in numeric, alphanumeric or byte mode,
   whichever fits all of it. Text outside ISO 8859-1 is encoded as UTF-8 with an ECI saying so.
   Bytes are encoded as they are. The mask is chosen by the standard's penalty rules.
+- **Data Matrix** (`DataMatrix`, ECC 200) uses the smallest symbol that holds the data: square, or
+  with `rectangular=True` one that is wider than tall. It switches between the six encodation
+  schemes to keep the symbol small. Text and bytes are treated as in a QR Code.
+  `DataMatrix.gs1(...)` (`DataMatrix.Gs1` in .NET) takes the same data as `Code128.gs1`.
 - `draw_barcode(code, x, y, width, height=None, color=..., alt=None)` fills the dark modules
-  with a color or a pattern. By default a QR Code is square, EAN and UPC have their nominal
-  proportions, and other linear barcodes are 15% of their width tall, and at least 18 points. Leave
-  the quiet zone clear: 11 modules either side of EAN and UPC, 10 beside other linear barcodes, 4 all
-  round a QR Code. In a tagged document the barcode is a `Figure`, described by the text it
-  encodes unless `alt` says otherwise.
+  with a color or a pattern. By default the modules of QR Code and Data Matrix are square, EAN and
+  UPC have their nominal proportions, and other linear barcodes are 15% of their width tall, and at
+  least 18 points. Leave the quiet zone clear: 11 modules either side of EAN and UPC, 10 beside
+  other linear barcodes, 4 all round a QR Code, 1 round Data Matrix. In a tagged document the
+  barcode is a `Figure`, described by the text it encodes unless `alt` says otherwise.
 - With `font` (and `font_size`), the text of a linear barcode is written below its bars, in the
   arrangement usual for EAN and UPC. Java and .NET: `drawBarcode(barcode, x, y, width, font)`.
 - `code.shape(x, y, width, height)` gives the modules as a `Shape`, to draw or clip with in
@@ -826,7 +831,7 @@ modules and of a sample file, and the bars of the linear barcodes. While writing
 version, level and mode, and random data in every kind of linear barcode, were checked by decoding
 with an independent reader (zxing-cpp), which is not part of the tests.
 Not yet: Code 128 beyond ASCII, bearer bars round ITF-14, mixed-mode QR segments, Kanji mode,
-structured append, Micro QR and other symbologies (PDF417, Data Matrix).
+structured append, Micro QR and other symbologies (PDF417).
 
 ## Tagged PDF
 

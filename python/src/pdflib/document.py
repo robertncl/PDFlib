@@ -539,12 +539,12 @@ class Page:
                      font: str | TrueTypeFont | None = None, font_size: float | None = None) -> None:
         """Draw ``barcode`` (such as a :class:`Code128`, :class:`EAN13` or
         :class:`QRCode`) with its lower-left corner at (x, y), ``width`` points
-        wide. ``height`` is, by default, the width for a QR Code, the nominal
+        wide. ``height`` is, by default, what makes the modules of a matrix square, the nominal
         height for EAN and UPC, and 15% of the width (at least 18 points) for
         other linear barcodes. ``color`` is the dark modules' paint: a color or
         a :class:`Pattern`. Leave the quiet zone around it clear: 11 modules on
         either side of EAN and UPC, 10 beside other linear barcodes, 4 all round
-        a QR Code.
+        a QR Code, 1 round Data Matrix.
 
         With ``font``, the text of a linear barcode is written below its bars,
         ``font_size`` points high (by default, as large as is usual and fits).

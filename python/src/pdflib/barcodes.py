@@ -3,8 +3,9 @@
 A barcode is computed once, as modules: the bars and spaces of a Code 128
 symbol, or the dark and light squares of a QR Code. :meth:`Barcode.shape`
 turns them into a :class:`~pdflib.graphics.Shape` of rectangles at any size,
-and :meth:`Page.draw_barcode` fills it. Quiet zones (10 modules beside a
-Code 128 symbol, 4 around a QR Code) are not drawn: leave them clear.
+and :meth:`Page.draw_barcode` fills it. Quiet zones (11 modules beside
+EAN and UPC, 10 beside other linear barcodes, 4 around a QR Code, 1 around Data
+Matrix) are not drawn: leave them clear.
 """
 
 from __future__ import annotations
@@ -50,6 +51,22 @@ class Barcode:
             shape.rect(x + column * module_width, y + (self.rows - 1 - row) * module_height,
                        length * module_width, module_height)
         return shape
+
+
+def module_runs(modules: list[list[bool]]) -> list[tuple[int, int, int]]:
+    """The dark modules of a matrix as runs."""
+    runs = []
+    for row, line in enumerate(modules):
+        column = 0
+        while column < len(line):
+            if line[column]:
+                start = column
+                while column < len(line) and line[column]:
+                    column += 1
+                runs.append((row, start, column - start))
+            else:
+                column += 1
+    return runs
 
 
 NORMAL, GUARD, ADDON = 0, 1, 2  # how far a bar reaches when there is text: guards go down into it
@@ -484,19 +501,7 @@ class QRCode(Barcode):
         return self.size
 
     def _runs(self) -> list[tuple[int, int, int]]:
-        runs = []
-        for row in range(self.size):
-            line = self.modules[row]
-            column = 0
-            while column < self.size:
-                if line[column]:
-                    start = column
-                    while column < self.size and line[column]:
-                        column += 1
-                    runs.append((row, start, column - start))
-                else:
-                    column += 1
-        return runs
+        return module_runs(self.modules)
 
 
 def _segment(raw: bytes, mode: str, eci: bool, version: int) -> _Bits:
