@@ -1,3 +1,5 @@
+using System.Text;
+
 namespace PdfLib;
 
 /// <summary>
@@ -38,9 +40,8 @@ internal sealed class PageFont
     private PdfArray _widths = new();
     private double _missingWidth;
     // composite fonts
-    private CMap? _encoding;
-    private string? _predefined; // the codes' encoding, for a predefined CJK CMap
-    private bool _hasCids = true; // not known for a predefined CMap
+    private CMap? _encoding = CMap.Identity; // null if it is not known
+    private Cjk.Collection? _collection; // of the CIDs, if it is one whose text is known
     private double _defaultWidth = 1000;
     private CidWidths? _cidWidths;
 
@@ -135,14 +136,13 @@ internal sealed class PageFont
         PdfObject enc = _reader.Resolve(font.Get("Encoding"));
         if (enc is PdfStream stream)
         {
-            _encoding = _page.GetCMap(stream);
+            _encoding = _page.GetCMap(stream) ?? CMap.Identity;
         }
         else if (enc is PdfName name)
         {
-            _hasCids = name.Value is "Identity-H" or "Identity-V";
-            // Other predefined CMaps (9.7.5.2, Table 118): the codes are text in a known encoding.
-            _predefined = _hasCids ? null : Cjk.Kind(name.Value);
+            _encoding = CMap.Predefined(name.Value);
         }
+        _collection = _encoding?.Collection;
         if (_reader.Resolve(font.Get("DescendantFonts")) is PdfArray { Count: > 0 } descendants
             && _reader.Resolve(descendants[0]) is PdfDictionary descendant)
         {
@@ -153,6 +153,11 @@ internal sealed class PageFont
             if (_reader.Resolve(descendant.Get("W")) is PdfArray widths)
             {
                 _cidWidths = _page.GetCidWidths(widths);
+            }
+            if (_collection is null && _reader.Resolve(descendant.Get("CIDSystemInfo")) is PdfDictionary system
+                && _reader.Resolve(system.Get("Ordering")) is PdfString ordering)
+            {
+                _collection = Cjk.GetCollection(Encoding.Latin1.GetString(ordering.Value.Span));
             }
         }
     }
@@ -186,10 +191,7 @@ internal sealed class PageFont
             {
                 return false;
             }
-            int size = !_font._composite ? 1
-                : _font._predefined is not null ? Cjk.CodeLength(_font._predefined, _data, _pos)
-                : _font._encoding?.Spaces.Size(_data, _pos) ?? 2;
-            Size = Math.Max(1, Math.Min(size, _data.Length - _pos));
+            Size = !_font._composite ? 1 : Math.Min(_font._encoding?.Spaces.Size(_data, _pos) ?? 2, _data.Length - _pos);
             _code = 0;
             for (int i = 0; i < Size; i++)
             {
@@ -220,20 +222,15 @@ internal sealed class PageFont
         {
             return Encoded((int)code);
         }
-        if (_predefined is not null)
+        if (_encoding?.EncodedText(size, code) is { } known)
         {
-            var bytes = new byte[size];
-            for (int i = 0; i < size; i++)
-            {
-                bytes[i] = (byte)(code >> (8 * (size - 1 - i)));
-            }
-            return Cjk.Decode(_predefined, bytes);
+            return known;
         }
         if (_utf16 && size == 2 && code != 0)
         {
             return code is >= 0xD800 and <= 0xDFFF ? "\uFFFD" : ((char)code).ToString();
         }
-        return "";
+        return _encoding is not null && _collection is not null ? _collection.Text(_encoding.CidOf(CMap.Key(size, code)) ?? 0) : "";
     }
 
     /// <summary>
@@ -263,12 +260,7 @@ internal sealed class PageFont
         {
             return SimpleWidth((int)code) * _scale;
         }
-        long? cid = _hasCids ? code : null;
-        if (_encoding is not null)
-        {
-            cid = _encoding.CidOf(CMap.Key(size, code)) ?? 0;
-        }
-        double? width = cid is long known ? _cidWidths?.Get(known) : null;
+        double? width = _encoding is not null ? _cidWidths?.Get(_encoding.CidOf(CMap.Key(size, code)) ?? 0) : null;
         return (width ?? _defaultWidth) * _scale;
     }
 

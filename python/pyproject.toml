@@ -21,6 +21,9 @@ test = ["pytest>=7", "pypdf>=4", "cryptography>=41", "fonttools>=4"]
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.setuptools.package-data]
+pdflib = ["cjk.bin"]
+
 [tool.pytest.ini_options]
 pythonpath = ["src"]
 testpaths = ["tests"]

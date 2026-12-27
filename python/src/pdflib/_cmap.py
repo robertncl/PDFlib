@@ -1,5 +1,6 @@
 """CMaps (ISO 32000-1:2008, 9.7.5 and 9.10.3): how many bytes each code of a
 composite font has, which CIDs the codes stand for, and their text (ToUnicode).
+They are in the file, or known by their names.
 
 A CMap may map ranges of any length and any number of times over, so ranges
 are kept as they are and looked up, not written out code by code.
@@ -10,6 +11,7 @@ from __future__ import annotations
 from bisect import bisect_right
 from typing import TYPE_CHECKING
 
+from . import _cjk
 from ._content import operations
 from ._glyph_names import glyph_text
 from .errors import PdfError
@@ -81,22 +83,28 @@ class CodeSpaces:
 
     def __init__(self) -> None:
         self._ranges: list[tuple[bytes, bytes]] = []
-        self._ready = False
+        # For each place in a code and each byte, the ranges that have the byte there: the bits of a number. And
+        # those of each size. Set at once, when it is first needed, as threads share the CMaps known by name.
+        self._bits: tuple[list[list[int]], list[int]] | None = None
         #: The size of all codes; 0 if they differ.
         self.only = 2
+
+    def include(self, spaces: "CodeSpaces") -> None:
+        """Add the ranges of another CMap."""
+        for low, high in spaces._ranges:
+            self.add(low, high)
 
     def add(self, low: bytes, high: bytes) -> None:
         if len(self._ranges) < _MAX_CODE_SPACES:
             self._ranges.append((low, high))
             self.only = len(low) if len(self._ranges) == 1 or self.only == len(low) else 0
-            self._ready = False
+            self._bits = None
 
-    def _prepare(self) -> None:
-        # For each place in a code and each byte, the ranges that have the byte there: the bits of a number.
-        self._having: list[list[int]] = []
-        self._sized = [0] * 5  # and those of each size
+    def _prepare(self) -> tuple[list[list[int]], list[int]]:
+        having: list[list[int]] = []
+        sized = [0] * 5
         for i, (low, _) in enumerate(self._ranges):
-            self._sized[len(low)] |= 1 << i
+            sized[len(low)] |= 1 << i
         for place in range(4):
             turns = [0] * 257  # the ranges that start, or have ended, at each byte
             for i, (low, high) in enumerate(self._ranges):
@@ -107,25 +115,26 @@ class CodeSpaces:
             for turn in turns[:256]:
                 now ^= turn
                 row.append(now)
-            self._having.append(row)
-        self._ready = True
+            having.append(row)
+        return having, sized
 
     def size(self, data: bytes, pos: int) -> int:
         """How many bytes the code at ``data[pos]`` has."""
         if self.only:
             return self.only
-        if not self._ready:
-            self._prepare()
+        if self._bits is None:
+            self._bits = self._prepare()
+        having, sized = self._bits
         found = -1  # the ranges that have the bytes so far
         for place in range(min(4, len(data) - pos)):
-            now = found & self._having[place][data[pos + place]]
-            if now & self._sized[place + 1]:
+            now = found & having[place][data[pos + place]]
+            if now & sized[place + 1]:
                 return place + 1
             if not now:
                 break
             found = now
         # Not in any range: the shortest of those that have the most bytes of it (9.7.6.3).
-        return next(size for size in range(1, 5) if found & self._sized[size])
+        return next(size for size in range(1, 5) if found & sized[size])
 
 
 class CMap:
@@ -144,10 +153,24 @@ class CMap:
         self._cids: dict[int, int] = {}
         self._cid_ranges: list[tuple[int, int, int]] = []  # the first and last code, and the CID of the first
         self._find_cid: Ranges | None = None
+        self._base: CMap | None = None
+
+    def _use(self, base: "CMap | None") -> None:
+        """Take what this CMap does not give from another one (9.7.5.3)."""
+        if base is not None and self._base is None:
+            self._base = base
+            self.spaces.include(base.spaces)
+
+    @property
+    def collection(self) -> "_cjk.Collection | None":
+        """The character collection of its CIDs, if it is known by the CMap's name."""
+        return self._base.collection if self._base is not None else None
 
     @classmethod
-    def parse(cls, data: bytes) -> "CMap":
+    def parse(cls, data: bytes, base: "CMap | None" = None) -> "CMap":
+        """Read a CMap, which may be based on another one."""
         cmap = cls()
+        cmap._use(base)
         for operator, operands, _, _, size in operations(data):
             work = cmap.work + 1 + size // 2
             if work > MAX_WORK:
@@ -181,6 +204,8 @@ class CMap:
                         first, last = _key(low.value), _key(high.value)
                         if first <= last:
                             cmap._cid_ranges.append((first, last, cid.value))
+            elif operator == "usecmap" and operands and isinstance(operands[-1], PdfName):
+                cmap._use(predefined(operands[-1].value))
         return cmap
 
     def _add_range(self, low: bytes, high: bytes, to: PdfObject) -> None:
@@ -203,6 +228,12 @@ class CMap:
                 text = self._entry(code_key(other, code))
                 if text is not None and (not text or text.strip("\0")):  # U+0000 stands for a glyph without text
                     return text.replace("\0", "")
+        return self._base.text(size, code) if self._base is not None else None
+
+    def encoded_text(self, size: int, code: int) -> str | None:
+        """The text of a code of a font that has this CMap as its encoding: only predefined ones give it."""
+        if self._base is not None and self._own_cid(code_key(size, code)) is None:
+            return self._base.encoded_text(size, code)
         return None
 
     def _entry(self, key: int) -> str | None:
@@ -224,6 +255,10 @@ class CMap:
 
     def cid(self, key: int) -> int | None:
         """The CID of a code, or None if the CMap does not give it."""
+        cid = self._own_cid(key)
+        return self._base.cid(key) if cid is None and self._base is not None else cid
+
+    def _own_cid(self, key: int) -> int | None:
         cid = self._cids.get(key)
         if cid is None and self._cid_ranges:
             if self._find_cid is None:
@@ -232,7 +267,84 @@ class CMap:
             if which >= 0:
                 first, _, start = self._cid_ranges[which]
                 cid = start + key - first
+        if cid is None:  # some files have the operators for text in their encodings: these are then CIDs too
+            text = self._entry(key)
+            cid = ord(text) if text is not None and len(text) == 1 else None
         return cid
+
+
+class _Identity(CMap):
+    """Identity-H and Identity-V: codes of two bytes that are CIDs."""
+
+    def cid(self, key: int) -> int | None:
+        return key & 0xFFFFFFFF
+
+
+class _Predefined(CMap):
+    """A CMap for Chinese, Japanese or Korean that is known by its name (9.7.5.2)."""
+
+    def __init__(self, name: str, table: _cjk.Table) -> None:
+        super().__init__()
+        self._table = table
+        # What a glyph for vertical writing means is what the horizontal one means: some arrows are drawn turned.
+        self._plain = table.base if name.endswith("V") and table.base is not None else table
+        self._collection = _cjk.collection(table.collection)
+        spaces = table.spaces
+        #: The codes are the characters themselves, in this encoding.
+        self._codec = None
+        if name.startswith("Uni"):
+            self._codec = "utf-8" if "UTF8" in name else "utf-32-be" if "UTF32" in name else "utf-16-be"
+            spaces = _UNICODE_SPACES.get(self._codec, spaces)
+        for low, high in spaces:
+            self.spaces.add(bytes.fromhex(low), bytes.fromhex(high))
+
+    @property
+    def collection(self) -> "_cjk.Collection | None":
+        return self._collection
+
+    def _character(self, size: int, code: int) -> int | None:
+        """The code of the character in Unicode, or None if there is no such character."""
+        try:
+            return ord(code.to_bytes(size, "big").decode(self._codec)) if self._codec else code
+        except UnicodeDecodeError:
+            return None
+
+    def cid(self, key: int) -> int | None:
+        code = self._character(key >> 32, key & 0xFFFFFFFF)
+        return self._table.cid(code) if code is not None else None
+
+    def encoded_text(self, size: int, code: int) -> str | None:
+        """The text of a code: the character that it is or that its CID stands for, or U+FFFD if there is none."""
+        character = self._character(size, code)
+        if character is None:
+            return "\ufffd"
+        private = 0xE000 <= character <= 0xF8FF or character >= 0xF0000
+        if self._codec and character >= 32 and not private:
+            return chr(character)
+        cid = self._plain.cid(character)
+        text = self._collection.text(cid) if self._collection is not None and cid is not None else ""
+        return text or (chr(character) if self._codec else "\ufffd")
+
+
+# UniJIS-UTF8-H, UniJIS-UTF16-H and UniJIS-UTF32-H have one table. Those with UCS2 in their names have
+# others, but files may have codes of four bytes for them too.
+_UNICODE_SPACES = {
+    "utf-8": [("00", "7F"), ("C080", "DFBF"), ("E08080", "EFBFBF"), ("F0808080", "F7BFBFBF")],
+    "utf-16-be": [("0000", "D7FF"), ("D800DC00", "DBFFDFFF"), ("E000", "FFFF")],
+}
+#: The CMap for codes of two bytes that are CIDs.
+IDENTITY = _Identity()
+_PREDEFINED: dict[str, CMap] = {"Identity-H": IDENTITY, "Identity-V": IDENTITY}
+
+
+def predefined(name: str) -> CMap | None:
+    """The predefined CMap with this name (9.7.5.2, Table 118), or None if there is none."""
+    cmap = _PREDEFINED.get(name)
+    if cmap is None:
+        table = _cjk.table(name.replace("UTF8", "UTF32").replace("UTF16", "UTF32"))
+        if table is not None:
+            cmap = _PREDEFINED[name] = _Predefined(name, table)
+    return cmap
 
 
 def _is_code(obj: PdfObject) -> bool:
@@ -274,25 +386,38 @@ class CMaps:
 
     def __init__(self, reader: "PdfReader") -> None:
         self._reader = reader
-        self._kept: dict[int, tuple[PdfStream, bytes, CMap | None, int]] = {}  # by the stream's identity
+        # By the stream's identity, and whether another CMap is based on it: then it is read without its own base.
+        self._kept: dict[tuple[int, bool], tuple[PdfStream, bytes, CMap | None, int]] = {}
         self._work = 0
 
-    def get(self, stream: PdfStream) -> "tuple[CMap | None, int]":
+    def get(self, stream: PdfStream, is_base: bool = False) -> "tuple[CMap | None, int]":
         """The CMap in ``stream``, or None if it cannot be read, and how many bytes were read for it."""
-        kept = self._kept.get(id(stream))
+        key = (id(stream), is_base)
+        kept = self._kept.get(key)
         if kept is not None and kept[0] is stream and kept[1] is stream.data:
             return kept[2], kept[3]
-        cmap, size = None, 0
-        try:
-            data = self._reader.decode_stream(stream)
-            cmap, size = CMap.parse(data), len(data)
-        except PdfError:
-            pass
+        cmap, size = self._read(stream, is_base)
         work = 1 + (cmap.work if cmap is not None else 0)
         if self._work + work > _KEPT:
             self._kept.clear()
             self._work = 0
         if work <= _KEPT:
-            self._kept[id(stream)] = (stream, stream.data, cmap, size)
+            self._kept[key] = (stream, stream.data, cmap, size)
             self._work += work
         return cmap, size
+
+    def _read(self, stream: PdfStream, is_base: bool) -> "tuple[CMap | None, int]":
+        try:
+            data = self._reader.decode_stream(stream)
+            base, size = None, 0
+            use = self._reader.resolve(stream.dictionary.get("UseCMap"))
+            if isinstance(use, PdfName):
+                base = predefined(use.value)
+            elif isinstance(use, PdfStream) and not is_base:
+                base, size = self.get(use, True)
+            cmap = CMap.parse(data, base)
+            if base is not None:
+                cmap.work += base.work
+            return cmap, len(data) + size
+        except PdfError:
+            return None, 0

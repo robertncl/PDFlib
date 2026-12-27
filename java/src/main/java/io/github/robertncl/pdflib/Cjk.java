@@ -1,125 +1,180 @@
 package io.github.robertncl.pdflib;
 
+import java.io.ByteArrayInputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
-import java.nio.charset.CharacterCodingException;
-import java.nio.charset.Charset;
-import java.nio.charset.CodingErrorAction;
+import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
+import java.util.HashMap;
 import java.util.Map;
+import java.util.zip.InflaterInputStream;
 
 /**
- * Predefined CJK CMaps (ISO 32000-1 9.7.5.2, Table 118) for text extraction. A composite font may
- * name a predefined CMap as its Encoding instead of embedding one. The codes in its strings are
- * then text in a known character encoding: Unicode (UTF-16, UTF-8, UTF-32), Shift-JIS, EUC-JP,
- * GBK, GB 18030, Big Five or Korean (UHC). Without a ToUnicode map, extraction splits the codes by
- * that encoding's byte structure and decodes them with Java's charsets, so no CMap data has to
- * ship with the library. CMaps whose codes are the 7-bit forms of JIS X 0208, GB 2312 or KS X 1001
- * (such as {@code H}, {@code GB-H} and {@code KSC-H}) are read as their EUC forms. What this does
- * not give is the CID of each code: glyph widths then fall back to the font's default width.
+ * What readers have to know for Chinese, Japanese and Korean fonts (ISO 32000-1:2008): which
+ * characters (CIDs) the codes of the predefined CMaps stand for (9.7.5.2, Table 118), and the text
+ * of the characters in Adobe's character collections (9.7.3 and 9.10.2).
+ *
+ * <p>Both come from Adobe's files. {@code tools/gen_cjk.py} makes {@code cjk.bin} of them, and says
+ * how that is built. A table is read when a font first needs it, then kept.
  */
 final class Cjk {
 
-    private static final Map<String, String> CHARSETS = Map.ofEntries(
-            Map.entry("utf16", "UTF-16BE"), Map.entry("utf8", "UTF-8"), Map.entry("utf32", "UTF-32BE"),
-            Map.entry("sjis", "windows-31j"), Map.entry("eucjp", "EUC-JP"), Map.entry("gbk", "GBK"),
-            Map.entry("gb18030", "GB18030"), Map.entry("big5", "Big5"), Map.entry("big5hkscs", "Big5-HKSCS"),
-            Map.entry("uhc", "x-windows-949"), Map.entry("jis", "EUC-JP"), Map.entry("gb", "GBK"),
-            Map.entry("ksc", "x-windows-949"));
+    private static final Map<String, Collection> COLLECTIONS = new HashMap<>();
+    private static final Map<String, Table> TABLES = new HashMap<>();
+    private static byte[] file;
+    private static int start; // of the tables
+    private static final Map<String, String[]> ENTRIES = new HashMap<>(); // the words of the directory, by the first two
 
     private Cjk() {
     }
 
-    /** The encoding of the codes of the predefined CMap {@code name}, or null if unknown. */
-    static String kind(String name) {
-        String base;
-        if (name.endsWith("-H") || name.endsWith("-V")) {
-            base = name.substring(0, name.length() - 2);
-        } else if (name.equals("H") || name.equals("V")) {
-            base = "";
-        } else {
-            return null;
-        }
-        if (base.startsWith("Uni")) {
-            if (base.contains("UTF16") || base.contains("UCS2")) {
-                return "utf16";
-            }
-            if (base.contains("UTF8")) {
-                return "utf8";
-            }
-            return base.contains("UTF32") ? "utf32" : null;
-        }
-        if (base.contains("RKSJ")) {
-            return "sjis";
-        }
-        if (base.equals("EUC")) {
-            return "eucjp";
-        }
-        if (base.isEmpty() || base.equals("Ext") || base.equals("Add") || base.equals("NWP")) {
-            return "jis";
-        }
-        if (base.startsWith("GBK2K")) {
-            return "gb18030";
-        }
-        if (base.startsWith("GBK") || base.startsWith("GBpc-EUC") || base.startsWith("GB-EUC")) {
-            return "gbk";
-        }
-        if (base.equals("GB")) {
-            return "gb";
-        }
-        if (base.startsWith("HKscs")) {
-            return "big5hkscs";
-        }
-        if (base.startsWith("B5") || base.startsWith("ETen") || base.startsWith("ETHK")) {
-            return "big5";
-        }
-        if (base.equals("KSC-EUC") || base.equals("KSCpc-EUC") || base.equals("KSCms-UHC")
-                || base.equals("KSCms-UHC-HW")) {
-            return "uhc";
-        }
-        return base.equals("KSC") ? "ksc" : null;
-    }
-
-    /** The length of the code at {@code pos}, by the byte structure of encoding {@code kind}. */
-    static int codeLength(String kind, byte[] data, int pos) {
-        int b = data[pos] & 0xFF;
-        switch (kind) {
-            case "jis", "gb", "ksc":
-                return 2;
-            case "utf16":
-                return b >= 0xD8 && b <= 0xDB ? 4 : 2;
-            case "utf32":
-                return 4;
-            case "utf8":
-                return b < 0xC0 ? 1 : b < 0xE0 ? 2 : b < 0xF0 ? 3 : 4;
-            case "sjis":
-                return (b >= 0x81 && b <= 0x9F) || (b >= 0xE0 && b <= 0xFC) ? 2 : 1;
-            case "eucjp":
-                return b == 0x8F ? 3 : b == 0x8E || (b >= 0xA1 && b <= 0xFE) ? 2 : 1;
-            case "gb18030":
-                if (b >= 0x81 && b <= 0xFE) {
-                    return pos + 1 < data.length && (data[pos + 1] & 0xFF) >= 0x30 && (data[pos + 1] & 0xFF) <= 0x39
-                            ? 4 : 2;
+    private static String[] entry(String kind, String name) {
+        if (file == null) {
+            try (InputStream in = Cjk.class.getResourceAsStream("cjk.bin")) {
+                byte[] data = in.readAllBytes();
+                start = 4 + ByteBuffer.wrap(data).getInt();
+                for (String line : new String(inflate(data, 4, start - 4), StandardCharsets.US_ASCII).split("\n")) {
+                    String[] words = line.split(" ");
+                    ENTRIES.put(words[0] + " " + words[1], words);
                 }
-                return 1;
-            default: // gbk, big5, uhc
-                return b >= 0x81 && b <= 0xFE ? 2 : 1;
+                file = data;
+            } catch (IOException e) {
+                throw new UncheckedIOException(e);
+            }
+        }
+        return ENTRIES.get(kind + " " + name);
+    }
+
+    private static byte[] inflate(byte[] data, int from, int length) throws IOException {
+        try (InputStream in = new InflaterInputStream(new ByteArrayInputStream(data, from, length))) {
+            return in.readAllBytes();
         }
     }
 
-    /** The text of one code; U+FFFD if the charset cannot decode it. */
-    static String decode(String kind, byte[] code) {
-        byte[] bytes = code.clone();
-        if (kind.equals("jis") || kind.equals("gb") || kind.equals("ksc")) {
-            for (int i = 0; i < bytes.length; i++) {
-                bytes[i] |= (byte) 0x80; // the 7-bit form to EUC
+    private static long[] numbers(String[] entry) {
+        byte[] data;
+        try {
+            data = inflate(file, start + Integer.parseInt(entry[entry.length - 2]), Integer.parseInt(entry[entry.length - 1]));
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+        long[] numbers = new long[data.length / 4];
+        for (int i = 0; i < data.length; i++) {
+            numbers[i % numbers.length] |= (data[i] & 0xFFL) << 8 * (i / numbers.length);
+        }
+        return numbers;
+    }
+
+    /** A number that is written as an unsigned one, less the 1 that tells it from 0 for none. */
+    private static int signed(long number) {
+        return (int) (number - 1 >> 1 ^ -(number - 1 & 1));
+    }
+
+    /** The text of the characters in a character collection. */
+    static final class Collection {
+        private final int[] characters;
+        private final String[] texts; // those of more than one character
+
+        private Collection(long[] numbers) {
+            characters = new int[(int) numbers[0]];
+            int following = 0;
+            for (int cid = 0; cid < characters.length; cid++) {
+                if (numbers[cid + 1] != 0) {
+                    characters[cid] = following + signed(numbers[cid + 1]);
+                    if (characters[cid] < 0x110000) {
+                        following = characters[cid] + 1;
+                    }
+                }
+            }
+            StringBuilder all = new StringBuilder();
+            for (int i = characters.length + 1; i < numbers.length; i++) {
+                all.appendCodePoint((int) numbers[i]);
+            }
+            texts = all.toString().split("\0");
+        }
+
+        /** The text of a character, or "" if it is not known. */
+        String text(long cid) {
+            int character = cid >= 0 && cid < characters.length ? characters[(int) cid] : 0;
+            return character >= 0x110000 ? texts[character - 0x110000] : character != 0 ? Character.toString(character) : "";
+        }
+    }
+
+    /** The CIDs of the codes in a predefined CMap. */
+    static final class Table {
+        /** The name of the collection. */
+        final String collection;
+        /** Its code space ranges: each the first and last code, with a hyphen between them. */
+        final String[] spaces;
+        /** The CMap that this one is based on, or null. */
+        final Table base;
+        private final int undefined;
+        private final long[] starts;
+        private final long[] ends;
+        private final int[] cids;
+
+        private Table(String[] entry, Table base, long[] numbers) {
+            collection = entry[2];
+            spaces = entry[3].split(",");
+            undefined = entry[4].equals("-") ? -1 : Integer.parseInt(entry[4]);
+            this.base = base;
+            int count = numbers.length / 3;
+            starts = new long[count];
+            ends = new long[count];
+            cids = new int[count];
+            long code = 0;
+            int following = 0;
+            for (int i = 0; i < count; i++) {
+                starts[i] = code + numbers[i];
+                ends[i] = starts[i] + numbers[count + i];
+                code = ends[i] + 1;
+                cids[i] = -1;
+                if (numbers[2 * count + i] != 0) {
+                    cids[i] = following + signed(numbers[2 * count + i]);
+                    following = cids[i] + (int) numbers[count + i] + 1;
+                }
             }
         }
-        try {
-            return Charset.forName(CHARSETS.get(kind)).newDecoder()
-                    .onMalformedInput(CodingErrorAction.REPORT)
-                    .onUnmappableCharacter(CodingErrorAction.REPORT)
-                    .decode(ByteBuffer.wrap(bytes)).toString();
-        } catch (CharacterCodingException | IllegalArgumentException e) {
-            return "�";
+
+        /** The CID of a code, or -1 if it has none. */
+        long cid(long code) {
+            for (Table table = this; table != null; table = table.base) {
+                int i = Arrays.binarySearch(table.starts, code);
+                if (i < 0) {
+                    i = -i - 2;
+                }
+                if (i >= 0 && code <= table.ends[i]) {
+                    if (table.cids[i] < 0) {
+                        break;
+                    }
+                    return table.cids[i] + code - table.starts[i];
+                }
+            }
+            return code < 32 ? undefined : -1;
         }
+    }
+
+    /** The character collection with this name (its {@code Ordering}), or null if it is not known. */
+    static synchronized Collection collection(String name) {
+        Collection collection = COLLECTIONS.get(name);
+        String[] entry = collection == null ? entry("text", name) : null;
+        if (entry != null) {
+            collection = new Collection(numbers(entry));
+            COLLECTIONS.put(name, collection);
+        }
+        return collection;
+    }
+
+    /** The table of the predefined CMap with this name, or null if there is none. */
+    static synchronized Table table(String name) {
+        Table table = TABLES.get(name);
+        String[] entry = table == null ? entry("cmap", name) : null;
+        if (entry != null) {
+            table = new Table(entry, entry[5].equals("-") ? null : table(entry[5]), numbers(entry));
+            TABLES.put(name, table);
+        }
+        return table;
     }
 }

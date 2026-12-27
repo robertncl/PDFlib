@@ -40,9 +40,11 @@ class PageTextTest {
                 assertEquals(text, pdf.open().extractText(0), name);
                 count++;
             } else if (parts[0].matches("[0-9]+")) {
-                String data = rest.startsWith("stream ") ? rest.substring(7) : null;
-                pdf.put(Integer.parseInt(parts[0]),
-                        data == null ? rest : "<</Length " + data.length() + ">>stream\n" + data + "\nendstream");
+                int start = rest.indexOf("stream ");
+                String data = start >= 0 ? rest.substring(start + 7) : "";
+                String entries = start > 0 ? rest.substring(2, start - 3) : "";
+                pdf.put(Integer.parseInt(parts[0]), start < 0 ? rest
+                        : "<<" + entries + "/Length " + data.length() + ">>stream\n" + data + "\nendstream");
             }
         }
         assertTrue(count > 0);

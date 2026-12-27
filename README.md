@@ -32,7 +32,7 @@ same calls produce byte-identical files in every language.
 | Digital signatures: sign (PAdES B-B; RSA PKCS #1 v1.5, RSA-PSS, or ECDSA on P-256/P-384/P-521) and verify; RFC 3161 time stamps on signatures (B-T) and documents; validation data in a DSS (B-LT, B-LTA); certification (DocMDP) | ✅ | ✅ | ✅ |
 | Tables: wrapped cells, column and row spans, repeated headers, page breaks, rows split across pages | ✅ | ✅ | ✅ |
 | Barcodes: Code 128, QR Code | ✅ | ✅ | ✅ |
-| Text extraction from predefined CJK CMaps (Shift-JIS, EUC, GBK, GB 18030, Big5, UHC, UTF-8/16/32) | ✅ | ✅ | ✅ |
+| Text extraction from Chinese, Japanese and Korean fonts without ToUnicode: Adobe's CMaps and character collections | ✅ | ✅ | ✅ |
 | Tagged PDF: structure tree, reading order, alternate text, artifacts, language; links, annotations and form fields | ✅ | ✅ | ✅ |
 | Reading the structure tree and the text of its elements; role maps | ✅ | ✅ | ✅ |
 | Tagging what is added to an existing tagged file | ✅ | ✅ | ✅ |
@@ -144,7 +144,8 @@ comes from ToUnicode maps when a font has one; otherwise from the font's
 encoding (Standard, WinAnsi, MacRoman, those of Symbol and ZapfDingbats, with
 `Differences` and the names of the Adobe Glyph List, of TeX fonts, and made of
 others, such as `f_i`, `a.sc`, `uniXXXX` and `uXXXXX`). Composite (Type 0) fonts
-are read through their embedded CMaps and Identity-H/V. Where the encoding of a
+are read through their CMap, in the file or known by its name, and the text of
+their character collection (see below). Where the encoding of a
 simple font says nothing, the code is taken for text, and a font that the page
 lacks is read as Helvetica, as viewers show it.
 
@@ -156,25 +157,22 @@ it. The order is worked out from the letters on the line, as a PDF does not reco
 that mixes both directions can come out differently from how it was written. `extract_chunks` gives
 the characters from left to right, as they are drawn.
 
-Without a ToUnicode map, text in the predefined CJK CMaps (ISO 32000-1 Table 118) is also read:
+Chinese, Japanese and Korean fonts often have no ToUnicode map, but name a CMap or a character
+collection that readers have to know. The library has tables for these, made from Adobe's files
+(see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)) and the same in all three languages:
 
-- Unicode: UCS-2, UTF-16, UTF-8, UTF-32;
-- Shift-JIS (`90ms-RKSJ-H` and the other RKSJ CMaps) and EUC-JP;
-- the 7-bit JIS, GB and KSC forms (`H`, `GB-H`, `KSC-H`);
-- GBK and GB 18030;
-- Big Five, including HKSCS;
-- Korean EUC and UHC.
+- the CMaps in ISO 32000-1 Table 118 and the others that Adobe has: Unicode (UCS-2, UTF-8, UTF-16
+  and UTF-32), Shift-JIS, EUC, JIS, GB 2312, GBK, GB 18030, Big Five with the characters of Hong
+  Kong, CNS 11643, KS X 1001, UHC and Johab;
+- the text of the characters in the collections Adobe-Japan1, GB1, CNS1, Korea1 and KR, for fonts
+  that have Identity-H, or a CMap in the file.
 
-The codes are split by the encoding's byte structure and decoded with the platform's own codecs:
-Python codecs, Java charsets, .NET code pages. So no Adobe CMap data ships with the library. The
-three languages give the same text, and PDFBox and PdfPig agree on the CMaps they support. .NET
-has no HKSCS code page, so it reads HKSCS CMaps as plain Big Five.
+A CMap in the file may be based on another one (`UseCMap`). Characters for vertical writing, such as
+turned brackets, are read as the ordinary ones. The tables add 0.3 MB to a package, and each is
+loaded when a font first needs it.
 
-The CID of each code is not known without the CMap data, so glyph widths there fall back to the
-font's default width. That only affects how spaces between words are inferred.
-
-Not yet: CNS-EUC and Johab CMaps; Identity-H fonts with neither ToUnicode nor an embedded `cmap`,
-which need Adobe's CID-to-Unicode tables; Type 3 glyph
+Not yet: Identity-H fonts with neither ToUnicode nor one of these collections; vertical lines, whose
+text is read but placed as if it were horizontal; Type 3 glyph
 procedures, and text in annotations. Marked content with an `ActualText` gives that text in
 place of what its glyphs map to. For untrusted
 files, the work for one page is capped at two million content operators and

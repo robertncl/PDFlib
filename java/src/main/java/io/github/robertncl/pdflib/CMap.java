@@ -1,21 +1,23 @@
 package io.github.robertncl.pdflib;
 
-import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.HexFormat;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * What extraction needs from a CMap (ISO 32000-1:2008, 9.7.5 and 9.10.3): how many bytes each
- * code of a composite font has, which CIDs the codes stand for, and their text (ToUnicode).
+ * code of a composite font has, which CIDs the codes stand for, and their text (ToUnicode). They
+ * are in the file, or known by their names.
  *
  * <p>A CMap may map ranges of any length and any number of times over, so ranges are kept as they
  * are and looked up, not written out code by code. Codes are given by their {@link #key}.
  */
-final class CMap {
+class CMap {
 
     /**
      * The most operations of a CMap that are read, with one more for every two objects in their
@@ -37,6 +39,7 @@ final class CMap {
     private final Map<Long, Long> cids = new HashMap<>();
     private final List<long[]> cidRanges = new ArrayList<>(); // the first and last code, and the CID of the first
     private Ranges findCid;
+    private CMap base;
 
     /**
      * A range of codes, how long the list of texts was before it (the last entry for a code counts),
@@ -147,32 +150,42 @@ final class CMap {
         private final List<byte[][]> ranges = new ArrayList<>();
         /** The size of all codes; 0 if they differ. */
         int only = 2;
-        private long[][][] having; // for each place in a code and each byte, the ranges that have the byte there, as bits
-        private long[][] sized; // and those of each size
+        private Bits bits; // set at once, when it is first needed, as threads share the CMaps known by name
+
+        /** For each place in a code and each byte, the ranges that have the byte there, as bits; and those of each size. */
+        private record Bits(long[][][] having, long[][] sized) {
+        }
+
+        /** Adds the ranges of another CMap. */
+        void include(CodeSpaces spaces) {
+            for (byte[][] range : spaces.ranges) {
+                add(range[0], range[1]);
+            }
+        }
 
         void add(byte[] low, byte[] high) {
             if (ranges.size() < MAX_CODE_SPACES) {
                 ranges.add(new byte[][] {low, high});
                 only = ranges.size() == 1 || only == low.length ? low.length : 0;
-                having = null;
+                bits = null;
             }
         }
 
-        private void prepare() {
+        private Bits prepare() {
             int words = (ranges.size() + 63) / 64;
-            sized = new long[5][words];
-            long[][][] found = new long[4][256][words];
+            long[][] sized = new long[5][words];
+            long[][][] having = new long[4][256][words];
             for (int i = 0; i < ranges.size(); i++) {
                 byte[] low = ranges.get(i)[0];
                 byte[] high = ranges.get(i)[1];
                 sized[low.length][i / 64] |= 1L << i;
                 for (int place = 0; place < low.length; place++) {
                     for (int b = low[place] & 0xFF; b <= (high[place] & 0xFF); b++) {
-                        found[place][b][i / 64] |= 1L << i;
+                        having[place][b][i / 64] |= 1L << i;
                     }
                 }
             }
-            having = found;
+            return new Bits(having, sized);
         }
 
         /** How many bytes the code at {@code data[pos]} has. */
@@ -180,13 +193,16 @@ final class CMap {
             if (only != 0) {
                 return only;
             }
-            if (having == null) {
-                prepare();
+            Bits known = bits;
+            if (known == null) {
+                known = prepare();
+                bits = known;
             }
+            long[][] sized = known.sized;
             long[] found = new long[sized[0].length]; // the ranges that have the bytes so far
             Arrays.fill(found, -1);
             for (int place = 0; place < 4 && pos + place < data.length; place++) {
-                long[] now = having[place][data[pos + place] & 0xFF].clone();
+                long[] now = known.having[place][data[pos + place] & 0xFF].clone();
                 for (int i = 0; i < now.length; i++) {
                     now[i] &= found[i];
                 }
@@ -217,8 +233,27 @@ final class CMap {
         }
     }
 
+    /** Takes what this CMap does not give from another one (9.7.5.3), if there is one. */
+    private void use(CMap other) {
+        if (other != null && base == null) {
+            base = other;
+            spaces.include(other.spaces);
+        }
+    }
+
+    /** The character collection of its CIDs, if it is known by the CMap's name, else null. */
+    Cjk.Collection collection() {
+        return base != null ? base.collection() : null;
+    }
+
     static CMap parse(byte[] data) {
+        return parse(data, null);
+    }
+
+    /** Reads a CMap, which may be based on another one. */
+    static CMap parse(byte[] data, CMap base) {
         CMap cmap = new CMap();
+        cmap.use(base);
         ContentReader content = new ContentReader(data);
         while (content.next()) {
             int work = cmap.work + 1 + content.size / 2;
@@ -274,6 +309,11 @@ final class CMap {
                         }
                     }
                 }
+                case "usecmap" -> {
+                    if (!args.isEmpty() && args.get(args.size() - 1) instanceof PdfName name) {
+                        cmap.use(predefined(name.getValue()));
+                    }
+                }
                 default -> {
                 }
             }
@@ -314,7 +354,12 @@ final class CMap {
                 }
             }
         }
-        return null;
+        return base != null ? base.text(size, code) : null;
+    }
+
+    /** The text of a code of a font that has this CMap as its encoding, or null: only predefined ones give it. */
+    String encodedText(int size, long code) {
+        return base != null && ownCid(key(size, code)) < 0 ? base.encodedText(size, code) : null;
     }
 
     private String entry(long key) {
@@ -345,6 +390,11 @@ final class CMap {
 
     /** The CID of a code, or -1 if the CMap does not give it. */
     long cid(long key) {
+        long cid = ownCid(key);
+        return cid < 0 && base != null ? base.cid(key) : cid;
+    }
+
+    private long ownCid(long key) {
         Long cid = cids.get(key);
         if (cid != null) {
             return cid;
@@ -358,7 +408,115 @@ final class CMap {
                 return cidRanges.get(which)[2] + key - cidRanges.get(which)[0];
             }
         }
-        return -1;
+        // Some files have the operators for text in their encodings: these are then CIDs too.
+        String text = entry(key);
+        return text != null && !text.isEmpty() && text.length() == Character.charCount(text.codePointAt(0)) ? text.codePointAt(0) : -1;
+    }
+
+    /** Identity-H and Identity-V: codes of two bytes that are CIDs. */
+    static final CMap IDENTITY = new CMap() {
+        @Override
+        long cid(long key) {
+            return key & 0xFFFFFFFFL;
+        }
+    };
+
+    /** A CMap for Chinese, Japanese or Korean that is known by its name (9.7.5.2). */
+    private static final class Predefined extends CMap {
+        // UniJIS-UTF8-H, UniJIS-UTF16-H and UniJIS-UTF32-H have one table. Those with UCS2 in their names have
+        // others, but files may have codes of four bytes for them too.
+        private static final String[] UTF8 = {"00-7F", "C080-DFBF", "E08080-EFBFBF", "F0808080-F7BFBFBF"};
+        private static final String[] UTF16 = {"0000-D7FF", "D800DC00-DBFFDFFF", "E000-FFFF"};
+
+        private final Cjk.Table table;
+        private final Cjk.Table plain;
+        private final Cjk.Collection collection;
+        private final int unit; // the bits of a unit, if the codes are the characters themselves in UTF-8, UTF-16 or UTF-32
+
+        Predefined(String name, Cjk.Table table) {
+            this.table = table;
+            // What a glyph for vertical writing means is what the horizontal one means: some arrows are drawn turned.
+            plain = name.endsWith("V") && table.base != null ? table.base : table;
+            collection = Cjk.collection(table.collection);
+            unit = !name.startsWith("Uni") ? 0 : name.contains("UTF8") ? 8 : name.contains("UTF32") ? 32 : 16;
+            for (String range : unit == 8 ? UTF8 : unit == 16 ? UTF16 : table.spaces) {
+                String[] ends = range.split("-");
+                spaces.add(HexFormat.of().parseHex(ends[0]), HexFormat.of().parseHex(ends[1]));
+            }
+        }
+
+        @Override
+        Cjk.Collection collection() {
+            return collection;
+        }
+
+        /** The code of the character in Unicode, or the code itself; -1 if there is no such character. */
+        private long character(int size, long code) {
+            if (unit == 0) {
+                return code;
+            }
+            long value = code;
+            long least = 0;
+            if (unit == 8 && size > 1) {
+                value = code >> 8 * (size - 1) ^ 0xFF00 >> size & 0xFF; // without the ones that say how many bytes there are
+                if (value >= 0x80 >> size) {
+                    return -1;
+                }
+                for (int shift = 8 * (size - 2); shift >= 0; shift -= 8) {
+                    if ((code >> shift & 0xC0) != 0x80) {
+                        return -1;
+                    }
+                    value = value << 6 | code >> shift & 0x3F;
+                }
+                least = size == 2 ? 0x80 : size == 3 ? 0x800 : 0x10000;
+            } else if (unit == 16 && size == 4) {
+                if (code >> 26 != 0x36 || (code >> 10 & 0x3F) != 0x37) { // not two surrogates, a high and a low one
+                    return -1;
+                }
+                value = 0x10000 + ((code >> 16 & 0x3FF) << 10 | code & 0x3FF);
+            } else if (unit != 8 * size || unit == 8 && code >= 0x80) {
+                return -1;
+            }
+            return value < least || value > 0x10FFFF || value >= 0xD800 && value <= 0xDFFF ? -1 : value;
+        }
+
+        @Override
+        long cid(long key) {
+            long code = character((int) (key >> 32), key & 0xFFFFFFFFL);
+            return code >= 0 ? table.cid(code) : -1;
+        }
+
+        /** The text of a code: the character that it is or that its CID stands for, or U+FFFD if there is none. */
+        @Override
+        String encodedText(int size, long code) {
+            long character = character(size, code);
+            if (character < 0) {
+                return "\uFFFD";
+            }
+            String itself = unit != 0 ? Character.toString((int) character) : "\uFFFD";
+            boolean isPrivate = character >= 0xE000 && character <= 0xF8FF || character >= 0xF0000;
+            if (unit != 0 && character >= 32 && !isPrivate) {
+                return itself;
+            }
+            String text = collection != null ? collection.text(plain.cid(character)) : "";
+            return text.isEmpty() ? itself : text;
+        }
+    }
+
+    private static final Map<String, CMap> PREDEFINED = new ConcurrentHashMap<>(
+            Map.of("Identity-H", IDENTITY, "Identity-V", IDENTITY));
+
+    /** The predefined CMap with this name (9.7.5.2, Table 118), or null if there is none. */
+    static CMap predefined(String name) {
+        CMap cmap = PREDEFINED.get(name);
+        if (cmap == null) {
+            Cjk.Table table = Cjk.table(name.replace("UTF8", "UTF32").replace("UTF16", "UTF32"));
+            if (table != null) {
+                cmap = new Predefined(name, table);
+                PREDEFINED.put(name, cmap);
+            }
+        }
+        return cmap;
     }
 
     /** The bytes of a code, or null if this is not one. */
@@ -418,6 +576,7 @@ final class CMap {
 
         private final PdfReader reader;
         private final Map<PdfStream, Entry> entries = new IdentityHashMap<>();
+        private final Map<PdfStream, Entry> bases = new IdentityHashMap<>(); // those of other CMaps, read without their own
         private int work;
 
         Kept(PdfReader reader) {
@@ -425,26 +584,43 @@ final class CMap {
         }
 
         Entry get(PdfStream stream) {
-            Entry entry = entries.get(stream);
+            return get(stream, false);
+        }
+
+        private Entry get(PdfStream stream, boolean isBase) {
+            Map<PdfStream, Entry> kept = isBase ? bases : entries;
+            Entry entry = kept.get(stream);
             if (entry != null && entry.raw() == stream.raw()) {
                 return entry;
             }
-            try {
-                byte[] data = reader.decodeStream(stream);
-                entry = new Entry(stream.raw(), parse(data), data.length);
-            } catch (PdfException e) {
-                entry = new Entry(stream.raw(), null, 0);
-            }
+            entry = read(stream, isBase);
             int added = 1 + (entry.cmap() != null ? entry.cmap().work : 0);
             if (work + added > KEPT) {
                 entries.clear();
+                bases.clear();
                 work = 0;
             }
             if (added <= KEPT) {
-                entries.put(stream, entry);
+                kept.put(stream, entry);
                 work += added;
             }
             return entry;
+        }
+
+        private Entry read(PdfStream stream, boolean isBase) {
+            try {
+                byte[] data = reader.decodeStream(stream);
+                PdfObject use = reader.resolve(stream.getDictionary().get("UseCMap"));
+                Entry base = new Entry(null, use instanceof PdfName name ? predefined(name.getValue()) : null, 0);
+                if (use instanceof PdfStream other && !isBase) {
+                    base = get(other, true);
+                }
+                CMap cmap = parse(data, base.cmap());
+                cmap.work += base.cmap() != null ? base.cmap().work : 0;
+                return new Entry(stream.raw(), cmap, data.length + base.size());
+            } catch (PdfException e) {
+                return new Entry(stream.raw(), null, 0);
+            }
         }
     }
 }

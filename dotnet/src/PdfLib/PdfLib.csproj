@@ -14,6 +14,7 @@
 
   <ItemGroup>
     <InternalsVisibleTo Include="PdfLib.Tests" />
+    <EmbeddedResource Include="cjk.bin" LogicalName="PdfLib.cjk.bin" />
   </ItemGroup>
 
   <ItemGroup>

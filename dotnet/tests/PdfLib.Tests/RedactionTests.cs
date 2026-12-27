@@ -137,6 +137,17 @@ public class RedactionTests
     }
 
     [Fact]
+    public void TextOfACjkFontLiesWhereTheWidthsOfItsCidsSay()
+    {
+        const string content = "BT /F0 10 Tf 20 90 Td (AB 12345 CD) Tj ET"; // each letter is 5 wide, and not 10, as the default is
+        var editor = new Editor(new SharedObjectsTests.Pdf { Page = "/Contents 5 0 R/Resources<</Font<</F0 20 0 R>>>>" }
+            .Put(5, $"<</Length {content.Length}>>stream\n{content}\nendstream")
+            .Put(20, "<</Type/Font/Subtype/Type0/Encoding/90ms-RKSJ-H/DescendantFonts[<</W[231 632 500]>>]>>").Open());
+        editor.Page(0).Redact(35.5, 85, 24, 15);
+        Assert.Equal("AB  CD", new PdfReader(editor.ToBytes()).ExtractText(0));
+    }
+
+    [Fact]
     public void HostileContent()
     {
         // A form that draws itself, and deep nesting: drawn no more where they reach an area.
