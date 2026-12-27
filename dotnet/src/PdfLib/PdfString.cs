@@ -27,6 +27,22 @@ public sealed class PdfString : PdfObject, IEquatable<PdfString>
     /// <summary>PDFDocEncoding (Annex D.3): Latin-1 except for these codes.</summary>
     private static readonly char[] PdfDoc = BuildPdfDoc();
 
+    /// <summary><paramref name="text"/> in PDFDocEncoding, or null if it has a character that is not in it.</summary>
+    internal static byte[]? ToPdfDoc(string text)
+    {
+        var output = new byte[text.Length];
+        for (int i = 0; i < output.Length; i++)
+        {
+            int code = text[i] == '\ufffd' ? -1 : Array.IndexOf(PdfDoc, text[i]);
+            if (code < 0)
+            {
+                return null;
+            }
+            output[i] = (byte)code;
+        }
+        return output;
+    }
+
     private static char[] BuildPdfDoc()
     {
         var table = new char[256];

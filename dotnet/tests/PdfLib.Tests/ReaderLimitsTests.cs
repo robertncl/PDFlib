@@ -77,14 +77,14 @@ public class ReaderLimitsTests
     [Fact]
     public void ADamagedObjectIsReadOnce()
     {
-        PdfReader reader = new SharedObjectsTests.Pdf().Put(5000, "[" + Times("1 ", 100_000) + ")]")
+        PdfReader reader = new SharedObjectsTests.Pdf().Put(5000, "[" + Times("1 ", 100_000) + "(")
             .Put(6000, 2000, i => "<</Length 5000 0 R>>stream\nabc\nendstream").Open();
         for (int i = 0; i < 2000; i++)
         {
             Assert.Equal(B("abc"), ((PdfStream)reader.Get(6000 + i)).Data);
         }
         var error = Assert.Throws<PdfSyntaxException>(() => reader.Get(5000));
-        Assert.Matches(@"^unexpected '\)' \(at byte \d+\)$", error.Message);
+        Assert.Matches(@"^unterminated string \(at byte \d+\)$", error.Message);
         for (int i = 0; i < 1000; i++)
         {
             var again = Assert.Throws<PdfSyntaxException>(() => reader.Get(5000));

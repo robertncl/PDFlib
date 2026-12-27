@@ -3,7 +3,9 @@
 
 The parser accepts a few common deviations from the spec, as other readers
 do: a stream keyword followed by a lone CR, a stream whose Length is wrong,
-and a missing ``endobj``.
+and a missing ``endobj``. An object that is damaged otherwise is an error; the
+reader then reads it once more and leaves out what makes no sense
+(:attr:`Parser.lenient`).
 """
 
 from __future__ import annotations
@@ -54,6 +56,11 @@ _NAME_RUN = re.compile(rb"[^\x00\t\n\x0c\r ()<>\[\]{}/%#]*")
 _STRING_RUN = re.compile(rb"[^\\()\r]*")
 _HEX_RUN = re.compile(rb"[0-9a-fA-F\x00\t\n\x0c\r ]*")
 _HEX_WHITESPACE = b"\x00\t\n\x0c\r "
+_NOT_HEX = bytes(set(range(256)) - _HEX)
+# A number with something else around it, such as --5, 1.2.3 or 20endobj.
+_DAMAGED_NUMBER = re.compile(rb"[+-]*([0-9]*)(\.[0-9]*)?")
+#: Words that an array or a dictionary cannot go on after.
+_END_WORDS = (b"endobj", b"stream", b"endstream")
 
 
 class Parser:
@@ -81,6 +88,16 @@ class Parser:
         self.left = 1 << 62
         #: Whether this is a content stream, or a CMap: words in an array that are not objects are left out.
         self.content = False
+        #: Whether to leave out what is not an object, for an object that cannot be read otherwise.
+        self.lenient = False
+        #: Whether :meth:`parse_indirect` came past the object's header.
+        self.in_object = False
+
+    def reset(self, pos: int) -> None:
+        """Read again from ``pos``, in lenient mode. What may still be read stays what is left."""
+        self.pos = pos
+        self._depth = 0
+        self.lenient = True
 
     # -- lexical level ---------------------------------------------------
 
@@ -179,10 +196,64 @@ class Parser:
         number = _parse_number(token)
         return PdfReal(0.0) if number is _OUT_OF_RANGE else number
 
+    def parse_damaged(self) -> PdfObject | None:
+        """In lenient mode: the object here, or None for something that is not one, which is passed over
+        unless it is a word that ends the object."""
+        self.skip_whitespace()
+        if self.pos >= self.end:
+            raise self.error("unexpected end of data")
+        c = self.data[self.pos]
+        if c in b"/(<[":
+            return self.parse_object()
+        if c in DELIMITERS:
+            self.pos += 1
+            return None
+        start = self.pos
+        token = self.read_token()
+        if token in (b"true", b"false", b"null"):
+            return TRUE if token == b"true" else FALSE if token == b"false" else NULL
+        if token in _END_WORDS:
+            self.pos = start
+            return None
+        number = _parse_number(token)
+        if number is None:
+            found = _DAMAGED_NUMBER.match(token)
+            assert found is not None
+            digits = found[1] + (found[2] or b"")
+            if digits in (b"", b"."):
+                return None
+            if token[found.end() : found.end() + 1].isalpha():  # a word without white space before it
+                self.pos = start + found.end()
+            number = _parse_number((b"-" if b"-" in token[: found.start(1)] else b"") + digits)
+        elif isinstance(number, PdfInteger) and number.value > 0:
+            return self._try_reference(number.value) or number
+        return PdfReal(0.0) if number is _OUT_OF_RANGE else number
+
+    def _cut_off(self) -> bool:
+        """In lenient mode, whether an array or a dictionary ends here for want of its own end."""
+        if self.pos >= self.end:
+            return True
+        saved = self.pos
+        token = self.read_token() if self.data[saved] in b"es" else b""
+        self.pos = saved
+        return token in _END_WORDS
+
     def _try_reference(self, number: int) -> PdfReference | None:
         """After an integer, look ahead for ``g R``; rewind if it is not there."""
         saved = self.pos
         generation = self.read_token()
+        if self.lenient:  # the R may stick to the generation, or to what follows it
+            found = re.match(rb"([0-9]{1,5})(R?)", generation)
+            if found and (found[2] or found.end() == len(generation)) and int(found[1]) <= 65535 and number <= 2**31 - 1:
+                if found[2]:
+                    self.pos += found.end() - len(generation)
+                    return PdfReference(number, int(found[1]))
+                self.skip_whitespace()
+                if self.data.startswith(b"R", self.pos, self.end):
+                    self.pos += 1
+                    return PdfReference(number, int(found[1]))
+            self.pos = saved
+            return None
         if generation.isdigit() and len(generation) <= 5 and int(generation) <= 65535 and self.read_token() == b"R":
             if number <= 2**31 - 1:
                 return PdfReference(number, int(generation))
@@ -207,6 +278,8 @@ class Parser:
             else:
                 raw.append(0x23)
                 self.pos += 1
+        if 0 in raw and self.lenient:
+            raw = raw.replace(b"\x00", b"")
         if 0 in raw:
             raise self.error("a name cannot contain a null byte (#00)", start)
         return PdfName(_decode_name(bytes(raw)))
@@ -269,6 +342,13 @@ class Parser:
         data, n = self.data, self.end
         start = self.pos
         self.pos += 1  # skip '<'
+        if self.lenient:
+            end = data.find(b">", self.pos, n)
+            if end < 0:
+                raise self.error("unterminated hex string", start)
+            digits = data[self.pos : end].translate(None, _NOT_HEX)
+            self.pos = end + 1
+            return PdfString(bytes.fromhex((digits + b"0" * (len(digits) % 2)).decode("ascii")), hex=True)
         end = _HEX_RUN.match(data, self.pos, n).end() if self.pos < n else self.pos
         digits = bytearray(data[self.pos : end].translate(None, _HEX_WHITESPACE))
         self.pos = end
@@ -299,6 +379,9 @@ class Parser:
         array = PdfArray()
         while True:
             self.skip_whitespace()
+            if self.lenient and (self._cut_off() or self.data.startswith(b">>", self.pos, self.end)):
+                self._depth -= 1
+                return array
             if self.pos >= self.end:
                 raise self.error("unterminated array", start)
             c = self.data[self.pos]
@@ -307,7 +390,11 @@ class Parser:
                 self._depth -= 1
                 return array
             self._count()
-            if not self.content or c in b"/(<[":
+            if self.lenient:
+                item = self.parse_damaged()
+                if item is not None:
+                    array.append(item)
+            elif not self.content or c in b"/(<[":
                 array.append(self.parse_object())
             elif c in DELIMITERS:
                 self.pos += 1
@@ -323,16 +410,29 @@ class Parser:
         dictionary = PdfDictionary()
         while True:
             self.skip_whitespace()
+            if self.lenient and self._cut_off():
+                self._depth -= 1
+                return dictionary
             if self.pos >= self.end:
                 raise self.error("unterminated dictionary", start)
             if self.data.startswith(b">>", self.pos, self.end):
                 self.pos += 2
                 self._depth -= 1
                 return dictionary
+            if self.data[self.pos] != 0x2F and self.lenient:
+                self._count()
+                self.parse_damaged()
+                continue
             if self.data[self.pos] != 0x2F:
                 raise self.error("dictionary key is not a name")
             self._count()
             key = self._parse_name()
+            if self.lenient:
+                if not self.at_end() and not self.data.startswith(b">>", self.pos, self.end):
+                    value = self.parse_damaged()
+                    if value is not None:
+                        dictionary[key] = value
+                continue
             dictionary[key] = self.parse_object()
 
     # -- indirect objects --------------------------------------------------
@@ -351,7 +451,12 @@ class Parser:
         if expected is not None and number != expected:
             raise self.error(f"expected object {expected}, found {number}", start)
         self.expect_keyword(b"obj")
-        obj = self.parse_object()
+        self.in_object = True
+        if not self.lenient:
+            obj = self.parse_object()
+        else:
+            found = None if self.at_end() else self.parse_damaged()
+            obj = NULL if found is None else found
         saved = self.pos
         token = self.read_token()
         if token == b"stream":

@@ -48,12 +48,12 @@ def test_object_streams_that_do_not_fit_in_memory_together():
 
 
 def test_a_damaged_object_is_read_once():
-    reader = PdfReader(pdf({5000: "[" + "1 " * 100_000 + ")]", **{
+    reader = PdfReader(pdf({5000: "[" + "1 " * 100_000 + "(", **{
         6000 + i: "<</Length 5000 0 R>>stream\nabc\nendstream" for i in range(2000)}}))
     assert all(reader.get(6000 + i).data == b"abc" for i in range(2000))
     errors = set()
     for _ in range(1000):
-        with pytest.raises(PdfSyntaxError, match=r"^unexpected '\)' \(at byte \d+\)$") as error:
+        with pytest.raises(PdfSyntaxError, match=r"^unterminated string \(at byte \d+\)$") as error:
             reader.get(5000)
         errors.add((str(error.value), error.value.offset))
     assert len(errors) == 1

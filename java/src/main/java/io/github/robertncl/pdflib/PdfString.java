@@ -47,6 +47,22 @@ public final class PdfString extends PdfObject {
     /** PDFDocEncoding (Annex D.3): Latin-1 except for these codes. */
     private static final char[] PDF_DOC = pdfDocEncoding();
 
+    /** {@code text} in PDFDocEncoding, or null if it has a character that is not in it. */
+    static byte[] pdfDoc(String text) {
+        byte[] out = new byte[text.length()];
+        for (int i = 0; i < out.length; i++) {
+            int code = 0;
+            while (code < 256 && (PDF_DOC[code] != text.charAt(i) || PDF_DOC[code] == '\ufffd')) {
+                code++;
+            }
+            if (code == 256) {
+                return null;
+            }
+            out[i] = (byte) code;
+        }
+        return out;
+    }
+
     private static char[] pdfDocEncoding() {
         char[] table = new char[256];
         for (int i = 0; i < 256; i++) {

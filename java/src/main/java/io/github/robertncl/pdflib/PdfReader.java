@@ -65,14 +65,14 @@ public final class PdfReader {
     }
 
     /** What an exception said, without its stack trace, which takes much more memory. */
-    private record Failure(String message, long offset, boolean unsupported) {
+    private record Failure(String message, long offset, boolean unsupported, boolean password) {
         Failure(PdfException e) {
             this(e.getMessage(), e instanceof PdfSyntaxException syntax ? syntax.getOffset() : -1,
-                    e instanceof PdfUnsupportedException);
+                    e instanceof PdfUnsupportedException, e instanceof PdfPasswordException);
         }
 
         PdfException exception() {
-            return unsupported ? new PdfUnsupportedException(message) : PdfSyntaxException.again(message, offset);
+            return password ? new PdfPasswordException(message) : unsupported ? new PdfUnsupportedException(message) : PdfSyntaxException.again(message, offset);
         }
     }
 
@@ -171,11 +171,12 @@ public final class PdfReader {
     private PdfReader(byte[] data, Object credential) {
         this.data = data.clone();
         int header = Parser.indexOf(this.data, "%PDF-".getBytes(StandardCharsets.US_ASCII), 0);
-        if (header < 0 || header > 1024) {
+        boolean found = header >= 0 && header <= 1024;
+        if (!found && !OBJECT_HEADER.matcher(new String(this.data, StandardCharsets.ISO_8859_1)).find()) {
             throw new PdfSyntaxException("not a PDF file: no %PDF- header");
         }
         int end = Math.min(this.data.length, header + 8);
-        headerVersion = new String(this.data, header + 5, end - header - 5, StandardCharsets.ISO_8859_1);
+        headerVersion = found ? new String(this.data, header + 5, end - header - 5, StandardCharsets.ISO_8859_1) : "1.7";
         bounds = new long[] {this.data.length};
         objectsLeft = COMPRESSED_OBJECTS + COMPRESSED_PER_BYTE * (long) this.data.length;
         decodingLeft = DECODED_BYTES + DECODED_PER_BYTE * (long) this.data.length;
@@ -223,7 +224,7 @@ public final class PdfReader {
         if (encryptRef instanceof PdfReference ref) {
             encryptNumber = ref.getNumber();
         }
-        if (!(resolve(encryptRef) instanceof PdfDictionary encrypt)) {
+        if (!(direct(encryptRef, 5, new HashMap<>()) instanceof PdfDictionary encrypt)) {
             throw new PdfSyntaxException("the encryption dictionary is missing");
         }
         byte[] fileId = new byte[0];
@@ -234,8 +235,43 @@ public final class PdfReader {
         security = SecurityHandler.open(encrypt, fileId, credential);
         // Objects read so far (to find the catalog or the encryption dictionary) were not decrypted.
         forgetObjects();
+        if (repaired) { // nor were the object streams, so what is in them was not found
+            rebuild();
+        }
         pages = null;
         pageList = null;
+    }
+
+    private record AtDepth(int number, int depth) {
+    }
+
+    /**
+     * {@code obj} with what it refers to in place of the references, down to {@code depth} levels.
+     * {@code done} keeps each object that was looked up, as many can refer to one.
+     */
+    private PdfObject direct(PdfObject obj, int depth, Map<AtDepth, PdfObject> done) {
+        AtDepth key = obj instanceof PdfReference ref ? new AtDepth(ref.getNumber(), depth) : null;
+        if (key != null && done.containsKey(key)) {
+            return done.get(key);
+        }
+        PdfObject value = resolve(obj);
+        if (depth > 0 && value instanceof PdfDictionary dictionary) {
+            PdfDictionary copy = new PdfDictionary();
+            for (Map.Entry<String, PdfObject> entry : dictionary.entries().entrySet()) {
+                copy.put(entry.getKey(), direct(entry.getValue(), depth - 1, done));
+            }
+            value = copy;
+        } else if (depth > 0 && value instanceof PdfArray array) {
+            PdfArray copy = new PdfArray();
+            for (PdfObject item : array.items()) {
+                copy.add(direct(item, depth - 1, done));
+            }
+            value = copy;
+        }
+        if (key != null) {
+            done.put(key, value);
+        }
+        return value;
     }
 
     private void forgetObjects() {
@@ -311,6 +347,12 @@ public final class PdfReader {
 
     public PdfDictionary getCatalog() {
         PdfObject root = resolve(trailer.get("Root"));
+        if (!(root instanceof PdfDictionary dictionary && dictionary.containsKey("Pages"))) {
+            if (!repaired) {
+                rebuild();
+            }
+            root = resolve(trailer.get("Root")); // another, if the file was repaired just now
+        }
         if (!(root instanceof PdfDictionary)) {
             throw new PdfSyntaxException("the document catalog is missing");
         }
@@ -557,6 +599,56 @@ public final class PdfReader {
     }
 
     private List<PageEntry> findPages() {
+        boolean before = repaired;
+        List<PageEntry> pages = readPageTree();
+        if (!pages.isEmpty()) {
+            return pages;
+        }
+        PdfObject tree = resolve(getCatalog().get("Pages"));
+        PdfObject count = tree instanceof PdfDictionary dictionary ? resolve(dictionary.get("Count")) : null;
+        if (count instanceof PdfInteger number && number.getValue() <= 0) {
+            return pages; // none, as the file says
+        }
+        if (!before) {
+            if (!repaired) {
+                rebuild();
+            }
+            pages = readPageTree();
+        }
+        return pages.isEmpty() ? pagesWithoutTree() : pages;
+    }
+
+    /**
+     * The pages of a file whose page tree is lost, by their object numbers. They get a tree again, for what
+     * goes by that, such as saving the file.
+     */
+    private List<PageEntry> pagesWithoutTree() {
+        List<PageEntry> pages = new ArrayList<>();
+        PdfArray kids = new PdfArray();
+        PdfName type = new PdfName("Page");
+        for (int number : getObjectNumbers()) {
+            PdfObject obj;
+            try {
+                obj = get(number);
+            } catch (PdfException e) {
+                continue;
+            }
+            if (obj instanceof PdfDictionary page && type.equals(page.get("Type"))) {
+                pages.add(new PageEntry(new PdfReference(number), page));
+                kids.add(new PdfReference(number));
+            }
+        }
+        long number = entries.keySet().stream().mapToLong(Integer::longValue).max().orElse(0) + 1;
+        if (!pages.isEmpty() && number <= Integer.MAX_VALUE) {
+            entries.put((int) number, Entry.inUse(0));
+            cache.put((int) number, new PdfDictionary().put("Type", new PdfName("Pages")).put("Kids", kids)
+                    .put("Count", pages.size()));
+            getCatalog().put("Pages", new PdfReference((int) number));
+        }
+        return pages;
+    }
+
+    private List<PageEntry> readPageTree() {
         List<PageEntry> pages = new ArrayList<>();
         Set<Integer> visited = new HashSet<>();
         Set<PdfObject> lists = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>()); // nodes can share one
@@ -603,7 +695,7 @@ public final class PdfReader {
         try {
             return parseAt(entry.offset(), number);
         } catch (PdfException e) {
-            if (repaired) {
+            if (repaired || e instanceof PdfPasswordException) {
                 throw e;
             }
         }
@@ -618,7 +710,16 @@ public final class PdfReader {
             throw new PdfSyntaxException("object " + number + " offset is outside the file", offset);
         }
         Parser parser = new Parser(data, (int) offset, this::resolveLength, (int) nextBound(bounds, offset));
-        Parser.IndirectObject found = parser.parseIndirect(number);
+        Parser.IndirectObject found;
+        try {
+            found = parser.parseIndirect(number);
+        } catch (PdfSyntaxException e) {
+            if (!parser.inObject || !repaired) { // until then, its end may be a wrong one
+                throw e;
+            }
+            parser.reset((int) offset);
+            found = parser.parseIndirect(number);
+        }
         if (security != null && number != encryptNumber) {
             return security.decryptObject(found.object(), number, found.generation());
         }
@@ -676,15 +777,22 @@ public final class PdfReader {
         long limit = Math.min(end, position + BYTES_PER_OBJECT * left);
         Parser parser = new Parser(stream.data(), (int) (long) position, null, (int) limit);
         parser.left = left;
-        try {
-            return parser.parseObject();
-        } catch (PdfSyntaxException e) {
-            if (parser.left < 0 || (parser.getPosition() >= limit && limit < end)) {
-                throw new PdfSyntaxException(TOO_MUCH);
+        while (true) {
+            try {
+                PdfObject obj = parser.lenient ? parser.parseDamaged() : parser.parseObject();
+                return obj == null ? PdfNull.INSTANCE : obj;
+            } catch (PdfSyntaxException e) {
+                if (parser.left < 0 || (parser.getPosition() >= limit && limit < end)) {
+                    throw new PdfSyntaxException(TOO_MUCH);
+                }
+                if (parser.lenient) {
+                    throw e;
+                }
+            } finally {
+                parser.left -= (parser.getPosition() - position) / BYTES_PER_OBJECT;
+                objectsLeft = Math.max(0, parser.left - 1);
             }
-            throw e;
-        } finally {
-            objectsLeft = Math.max(0, parser.left - 1 - (parser.getPosition() - position) / BYTES_PER_OBJECT);
+            parser.reset((int) (long) position);
         }
     }
 
@@ -984,14 +1092,21 @@ public final class PdfReader {
         PdfDictionary newTrailer = null;
         for (long trailerStart : trailers) {
             int limit = (int) nextBound(bounds, trailerStart);
-            Parser parser = new Parser(data, (int) trailerStart + "trailer".length(), null, limit);
+            int at = (int) trailerStart + "trailer".length();
+            Parser parser = new Parser(data, at, null, limit);
+            PdfObject candidate;
             try {
-                PdfObject candidate = parser.parseObject();
-                if (candidate instanceof PdfDictionary && ((PdfDictionary) candidate).containsKey("Root")) {
-                    newTrailer = (PdfDictionary) candidate;
-                }
+                candidate = parser.parseObject();
             } catch (PdfException e) {
-                // not a usable trailer
+                parser.reset(at);
+                try {
+                    candidate = parser.parseObject();
+                } catch (PdfException again) {
+                    continue;
+                }
+            }
+            if (candidate instanceof PdfDictionary dictionary && dictionary.containsKey("Root")) {
+                newTrailer = dictionary;
             }
         }
 
@@ -1031,17 +1146,27 @@ public final class PdfReader {
             }
         }
 
-        if (newTrailer == null) {
-            newTrailer = new PdfDictionary();
+        trailer = new PdfDictionary();
+        if (newTrailer != null) {
+            newTrailer.entries().forEach(trailer::put);
         }
-        if (!(newTrailer.get("Root") instanceof PdfReference)) {
+        PdfObject root = trailer.get("Root");
+        if (!(root instanceof PdfReference ref) || !isCatalog(ref)) {
             PdfReference catalog = findCatalog();
-            if (catalog == null) {
+            if (catalog != null) {
+                trailer.put("Root", catalog);
+            } else if (!(root instanceof PdfReference)) {
                 throw new PdfSyntaxException("cannot find the document catalog");
             }
-            newTrailer.put("Root", catalog);
         }
-        trailer = newTrailer;
+    }
+
+    private boolean isCatalog(PdfReference ref) {
+        try {
+            return get(ref) instanceof PdfDictionary root && root.containsKey("Pages");
+        } catch (PdfException e) {
+            return false;
+        }
     }
 
     private void setBounds(Collection<Long> offsets) {
@@ -1068,6 +1193,7 @@ public final class PdfReader {
         PdfName catalog = new PdfName("Catalog");
         List<Integer> numbers = new ArrayList<>(entries.keySet());
         Collections.sort(numbers);
+        PdfReference found = null;
         for (int number : numbers) {
             PdfObject obj;
             try {
@@ -1075,11 +1201,14 @@ public final class PdfReader {
             } catch (PdfException e) {
                 continue;
             }
-            if (obj instanceof PdfDictionary && catalog.equals(((PdfDictionary) obj).get("Type"))) {
-                return new PdfReference(number);
+            if (obj instanceof PdfDictionary root && catalog.equals(root.get("Type"))) {
+                if (root.containsKey("Pages")) {
+                    return new PdfReference(number);
+                }
+                found = found == null ? new PdfReference(number) : found;
             }
         }
-        return null;
+        return found;
     }
 
     private static int compareVersions(String a, String b) {

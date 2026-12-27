@@ -2,6 +2,7 @@ package io.github.robertncl.pdflib;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -18,6 +19,7 @@ import java.util.Arrays;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.function.UnaryOperator;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 import java.util.zip.Adler32;
@@ -211,5 +213,65 @@ class DamagedFilesTest {
         data[4735] = -1;
         assertEquals("a569d350d853114d7b570881bc01f8d3e609d5ffd9a68ae1751e5358586887b4",
                 sha256(Filters.decode(data, new PdfName("JPXDecode"), null)));
+    }
+
+    /** The cases of testdata/damaged-files.txt, which says how they are written. */
+    @Test
+    void damagedFiles() throws Exception {
+        String name = null;
+        StringBuilder data = new StringBuilder();
+        List<String> pages = new ArrayList<>();
+        List<String> objects = new ArrayList<>();
+        int count = 0;
+        List<String> lines = new ArrayList<>(Files.readAllLines(DATA.resolve("damaged-files.txt")));
+        lines.add("= end");
+        for (String line : lines) {
+            String[] parts = line.split(" ", 2);
+            String rest = parts.length > 1 ? parts[1] : "";
+            if (parts[0].equals("=")) {
+                if (name != null) {
+                    damagedFile(name, data.toString(), objects, pages);
+                    count++;
+                }
+                name = rest;
+                data.setLength(0);
+                pages.clear();
+                objects.clear();
+            } else if (name != null && parts[0].equals("|")) {
+                data.append(BYTE.matcher(rest).replaceAll(found -> Character.toString(Integer.parseInt(found.group(1), 16))))
+                        .append('\n');
+            } else if (name != null && parts[0].equals("?")) {
+                objects.add(rest);
+            } else if (name != null && parts[0].equals(">")) {
+                pages.add(rest);
+            }
+        }
+        assertTrue(count > 10);
+    }
+
+    private static final Pattern BYTE = Pattern.compile("\\\\u([0-9A-F]{4})");
+
+    private static void damagedFile(String name, String data, List<String> objects, List<String> pages) {
+        PdfReader reader = new PdfReader(b(data));
+        assertEquals(pages, IntStream.range(0, reader.getPages().size()).mapToObj(reader::extractText).toList(), name);
+        for (String object : objects) {
+            int number = Integer.parseInt(object.substring(0, object.indexOf(' ')));
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            reader.get(number).writeTo(out);
+            assertEquals(object, number + " " + out.toString(StandardCharsets.ISO_8859_1), name);
+        }
+        assertTrue(reader.isRepaired());
+        PdfReader saved = new PdfReader(new Editor(reader).toBytes());
+        assertEquals(pages, IntStream.range(0, saved.getPages().size()).mapToObj(saved::extractText).toList(), name);
+        assertFalse(saved.isRepaired() && !pages.isEmpty(), name);
+    }
+
+    @Test
+    void aFileWithoutAHeader() {
+        assertEquals("1.7", new PdfReader(b("1 0 obj<</Type/Catalog/Pages<<>>>>endobj")).getVersion());
+        for (String data : new String[] {"", "no PDF", "1 0 object", " ".repeat(1025) + "%PDF-1.7"}) {
+            PdfSyntaxException error = assertThrows(PdfSyntaxException.class, () -> new PdfReader(b(data)));
+            assertTrue(error.getMessage().contains("not a PDF file"), error.getMessage());
+        }
     }
 }

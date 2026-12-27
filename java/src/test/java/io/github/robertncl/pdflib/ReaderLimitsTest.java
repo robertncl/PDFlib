@@ -84,13 +84,13 @@ class ReaderLimitsTest {
 
     @Test
     void aDamagedObjectIsReadOnce() {
-        PdfReader reader = new Pdf().put(5000, "[" + "1 ".repeat(100_000) + ")]")
+        PdfReader reader = new Pdf().put(5000, "[" + "1 ".repeat(100_000) + "(")
                 .put(6000, 2000, i -> "<</Length 5000 0 R>>stream\nabc\nendstream").open();
         for (int i = 0; i < 2000; i++) {
             assertArrayEquals(new byte[] {'a', 'b', 'c'}, ((PdfStream) reader.get(6000 + i)).getData());
         }
         PdfSyntaxException error = assertThrows(PdfSyntaxException.class, () -> reader.get(5000));
-        assertTrue(error.getMessage().matches("unexpected '\\)' \\(at byte \\d+\\)"), error.getMessage());
+        assertTrue(error.getMessage().matches("unterminated string \\(at byte \\d+\\)"), error.getMessage());
         for (int i = 0; i < 1000; i++) {
             PdfSyntaxException again = assertThrows(PdfSyntaxException.class, () -> reader.get(5000));
             assertEquals(error.getMessage(), again.getMessage());

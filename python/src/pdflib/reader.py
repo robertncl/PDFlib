@@ -2,8 +2,9 @@
 Structure"): cross-reference tables and streams (7.5.4, 7.5.8), object
 streams (7.5.7) and incremental updates (7.5.6).
 
-When the cross-reference information is missing or damaged, the reader
-rebuilds it by scanning the file for objects, as other readers do.
+When the cross-reference information is missing or damaged, or does not lead
+to any page, the reader rebuilds it by scanning the file for objects, as other
+readers do. What makes no sense in a damaged object is left out.
 """
 
 from __future__ import annotations
@@ -17,7 +18,7 @@ from typing import TYPE_CHECKING, BinaryIO, Union
 from . import _jbig2, filters
 from ._cmap import CMaps
 from ._programs import Programs
-from .errors import PdfError, PdfSyntaxError
+from .errors import PdfError, PdfPasswordError, PdfSyntaxError
 from .objects import (
     NULL,
     PdfArray,
@@ -104,10 +105,10 @@ class PdfReader:
         :class:`~pdflib.CertificateKey` instead.
         """
         self.data = _read_source(source)
-        header = self.data.find(b"%PDF-")
-        if header < 0 or header > 1024:
+        header = self.data.find(b"%PDF-", 0, 1024 + 5)
+        if header < 0 and _OBJECT_HEADER.search(self.data) is None:
             raise PdfSyntaxError("not a PDF file: no %PDF- header")
-        self.header_version = self.data[header + 5 : header + 8].decode("latin-1")
+        self.header_version = self.data[header + 5 : header + 8].decode("latin-1") if header >= 0 else "1.7"
 
         self._structure_texts: "PageTexts | None" = None
         self._entries: dict[int, _Entry] = {}
@@ -161,7 +162,7 @@ class PdfReader:
         encrypt_ref = self.trailer.get("Encrypt")
         if isinstance(encrypt_ref, PdfReference):
             self._encrypt_number = encrypt_ref.number
-        encrypt = self.resolve(encrypt_ref)
+        encrypt = self._direct(encrypt_ref, 5, {})
         if not isinstance(encrypt, PdfDictionary):
             raise PdfSyntaxError("the encryption dictionary is missing")
         ids = self.resolve(self.trailer.get("ID"))
@@ -169,8 +170,25 @@ class PdfReader:
         self._security = SecurityHandler.open(encrypt, first_id.value if first_id else b"", password)
         # Objects read so far (to find the catalog or the encryption dictionary) were not decrypted.
         self._forget_objects()
+        if self.repaired:  # nor were the object streams, so what is in them was not found
+            self._rebuild()
         self._pages = None
         self._page_list = None
+
+    def _direct(self, obj: PdfObject | None, depth: int, done: dict[tuple[int, int], PdfObject]) -> PdfObject:
+        """``obj`` with what it refers to in place of the references, down to ``depth`` levels.
+        ``done`` keeps each object that was looked up, as many can refer to one."""
+        key = (obj.number, depth) if isinstance(obj, PdfReference) else None
+        if key is not None and key in done:
+            return done[key]
+        value = self.resolve(obj)
+        if depth > 0 and isinstance(value, PdfDictionary):
+            value = PdfDictionary({name: self._direct(item, depth - 1, done) for name, item in value.items()})
+        elif depth > 0 and isinstance(value, PdfArray):
+            value = PdfArray([self._direct(item, depth - 1, done) for item in value])
+        if key is not None:
+            done[key] = value
+        return value
 
     def _forget_objects(self) -> None:
         self._cache.clear()
@@ -213,6 +231,10 @@ class PdfReader:
     @property
     def catalog(self) -> PdfDictionary:
         root = self.resolve(self.trailer.get("Root"))
+        if not (isinstance(root, PdfDictionary) and "Pages" in root):
+            if not self.repaired:
+                self._rebuild()
+            root = self.resolve(self.trailer.get("Root"))  # another, if the file was repaired just now
         if not isinstance(root, PdfDictionary):
             raise PdfSyntaxError("the document catalog is missing")
         return root
@@ -403,6 +425,40 @@ class PdfReader:
         return self._page_list
 
     def _find_pages(self) -> list[tuple[PdfReference | None, PdfDictionary]]:
+        repaired = self.repaired
+        pages = self._read_page_tree()
+        if pages:
+            return pages
+        tree = self.resolve(self.catalog.get("Pages"))
+        count = self.resolve(tree.get("Count")) if isinstance(tree, PdfDictionary) else None
+        if isinstance(count, PdfInteger) and count.value <= 0:
+            return pages  # none, as the file says
+        if not repaired:
+            if not self.repaired:
+                self._rebuild()
+            pages = self._read_page_tree()
+        return pages or self._pages_without_tree()
+
+    def _pages_without_tree(self) -> list[tuple[PdfReference | None, PdfDictionary]]:
+        """The pages of a file whose page tree is lost, by their object numbers. They get a tree again,
+        for what goes by that, such as saving the file."""
+        pages: list[tuple[PdfReference | None, PdfDictionary]] = []
+        for number in self.object_numbers:
+            try:
+                obj = self.get(number)
+            except PdfError:
+                continue
+            if isinstance(obj, PdfDictionary) and obj.get("Type") == PdfName("Page"):
+                pages.append((PdfReference(number), obj))
+        number = max(self._entries, default=0) + 1
+        if pages and number <= _MAX_OBJECT_NUMBER:
+            self._entries[number] = ("n", 0)
+            self._cache[number] = PdfDictionary({
+                "Type": PdfName("Pages"), "Kids": PdfArray([ref for ref, _ in pages]), "Count": len(pages)})
+            self.catalog["Pages"] = PdfReference(number)
+        return pages
+
+    def _read_page_tree(self) -> list[tuple[PdfReference | None, PdfDictionary]]:
         pages: list[tuple[PdfReference | None, PdfDictionary]] = []
         visited: set[int] = set()
         lists: dict[int, PdfArray] = {}  # the Kids arrays read, by id: nodes can share one
@@ -436,8 +492,8 @@ class PdfReader:
             return self._load_compressed(number, entry[1], entry[2])
         try:
             return self._parse_at(entry[1], number)
-        except PdfError:
-            if self.repaired:
+        except PdfError as error:
+            if self.repaired or isinstance(error, PdfPasswordError):
                 raise
         # The offset was wrong: rebuild the table and try once more.
         self._not_final += 1
@@ -448,7 +504,13 @@ class PdfReader:
         if not 0 <= offset < len(self.data):
             raise PdfSyntaxError(f"object {number} offset is outside the file", offset)
         parser = Parser(self.data, offset, self._resolve_length, limit=_next_bound(self._bounds, offset))
-        _, generation, obj = parser.parse_indirect(expected=number)
+        try:
+            _, generation, obj = parser.parse_indirect(expected=number)
+        except PdfSyntaxError:
+            if not (parser.in_object and self.repaired):  # until then, its end may be a wrong one
+                raise
+            parser.reset(offset)
+            _, generation, obj = parser.parse_indirect(expected=number)
         security = getattr(self, "_security", None)
         if security is not None and number != self._encrypt_number:
             obj = security.decrypt_object(obj, number, generation)
@@ -492,14 +554,19 @@ class PdfReader:
         end = _next_bound(bounds, position)
         parser = Parser(data, position, limit=min(end, position + _BYTES_PER_OBJECT * left))
         parser.left = left
-        try:
-            return parser.parse_object()
-        except PdfSyntaxError as error:
-            if parser.left < 0 or parser.pos >= parser.end < end:
-                raise PdfSyntaxError(_TOO_MUCH) from error
-            raise
-        finally:
-            self._objects_left = max(0, parser.left - 1 - (parser.pos - position) // _BYTES_PER_OBJECT)
+        while True:
+            try:
+                obj = parser.parse_damaged() if parser.lenient else parser.parse_object()
+                return NULL if obj is None else obj
+            except PdfSyntaxError as error:
+                if parser.left < 0 or parser.pos >= parser.end < end:
+                    raise PdfSyntaxError(_TOO_MUCH) from error
+                if parser.lenient:
+                    raise
+            finally:
+                parser.left -= (parser.pos - position) // _BYTES_PER_OBJECT
+                self._objects_left = max(0, parser.left - 1)
+            parser.reset(position)
 
     def _object_stream(self, number: int) -> _ObjectStream:
         cached = self._object_streams.get(number)
@@ -717,7 +784,11 @@ class PdfReader:
             try:
                 candidate = parser.parse_object()
             except PdfError:
-                continue
+                parser.reset(start + len(b"trailer"))
+                try:
+                    candidate = parser.parse_object()
+                except PdfError:
+                    continue
             if isinstance(candidate, PdfDictionary) and "Root" in candidate:
                 trailer = candidate
 
@@ -746,27 +817,37 @@ class PdfReader:
                 if 1 <= number <= _MAX_OBJECT_NUMBER:
                     self._entries.setdefault(number, ("c", stream_number, index))
 
-        if trailer is None:
-            trailer = PdfDictionary()
-        if not isinstance(trailer.get("Root"), PdfReference):
+        self.trailer = PdfDictionary(trailer.items() if trailer is not None else ())
+        root = self.trailer.get("Root")
+        if not isinstance(root, PdfReference) or not self._is_catalog(root):
             catalog = self._find_catalog()
-            if catalog is None:
+            if catalog is not None:
+                self.trailer["Root"] = catalog
+            elif not isinstance(root, PdfReference):
                 raise PdfSyntaxError("cannot find the document catalog")
-            trailer["Root"] = catalog
-        self.trailer = trailer
+
+    def _is_catalog(self, ref: PdfReference) -> bool:
+        try:
+            root = self.get(ref)
+        except PdfError:
+            return False
+        return isinstance(root, PdfDictionary) and "Pages" in root
 
     def _set_bounds(self, offsets: list[int]) -> None:
         self._bounds = sorted({o for o in offsets if 0 <= o < len(self.data)} | {len(self.data)})
 
     def _find_catalog(self) -> PdfReference | None:
+        found = None
         for number in sorted(self._entries):
             try:
                 obj = self.get(number)
             except PdfError:
                 continue
             if isinstance(obj, PdfDictionary) and obj.get("Type") == PdfName("Catalog"):
-                return PdfReference(number)
-        return None
+                if "Pages" in obj:
+                    return PdfReference(number)
+                found = found or PdfReference(number)
+        return found
 
 
 def _read_header(data: bytes, count: int, first: int) -> list[tuple[int, int]]:

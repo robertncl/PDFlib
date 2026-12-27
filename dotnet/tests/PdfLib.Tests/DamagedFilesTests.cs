@@ -1,6 +1,8 @@
 using System.Buffers.Binary;
+using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.RegularExpressions;
 using static PdfLib.Tests.TestUtil;
 using Pdf = PdfLib.Tests.SharedObjectsTests.Pdf;
 
@@ -185,5 +187,76 @@ public class DamagedFilesTests
         data[4735] = 255;
         Assert.Equal("a569d350d853114d7b570881bc01f8d3e609d5ffd9a68ae1751e5358586887b4",
             Hex(SHA256.HashData(Filters.Decode(data, new PdfName("JPXDecode")))));
+    }
+
+    /// <summary>The cases of testdata/damaged-files.txt, which says how they are written.</summary>
+    [Fact]
+    public void DamagedFiles()
+    {
+        string? name = null;
+        var data = new StringBuilder();
+        var pages = new List<string>();
+        var objects = new List<string>();
+        int count = 0;
+        foreach (string line in File.ReadLines(TestData("damaged-files.txt")).Append("= end"))
+        {
+            string[] parts = line.Split(' ', 2);
+            string rest = parts.Length > 1 ? parts[1] : "";
+            if (parts[0] == "=")
+            {
+                if (name is not null)
+                {
+                    DamagedFile(name, data.ToString(), objects, pages);
+                    count++;
+                }
+                name = rest;
+                data.Clear();
+                pages.Clear();
+                objects.Clear();
+            }
+            else if (name is not null && parts[0] == "|")
+            {
+                data.Append(Regex.Replace(rest, @"\\u([0-9A-F]{4})",
+                    found => ((char)int.Parse(found.Groups[1].Value, NumberStyles.HexNumber)).ToString())).Append('\n');
+            }
+            else if (name is not null && parts[0] == "?")
+            {
+                objects.Add(rest);
+            }
+            else if (name is not null && parts[0] == ">")
+            {
+                pages.Add(rest);
+            }
+        }
+        Assert.True(count > 10);
+    }
+
+    private static void DamagedFile(string name, string data, List<string> objects, List<string> pages)
+    {
+        var reader = new PdfReader(Latin(data));
+        Assert.Equal($"{name}: {string.Join("|", pages)}",
+            $"{name}: {string.Join("|", Enumerable.Range(0, reader.Pages.Count).Select(reader.ExtractText))}");
+        Assert.Equal(pages.Count, reader.Pages.Count);
+        foreach (string text in objects)
+        {
+            int number = int.Parse(text[..text.IndexOf(' ')], CultureInfo.InvariantCulture);
+            using var output = new MemoryStream();
+            reader.Get(number).WriteTo(output);
+            Assert.Equal($"{name}: {text}", $"{name}: {number} {Encoding.Latin1.GetString(output.ToArray())}");
+        }
+        Assert.True(reader.IsRepaired);
+        var saved = new PdfReader(new Editor(reader).ToBytes());
+        Assert.Equal(pages, Enumerable.Range(0, saved.Pages.Count).Select(saved.ExtractText));
+        Assert.False(saved.IsRepaired && pages.Count > 0);
+    }
+
+    [Fact]
+    public void AFileWithoutAHeader()
+    {
+        Assert.Equal("1.7", new PdfReader(Latin("1 0 obj<</Type/Catalog/Pages<<>>>>endobj")).Version);
+        foreach (string data in new[] { "", "no PDF", "1 0 object", new string(' ', 1025) + "%PDF-1.7" })
+        {
+            Assert.Contains("not a PDF file", Assert.Throws<PdfSyntaxException>(() => new PdfReader(Latin(data))).Message);
+        }
     }
 }

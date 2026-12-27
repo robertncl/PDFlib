@@ -7,6 +7,7 @@ import pytest
 from pdflib import (
     Assembler,
     Document,
+    Editor,
     PdfArray,
     PdfDictionary,
     PdfName,
@@ -238,3 +239,45 @@ def test_encrypted_sample_is_identical_across_languages(monkeypatch):
     data = secret_document(user_password="user", owner_password="owner",
                            permissions=Permission.PRINT).to_bytes()
     assert hashlib.sha256(data).hexdigest() == ENCRYPTED_SAMPLE_SHA256
+
+
+@pytest.mark.parametrize("name, passwords", [
+    ("saslprep.pdf", ["\u2168 \u00aa\u00a0b\u00adc", "IX a bc", "owner"]),
+    ("indirect-entries.pdf", ["", "owner"]),
+    ("attachments-only.pdf", ["user", "owner"]),
+    ("rc4-short-key.pdf", ["", "owner"]),
+    ("pdfdoc-password.pdf", ["\u20ac5 \u201cx\u201d", "\xa05 \x8dx\x8e", "owner"]),
+])
+def test_unusual_encryption(name, passwords):
+    # testdata/make_encrypted_variants.py says what each of them is.
+    data = (TESTDATA / "encrypted" / name).read_bytes()
+    for password in passwords:
+        reader = PdfReader(data, password)
+        assert (reader.extract_text(0), reader.info["Title"].to_text(), reader.repaired) == ("Secret", "Secret title", False)
+        editor = Editor(reader)
+        editor.page(0).add_note(9, 9, "More")
+        saved = PdfReader(editor.to_bytes(incremental=True), password)
+        assert (saved.extract_text(0), saved.annotations(0)[0].contents) == ("Secret", "More")
+    with pytest.raises(PdfPasswordError, match="the password does not open this document"):
+        PdfReader(data, "wrong")
+
+
+def test_encrypted_attachments():
+    data = (TESTDATA / "encrypted" / "attachments-only.pdf").read_bytes()
+    for password in ("user", "owner"):
+        assert [(file.name, file.data) for file in PdfReader(data, password).attachments()] == [
+            ("0.txt", b"its own filter"), ("1.txt", b"the filter of EFF"), ("2.txt", b"not encrypted")]
+    reader = PdfReader(data)
+    for refused in (reader.attachments, reader.attachments, Editor(reader).to_bytes):
+        with pytest.raises(PdfPasswordError, match="this attachment is encrypted: open the document with its password"):
+            refused()
+    assert (reader.extract_text(0), reader.info["Title"].to_text(), reader.repaired) == ("Secret", "Secret title", False)
+
+
+def test_a_password_is_written_as_saslprep_makes_it():
+    # So that programs that prepare it open the file, and those that do not, with the plain characters.
+    data = secret_document(user_password="\u2168\u00ad\u3000\u00aa").to_bytes()
+    for password in ("\u2168\u00ad\u3000\u00aa", "IX a", "\u2168 a"):
+        assert PdfReader(data, password).is_encrypted
+    with pytest.raises(PdfPasswordError):
+        PdfReader(data, "IX  a")

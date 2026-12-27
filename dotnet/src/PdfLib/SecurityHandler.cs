@@ -47,8 +47,10 @@ public enum Permission
 /// The standard security handler: password-based encryption (ISO 32000-1:2008, 7.6.3;
 /// ISO 32000-2:2020, 7.6.4). Reading supports revisions 2-6: RC4 with 40 to 128-bit keys,
 /// AES-128 and AES-256. Writing uses revision 6 (AES-256), the only one ISO 32000-2 does not
-/// deprecate. Passwords for revisions 2-4 are encoded as Latin-1 when possible and UTF-8
-/// otherwise; for revisions 5 and 6 as UTF-8 (without SASLprep normalization).
+/// deprecate. Passwords for revisions 2-4 are encoded as PDFDocEncoding; for revisions 5 and 6 they
+/// are normalized as SASLprep (RFC 4013) does, and encoded as UTF-8. Programs differ in this, so a
+/// document is also opened by a password that fits when it is encoded as Latin-1, or as UTF-8 just as
+/// it is given. Passwords are cut to the lengths the spec allows.
 /// </summary>
 internal sealed class SecurityHandler
 {
@@ -60,19 +62,23 @@ internal sealed class SecurityHandler
     /// <summary>Where random bytes come from when writing; tests replace it to get repeatable files.</summary>
     internal static Func<int, byte[]> RandomBytes = RandomNumberGenerator.GetBytes;
 
-    private SecurityHandler(byte[] key, int revision, string stringMethod, string streamMethod,
+    private SecurityHandler(byte[]? key, int revision, string stringMethod, string streamMethod,
         Dictionary<string, string> cryptFilters, Permission permissions, bool encryptMetadata)
     {
         Key = key;
         Revision = revision;
         StringMethod = stringMethod;
         StreamMethod = streamMethod;
+        AttachmentMethod = streamMethod;
         CryptFilters = cryptFilters;
         Permissions = permissions;
         EncryptMetadata = encryptMetadata;
     }
 
-    internal byte[] Key { get; }
+    /// <summary>The file key; null if only attachments are encrypted, and there was no password.</summary>
+    internal byte[]? Key { get; }
+
+    private string AttachmentMethod { get; set; }
 
     internal int Revision { get; }
 
@@ -182,15 +188,59 @@ internal sealed class SecurityHandler
         return Concat(iv, CbcEncrypt(key, iv, padded));
     }
 
-    internal static byte[] PasswordBytes(string password, int revision)
+    /// <summary>The bytes that <paramref name="password"/> can stand for; the first are those the spec wants.</summary>
+    internal static List<byte[]> PasswordForms(string password, int revision)
     {
+        var forms = new List<byte[]>();
+        void Add(byte[]? bytes)
+        {
+            byte[]? form = bytes?[..Math.Min(bytes.Length, revision >= 5 ? 127 : 32)];
+            if (form is not null && !forms.Any(other => other.AsSpan().SequenceEqual(form)))
+            {
+                forms.Add(form);
+            }
+        }
+
         if (revision >= 5)
         {
-            byte[] utf8 = Encoding.UTF8.GetBytes(password);
-            return utf8[..Math.Min(utf8.Length, 127)];
+            Add(Encoding.UTF8.GetBytes(SaslPrep(password)));
         }
-        byte[] bytes = password.All(c => c <= 0xFF) ? Encoding.Latin1.GetBytes(password) : Encoding.UTF8.GetBytes(password);
-        return bytes[..Math.Min(bytes.Length, 32)];
+        else
+        {
+            Add(PdfString.ToPdfDoc(password));
+            Add(password.All(c => c <= 0xFF) ? Encoding.Latin1.GetBytes(password) : null);
+        }
+        Add(Encoding.UTF8.GetBytes(password));
+        return forms;
+    }
+
+    /// <summary>
+    /// What SASLprep does to <paramref name="password"/>: some spaces become a plain one, some
+    /// characters are left out (RFC 3454, C.1.2 and B.1), and the rest is normalized (NFKC).
+    /// </summary>
+    private static string SaslPrep(string password)
+    {
+        var output = new StringBuilder();
+        foreach (char c in password)
+        {
+            if (c is '\u00A0' or '\u1680' or (>= '\u2000' and <= '\u200B') or '\u202F' or '\u205F' or '\u3000')
+            {
+                output.Append(' ');
+            }
+            else if (c is not ('\u00AD' or '\u034F' or '\u1806' or (>= '\u180B' and <= '\u180D') or '\u200C' or '\u200D'
+                or '\u2060' or (>= '\uFE00' and <= '\uFE0F') or '\uFEFF'))
+            {
+                output.Append(c);
+            }
+        }
+        try
+        {
+            return output.ToString().Normalize(NormalizationForm.FormKC);
+        }
+        catch (Exception e) when (e is ArgumentException or PlatformNotSupportedException)
+        {
+            return output.ToString(); // half a surrogate pair, or a system without the tables
+        }
     }
 
     /// <summary>Algorithm 2.B (ISO 32000-2), or plain SHA-256 for revision 5.</summary>
@@ -253,7 +303,8 @@ internal sealed class SecurityHandler
     /// Checks <paramref name="credential"/> (a password, or a <see cref="CertificateKey"/> for a
     /// document encrypted for certificates) against the encryption dictionary and returns the
     /// handler. Throws <see cref="PdfPasswordException"/> if a password is neither the user nor
-    /// the owner password, or the document is not encrypted for the key's certificate.
+    /// the owner password, or the document is not encrypted for the key's certificate; but not if
+    /// the password is empty and only attachments are encrypted: then they cannot be read.
     /// </summary>
     internal static SecurityHandler Open(PdfDictionary encrypt, byte[] fileId, object credential)
     {
@@ -307,26 +358,53 @@ internal sealed class SecurityHandler
             throw new PdfUnsupportedException($"standard security handler version {version} revision {revisionValue} is not supported");
         }
 
-        byte[]? key;
-        bool owner;
+        byte[]? key = null;
+        bool owner = false;
+        foreach (byte[] pw in PasswordForms(password, revision))
+        {
+            (key, owner) = OpenWith(pw, encrypt, p, fileId, revision, n, encryptMetadata);
+            if (key is not null)
+            {
+                break;
+            }
+        }
+        if (key is null && !(password.Length == 0 && methods[0] == "None" && methods[1] == "None"))
+        {
+            throw new PdfPasswordException("the password does not open this document");
+        }
+        if (key is not null && version == 4 && key.Length < 16) // Adobe's programs fill up a shorter key with zeros
+        {
+            Array.Resize(ref key, 16);
+        }
+        Permission granted = owner ? Permission.All : (Permission)(p & (uint)Permission.All);
+        var handler = new SecurityHandler(key, revision, methods[0], methods[1], filters, granted, encryptMetadata);
+        if (version >= 4 && encrypt.Get("EFF") is PdfName attachments)
+        {
+            handler.AttachmentMethod = filters.GetValueOrDefault(attachments.Value, methods[1]);
+        }
+        return handler;
+    }
+
+    /// <summary>
+    /// The file key, or null if <paramref name="pw"/> is no password of the document; and whether it
+    /// is the owner's.
+    /// </summary>
+    private static (byte[]? Key, bool Owner) OpenWith(byte[] pw, PdfDictionary encrypt, uint p, byte[] fileId, int revision,
+        int n, bool encryptMetadata)
+    {
         if (revision <= 4)
         {
             byte[] o = StringBytes(encrypt, "O", 32);
             byte[] u = StringBytes(encrypt, "U", 32);
-            byte[] pw = PasswordBytes(password, revision);
-            key = OwnerKey(pw, o, u, p, fileId, revision, n, encryptMetadata);
-            owner = key is not null;
-            key ??= UserKey(pw, o, u, p, fileId, revision, n, encryptMetadata);
-            if (key is null)
-            {
-                throw new PdfPasswordException("the password does not open this document");
-            }
+            return OwnerKey(pw, o, u, p, fileId, revision, n, encryptMetadata) is { } key
+                ? (key, true)
+                : (UserKey(pw, o, u, p, fileId, revision, n, encryptMetadata), false);
         }
         else
         {
+            bool owner;
             byte[] o = StringBytes(encrypt, "O", 48);
             byte[] u = StringBytes(encrypt, "U", 48);
-            byte[] pw = PasswordBytes(password, revision);
             byte[] intermediate;
             byte[] wrapped;
             if (CryptographicOperations.FixedTimeEquals(HashR6(pw, o[32..40], u, revision), o.AsSpan(0, 32)))
@@ -343,12 +421,10 @@ internal sealed class SecurityHandler
             }
             else
             {
-                throw new PdfPasswordException("the password does not open this document");
+                return (null, false);
             }
-            key = CbcDecrypt(intermediate, new byte[16], wrapped);
+            return (CbcDecrypt(intermediate, new byte[16], wrapped), owner);
         }
-        Permission granted = owner ? Permission.All : (Permission)(p & (uint)Permission.All);
-        return new SecurityHandler(key, revision, methods[0], methods[1], filters, granted, encryptMetadata);
     }
 
     /// <summary>
@@ -612,8 +688,8 @@ internal sealed class SecurityHandler
     /// </summary>
     internal static SecurityHandler Create(string userPassword, string? ownerPassword, Permission permissions)
     {
-        byte[] ownerPw = ownerPassword is null ? RandomBytes(32) : PasswordBytes(ownerPassword, 6);
-        byte[] userPw = PasswordBytes(userPassword, 6);
+        byte[] ownerPw = ownerPassword is null ? RandomBytes(32) : PasswordForms(ownerPassword, 6)[0];
+        byte[] userPw = PasswordForms(userPassword, 6)[0];
         byte[] key = RandomBytes(32);
         byte[] uSalts = RandomBytes(16);
         byte[] u = Concat(HashR6(userPw, uSalts[..8], Array.Empty<byte>(), 6), uSalts);
@@ -655,6 +731,10 @@ internal sealed class SecurityHandler
     /// <summary>Algorithm 1: the key for one object's strings and streams.</summary>
     private byte[] ObjectKey(string method, int number, int generation)
     {
+        if (Key is null)
+        {
+            throw new PdfPasswordException("this attachment is encrypted: open the document with its password");
+        }
         if (method == "AESV3")
         {
             return Key;
@@ -734,7 +814,7 @@ internal sealed class SecurityHandler
         {
             return new PdfStream(stream.Data, dictionary);
         }
-        string method = StreamMethod;
+        string method = new PdfName("EmbeddedFile").Equals(kind) ? AttachmentMethod : StreamMethod;
         PdfObject? filter = d.Get("Filter");
         PdfObject? first = filter is PdfArray a ? (a.Count > 0 ? a[0] : null) : filter;
         if (new PdfName("Crypt").Equals(first)) // the stream names its own crypt filter (7.4.10)

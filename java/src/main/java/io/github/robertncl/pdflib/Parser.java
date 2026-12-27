@@ -12,7 +12,8 @@ import java.util.function.Function;
  *
  * <p>The parser accepts a few common deviations from the spec, as other readers
  * do: a stream keyword followed by a lone CR, a stream whose Length is wrong,
- * and a missing {@code endobj}.
+ * and a missing {@code endobj}. An object that is damaged otherwise is an error; the
+ * reader then reads it once more and leaves out what makes no sense.
  */
 public final class Parser {
 
@@ -35,6 +36,17 @@ public final class Parser {
     long left = Long.MAX_VALUE;
     /** Whether this is a content stream, or a CMap: words in an array that are not objects are left out. */
     boolean content;
+    /** Whether to leave out what is not an object, for an object that cannot be read otherwise. */
+    boolean lenient;
+    /** Whether {@link #parseIndirect} came past the object's header. */
+    boolean inObject;
+
+    /** Reads again from {@code pos}, in lenient mode. What may still be read stays what is left. */
+    void reset(int pos) {
+        this.pos = pos;
+        depth = 0;
+        lenient = true;
+    }
 
     public Parser(byte[] data) {
         this(data, 0, null);
@@ -254,10 +266,116 @@ public final class Parser {
         };
     }
 
+    /** Words that an array or a dictionary cannot go on after. */
+    private static boolean isEndWord(String token) {
+        return token.equals("endobj") || token.equals("stream") || token.equals("endstream");
+    }
+
+    private static int digits(String token, int from) {
+        int to = from;
+        while (to < token.length() && token.charAt(to) >= '0' && token.charAt(to) <= '9') {
+            to++;
+        }
+        return to;
+    }
+
+    /**
+     * In lenient mode: the object here, or null for something that is not one, which is passed over
+     * unless it is a word that ends the object.
+     */
+    PdfObject parseDamaged() {
+        skipWhitespace();
+        if (pos >= end) {
+            throw error("unexpected end of data");
+        }
+        int c = at(pos);
+        if (c == '/' || c == '(' || c == '<' || c == '[') {
+            return parseObject();
+        }
+        if (isDelimiter(c)) {
+            pos++;
+            return null;
+        }
+        int start = pos;
+        String token = readToken();
+        switch (token) {
+            case "true":
+                return PdfBoolean.TRUE;
+            case "false":
+                return PdfBoolean.FALSE;
+            case "null":
+                return PdfNull.INSTANCE;
+            default:
+                break;
+        }
+        if (isEndWord(token)) {
+            pos = start;
+            return null;
+        }
+        PdfObject number = parseNumber(token);
+        if (number == null) { // one with something else around it, such as --5, 1.2.3 or 20endobj
+            int from = 0;
+            while (from < token.length() && (token.charAt(from) == '+' || token.charAt(from) == '-')) {
+                from++;
+            }
+            int to = digits(token, from);
+            if (to < token.length() && token.charAt(to) == '.') {
+                to = digits(token, to + 1);
+            }
+            String digits = token.substring(from, to);
+            if (digits.isEmpty() || digits.equals(".")) {
+                return null;
+            }
+            if (to < token.length() && Character.toLowerCase(token.charAt(to)) >= 'a'
+                    && Character.toLowerCase(token.charAt(to)) <= 'z') { // a word without white space before it
+                pos = start + to;
+            }
+            number = parseNumber((token.substring(0, from).indexOf('-') >= 0 ? "-" : "") + digits);
+        } else if (number instanceof PdfInteger integer && integer.getValue() > 0) {
+            PdfReference ref = tryReference(integer.getValue());
+            return ref != null ? ref : number;
+        }
+        return number == OUT_OF_RANGE ? new PdfReal(0) : number;
+    }
+
+    /** In lenient mode, whether an array or a dictionary ends here for want of its own end. */
+    private boolean cutOff() {
+        if (pos >= end) {
+            return true;
+        }
+        int saved = pos;
+        String token = at(saved) == 'e' || at(saved) == 's' ? readToken() : "";
+        pos = saved;
+        return isEndWord(token);
+    }
+
+    private boolean atDictionaryEnd() {
+        return at(pos) == '>' && pos + 1 < end && at(pos + 1) == '>';
+    }
+
     /** After an integer, looks ahead for {@code g R}; rewinds if it is not there. */
     private PdfReference tryReference(long number) {
         int saved = pos;
         String generation = readToken();
+        if (lenient) { // the R may stick to the generation, or to what follows it
+            int to = Math.min(5, digits(generation, 0));
+            boolean attached = to < generation.length() && generation.charAt(to) == 'R';
+            if (to > 0 && (attached || to == generation.length())
+                    && Integer.parseInt(generation.substring(0, to)) <= 65535 && number <= Integer.MAX_VALUE) {
+                int value = Integer.parseInt(generation.substring(0, to));
+                if (attached) {
+                    pos += to + 1 - generation.length();
+                    return new PdfReference((int) number, value);
+                }
+                skipWhitespace();
+                if (pos < end && at(pos) == 'R') {
+                    pos++;
+                    return new PdfReference((int) number, value);
+                }
+            }
+            pos = saved;
+            return null;
+        }
         if (isDigits(generation) && generation.length() <= 5 && Integer.parseInt(generation) <= 65535
                 && readToken().equals("R") && number <= Integer.MAX_VALUE) {
             return new PdfReference((int) number, Integer.parseInt(generation));
@@ -313,6 +431,9 @@ public final class Parser {
             } else {
                 value = c;
                 pos++;
+            }
+            if (value == 0 && lenient) {
+                continue;
             }
             if (length == raw.length) {
                 raw = Arrays.copyOf(raw, length * 2);
@@ -424,7 +545,7 @@ public final class Parser {
                     out.add(high * 16 + value);
                     high = -1;
                 }
-            } else if (!isWhitespace(c)) {
+            } else if (!isWhitespace(c) && !lenient) {
                 throw new PdfSyntaxException("invalid character '" + (char) c + "' in hex string", pos - 1);
             }
         }
@@ -453,6 +574,10 @@ public final class Parser {
         PdfArray array = new PdfArray();
         while (true) {
             skipWhitespace();
+            if (lenient && (cutOff() || atDictionaryEnd())) {
+                depth--;
+                return array;
+            }
             if (pos >= end) {
                 throw new PdfSyntaxException("unterminated array", start);
             }
@@ -463,7 +588,12 @@ public final class Parser {
                 return array;
             }
             count();
-            if (!content || c == '/' || c == '(' || c == '<' || c == '[') {
+            if (lenient) {
+                PdfObject item = parseDamaged();
+                if (item != null) {
+                    array.add(item);
+                }
+            } else if (!content || c == '/' || c == '(' || c == '<' || c == '[') {
                 array.add(parseObject());
             } else if (isDelimiter(c)) {
                 pos++;
@@ -483,19 +613,37 @@ public final class Parser {
         PdfDictionary dictionary = new PdfDictionary();
         while (true) {
             skipWhitespace();
+            if (lenient && cutOff()) {
+                depth--;
+                return dictionary;
+            }
             if (pos >= end) {
                 throw new PdfSyntaxException("unterminated dictionary", start);
             }
-            if (at(pos) == '>' && pos + 1 < end && at(pos + 1) == '>') {
+            if (atDictionaryEnd()) {
                 pos += 2;
                 depth--;
                 return dictionary;
+            }
+            if (at(pos) != '/' && lenient) {
+                count();
+                parseDamaged();
+                continue;
             }
             if (at(pos) != '/') {
                 throw error("dictionary key is not a name");
             }
             count();
             PdfName key = parseName();
+            if (lenient) {
+                if (!atEnd() && !atDictionaryEnd()) {
+                    PdfObject value = parseDamaged();
+                    if (value != null) {
+                        dictionary.put(key.getValue(), value);
+                    }
+                }
+                continue;
+            }
             dictionary.put(key.getValue(), parseObject());
         }
     }
@@ -522,7 +670,11 @@ public final class Parser {
             throw new PdfSyntaxException("expected object " + expected + ", found " + number, start);
         }
         expectKeyword("obj");
-        PdfObject obj = parseObject();
+        inObject = true;
+        PdfObject obj = !lenient ? parseObject() : atEnd() ? null : parseDamaged();
+        if (obj == null) {
+            obj = PdfNull.INSTANCE;
+        }
         int saved = pos;
         String token = readToken();
         if (token.equals("stream")) {
