@@ -216,11 +216,13 @@ final class Navigation {
         return prefix + (upper ? text.toUpperCase(java.util.Locale.ROOT) : text);
     }
 
-    static List<String> readPageLabels(PdfReader reader) {
-        int count = reader.walkPages().size();
-        record Range(int first, PageLabelStyle style, String prefix, long start) {
-        }
-        List<Range> ranges = new ArrayList<>();
+    /** Page labels from page {@code first} up to the next range: their style, prefix and first number. */
+    record LabelRange(int first, PageLabelStyle style, String prefix, long start) {
+    }
+
+    /** The document's page label ranges, which cover its {@code count} pages in order. */
+    static List<LabelRange> labelRanges(PdfReader reader, int count) {
+        List<LabelRange> ranges = new ArrayList<>();
         for (Entry entry : treeEntries(reader, reader.getCatalog().get("PageLabels"), "Nums")) {
             if (!(entry.key() instanceof PdfInteger key) || key.getValue() < 0 || key.getValue() >= count
                     || !(reader.resolve(entry.value()) instanceof PdfDictionary label)) {
@@ -233,15 +235,21 @@ final class Navigation {
             }
             long start = reader.resolve(label.get("St")) instanceof PdfInteger st && st.getValue() >= 1
                     && st.getValue() <= Integer.MAX_VALUE ? st.getValue() : 1;
-            ranges.add(new Range((int) key.getValue(), style, prefix, start));
+            ranges.add(new LabelRange((int) key.getValue(), style, prefix, start));
         }
-        ranges.sort(Comparator.comparingInt(Range::first)); // stable, as Python's sort
+        ranges.sort(Comparator.comparingInt(LabelRange::first)); // stable, as Python's sort
         if (ranges.isEmpty() || ranges.get(0).first() != 0) {
-            ranges.add(0, new Range(0, PageLabelStyle.DECIMAL, "", 1)); // pages before any range: numbered from 1
+            ranges.add(0, new LabelRange(0, PageLabelStyle.DECIMAL, "", 1)); // pages before any range: numbered from 1
         }
+        return ranges;
+    }
+
+    static List<String> readPageLabels(PdfReader reader) {
+        int count = reader.walkPages().size();
+        List<LabelRange> ranges = labelRanges(reader, count);
         List<String> labels = new ArrayList<>();
         for (int i = 0; i < ranges.size(); i++) {
-            Range range = ranges.get(i);
+            LabelRange range = ranges.get(i);
             int end = i + 1 < ranges.size() ? ranges.get(i + 1).first() : count;
             for (int page = range.first(); page < end; page++) {
                 labels.add(formatLabel(range.style(), range.prefix(), range.start() + page - range.first()));

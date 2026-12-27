@@ -27,8 +27,9 @@ public final class EditPage extends Page {
         }
     }
 
-    private final int index;
-    private final PdfReference ref;
+    private final Editor editor;
+    private final Integer source; // its index in the file, or null for a new page
+    private PdfReference ref;
     private final PdfDictionary dictionary;
     private final double[] box;
     private final Under under;
@@ -39,9 +40,10 @@ public final class EditPage extends Page {
     Structure.Place signaturePlace; // its place in the structure tree
     final java.util.List<double[]> redactions = new java.util.ArrayList<>();
 
-    EditPage(Editor editor, int index, PdfReference ref, PdfDictionary dictionary, double[] box, int rotation) {
+    EditPage(Editor editor, Integer source, PdfReference ref, PdfDictionary dictionary, double[] box, int rotation) {
         super(editor, box[2] - box[0], box[3] - box[1]);
-        this.index = index;
+        this.editor = editor;
+        this.source = source;
         this.ref = ref;
         this.dictionary = dictionary;
         this.box = box;
@@ -49,8 +51,17 @@ public final class EditPage extends Page {
         this.under = new Under(this);
     }
 
+    /**
+     * Where the page is in the document now, from zero.
+     *
+     * @throws IllegalStateException if it was deleted
+     */
     public int getIndex() {
-        return index;
+        return editor.position(this);
+    }
+
+    Integer source() {
+        return source;
     }
 
     /** The media box: lower left x and y, upper right x and y. */
@@ -95,6 +106,10 @@ public final class EditPage extends Page {
 
     PdfReference ref() {
         return ref;
+    }
+
+    void setRef(PdfReference ref) {
+        this.ref = ref;
     }
 
     PdfDictionary dictionary() {

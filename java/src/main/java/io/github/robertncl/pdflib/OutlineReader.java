@@ -123,7 +123,7 @@ final class OutlineReader {
     }
 
     /** The page index and top of an item's destination, either of them null. */
-    private Object[] destination(PdfDictionary item) {
+    Object[] destination(PdfDictionary item) {
         PdfObject dest = reader.resolve(item.get("Dest"));
         if (!(dest instanceof PdfArray || dest instanceof PdfName || dest instanceof PdfString)) {
             if (reader.resolve(item.get("A")) instanceof PdfDictionary action

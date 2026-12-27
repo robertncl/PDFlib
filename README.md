@@ -27,6 +27,7 @@ same calls produce byte-identical files in every language.
 | Forms (AcroForm): create, read, fill, flatten | ✅ | ✅ | ✅ |
 | Compressed output (FlateDecode), LZWDecode reading | ✅ | ✅ | ✅ |
 | Editing: stamps, watermarks, rotation, links, info; incremental update | ✅ | ✅ | ✅ |
+| Moving, deleting and adding pages of an existing document | ✅ | ✅ | ✅ |
 | Editing encrypted files (same passwords, permissions enforced) | ✅ | ✅ | ✅ |
 | Redaction: text, images, paths, forms and annotations removed from areas of a page | ✅ | ✅ | ✅ |
 | Digital signatures: sign (PAdES B-B; RSA PKCS #1 v1.5, RSA-PSS, or ECDSA on P-256/P-384/P-521) and verify; RFC 3161 time stamps on signatures (B-T) and documents; validation data in a DSS (B-LT, B-LTA); certification (DocMDP) | ✅ | ✅ | ✅ |
@@ -1285,8 +1286,46 @@ editor.set_field("name", "Ann")              # allowed by "fill forms"
 editor.save("secret-filled.pdf", incremental=True)  # opens with the same passwords
 ```
 
-Not yet: changing a document's passwords or encryption while editing it, and
-removing pages.
+Not yet: changing a document's passwords or encryption while editing it.
+
+### Moving, deleting and adding pages
+
+```python
+editor = Editor(PdfReader.open("report.pdf"))
+editor.delete_page(3)                    # indexes are from zero
+editor.move_page(0, 4)                   # the first page is now the fifth
+cover = editor.insert_page(0)            # an empty A4 page, or insert_page(0, width, height)
+cover.draw_text("Report", 72, 700, size=30)
+editor.select_pages([0, 2, 1])           # keep only these, in this order
+editor.save("report-2.pdf")
+```
+
+Java: `editor.deletePage(3)`, `movePage(0, 4)`, `insertPage(0)`, `insertPage(0, PageSize.LETTER)`,
+`selectPages(List.of(0, 2, 1))`. .NET: `editor.DeletePage(3)`, `MovePage(0, 4)`, `InsertPage(0)`,
+`InsertPage(0, PageSize.Letter)`, `SelectPages(new[] { 0, 2, 1 })`.
+
+Unlike the `Assembler`, which makes a new document out of pages, this keeps the document: its form, bookmarks,
+named destinations, tags, attachments and information. Indexes are of the pages as they are at that
+moment; a page got earlier stays the same page, and its `index` says where it is now.
+
+What belongs to a deleted page goes with it: its annotations; its form fields, though a field that is
+also on another page stays there; the bookmarks and named destinations that open it; the document's
+open action if it leads there; and its content in the structure tree, with the elements this leaves
+empty. A bookmark with others below it that stay opens the first one's page instead. Links to the page
+from other pages lead nowhere. Saved whole, the file no longer has the page's content (unless another
+page uses it too); an incremental save keeps it in the earlier version of the document, so do not
+use that to take something out of a file.
+
+Each page keeps its page label, and what it inherited from the page tree (Resources, MediaBox, CropBox,
+Rotate). A new page has an empty label. When pages change places, the parts of the structure tree are
+put in the order of the pages they begin on. All of it can be done in one edit with drawing, filling
+fields, redacting and signing. A page cannot be deleted in the edit that adds tagged content or the
+signature field to it. The user password is enough if the document allows *modify* or *assemble*, and an
+incremental save is refused if a certification signature does not allow it. At most 1,000,000 nodes
+of each of the form, the name trees and the structure tree are read; a document with more raises
+`PdfSyntaxError` when pages are deleted.
+
+Not yet: inserting pages of another document, and copies of a page.
 
 ### Redaction
 
