@@ -1003,7 +1003,7 @@ def plan_fill(reader: "PdfReader", node: _Node, value: str | bool, embedded: Tru
     acro = acro if isinstance(acro, PdfDictionary) else PdfDictionary()
     da = node.inherited.get("DA", reader.resolve(acro.get("DA")))
     font_name, size, color = _parse_da(da)
-    font_name = font_name or "Helv"
+    font_name = font_name or "Helv"  # also for an empty name, which some readers do not find
     font = embedded if embedded is not None else _standard_for(reader, acro, font_name)
     q = node.inherited.get("Q", reader.resolve(acro.get("Q")))
     align = q.value if isinstance(q, PdfInteger) and q.value in (0, 1, 2) else 0

@@ -9,6 +9,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.awt.image.BufferedImage;
 import java.io.ByteArrayOutputStream;
+import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.HexFormat;
@@ -288,6 +289,22 @@ class FormsTest {
         assertEquals(1, fields.size());
         assertEquals("loop.leaf", fields.get(0).name());
         assertFalse(fields.get(0).isReadOnly());
+    }
+
+    @Test
+    void anEmptyFontName() {
+        String data = String.join("\n",
+                "%PDF-1.7",
+                "1 0 obj <</Type/Catalog/Pages 2 0 R/AcroForm<</Fields[4 0 R]>>>> endobj",
+                "2 0 obj <</Type/Pages/Kids[3 0 R]/Count 1>> endobj",
+                "3 0 obj <</Type/Page/Parent 2 0 R/MediaBox[0 0 99 99]/Annots[4 0 R]>> endobj",
+                "4 0 obj <</Subtype/Widget/FT/Tx/T(a)/Rect[9 9 90 30]/DA(/ 12 Tf 0 g)>> endobj",
+                "trailer <</Root 1 0 R>>");
+        Editor editor = new Editor(new PdfReader(data.getBytes(StandardCharsets.ISO_8859_1)));
+        editor.setField("a", "text");
+        String filled = new String(editor.toBytes(), StandardCharsets.ISO_8859_1);
+        assertTrue(filled.contains("/Font << /Helv "), filled);
+        assertTrue(filled.contains("/Helv 12 Tf"), filled);
     }
 
     @Test

@@ -350,6 +350,22 @@ def test_damaged_field_trees_are_bounded():
     assert [f.name for f in fields] == ["loop.leaf"]
 
 
+
+def test_an_empty_font_name():
+    data = b"\n".join([
+        b"%PDF-1.7",
+        b"1 0 obj <</Type/Catalog/Pages 2 0 R/AcroForm<</Fields[4 0 R]>>>> endobj",
+        b"2 0 obj <</Type/Pages/Kids[3 0 R]/Count 1>> endobj",
+        b"3 0 obj <</Type/Page/Parent 2 0 R/MediaBox[0 0 99 99]/Annots[4 0 R]>> endobj",
+        b"4 0 obj <</Subtype/Widget/FT/Tx/T(a)/Rect[9 9 90 30]/DA(/ 12 Tf 0 g)>> endobj",
+        b"trailer <</Root 1 0 R>>",
+    ])
+    editor = Editor(PdfReader(data))
+    editor.set_field("a", "text")
+    filled = editor.to_bytes()
+    assert b"/Font << /Helv " in filled and b"/Helv 12 Tf" in filled
+
+
 def test_many_fields_are_quick():
     doc = Document()
     page = doc.add_page()
