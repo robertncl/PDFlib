@@ -1,11 +1,12 @@
 using System.Globalization;
+using System.Text;
 using System.Text.RegularExpressions;
 using static PdfLib.Tests.TestUtil;
 
 namespace PdfLib.Tests;
 
 /// <summary>Small pages and their text: the cases of testdata/page-text.txt and program-text.txt, which the Python and
-/// Java suites read too.</summary>
+/// Java suites read too. And what redaction leaves of it: those of testdata/redacted-text.txt.</summary>
 [Collection("TextExtractor")]
 public class PageTextTests
 {
@@ -17,11 +18,13 @@ public class PageTextTests
     [Theory]
     [InlineData("page-text.txt")]
     [InlineData("program-text.txt")]
+    [InlineData("redacted-text.txt")]
     public void PageText(string file)
     {
         string name = "";
         SharedObjectsTests.Pdf pdf = Empty();
         PdfReader? reader = null;
+        double[]? area = null;
         int count = 0;
         foreach (string line in File.ReadLines(TestData(file)))
         {
@@ -31,6 +34,19 @@ public class PageTextTests
             {
                 name = rest;
                 pdf = Empty();
+            }
+            else if (parts[0] == "@")
+            {
+                area = rest.Split(' ').Select(number => double.Parse(number, CultureInfo.InvariantCulture)).ToArray();
+            }
+            else if (parts[0] == ">" && area is not null)
+            {
+                var editor = new Editor(pdf.Open());
+                editor.Page(0).Redact(area[0], area[1], area[2], area[3], noFill: true);
+                reader = new PdfReader(editor.ToBytes());
+                string content = Encoding.Latin1.GetString(TextExtractor.PageContent(reader, reader.Pages[0]));
+                Assert.Equal($"{name}: {rest}", $"{name}: {content.Replace('\n', ' ').Trim()}");
+                count++;
             }
             else if (parts[0] == ">")
             {

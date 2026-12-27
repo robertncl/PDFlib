@@ -11,7 +11,7 @@ from __future__ import annotations
 import math
 from itertools import chain
 from struct import unpack
-from typing import TYPE_CHECKING, Iterable, Iterator
+from typing import TYPE_CHECKING, Iterable, Iterator, Sequence
 
 from . import _cjk
 from ._cmap import IDENTITY, CMap, Ranges, code_key, predefined
@@ -46,16 +46,26 @@ _TABLES = {name: tuple(chr(cp) if cp else "" for cp in ENCODINGS[key]) for name,
 _OWN_TABLES = {name: tuple(chr(cp) if cp else "" for cp in ENCODINGS[name]) for name in ("Symbol", "ZapfDingbats")}
 _NO_TABLE = ("",) * 256
 
-Box = tuple[float, float, float, float]  # left, bottom, right, top
+Area = tuple[float, float, float, float]  # left, bottom, right, top
+#: The area of a glyph, and how much further on what follows it may be than its advance says: 0 if that is known.
+Box = tuple[float, float, float, float, float]
 #: A code's number of bytes, its text as seen from left to right (None if nothing
 #: says what it is), how far it goes along the line in text space before the font
 #: size, whether word spacing applies to it (9.3.3), the length of its text in
 #: UTF-16 if that is more than one, else 0, and where its glyph is around the text
 #: position, also before the font size: only if the page wants no texts, else None.
 Glyph = tuple[int, "str | None", float, bool, int, "Box | None"]
+#: How a Type 3 font draws its glyphs: their descriptions, a box around all of them if the font gives a likely one,
+#: and its matrix.
+_Drawn = tuple["PdfDictionary | None", "Area | None", "list[float]"]
 
-# How far a glyph reaches below and above its baseline, and Chinese characters in the middle of vertical lines.
+# How far a glyph reaches below and above its baseline, and Chinese characters in the middle of vertical lines; and
+# a glyph of a Type 3 font when nothing says what it paints.
 _BOTTOM, _TOP = -0.2, 0.8
+_LOWEST, _HIGHEST = -0.5, 1.5
+# How far a glyph reaches to the left and right that is 0 wide: it may be a mark on the one before it, or its width may
+# just be wrong.
+_BEFORE, _AFTER = -0.5, 1.0
 _FOOT, _HEAD = -120.0, 880.0
 
 
@@ -94,16 +104,21 @@ class Font:
                 value = number(r(matrix[0]))
                 if value is not None and math.isfinite(value):
                     self.scale = value
+        self._drawn: _Drawn | None = None  # how the glyphs of a Type 3 font are drawn, if the page needs their boxes
         #: How large the type is for a font size of 1: that large, but for some Type 3 fonts.
         self.em = 1.0
         #: The width of a space, or what stands for it: a quarter of an em.
         self.space = 0.0
+        #: Whether it is known which bytes of a string are a code, so that one glyph can be told from the next.
+        self.splits = True
         if self.composite:
             self._init_composite(font)
         else:
             self._init_simple(font)
             if type3:
                 self.em = self._type3_em()
+                if not page.texts:
+                    self._drawn = self._type3_glyphs(font)
             text = self._to_unicode.text(1, 32) if self._to_unicode is not None else None
             if (self._encoded(32) if text is None else text) in (" ", "\u00a0"):  # not another glyph
                 self.space = self.width(1, 32)
@@ -166,6 +181,36 @@ class Font:
         median = widths[len(widths) // 2] if widths else 0.5
         return 1.0 if 0.2 <= median <= 1.5 else 2 * median
 
+    def _type3_box(self, drawn: _Drawn, code: int, left: float, right: float) -> Area:
+        """The box of a glyph of a Type 3 font: from ``left`` to ``right`` at least, with what its description says
+        that it paints (9.6.5), or if that says nothing, what the font says that its glyphs paint."""
+        glyphs, common, matrix = drawn
+        name = self._differences.get(code)
+        painted = self._page.painted(glyphs.get(name)) if glyphs is not None and name is not None else None
+        painted = painted or common
+        bottom, top = (_BOTTOM, _TOP) if painted is not None else (_LOWEST, _HIGHEST)
+        if matrix[3] < 0:  # upside down, for a text matrix that turns it over again
+            bottom, top = -top, -bottom
+        bottom, top = bottom * self.em, top * self.em
+        if painted is None:
+            return left, bottom, right, top
+        x0, y0, x1, y1 = mapped(matrix, *painted)
+        return min(left, x0), min(bottom, y0), max(right, x1), max(top, y1)
+
+    def _type3_glyphs(self, font: PdfDictionary) -> _Drawn:
+        r = self._reader.resolve
+        glyphs = r(font.get("CharProcs"))
+        matrix = _numbers(self._reader, r(font.get("FontMatrix")), 6)
+        if matrix is None:
+            matrix = [self.scale, 0.0, 0.0, abs(self.scale), 0.0, 0.0]
+        common = None
+        box = _numbers(self._reader, r(font.get("FontBBox")), 4)
+        if box is not None:
+            x0, y0, x1, y1 = mapped(matrix, *box)
+            if x0 < x1 and y0 < y1 and max(x1 - x0, y1 - y0) >= 0.1 * self.em:  # some have a box like a point
+                common = box[0], box[1], box[2], box[3]
+        return glyphs if isinstance(glyphs, PdfDictionary) else None, common, matrix
+
     # composite fonts (9.7)
 
     def _init_composite(self, font: PdfDictionary) -> None:
@@ -173,9 +218,11 @@ class Font:
         self._encoding: CMap | None = IDENTITY  # None if it is not known
         encoding = r(font.get("Encoding"))
         if isinstance(encoding, PdfStream):
-            self._encoding = self._page.cmap(encoding) or IDENTITY
+            cmap = self._page.cmap(encoding)
+            self._encoding, self.splits = cmap or IDENTITY, cmap is not None
         elif isinstance(encoding, PdfName):
             self._encoding = predefined(encoding.value)
+            self.splits = self._encoding is not None
         self.vertical = self._encoding.vertical if self._encoding is not None else encoding.value.endswith("-V")
         # Whether all codes have two bytes.
         self._pairs = self._encoding is None or self._encoding.spaces.only == 2
@@ -339,7 +386,12 @@ class Font:
         """How far a code goes along the line, and the box of its glyph if the page needs that."""
         width = self.width(size, code)
         if not self.vertical:
-            return width, None if self._page.texts else (0.0, _BOTTOM, max(width, 0.0), _TOP)
+            if self._page.texts:
+                return width, None
+            if not self.composite:
+                return width, self._simple_box(code, width)
+            left, right = (min(width, 0.0), abs(width)) if width else (_BEFORE, _AFTER)
+            return width, (left, _BOTTOM, right, _TOP, 0.0)
         # The glyph's origin is not at the text position but to the left of it and below: the glyph hangs from it.
         found = self._cid_metrics(self._cid_heights, size, code)
         advance = found[0] if found is not None else self._default_advance
@@ -351,10 +403,33 @@ class Font:
         if width <= 0:
             left, right = -0.5, 0.5
         if advance < 0:
-            return advance * self.scale, (left, advance * self.scale, right, 0.0)
+            return advance * self.scale, (left, advance * self.scale, right, 0.0, 0.0)
         # Glyphs that lie on each other, or go up.
         return advance * self.scale, (left, min(_FOOT - height, 0.0) * self.scale,
-                                      right, max(_HEAD - height, advance) * self.scale)
+                                      right, max(_HEAD - height, advance) * self.scale, 0.0)
+
+    def _simple_box(self, code: int, width: float) -> Box:
+        """The box of a glyph of a simple font: across its advance, or an em wide if nothing says how wide it is."""
+        known = self._is_measured(code)
+        end = width if known else self.em if self.scale >= 0 else -self.em
+        left, right = (min(end, 0.0), abs(end)) if end else (_BEFORE * self.em, _AFTER * self.em)
+        bottom, top = _BOTTOM, _TOP
+        if self._drawn is not None:
+            left, bottom, right, top = self._type3_box(self._drawn, code, left, right)
+        return left, bottom, right, top, 0.0 if known else right if self.scale >= 0 else left
+
+    def _is_measured(self, code: int) -> bool:
+        """Whether something says how wide a glyph is: the font, or the metrics of the standard 14 fonts."""
+        i = code - self._first
+        if 0 <= i < len(self._widths) and _resolved(self._reader, self._widths[i]) is not None:
+            return True
+        if self._standard is None:
+            return self._missing_width != 0
+        symbolic, _, _, _, _, widths = self._standard
+        char = self._encoded(code)
+        if symbolic:  # unless its encoding is changed: the metrics are for its own
+            return widths[code] > 0 and char == self._table[code]
+        return len(char) == 1 and ord(char) in _WIN_ANSI_CODES
 
     def _simple_width(self, code: int) -> float:
         i = code - self._first
@@ -371,6 +446,31 @@ class Font:
         char = self._encoded(code)
         win = _WIN_ANSI_CODES.get(ord(char)) if len(char) == 1 else None
         return float(widths[win]) if win is not None else 0.0
+
+
+EVERYWHERE = (-math.inf, -math.inf, math.inf, math.inf)
+
+
+def bounds(xs: Sequence[float], ys: Sequence[float]) -> Area:
+    """The bounding box of some points: everywhere if one of them is too far out for a number."""
+    if not (all(map(math.isfinite, xs)) and all(map(math.isfinite, ys))):
+        return EVERYWHERE
+    return min(xs), min(ys), max(xs), max(ys)
+
+
+def mapped(matrix: Sequence[float], x0: float, y0: float, x1: float, y1: float) -> Area:
+    """The bounding box of a rectangle mapped by a matrix."""
+    a, b, c, d, e, f = matrix
+    return bounds((x0 * a + y0 * c + e, x1 * a + y0 * c + e, x0 * a + y1 * c + e, x1 * a + y1 * c + e),
+                  (x0 * b + y0 * d + f, x1 * b + y0 * d + f, x0 * b + y1 * d + f, x1 * b + y1 * d + f))
+
+
+def _numbers(reader: "PdfReader", obj: PdfObject, count: int) -> list[float] | None:
+    """The numbers of an array that has as many, and nothing else."""
+    if not isinstance(obj, PdfArray) or len(obj) != count:
+        return None
+    values = [value for value in (_resolved(reader, item) for item in obj) if value is not None]
+    return values if len(values) == count else None
 
 
 def _resolved(reader: "PdfReader", obj: PdfObject) -> float | None:
