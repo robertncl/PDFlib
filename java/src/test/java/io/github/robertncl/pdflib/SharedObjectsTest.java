@@ -7,6 +7,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.ByteArrayOutputStream;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.Arrays;
@@ -33,6 +34,7 @@ class SharedObjectsTest {
     /** The objects of a file, by number: a catalog (1), a page tree node (2) with its pages (from 10), and more. */
     static final class Pdf {
         final TreeMap<Integer, String> parts = new TreeMap<>();
+        final TreeMap<Integer, int[]> compressed = new TreeMap<>();
         String catalog = "";
         String page = "";
         String tree = "";
@@ -45,6 +47,12 @@ class SharedObjectsTest {
 
         Pdf put(int first, int count, IntFunction<String> body) {
             IntStream.range(0, count).forEach(i -> parts.put(first + i, body.apply(i)));
+            return this;
+        }
+
+        /** An object that is in an object stream. */
+        Pdf in(int number, int stream, int index) {
+            compressed.put(number, new int[] {stream, index});
             return this;
         }
 
@@ -62,6 +70,19 @@ class SharedObjectsTest {
                 out.writeBytes(b(number + " 0 obj\n" + body + "\nendobj\n"));
             });
             int start = out.size();
+            if (!compressed.isEmpty()) {
+                int count = Math.max(parts.lastKey(), compressed.lastKey()) + 2;
+                offsets.put(count - 1, start);
+                ByteBuffer entries = ByteBuffer.allocate(7 * count);
+                for (int number = 0; number < count; number++) {
+                    int[] in = compressed.getOrDefault(number, new int[] {offsets.getOrDefault(number, 0), 0});
+                    entries.put((byte) (compressed.containsKey(number) ? 2 : offsets.containsKey(number) ? 1 : 0));
+                    entries.putInt(in[0]).putShort((short) in[1]);
+                }
+                out.writeBytes(b(count - 1 + " 0 obj\n" + stream("/Type/XRef/W[1 4 2]/Size " + count + "/Root 1 0 R",
+                        new String(entries.array(), StandardCharsets.ISO_8859_1)) + "\nendobj\nstartxref\n" + start + "\n%%EOF\n"));
+                return out.toByteArray();
+            }
             int size = parts.lastKey() + 1;
             StringBuilder table = new StringBuilder("xref\n0 " + size + "\n0000000000 65535 f\r\n");
             for (int number = 1; number < size; number++) {

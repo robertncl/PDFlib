@@ -27,6 +27,15 @@ public class PdfSyntaxException : PdfException
         Offset = offset;
     }
 
+    private PdfSyntaxException(long offset, string wholeMessage)
+        : base(wholeMessage)
+    {
+        Offset = offset;
+    }
+
+    /// <summary>An exception like one that had this message and this offset, or -1 for none.</summary>
+    internal static PdfSyntaxException Again(string message, long offset) => new(offset, message);
+
     /// <summary>The byte position where the problem was found, or -1 if unknown.</summary>
     public long Offset { get; }
 }

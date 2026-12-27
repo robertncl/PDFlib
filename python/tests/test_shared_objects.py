@@ -2,14 +2,18 @@
 seconds and gigabytes for a file of a few hundred kilobytes, so all of these must be quick."""
 
 import hashlib
+import struct
 
 import pytest
 
 from pdflib import Editor, PdfArray, PdfDictionary, PdfName, PdfReader, PdfReference, PdfSyntaxError, decode_filters, merge
 
 
-def pdf(objects, catalog="", pages=1, page="", tree=""):
-    """A file with a catalog (object 1), a page tree node (2), its pages (from 10) and ``objects``, by number."""
+def pdf(objects, catalog="", pages=1, page="", tree="", compressed=None):
+    """A file with a catalog (object 1), a page tree node (2), its pages (from 10) and ``objects``, by number.
+
+    ``compressed`` are the objects in object streams: the number of the stream, and the index in it.
+    """
     parts = {1: f"<</Type/Catalog/Pages 2 0 R{catalog}>>",
              2: f"<</Type/Pages/Kids[{refs(10, 10 + pages)}]/Count {pages}{tree}>>",
              **{10 + i: f"<</Type/Page/Parent 2 0 R/MediaBox[0 0 200 200]{page}>>" for i in range(pages)}, **objects}
@@ -19,6 +23,12 @@ def pdf(objects, catalog="", pages=1, page="", tree=""):
         offsets[number] = len(out)
         out += f"{number} 0 obj\n{parts[number]}\nendobj\n".encode("latin-1")
     start = len(out)
+    if compressed:
+        size = max(*parts, *compressed) + 2
+        entries = {**{n: (1, at, 0) for n, at in offsets.items()}, **{n: (2, *at) for n, at in compressed.items()}, size - 1: (1, start, 0)}
+        table = b"".join(struct.pack(">BIH", *entries.get(n, (0, 0, 0))) for n in range(size)).decode("latin-1")
+        table = stream(f"/Type/XRef/W[1 4 2]/Size {size}/Root 1 0 R", table)
+        return bytes(out) + f"{size - 1} 0 obj\n{table}\nendobj\nstartxref\n{start}\n%%EOF\n".encode("latin-1")
     size = max(parts) + 1
     out += f"xref\n0 {size}\n0000000000 65535 f\r\n".encode()
     for number in range(1, size):

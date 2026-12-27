@@ -64,6 +64,18 @@ public final class PdfReader {
     private record ObjectStream(byte[] data, List<long[]> offsets, long[] bounds, Map<Long, Long> positions) {
     }
 
+    /** What an exception said, without its stack trace, which takes much more memory. */
+    private record Failure(String message, long offset, boolean unsupported) {
+        Failure(PdfException e) {
+            this(e.getMessage(), e instanceof PdfSyntaxException syntax ? syntax.getOffset() : -1,
+                    e instanceof PdfUnsupportedException);
+        }
+
+        PdfException exception() {
+            return unsupported ? new PdfUnsupportedException(message) : PdfSyntaxException.again(message, offset);
+        }
+    }
+
     private final byte[] data;
     private final String headerVersion;
     private final Map<Integer, Entry> entries = new HashMap<>();
@@ -79,6 +91,28 @@ public final class PdfReader {
     // Decoded object streams are kept to read more objects from them, up to this many bytes in all.
     private static final long OBJECT_STREAM_CACHE = 64L * 1024 * 1024;
     private long objectStreamBytes;
+    // A small file can hold object streams with a hundred million objects, or thousands of objects that are
+    // all the same long string. So there is a limit to what is read from object streams: this many objects,
+    // and so many more for each byte of the file. An escape or a parenthesis in a string counts as an object,
+    // and so do 16 bytes. (Of a thousand files from many programs, none has 25,000 objects by this count, or
+    // one for each byte.)
+    private static final long COMPRESSED_OBJECTS = 1 << 20;
+    private static final int COMPRESSED_PER_BYTE = 4;
+    private static final int BYTES_PER_OBJECT = 16;
+    // And to the bytes that are decoded for that, where an entry in the header of an object stream counts as 64.
+    private static final long DECODED_BYTES = 1 << 28;
+    private static final int DECODED_PER_BYTE = 64;
+    private static final int BYTES_PER_ENTRY = 64;
+    private static final String TOO_MUCH = "the object streams hold too much for the size of the file";
+    private long objectsLeft;
+    private long decodingLeft;
+    // The object streams that were decoded.
+    private final Set<Integer> streamsRead = new HashSet<>();
+    // Why an object, or an object stream, cannot be read. A damaged object can be long, and many can name it.
+    private final Map<Integer, Failure> failed = new HashMap<>();
+    private final Map<Integer, Failure> failedStreams = new HashMap<>();
+    // How often one could not be read for a reason that may be gone the next time.
+    private long notFinal;
     // What JBIG2Globals streams define is kept for other images, up to this many pixels in all.
     private static final long GLOBALS_CACHE = 1 << 26;
 
@@ -142,6 +176,8 @@ public final class PdfReader {
         int end = Math.min(this.data.length, header + 8);
         headerVersion = new String(this.data, header + 5, end - header - 5, StandardCharsets.ISO_8859_1);
         bounds = new long[] {this.data.length};
+        objectsLeft = COMPRESSED_OBJECTS + COMPRESSED_PER_BYTE * (long) this.data.length;
+        decodingLeft = DECODED_BYTES + DECODED_PER_BYTE * (long) this.data.length;
 
         try {
             long start = findStartxref();
@@ -196,10 +232,17 @@ public final class PdfReader {
         }
         security = SecurityHandler.open(encrypt, fileId, credential);
         // Objects read so far (to find the catalog or the encryption dictionary) were not decrypted.
-        cache.clear();
-        clearObjectStreams();
+        forgetObjects();
         pages = null;
         pageList = null;
+    }
+
+    private void forgetObjects() {
+        cache.clear();
+        failed.clear();
+        failedStreams.clear();
+        streamsRead.clear();
+        clearObjectStreams();
     }
 
     private void clearObjectStreams() {
@@ -304,18 +347,30 @@ public final class PdfReader {
         if (cached != null) {
             return cached;
         }
+        Failure failure = failed.get(number);
+        if (failure != null) {
+            throw failure.exception();
+        }
         if (!resolving.add(number)) {
+            notFinal++;
             throw new PdfSyntaxException("object " + number + " refers to itself while being read");
         }
         if (resolving.size() > MAX_NESTED_LOADS) {
             // Each indirect /Length or object stream read while another object loads
             // adds a level; a hostile chain would overflow the stack.
             resolving.remove(number);
+            notFinal++;
             throw new PdfSyntaxException("objects refer to each other too deeply while being read");
         }
+        long before = notFinal;
         PdfObject obj;
         try {
             obj = load(number);
+        } catch (PdfException e) {
+            if (notFinal == before) {
+                failed.put(number, new Failure(e));
+            }
+            throw e;
         } finally {
             resolving.remove(number);
         }
@@ -552,6 +607,7 @@ public final class PdfReader {
             }
         }
         // The offset was wrong: rebuild the table and try once more.
+        notFinal++;
         rebuild();
         return load(number);
     }
@@ -577,7 +633,26 @@ public final class PdfReader {
     }
 
     private PdfObject loadCompressed(int number, int streamNumber, int index) {
+        boolean again = streamsRead.contains(streamNumber) && !objectStreams.containsKey(streamNumber);
         ObjectStream stream = objectStream(streamNumber);
+        if (again) { // there was no room to keep it: all of it is read now, so that this is the last time
+            for (long[] pair : stream.offsets()) {
+                int other = (int) Math.max(0, Math.min(pair[0], Integer.MAX_VALUE));
+                Entry entry = entries.get(other);
+                if (entry != null && entry.kind() == 'c' && entry.stream() == streamNumber && other != number
+                        && !cache.containsKey(other) && !failed.containsKey(other)) {
+                    try {
+                        cache.put(other, parseCompressed(other, stream, entry.index()));
+                    } catch (PdfException e) {
+                        failed.put(other, new Failure(e));
+                    }
+                }
+            }
+        }
+        return parseCompressed(number, stream, index);
+    }
+
+    private PdfObject parseCompressed(int number, ObjectStream stream, int index) {
         Long position = null;
         if (index < stream.offsets().size() && stream.offsets().get(index)[0] == number) {
             position = stream.offsets().get(index)[1];
@@ -595,8 +670,21 @@ public final class PdfReader {
         if (position < 0 || position >= stream.data().length) {
             throw new PdfSyntaxException("object " + number + " lies outside its object stream");
         }
-        int limit = (int) nextBound(stream.bounds(), position);
-        return new Parser(stream.data(), (int) (long) position, null, limit).parseObject();
+        long left = objectsLeft;
+        long end = nextBound(stream.bounds(), position);
+        long limit = Math.min(end, position + BYTES_PER_OBJECT * left);
+        Parser parser = new Parser(stream.data(), (int) (long) position, null, (int) limit);
+        parser.left = left;
+        try {
+            return parser.parseObject();
+        } catch (PdfSyntaxException e) {
+            if (parser.left < 0 || (parser.getPosition() >= limit && limit < end)) {
+                throw new PdfSyntaxException(TOO_MUCH);
+            }
+            throw e;
+        } finally {
+            objectsLeft = Math.max(0, parser.left - 1 - (parser.getPosition() - position) / BYTES_PER_OBJECT);
+        }
     }
 
     private ObjectStream objectStream(int number) {
@@ -604,6 +692,22 @@ public final class PdfReader {
         if (cached != null) {
             return cached;
         }
+        Failure failure = failedStreams.get(number);
+        if (failure != null) {
+            throw failure.exception();
+        }
+        long before = notFinal;
+        try {
+            return openObjectStream(number);
+        } catch (PdfException e) {
+            if (notFinal == before) {
+                failedStreams.put(number, new Failure(e));
+            }
+            throw e;
+        }
+    }
+
+    private ObjectStream openObjectStream(int number) {
         PdfObject obj = get(number);
         if (!(obj instanceof PdfStream)) {
             throw new PdfSyntaxException("object " + number + " is not an object stream");
@@ -617,7 +721,12 @@ public final class PdfReader {
         if (((PdfInteger) count).getValue() > maxObjects()) {
             throw new PdfSyntaxException("object stream " + number + " holds more objects than the file can");
         }
+        if (decodingLeft < 0) {
+            throw new PdfSyntaxException(TOO_MUCH);
+        }
         byte[] decoded = decode(stream);
+        long size = decoded.length + BYTES_PER_ENTRY * Math.max(0, ((PdfInteger) count).getValue());
+        decodingLeft -= size;
         Parser parser = new Parser(decoded);
         List<long[]> offsets = new ArrayList<>();
         for (long i = 0; i < ((PdfInteger) count).getValue(); i++) {
@@ -635,11 +744,12 @@ public final class PdfReader {
                 new HashMap<>());
         // Keep decoded streams for the objects still to be read from them, but not without limit:
         // each can be hundreds of megabytes, and a hostile file can have many.
-        if (objectStreamBytes + decoded.length > OBJECT_STREAM_CACHE) {
+        if (objectStreamBytes + size > OBJECT_STREAM_CACHE) {
             clearObjectStreams();
         }
         objectStreams.put(number, result);
-        objectStreamBytes += decoded.length;
+        objectStreamBytes += size;
+        streamsRead.add(number);
         return result;
     }
 
@@ -846,8 +956,7 @@ public final class PdfReader {
         repaired = true;
         startxref = null; // the file's own sections are wrong: nothing to update
         entries.clear();
-        cache.clear();
-        clearObjectStreams();
+        forgetObjects();
         // Pages already found stay as they are: page numbers given out must not change.
         String text = new String(data, StandardCharsets.ISO_8859_1);
         // Keep file order (as Python's dict does), so later scans see objects in that order.

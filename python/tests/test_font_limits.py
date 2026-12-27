@@ -85,6 +85,38 @@ def test_operands_are_counted():
     assert [(op, size) for op, _, _, _, size in found] == [("q", 0), ("x", 7 + 2 + 5 + 2), ("BI", 3 + 2)]
 
 
+@pytest.mark.parametrize("content, size", [
+    (b") > ] { } x", 5),
+    (b"(a\\n\\(b\\)(c)\r\r\nd\\\r\ne) x", 1 + 8),
+    (b"/A#20B#C /D x", 2 + 2),
+    (b"[(a\\n)/B#20(b\\))[(\\t)]]) (\\\\) x", 1 + 4 + 1 + 4 + 1 + 1 + 1),
+    (b"<</A#20 (b\\n)/C(())>> x", 1 + 2 + 1 + 1 + 2),
+    (b"%a\n1 %b\n %c\r\n%)>]\n2 x", 2),  # but comments do not count
+])
+def test_what_is_read_piece_by_piece_is_counted(content, size):
+    assert [(op, found) for op, _, _, _, found in operations(content)] == [("x", size)]
+
+
+def test_an_operator_has_at_most_1048576_pieces():
+    for content in (b")" * (MAX_OPERANDS + 1) + b" n", b"(" + b"\\n" * MAX_OPERANDS + b") n", b"/" + b"#41" * MAX_OPERANDS + b" n",
+                    b"(" * (MAX_OPERANDS // 2 + 2) + b")" * (MAX_OPERANDS // 2 + 2) + b" n"):
+        assert list(operations(content)) == []
+    assert [size for *_, size in operations(b"(" + b"\\n" * (MAX_OPERANDS - 1) + b") n n")] == [MAX_OPERANDS, 0]
+
+
+def test_many_comments():
+    content = b"%\n" * 3000 + b"1 " + b"%\n" * 3000 + b"[2 " + b"% x\r\n" * 3000 + b"3] n" + b" %" * 3000 + b"\nn"
+    found = [(content[start:end], size) for _, _, start, end, size in operations(content)]
+    assert [(where[:2], where[-2:], size) for where, size in found] == [(b"1 ", b" n", 4), (b"n", b"n", 0)]
+
+
+def test_the_end_of_an_inline_image():
+    for data in (b" EI", b"  EI", b" xEI EIx EI", b"\nEIEI EI/\nEI"):
+        content = b"BI/W 1 ID" + data + b" n"
+        assert [(op, end) for op, _, _, end, _ in operations(content)] == [("BI", 9 + len(data)), ("n", 11 + len(data))]
+    assert [(op, end) for op, _, _, end, _ in operations(b"BI ID EIx xEI")] == [("BI", 13)]  # to the end of the content
+
+
 CMAP = "2 beginbfchar <0001> <0066> <0002> <00660069006C> endbfchar 1 beginbfrange <0003> <0009> <0041> endbfrange"
 FONTS = {
     20: "<</Type/Font/Subtype/Type1/BaseFont/Helvetica/Encoding<</Differences 30 0 R>>>>",

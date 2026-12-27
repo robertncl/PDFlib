@@ -83,11 +83,15 @@ objects deep stops being followed, so a hostile file cannot overflow the stack;
 the stream is then read up to its `endstream`. Cross-reference streams and object
 streams may list no more objects than the file has bytes (or 262,144, if that is more),
 since a few hundred compressed bytes could otherwise claim millions of them; and decoded
-object streams are kept for reuse only up to 64 MiB in all. Each object is parsed only up
+object streams are kept for reuse only up to 64 MiB in all. What is read from object streams is
+limited as well, to about a million objects and four more for each byte of the file, where 16
+bytes count as an object, and so does an escape or a parenthesis in a string: many times what
+real files hold. Each object is parsed only up
 to the start of the next one (by the cross-reference offsets, or by the object
 headers found when the file is repaired), so a damaged object such as an
 unterminated string cannot make every object scan the rest of the file; reading
-or repairing a file takes time linear in its size. Malformed input raises
+or repairing a file takes time linear in its size. An object that is too damaged to read is
+tried once, however many others name it. Malformed input raises
 `PdfSyntaxError` (`PdfSyntaxException`), including names containing `#00` and
 numbers too large for a double. A string that many objects share (an outline
 title, a field value) is turned into text once, so every use shares one copy.
@@ -174,7 +178,7 @@ and neither can a small form of white space drawn again and again. Long operands
 long strings, fonts and CMaps count as more operators, by the work they are. Each
 content stream, form and CMap is decoded once per page, however often the page uses
 it. Of one CMap, at most 262,144 codes are read, and one operator may have about a
-million operands.
+million operands, where escapes in strings and stray delimiters count, too.
 
 ## Extracting images
 

@@ -144,6 +144,78 @@ public class FontLimitsTests
         Assert.False(content.Next());
     }
 
+    [Theory]
+    [InlineData(") > ] { } x", 5)]
+    [InlineData("(a\\n\\(b\\)(c)\r\r\nd\\\r\ne) x", 1 + 8)]
+    [InlineData("/A#20B#C /D x", 2 + 2)]
+    [InlineData("[(a\\n)/B#20(b\\))[(\\t)]]) (\\\\) x", 1 + 4 + 1 + 4 + 1 + 1 + 1)]
+    [InlineData("<</A#20 (b\\n)/C(())>> x", 1 + 2 + 1 + 1 + 2)]
+    [InlineData("%a\n1 %b\n %c\r\n%)>]\n2 x", 2)] // but comments do not count
+    public void WhatIsReadPieceByPieceIsCounted(string text, int size)
+    {
+        var content = new ContentReader(B(text));
+        Assert.True(content.Next());
+        Assert.Equal(("x", size), (content.Operator, content.Size));
+        Assert.False(content.Next());
+    }
+
+    [Fact]
+    public void AnOperatorHasAtMost1048576Pieces()
+    {
+        const int most = ContentReader.MaxOperands;
+        foreach (string text in new[]
+        {
+            Times(")", most + 1), "(" + Times("\\n", most) + ")", "/" + Times("#41", most),
+            Times("(", most / 2 + 2) + Times(")", most / 2 + 2),
+        })
+        {
+            Assert.False(new ContentReader(B(text + " n")).Next());
+        }
+        var content = new ContentReader(B("(" + Times("\\n", most - 1) + ") n n"));
+        Assert.True(content.Next());
+        Assert.Equal(most, content.Size);
+        Assert.True(content.Next());
+        Assert.Equal(0, content.Size);
+    }
+
+    [Fact]
+    public void ManyComments()
+    {
+        string text = Times("%\n", 3000) + "1 " + Times("%\n", 3000) + "[2 " + Times("% x\r\n", 3000) + "3] n"
+            + Times(" %", 3000) + "\nn";
+        var content = new ContentReader(B(text));
+        Assert.True(content.Next());
+        string where = text[content.Start..content.End];
+        Assert.True(where.StartsWith("1 ", StringComparison.Ordinal) && where.EndsWith(" n", StringComparison.Ordinal));
+        Assert.Equal(4, content.Size);
+        Assert.True(content.Next());
+        Assert.Equal("n", text[content.Start..content.End]);
+        Assert.False(content.Next());
+    }
+
+    [Theory]
+    [InlineData(" EI")]
+    [InlineData("  EI")]
+    [InlineData(" xEI EIx EI")]
+    [InlineData("\nEIEI EI/\nEI")]
+    public void TheEndOfAnInlineImage(string data)
+    {
+        var content = new ContentReader(B("BI/W 1 ID" + data + " n"));
+        Assert.True(content.Next());
+        Assert.Equal(("BI", 9 + data.Length), (content.Operator, content.End));
+        Assert.True(content.Next());
+        Assert.Equal(("n", 11 + data.Length), (content.Operator, content.End));
+    }
+
+    [Fact]
+    public void AnInlineImageWithoutAnEnd()
+    {
+        var content = new ContentReader(B("BI ID EIx xEI"));
+        Assert.True(content.Next());
+        Assert.Equal(13, content.End); // to the end of the content
+        Assert.False(content.Next());
+    }
+
     [Theory] // The same in Python, Java and .NET: the content, and what it counts as, with 1 for its operator.
     [InlineData("q", 1)]
     [InlineData("1 2 3 4 5 6 7 cm", 1)]
