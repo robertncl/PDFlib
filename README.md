@@ -1572,8 +1572,8 @@ Java: `Assembler.merge(List.of(...), null)`, `Assembler.split(reader, 10)`,
 
 Each page is copied with everything it uses, including the attributes it
 inherits from its source page tree. Fonts and images shared by pages of one
-source are copied once. Links between copied pages keep working; links to pages
-left out become null.
+source are copied once. Links between copied pages keep working, also those by name (a named
+destination), which get the page itself; links to pages left out become null.
 
 Bookmarks come along. Each `add_pages` call adds the source's bookmarks that
 open one of its pages, pointing to the first copy of that page. Bookmarks above

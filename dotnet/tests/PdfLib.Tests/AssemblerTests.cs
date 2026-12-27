@@ -259,4 +259,21 @@ public class AssemblerTests
         }
         Assert.Equal(MergeSampleSha256, Convert.ToHexString(SHA256.HashData(data)).ToLowerInvariant());
     }
+
+    [Fact]
+    public void LinksByName()
+    {
+        PdfReader source = new SharedObjectsTests.Pdf { Catalog = "/Names<</Dests 7 0 R>>/Dests<</old[10 0 R/FitR 1 2 3 4 5 6]>>", Pages = 3 }
+            .Put(7, "<</Names[(b)[11 0 R/XYZ null 5(x)](c)<</D[12 0 R/Fit]>>]>>")
+            .Put(10, "<</Type/Page/Parent 2 0 R/MediaBox[0 0 9 9]/Annots[<</Subtype/Link/Dest(b)>><</Subtype/Link/A<</S/GoTo/D(c)>>>><</Subtype/Link/Dest/old>><</Subtype/Link/Dest(none)>>]>>").Open();
+        var output = new Assembler();
+        output.AddPages(source, 1, 0); // without the third page
+        var reader = new PdfReader(output.ToBytes());
+        var links = (PdfArray)reader.Resolve(reader.Pages[1].Get("Annots"));
+        PdfObject Dest(int i) => ((PdfDictionary)links[i]).Get("Dest") ?? ((PdfDictionary)((PdfDictionary)links[i]).Get("A")!).Get("D")!;
+        Assert.Equal(PdfArray.Of(reader.PageReferences[0], new PdfName("XYZ"), null, 5, null), Dest(0));
+        Assert.Equal(PdfArray.Of(null, new PdfName("Fit")), Dest(1));
+        Assert.Equal(PdfArray.Of(reader.PageReferences[1], new PdfName("FitR"), 1, 2, 3, 4), Dest(2));
+        Assert.IsType<PdfString>(Dest(3)); // there is no such name
+    }
 }

@@ -151,6 +151,23 @@ final class OutlineReader {
         return new Object[] {page, top};
     }
 
+    /** The array that {@code name} stands for (12.3.2.3), or {@code dest} if it stands for none. */
+    PdfObject explicit(PdfObject dest, PdfObject name) {
+        PdfObject found = named(name);
+        if (found instanceof PdfDictionary d) {
+            found = reader.resolve(d.get("D"));
+        }
+        if (!(found instanceof PdfArray array) || array.items().size() < 2 || !(array.items().get(0) instanceof PdfReference)) {
+            return dest;
+        }
+        PdfArray out = PdfArray.of(array.items().get(0));
+        for (int i = 1; i < Math.min(6, array.items().size()); i++) { // at most FitR and its four numbers
+            PdfObject item = reader.resolve(array.items().get(i));
+            out.add(item instanceof PdfName || item instanceof PdfInteger || item instanceof PdfReal ? item : PdfNull.INSTANCE);
+        }
+        return out;
+    }
+
     private PdfObject named(PdfObject name) {
         PdfDictionary catalog = reader.getCatalog();
         if (name instanceof PdfName n) {

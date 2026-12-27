@@ -28,6 +28,7 @@ from .objects import (
     PdfReference,
     PdfStream,
 )
+from .outline import explicit_destination
 from .reader import PdfReader
 from .writer import PdfWriter
 
@@ -35,6 +36,8 @@ __all__ = ["PageCopier", "INHERITABLE"]
 
 _SKIPPED_TYPES = (PdfName("Page"), PdfName("Pages"), PdfName("Catalog"))
 _WIDGET = PdfName("Widget")
+_LINK = PdfName("Link")
+_GO_TO = PdfName("GoTo")
 
 #: Page attributes a page can inherit from its ancestors in the page tree (7.7.3.4).
 INHERITABLE = ("Resources", "MediaBox", "CropBox", "Rotate")
@@ -133,10 +136,12 @@ class PageCopier:
         if isinstance(obj, PdfDictionary):
             copy = PdfDictionary()
             widget = obj.get("Subtype") == _WIDGET
+            # Named destinations are not copied, so a link by name gets the page itself.
+            named = "Dest" if obj.get("Subtype") == _LINK else "D" if obj.get("S") == _GO_TO else None
             for key, value in obj.items():
                 if widget and key == "Parent":
                     continue  # the form field; see the module docstring
-                copy[key] = self._copy_direct(value)
+                copy[key] = self._copy_direct(explicit_destination(self.reader, value) if key == named else value)
             return copy
         if isinstance(obj, PdfArray):
             return PdfArray([self._copy_direct(item) for item in obj])

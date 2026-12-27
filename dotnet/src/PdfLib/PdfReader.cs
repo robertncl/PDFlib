@@ -107,6 +107,7 @@ public sealed class PdfReader
     private long[] _bounds;
     private IReadOnlyList<PageEntry>? _pages;
     private IReadOnlyList<PdfDictionary>? _pageList;
+    private OutlineReader? _destinations; // for the named destinations, read once
     private IReadOnlyList<PdfReference?>? _pageReferences;
     private long _xrefStreamBytes;
 
@@ -480,6 +481,10 @@ public sealed class PdfReader
 
     /// <summary>The annotations on a page (zero-based index), in the order the page lists them.</summary>
     public List<Annotation> GetAnnotations(int page) => Annotation.Read(this, page);
+
+    /// <summary><paramref name="dest"/>, or if it is a name, the array that the name stands for: a page and how to show it.</summary>
+    internal PdfObject ExplicitDestination(PdfObject dest) => Resolve(dest) is var name && name is PdfName or PdfString
+        ? (_destinations ??= new OutlineReader(this)).Explicit(dest, name) : dest;
 
     /// <summary>The document's bookmarks (12.3.3), top-level items first, each with its children.</summary>
     public List<OutlineItem> GetOutline() => new OutlineReader(this).Read();

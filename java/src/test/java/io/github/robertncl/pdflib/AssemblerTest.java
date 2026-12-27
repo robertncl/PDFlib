@@ -4,6 +4,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.nio.file.Path;
 import java.security.MessageDigest;
@@ -275,5 +276,23 @@ class AssemblerTest {
         }
         byte[] hash = MessageDigest.getInstance("SHA-256").digest(data);
         assertEquals(MERGE_SAMPLE_SHA256, HexFormat.of().formatHex(hash));
+    }
+
+    @Test
+    void linksByName() {
+        SharedObjectsTest.Pdf pdf = new SharedObjectsTest.Pdf().put(7, "<</Names[(b)[11 0 R/XYZ null 5(x)](c)<</D[12 0 R/Fit]>>]>>")
+                .put(10, "<</Type/Page/Parent 2 0 R/MediaBox[0 0 9 9]/Annots[<</Subtype/Link/Dest(b)>><</Subtype/Link/A<</S/GoTo/D(c)>>>><</Subtype/Link/Dest/old>><</Subtype/Link/Dest(none)>>]>>");
+        pdf.catalog = "/Names<</Dests 7 0 R>>/Dests<</old[10 0 R/FitR 1 2 3 4 5 6]>>";
+        pdf.pages = 3;
+        Assembler out = new Assembler();
+        out.addPages(pdf.open(), 1, 0); // without the third page
+        PdfReader reader = new PdfReader(out.toBytes());
+        List<PdfObject> links = ((PdfArray) reader.resolve(reader.getPages().get(1).get("Annots"))).items();
+        int first = reader.getPageReferences().get(0).getNumber();
+        int second = reader.getPageReferences().get(1).getNumber();
+        assertEquals("[" + first + " 0 R, /XYZ, null, 5, null]", ((PdfDictionary) links.get(0)).get("Dest").toString());
+        assertEquals("[null, /Fit]", ((PdfDictionary) ((PdfDictionary) links.get(1)).get("A")).get("D").toString());
+        assertEquals("[" + second + " 0 R, /FitR, 1, 2, 3, 4]", ((PdfDictionary) links.get(2)).get("Dest").toString());
+        assertTrue(((PdfDictionary) links.get(3)).get("Dest") instanceof PdfString); // there is no such name
     }
 }

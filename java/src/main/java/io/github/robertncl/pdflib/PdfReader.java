@@ -134,6 +134,7 @@ public final class PdfReader {
     private long[] bounds;
     private List<PageEntry> pages;
     private List<PdfDictionary> pageList;
+    private OutlineReader destinations; // for the named destinations, read once
     private long xrefStreamBytes;
     private SecurityHandler security;
     private int encryptNumber;
@@ -533,6 +534,18 @@ public final class PdfReader {
     /** The annotations on a page (zero-based index), in the order the page lists them. */
     public List<Annotation> getAnnotations(int page) {
         return Annotation.read(this, page);
+    }
+
+    /** {@code dest}, or if it is a name, the array that the name stands for: a page and how to show it. */
+    PdfObject explicitDestination(PdfObject dest) {
+        PdfObject name = resolve(dest);
+        if (!(name instanceof PdfName || name instanceof PdfString)) {
+            return dest;
+        }
+        if (destinations == null) {
+            destinations = new OutlineReader(this);
+        }
+        return destinations.explicit(dest, name);
     }
 
     /** The document's bookmarks (12.3.3), top-level items first, each with its children. */

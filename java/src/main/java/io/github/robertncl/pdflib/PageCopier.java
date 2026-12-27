@@ -143,11 +143,15 @@ final class PageCopier {
             // A widget annotation's Parent is its form field: following it would pull in
             // the whole AcroForm field tree, and forms are not copied.
             boolean widget = new PdfName("Widget").equals(dict.get("Subtype"));
+            // Named destinations are not copied, so a link by name gets the page itself.
+            String named = new PdfName("Link").equals(dict.get("Subtype")) ? "Dest"
+                    : new PdfName("GoTo").equals(dict.get("S")) ? "D" : null;
             for (Map.Entry<String, PdfObject> entry : dict.entries().entrySet()) {
                 if (widget && entry.getKey().equals("Parent")) {
                     continue;
                 }
-                copy.put(entry.getKey(), copyDirect(entry.getValue()));
+                copy.put(entry.getKey(), copyDirect(entry.getKey().equals(named)
+                        ? reader.explicitDestination(entry.getValue()) : entry.getValue()));
             }
             return copy;
         }
