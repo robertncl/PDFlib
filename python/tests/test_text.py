@@ -9,7 +9,8 @@ from pdflib import text as text_module
 from pdflib._cmap import CMap, code_key
 from pdflib._glyph_names import glyph_text
 from pdflib.objects import PdfDictionary, PdfInteger, PdfString
-from pdflib.text import parse_content
+from pdflib.text import TextChunk, parse_content
+from test_shared_objects import pdf, stream
 
 TESTDATA = Path(__file__).resolve().parents[2] / "testdata"
 
@@ -181,6 +182,31 @@ def test_type3_font_matrix_scales_widths():
     chunk = reader.extract_chunks(0)[0]
     assert chunk.text == "AB"
     assert chunk.end_x == pytest.approx(20.0)  # two glyphs, each 100 * 0.01 * 10 points wide
+
+
+def test_how_large_type_and_its_spaces_are():
+    # The matrix of a Type 3 font may be any, so the widths of its glyphs say how large they look. In the third font
+    # code 32 is another glyph, so its width is not that of a space.
+    fonts = {20: "<</Type/Font/Subtype/Type3/FontMatrix[1 0 0 1 0 0]/FirstChar 65/Widths[32 64 0 (x) 48]>>",
+             21: "<</Type/Font/Subtype/Type3/FontMatrix[.0078125 0 0 .0078125 0 0]/FirstChar 32/Widths[48 96]>>",
+             22: "<</Type/Font/Subtype/Type1/BaseFont/X/FirstChar 32/Widths[875]/Encoding<</Differences[32/Lslash]>>>>",
+             23: "<</Type/Font/Subtype/Type3/FontMatrix[-.0009765625 0 0 1 0 0]/FirstChar 65/Widths[64]>>"}
+    content = "BT /F0 .125 Tf (AB) Tj 0 -20 Td /F1 10 Tf (!) Tj 0 -20 Td /F2 10 Tf ( ) Tj 0 -20 Td /F3 160 Tf (A) Tj ET"
+    reader = PdfReader(pdf({5: stream("", content), **fonts},
+                           page="/Contents 5 0 R/Resources<</Font<</F0 20 0 R/F1 21 0 R/F2 22 0 R/F3 23 0 R>>>>"))
+    assert reader.extract_chunks(0) == [
+        TextChunk("AB", 0, 0, 12, 0, 12, 3), TextChunk("!", 0, -20, 7.5, -20, 10, 3.75),
+        TextChunk("\u0141", 0, -40, 8.75, -40, 10, 2.5), TextChunk("A", 0, -60, -10, -60, 20, 5)]
+
+
+def test_glyphs_that_nothing_says_what_they_are():
+    # Between pieces of text they leave a gap. A string without any other glyphs is one piece without text.
+    font = "<</Type/Font/Subtype/Type1/BaseFont/X/FirstChar 1/Widths[250 100]/FontDescriptor<</MissingWidth 500>>>>"
+    content = "BT /F0 10 Tf (\\001AB\\001\\001C\\001) Tj 0 -20 Td (\\001\\001) Tj 0 -20 Td (A\\002B) Tj 0 -20 Td (\\002A\\001) Tj ET"
+    reader = PdfReader(pdf({5: stream("", content), 20: font}, page="/Contents 5 0 R/Resources<</Font<</F0 20 0 R>>>>"))
+    assert reader.extract_chunks(0) == [
+        TextChunk("AB", 2.5, 0, 12.5, 0, 10, 5), TextChunk("C", 17.5, 0, 22.5, 0, 10, 5), TextChunk("", 0, -20, 5, -20, 10, 5),
+        TextChunk("AB", 0, -40, 11, -40, 10, 5), TextChunk("A", 0, -60, 6, -60, 10, 5)]
 
 
 def _page_with(writer: PdfWriter, contents, resources=None) -> PdfReader:

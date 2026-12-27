@@ -238,7 +238,7 @@ class _Flow:
         x, y = chunk.x - before.end_x, chunk.y - before.end_y
         size = max(before.size, chunk.size)
         along = ox * x + oy * y
-        return abs(ox * y - oy * x) > size * 0.5 or along > before.space_width * 0.5 or along < -size
+        return abs(ox * y - oy * x) > size * 0.5 or along > before._gap() or along < -size
 
     def end_line(self, text: str | None = None) -> None:
         for line in ("".join(self.parts).strip(" "), text):

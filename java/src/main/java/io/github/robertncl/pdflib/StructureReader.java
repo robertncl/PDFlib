@@ -245,7 +245,7 @@ final class StructureReader {
             double y = chunk.y() - before.endY();
             double size = Math.max(before.size(), chunk.size());
             double along = ox * x + oy * y;
-            return Math.abs(ox * y - oy * x) > size * 0.5 || along > before.spaceWidth() * 0.5 || along < -size;
+            return Math.abs(ox * y - oy * x) > size * 0.5 || along > before.gap() || along < -size;
         }
 
         void endLine(String line) {

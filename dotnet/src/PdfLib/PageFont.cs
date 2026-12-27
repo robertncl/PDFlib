@@ -60,7 +60,10 @@ internal sealed class PageFont
     private bool _showsGlyphs; // whether the CIDs are numbers of glyphs, or are made into them by a map
     private byte[]? _glyphNumbers; // that map
 
-    /// <summary>The width of a space, or what stands for it: a quarter of the font's size.</summary>
+    /// <summary>How large the type is for a font size of 1: that large, but for some Type 3 fonts.</summary>
+    internal readonly double Em;
+
+    /// <summary>The width of a space, or what stands for it: a quarter of an em.</summary>
     internal readonly double Space;
 
     /// <summary>Whether text goes from top to bottom (9.7.4.3).</summary>
@@ -75,8 +78,8 @@ internal sealed class PageFont
         PdfObject codes = reader.Resolve(font.Get("ToUnicode"));
         _toUnicode = codes is PdfStream stream ? page.GetCMap(stream) : null;
         _utf16 = codes is PdfName name && name.Value.StartsWith("Identity", StringComparison.Ordinal);
-        if (new PdfName("Type3").Equals(font.Get("Subtype"))
-            && reader.Resolve(font.Get("FontMatrix")) is PdfArray { Count: 6 } matrix
+        bool type3 = new PdfName("Type3").Equals(font.Get("Subtype"));
+        if (type3 && reader.Resolve(font.Get("FontMatrix")) is PdfArray { Count: 6 } matrix
             && TextExtractor.Number(reader.Resolve(matrix[0])) is double value && double.IsFinite(value))
         {
             _scale = value;
@@ -89,9 +92,13 @@ internal sealed class PageFont
         {
             InitSimple(font);
         }
-        double width = _composite ? 0 : Width(1, 32);
-        Space = width > 0 ? width : 0.25 * (_scale > 0 ? 1000 * _scale : 1);
+        Em = type3 && !_composite ? Type3Em() : 1;
+        double width = !_composite && HasSpace() ? Width(1, 32) : 0;
+        Space = width > 0 ? width : 0.25 * Em;
     }
+
+    /// <summary>Whether code 32 is a space, and not another glyph.</summary>
+    private bool HasSpace() => (_toUnicode?.TextOf(1, 32) ?? Encoded(32)) is " " or "\u00a0";
 
     // simple fonts (9.6)
 
@@ -153,6 +160,20 @@ internal sealed class PageFont
             _first = first.Value;
             _widths = widths;
         }
+    }
+
+    /// <summary>
+    /// How large an em of a Type 3 font is in text space. Its matrix may make its glyphs of any size, and nothing
+    /// says how large they are meant to be, but letters are about half an em wide.
+    /// </summary>
+    private double Type3Em()
+    {
+        int size = Math.Min(_widths.Count, 256);
+        _page.Count(size / 8);
+        double[] widths = _widths.Take(size).Select(width => Math.Abs((Number(_reader, width) ?? 0.0) * _scale))
+            .Where(width => width is > 0 and < 1e6).Order().ToArray();
+        double median = widths.Length > 0 ? widths[widths.Length / 2] : 0.5;
+        return median is >= 0.2 and <= 1.5 ? 1 : 2 * median;
     }
 
     // composite fonts (9.7)
@@ -302,8 +323,8 @@ internal sealed class PageFont
             return true;
         }
 
-        /// <summary>Its text, in the order it is read.</summary>
-        internal readonly string Text => _font.Text(Size, _code);
+        /// <summary>Its text, in the order it is read; null if nothing says what it is.</summary>
+        internal readonly string? Text => _font.Text(Size, _code);
 
         /// <summary>How far it goes along the line in text space, before the font size: up, in vertical writing.</summary>
         internal readonly double Advance => _font.Advance(Size, _code);
@@ -317,12 +338,11 @@ internal sealed class PageFont
 
     internal Glyphs GlyphsOf(byte[] data) => new(this, data);
 
-    private string Text(int size, long code)
+    private string? Text(int size, long code) => _toUnicode?.TextOf(size, code) // which may be empty
+        ?? (TextByEncoding(size, code) is { Length: > 0 } text ? text : null);
+
+    private string TextByEncoding(int size, long code)
     {
-        if (_toUnicode?.TextOf(size, code) is { } text)
-        {
-            return text;
-        }
         if (!_composite)
         {
             string own = _differences.ContainsKey((int)code) ? "" : Embedded()?.Encoded((int)code, _dingbats) ?? "";
@@ -356,7 +376,7 @@ internal sealed class PageFont
         {
             if (name == ".notdef")
             {
-                return "";
+                return code == 32 ? " " : ""; // a font needs no glyph for a space
             }
             if (GlyphNames.Text(name, _dingbats) is { } text)
             {

@@ -9,9 +9,16 @@ namespace PdfLib;
 /// <param name="Y">Where the first glyph's baseline starts.</param>
 /// <param name="EndX">Where the last glyph's advance ends.</param>
 /// <param name="EndY">Where the last glyph's advance ends.</param>
-/// <param name="Size">The font size as it appears on the page.</param>
+/// <param name="Size">The font size as it appears on the page; that of a Type 3 font may be a guess from its glyphs.</param>
 /// <param name="SpaceWidth">The width of a space in the chunk's font, on the page.</param>
-public sealed record TextChunk(string Text, double X, double Y, double EndX, double EndY, double Size, double SpaceWidth);
+public sealed record TextChunk(string Text, double X, double Y, double EndX, double EndY, double Size, double SpaceWidth)
+{
+    /// <summary>
+    /// How much room before the chunk stands for a space: half as much as a space has, but no more than an eighth
+    /// of the size, as the font may have wide spaces, or another glyph where the space should be.
+    /// </summary>
+    internal double Gap => Math.Min(SpaceWidth * 0.5, Size * 0.125);
+}
 
 /// <summary>One operation of a content stream: an operator and its operands.</summary>
 /// <param name="Operator">The operator, such as <c>Tj</c>.</param>
@@ -473,12 +480,32 @@ public static class TextExtractor
             Count(data.Length / 4);
             var parts = new StringBuilder();
             long units = 0; // of long texts that single codes stand for
-            double[] sizeMatrix = { ts.Size * ts.Scale, 0, 0, ts.Size, 0, ts.Rise };
-            double[] start = Multiply(Multiply(sizeMatrix, tm), ctm);
+            double gap = _actual is null ? Math.Min(font.Space * 0.5, font.Em * 0.125) : double.PositiveInfinity;
+            double[] start = tm, end = tm;
+            bool whole = true;
             PageFont.Glyphs glyphs = font.GlyphsOf(data);
             while (glyphs.Next())
             {
-                string shown = glyphs.Text;
+                string? shown = glyphs.Text;
+                double advance = glyphs.Advance;
+                double[] next = ts.Moved(advance * ts.Size + (ts.CharSpacing + (glyphs.IsSpace ? ts.WordSpacing : 0.0)), end);
+                if (shown is null)
+                {
+                    if (Math.Abs(advance) > gap)
+                    {
+                        // Nothing says what this glyph stands for, but it leaves a gap: what follows is another piece.
+                        if (parts.Length > 0)
+                        {
+                            Count(1);
+                            Add(parts.ToString(), ts, start, end, ctm);
+                            parts.Clear();
+                            whole = false;
+                        }
+                        start = next;
+                    }
+                    end = next;
+                    continue;
+                }
                 if (shown.Length > 1)
                 {
                     units += shown.Length;
@@ -489,16 +516,30 @@ public static class TextExtractor
                     shown = UnicodeText.ToVisual(shown);
                 }
                 parts.Append(shown);
-                double spacing = ts.CharSpacing + (glyphs.IsSpace ? ts.WordSpacing : 0.0);
-                tm = ts.Moved(glyphs.Advance * ts.Size + spacing, tm);
+                end = next;
             }
             Count(units / 4);
-            double[] end = Multiply(Multiply(sizeMatrix, tm), ctm);
+            if (parts.Length > 0 || whole)
+            {
+                Add(parts.ToString(), ts, parts.Length > 0 ? start : tm, end, ctm);
+            }
+            return end;
+        }
+
+        /// <summary>Keeps text that starts at one text matrix, and ends at the other.</summary>
+        private void Add(string text, TextState ts, double[] tm, double[] endTm, double[] ctm)
+        {
+            PageFont font = ts.Font!;
+            double[] sizeMatrix = { ts.Size * ts.Scale, 0, 0, ts.Size, 0, ts.Rise };
+            double[] start = Multiply(Multiply(sizeMatrix, tm), ctm), end = Multiply(Multiply(sizeMatrix, endTm), ctm);
             // The size on the page: the length of the text space's vertical unit.
-            double size = Length(start[2], start[3]);
+            double size = Length(start[2], start[3]) * font.Em;
             (double dx, double dy) = font.IsVertical ? (-start[2], -start[3]) : (start[0], start[1]); // the line, but for its length
             double spaceWidth = font.Space * Length(dx, dy);
-            string text = parts.ToString();
+            if (!double.IsFinite(start[4] + start[5] + end[4] + end[5] + size + spaceWidth))
+            {
+                return; // so far out, or so large, that numbers cannot say where it is
+            }
             double riseX = ts.Rise * (tm[2] * ctm[0] + tm[3] * ctm[2]);
             double riseY = ts.Rise * (tm[2] * ctm[1] + tm[3] * ctm[3]);
             if (_actual is not null)
@@ -506,7 +547,7 @@ public static class TextExtractor
                 if (_actualChunk >= 0) // the text is there already
                 {
                     Widen(_actualChunk, start[4] - riseX, start[5] - riseY, end[4] - riseX, end[5] - riseY);
-                    return tm;
+                    return;
                 }
                 text = UnicodeText.ToVisual(_actual);
                 _actualChunk = Chunks.Count;
@@ -521,7 +562,6 @@ public static class TextExtractor
                 length = Math.Sqrt(dx * dx + dy * dy);
             }
             _places.Add((_line, riseX, riseY, length == 0 ? 0 : dx / length, length == 0 ? 0 : dy / length));
-            return tm;
         }
 
         /// <summary>
@@ -592,7 +632,7 @@ public static class TextExtractor
                 {
                     TextChunk first = output[^1].Chunk;
                     double start = ox * (chunk.X - first.X) + oy * (chunk.Y - first.Y);
-                    if (0.0 <= start && start <= end + chunk.SpaceWidth * 0.5)
+                    if (0.0 <= start && start <= end + chunk.Gap)
                     {
                         double stop = ox * (chunk.EndX - first.X) + oy * (chunk.EndY - first.Y);
                         if (stop > end && !isMark)
@@ -859,7 +899,8 @@ public static class TextExtractor
         double lineSize = 0;
         foreach (Placed item in placed)
         {
-            double tolerance = Math.Max(lineSize, item.Chunk.Size) * 0.5;
+            // Half of the larger size, as for raised text, but a large initial does not draw in the lines beside it.
+            double tolerance = Math.Min(Math.Max(lineSize, item.Chunk.Size) * 0.5, Math.Min(lineSize, item.Chunk.Size));
             if (lines.Count > 0 && item.Direction == lineDirection && item.Position - linePosition <= tolerance)
             {
                 lines[^1].Add(item);
@@ -891,7 +932,7 @@ public static class TextExtractor
                 Placed item = line[i];
                 string chunkText = item.Chunk.Text;
                 if (previousEnd is double prev && text.Length > 0 && text[^1] != ' ' && !chunkText.StartsWith(' ')
-                    && item.Start - prev > item.Chunk.SpaceWidth * 0.5
+                    && item.Start - prev > item.Chunk.Gap
                     && !UnicodeText.IsSign(char.ConvertToUtf32(chunkText, 0)))
                 {
                     text.Append(' ');

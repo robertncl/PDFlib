@@ -211,7 +211,7 @@ CASES = [
         32: data(sfnt({"cmap": cmap(p0e1=format6(0x5D0, (3, 0, 1)))})),
         33: data(sfnt({"cmap": cmap(p3e4=format4((0x41, 0x41, 1)), p0e4=format12((0x42, 0x42, 1)))})),
         5: shown("<0001 0002 0003 0008 0009 000A FFFF 0000>", "<0001 0002 0005>", "<0003 0001>", "<0001>"),
-    }, "ABCγα一\n😀😁a\nגא\nB", 16671),
+    }, "ABCγα 一\n😀😁a\nגא\nB", 16671),
     ("composite: the first character of a glyph, but no control code, and no radical if there is another one", {
         20: composite(30),
         30: data(sfnt({"cmap": cmap(p3e1=format4((0x09, 0x09, 1), (0x20, 0x20, 2), (0x7F, 0x7F, 1), (0xA0, 0xA0, 2),
@@ -219,7 +219,7 @@ CASES = [
                                                  (0x4E00, 0x4E00, 4), (0xD800, 0xD800, 7), (0xE000, 0xE000, 6),
                                                  (0xFFFD, 0xFFFE, 8)))})),
         5: shown("<0001 0002 0003 0004 0005 0006 0007 0008 0009>"),
-    }, " µ一⼁⼃\uFFFD", 97),
+    }, " µ一⼁⼃ \uFFFD", 97),
     ("composite: names of glyphs, characters for private use as they are, and those of the Macintosh", {
         20: composite(30), 21: composite(31), 22: composite(32), 23: composite(33),
         30: data(sfnt({"cmap": cmap(p3e0=format4((0xF041, 0xF043, 1)), p1e0=format0({0x41: 5})),
@@ -235,7 +235,7 @@ CASES = [
         30: data(sfnt({"cmap": cmap(p3e1=format4((0x41, 0x45, 1)))})),
         31: data(u16(1, 3, 0, 5) + b"\0"), 32: DAMAGED,
         5: shown("<0000 0001 0002 0003 0004 0005>", "<0001 0002>", "<0001>", "<0001>"),
-    }, "ACE\nAB\nA", 1048650),
+    }, "AC E\nAB\nA", 1048650),
     ("composite: the names of a CFF font, and the CIDs of one that has them", {
         20: composite(30, "CIDFontType0"), 21: composite(31, "CIDFontType0"), 22: composite(32, "CIDFontType0"),
         23: composite(32), 24: composite(33, "CIDFontType0"),
@@ -267,7 +267,7 @@ CASES = [
         33: data(sfnt({"cmap": cmap(p3e1=format4((0x41, (1, 2))))[:-2], "post": post(0, 0, 0, b"alpha", b"beta")[:-2]})),
         34: data(cff(3, b"\0" + u16(34, 35), b"\0\4\1\2\3\4")),
         5: shown("<0001 0002 0003>", "<0001 0003 0009>", "<0001 0003 0009 0005 FFFE FFFF>", "<0001 0002 0003 0004>", "<01 02 03>"),
-    }, "AB\nACD\nACDPQ\nAα\nAB", 16748),
+    }, "AB\nACD\nACD PQ\nA α\nAB", 16748),
     ("limits: 131,072 codes and segments of a cmap table", {
         20: composite(30), 21: composite(31),
         # The first groups count as 131,003, so of the last one its start and 68 codes are left.

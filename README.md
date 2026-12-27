@@ -139,9 +139,12 @@ Java: `reader.extractText(0)`, `reader.extractChunks(0)`. .NET: `reader.ExtractT
 
 The extractor runs the page's content stream, places each piece of text on the
 page, and reads the pieces back in lines, top to bottom and left to right; it
-adds a space where a gap is wider than about half a space. It follows form
-XObjects, and handles rotated text, text rise, kerning and word spacing. Text
-comes from ToUnicode maps when a font has one; otherwise from the font's
+adds a space where a gap is wider than about half a space (an eighth of the font
+size at most). It follows form XObjects, and handles rotated text, text rise,
+kerning and word spacing. A Type 3 font may draw its glyphs at any scale, so the
+`size` of its text is judged by how wide they are.
+
+Text comes from ToUnicode maps when a font has one; otherwise from the font's
 encoding (Standard, WinAnsi, MacRoman, those of Symbol and ZapfDingbats, with
 `Differences` and the names of the Adobe Glyph List, of TeX fonts, and made of
 others, such as `f_i`, `a.sc`, `uniXXXX` and `uXXXXX`). Composite (Type 0) fonts
@@ -153,6 +156,7 @@ extractor reads the encoding and the glyph names of Type 1 and CFF fonts, and th
 `cmap` and `post` tables of TrueType and OpenType ones (with `CIDToGIDMap`, if the
 font has one). What a simple font still does not say is read by the code, as if it
 were text, and a font that the page lacks is read as Helvetica, as viewers show it.
+A glyph that is still not known leaves a gap between the texts on its two sides.
 
 Text shown two or more times at the same place, to look bold, is there once in
 `extract_text`, and marks that a file shows before their letter follow it.
