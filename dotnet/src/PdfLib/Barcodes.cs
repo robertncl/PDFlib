@@ -4,11 +4,11 @@ namespace PdfLib;
 
 /// <summary>
 /// A barcode's modules, to draw at any size: a <see cref="LinearBarcode"/>,
-/// a <see cref="QRCode"/> (ISO/IEC 18004) or a <see cref="DataMatrix"/>.
+/// a <see cref="QRCode"/> (ISO/IEC 18004), a <see cref="DataMatrix"/> or a <see cref="PDF417"/>.
 /// <see cref="Shape(double, double, double, double)"/> turns them into a <see cref="PdfLib.Shape"/>
 /// of rectangles, and <see cref="Page.DrawBarcode(Barcode, double, double, double, double?, Paint?, string?)"/>
 /// fills it. Quiet zones (11 modules beside EAN and UPC, 10 beside other linear barcodes, 4 around a
-/// QR Code, 1 around Data Matrix) are not drawn: leave them clear.
+/// QR Code, 1 around Data Matrix, 2 around PDF417) are not drawn: leave them clear.
 /// </summary>
 public abstract class Barcode
 {

@@ -43,6 +43,7 @@ from .recipients import CertificateKey
 from .svg import Svg
 from .structure_reader import StructureContent, StructureElement, StructureObject
 from .layers import Layer, LayerInfo, LayerScope
+from .pdf417 import PDF417
 from .page_images import PageImage
 from .parser import Parser
 from .reader import PdfReader
@@ -67,6 +68,7 @@ __all__ = [
     "EAN8",
     "ITF",
     "LinearBarcode",
+    "PDF417",
     "QRCode",
     "UPCA",
     "UPCE",

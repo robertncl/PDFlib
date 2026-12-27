@@ -707,7 +707,7 @@ public class Page
     /// for EAN and UPC, and 15% of the width (at least 18 points) for other linear barcodes.
     /// <paramref name="color"/> (black by default) paints the dark modules. Leave the quiet zone
     /// around it clear: 11 modules on either side of EAN and UPC, 10 beside other linear barcodes, 4
-    /// all round a QR Code, 1 round Data Matrix. In a tagged
+    /// all round a QR Code, 1 round Data Matrix, 2 round PDF417. In a tagged
     /// document the barcode is a Figure whose alternate description is <paramref name="alt"/>, or
     /// the text it encodes.
     /// </summary>
