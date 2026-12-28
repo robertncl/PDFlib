@@ -869,6 +869,18 @@ class Editor(Tagging):
                             {ref.number: i for i, slot in reversed(list(enumerate(self._order)))
                              if (ref := slot._ref if isinstance(slot, EditPage) else self._refs[slot]) is not None})
 
+        gone = {number for traces in redactors.values() for number in traces.gone}
+        if gone:
+            from ._originals import Originals
+
+            def set_object(number: int, obj: PdfObject) -> None:
+                if number >= start:
+                    new[number - start] = obj
+                else:
+                    replaced[number] = (replaced[number][0] if number in replaced else PdfReference(number), obj)
+
+            Originals(reader, gone, current, set_object, add).drop()
+
         if self._layers or self._layer_changes:
             self._write_layers(layer_refs, catalog_ref, current, replaced)
         if any(self._validation):
@@ -975,23 +987,16 @@ class Editor(Tagging):
         """Rewrite a page's content without what lies in its redaction areas, into ``d``;
         the page's annotations without those in the areas. Notes the page in ``redactors``
         and the annotations taken out in ``removed``."""
-        from .redaction import _hits, redact_page
+        from .redaction import _hits, annotation_boxes, redact_page
 
         reader = self.reader
         areas = page._redactions
         kept: list[PdfObject] = []
+        seen: dict = {}
         for entry in annots:
             annot = current(entry)
-            if not isinstance(annot, PdfDictionary):
-                kept.append(entry)
-                continue
-            rect = reader.resolve(annot.get("Rect"))
-            nums = [_number(reader.resolve(v)) for v in rect] if isinstance(rect, PdfArray) and len(rect) == 4 else []
-            if not nums or any(v is None for v in nums):
-                kept.append(entry)
-                continue
-            box = (min(nums[0], nums[2]), min(nums[1], nums[3]), max(nums[0], nums[2]), max(nums[1], nums[3]))  # type: ignore
-            if _hits(box, areas):
+            boxes = annotation_boxes(reader, annot, seen) if isinstance(annot, PdfDictionary) else []
+            if any(_hits(box, areas) for box in boxes):
                 if annot.get("Subtype") == PdfName("Widget"):
                     raise ValueError(f"a form field lies under a redaction area on page {page.index + 1}: "
                                      "flatten the form (flatten_fields), save, then redact")
@@ -1012,7 +1017,7 @@ class Editor(Tagging):
         resources = _inherited(reader, d, "Resources")
         resources = resources if isinstance(resources, PdfDictionary) else None
         content, changed, redactors[page._ref.number] = redact_page(reader, page_content(reader, d), resources, areas,
-                                                                    add, copied)
+                                                                    add, copied, page.box)
         d["Contents"] = add(PdfStream(flate_encode(content), PdfDictionary({"Filter": PdfName("FlateDecode")})))
         if changed is not None:
             d["Resources"] = changed

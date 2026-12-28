@@ -235,6 +235,65 @@ public class RedactionLimitsTests
         }
     }
 
+    private const string Cell =
+        "/PatternType 1/PaintType 1/TilingType 1/BBox[0 0 100 100]/XStep 100/YStep 100/Resources<<>>";
+
+    /// <summary>
+    /// A cell, its content, what it paints, what is left of that, and the content of the copy (null if there is none).
+    /// </summary>
+    public static TheoryData<string, string, string, string, string?> Cells => new()
+    {
+        { Cell, "13 13 1 1 re f 7 w", "12 12 2 2 re f", "", null },
+        { Cell, "13 13 1 1 re f 7 w", "12 12 2 2 re 50 50 5 5 re f", "/PR1 scn 50 50 5 5 re f", "7 w\n" },
+        { Cell, "50 13 1 1 re f 7 w", "12 12 2 2 re 50 50 5 5 re f", "/P scn 50 50 5 5 re f", null },
+        {
+            Cell, "13 13 1 1 re f 7 w", "0 0 200 200 re f",
+            "/P scn 0 0 200 10 re 0 20 200 180 re 0 10 10 10 re 20 10 180 10 re f", null // it shows whole beside the area
+        },
+        {
+            Cell.Replace(" 100", " 101"), "13 13 1 1 re f 7 w", "0 0 190 190 re f",
+            "/PR1 scn 0 0 190 10 re 0 20 190 170 re 0 10 10 10 re 20 10 170 10 re f", "7 w\n"
+        },
+        {
+            Cell.Replace(" 100", " 1"), "0 0 1 1 re f 7 w", "12 12 2 2 re 50 50 1.5 1.5 re f",
+            "/PR1 scn 50 50 1.5 1.5 re f", "7 w\n"
+        },
+        { Cell.Replace(" 100", " .5"), "7 w", "11 11 8 8 re 50 50 .2 .2 re f", "/PR1 scn 50 50 .2 .2 re f", "" },
+        { Cell.Replace("/XStep 100", "/XStep 0"), "7 w", "12 12 2 2 re 50 50 5 5 re f", "/PR1 scn 50 50 5 5 re f", "" },
+        { Cell.Replace("/Resources<<>>", ""), "7 w", "12 12 2 2 re 50 50 5 5 re f", "/PR1 scn 50 50 5 5 re f", "" },
+        { Cell + "/Filter/FlateDecode", "7 w", "12 12 2 2 re 50 50 5 5 re f", "/PR1 scn 50 50 5 5 re f", "" },
+        {
+            Cell.Replace("<<>>", "<</Pattern<</P 5001 0 R>>>>"), "/Pattern cs /P scn 0 0 90 90 re f 7 w",
+            "12 12 2 2 re 50 50 5 5 re f", "/PR1 scn 50 50 5 5 re f",
+            "/Pattern cs\n/PR1 scn\n0 0 90 10 re\n0 20 90 70 re\n0 10 10 10 re\n20 10 70 10 re\nf\n7 w\n"
+        },
+    };
+
+    [Theory]
+    [MemberData(nameof(Cells))]
+    public void TilingPatterns(string cell, string data, string painted, string left, string? copy)
+    {
+        PdfReader reader = Redacted(Page("/Resources<</Pattern<</P 5001 0 R>>>>")
+            .Put(5000, Stream("", "/Pattern cs /P scn " + painted)).Put(5001, Stream(cell, data)));
+        Assert.Equal(("/Pattern cs " + left).Trim(), Content(reader).Replace('\n', ' ').Trim());
+        PdfDictionary patterns = Dictionary(reader, Dictionary(reader, reader.Pages[0].Get("Resources")).Get("Pattern"));
+        Assert.Equal(left.Split(' ')[0].Trim('/'), string.Join(' ', patterns.Keys));
+        if (copy is not null)
+        {
+            Assert.Equal(copy, Data(reader, patterns.Get("PR1")));
+        }
+    }
+
+    [Fact]
+    public void APatternSetAgainAfterEachRestore()
+    {
+        string name = new('N', 8000), again = "q 12 12 2 2 re 50 50 1 1 re f Q "; // the name is written each time
+        Pdf file = Page("/Resources<</Pattern<</" + name + " 5001 0 R>>>>").Put(5001, Stream(Cell, "13 13 1 1 re f"));
+        string content = Content(Redacted(file.Put(5000, Stream("", $"/{name} scn " + Times(again, 100)))));
+        Assert.Equal(100, Regex.Matches(content, "N+R1 scn").Count);
+        Refused("more than 2000000 operators", file.Put(5000, Stream("", $"/{name} scn " + Times(again, 3000))));
+    }
+
     [Fact]
     public void AFormHasTheFirstSixNumbersOfItsMatrix()
     {

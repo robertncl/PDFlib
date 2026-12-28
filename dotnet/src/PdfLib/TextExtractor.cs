@@ -363,6 +363,9 @@ public static class TextExtractor
                     case "BT":
                         tm = tlm = Identity;
                         break;
+                    case "gs":
+                        SetFont(ts, GraphicsState(resources, args));
+                        break;
                     case "Tf":
                         if (args.Count >= 2 && args[^2] is PdfName fontName)
                         {
@@ -784,10 +787,27 @@ public static class TextExtractor
         {
             var fonts = _reader.Resolve(resources?.Get("Font")) as PdfDictionary;
             PdfDictionary? font = _reader.Resolve(fonts?.Get(name)) as PdfDictionary ?? missing;
-            if (font is null)
+            return font is null ? null : Load(font);
+        }
+
+        /// <summary>The graphics state parameters that a <c>gs</c> operation names, or null.</summary>
+        internal PdfDictionary? GraphicsState(PdfDictionary? resources, IReadOnlyList<PdfObject> args) =>
+            _reader.Resolve(resources?.Get("ExtGState")) is PdfDictionary states && args.Count > 0 && args[^1] is PdfName name
+                ? _reader.Resolve(states.Get(name.Value)) as PdfDictionary : null;
+
+        /// <summary>The font and size that graphics state parameters may set (8.4.5).</summary>
+        internal void SetFont(TextState ts, PdfDictionary? state)
+        {
+            if (_reader.Resolve(state?.Get("Font")) is PdfArray { Count: 2 } entry
+                && _reader.Resolve(entry[0]) is PdfDictionary font && Number(_reader.Resolve(entry[1])) is double size)
             {
-                return null;
+                ts.Font = Load(font);
+                ts.Size = size;
             }
+        }
+
+        private PageFont? Load(PdfDictionary font)
+        {
             if (!_fonts.TryGetValue(font, out PageFont? found))
             {
                 Count(FontWork);

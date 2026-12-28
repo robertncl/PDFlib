@@ -280,6 +280,54 @@ class RedactionLimitsTest {
         }
     }
 
+    private static final String CELL =
+            "/PatternType 1/PaintType 1/TilingType 1/BBox[0 0 100 100]/XStep 100/YStep 100/Resources<<>>";
+
+    /** A cell, its content, what it paints, what is left of that, and the content of the copy (null if there is none). */
+    private static final String[][] CELLS = {
+        {CELL, "13 13 1 1 re f 7 w", "12 12 2 2 re f", "", null},
+        {CELL, "13 13 1 1 re f 7 w", "12 12 2 2 re 50 50 5 5 re f", "/PR1 scn 50 50 5 5 re f", "7 w\n"},
+        {CELL, "50 13 1 1 re f 7 w", "12 12 2 2 re 50 50 5 5 re f", "/P scn 50 50 5 5 re f", null},
+        {CELL, "13 13 1 1 re f 7 w", "0 0 200 200 re f",
+            "/P scn 0 0 200 10 re 0 20 200 180 re 0 10 10 10 re 20 10 180 10 re f", null}, // it shows whole beside the area
+        {CELL.replace(" 100", " 101"), "13 13 1 1 re f 7 w", "0 0 190 190 re f",
+            "/PR1 scn 0 0 190 10 re 0 20 190 170 re 0 10 10 10 re 20 10 170 10 re f", "7 w\n"},
+        {CELL.replace(" 100", " 1"), "0 0 1 1 re f 7 w", "12 12 2 2 re 50 50 1.5 1.5 re f",
+            "/PR1 scn 50 50 1.5 1.5 re f", "7 w\n"},
+        {CELL.replace(" 100", " .5"), "7 w", "11 11 8 8 re 50 50 .2 .2 re f", "/PR1 scn 50 50 .2 .2 re f", ""},
+        {CELL.replace("/XStep 100", "/XStep 0"), "7 w", "12 12 2 2 re 50 50 5 5 re f", "/PR1 scn 50 50 5 5 re f", ""},
+        {CELL.replace("/Resources<<>>", ""), "7 w", "12 12 2 2 re 50 50 5 5 re f", "/PR1 scn 50 50 5 5 re f", ""},
+        {CELL + "/Filter/FlateDecode", "7 w", "12 12 2 2 re 50 50 5 5 re f", "/PR1 scn 50 50 5 5 re f", ""},
+        {CELL.replace("<<>>", "<</Pattern<</P 5001 0 R>>>>"), "/Pattern cs /P scn 0 0 90 90 re f 7 w",
+            "12 12 2 2 re 50 50 5 5 re f", "/PR1 scn 50 50 5 5 re f",
+            "/Pattern cs\n/PR1 scn\n0 0 90 10 re\n0 20 90 70 re\n0 10 10 10 re\n20 10 70 10 re\nf\n7 w\n"},
+    };
+
+    @ParameterizedTest
+    @ValueSource(ints = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10})
+    void tilingPatterns(int index) {
+        String[] c = CELLS[index];
+        PdfReader reader = redacted(page("/Resources<</Pattern<</P 5001 0 R>>>>")
+                .put(5000, stream("", "/Pattern cs /P scn " + c[2])).put(5001, stream(c[0], c[1])));
+        assertEquals(("/Pattern cs " + c[3]).strip(), content(reader).replace('\n', ' ').strip());
+        PdfDictionary patterns =
+                dictionary(reader, dictionary(reader, reader.getPages().get(0).get("Resources")).get("Pattern"));
+        assertEquals(c[3].isEmpty() ? Set.of() : Set.of(c[3].substring(1, c[3].indexOf(' '))), patterns.keySet());
+        if (c[4] != null) {
+            assertEquals(c[4], data(reader, patterns.get("PR1")));
+        }
+    }
+
+    @Test
+    void aPatternSetAgainAfterEachRestore() {
+        String name = "N".repeat(8000); // it is written each time
+        String again = "q 12 12 2 2 re 50 50 1 1 re f Q ";
+        Pdf file = page("/Resources<</Pattern<</" + name + " 5001 0 R>>>>").put(5001, stream(CELL, "13 13 1 1 re f"));
+        String content = content(redacted(file.put(5000, stream("", "/" + name + " scn " + again.repeat(100)))));
+        assertEquals(100, Pattern.compile("N+R1 scn").matcher(content).results().count());
+        refused("more than 2000000 operators", file.put(5000, stream("", "/" + name + " scn " + again.repeat(3000))));
+    }
+
     @Test
     void aFormHasTheFirstSixNumbersOfItsMatrix() {
         PdfReader reader = redacted(page("/Resources<</XObject<</Fm 5001 0 R>>>>").put(5000, stream("", "/Fm Do"))

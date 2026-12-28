@@ -845,26 +845,12 @@ public sealed class Editor : IPageOwner
     {
         List<double[]> areas = page.Redactions;
         var kept = new List<PdfObject>();
+        Dictionary<PdfArray, double[]>[] seen =
+            { new(ReferenceEqualityComparer.Instance), new(ReferenceEqualityComparer.Instance) };
         foreach (PdfObject entry in annots)
         {
-            if (current(entry) is not PdfDictionary annot || Reader.Resolve(annot.Get("Rect")) is not PdfArray rect
-                || rect.Count != 4)
-            {
-                kept.Add(entry);
-                continue;
-            }
-            double?[] nums = rect.Select(v => TextExtractor.Number(Reader.Resolve(v))).ToArray();
-            if (nums.Any(v => v is null))
-            {
-                kept.Add(entry);
-                continue;
-            }
-            double[] box =
-            {
-                Math.Min(nums[0]!.Value, nums[2]!.Value), Math.Min(nums[1]!.Value, nums[3]!.Value),
-                Math.Max(nums[0]!.Value, nums[2]!.Value), Math.Max(nums[1]!.Value, nums[3]!.Value),
-            };
-            if (Redactor.Hits(box, areas))
+            if (current(entry) is PdfDictionary annot
+                && Redactor.AnnotationBoxes(Reader, annot, seen).Any(box => Redactor.Hits(box, areas)))
             {
                 if (new PdfName("Widget").Equals(annot.Get("Subtype")))
                 {
@@ -894,9 +880,8 @@ public sealed class Editor : IPageOwner
             output.Add(entry);
         }
         PdfDictionary? resources = Inherited(Reader, d, "Resources") as PdfDictionary;
-        var redactor = new Redactor(Reader, areas, obj => c.Add(obj), copies.Count);
-        Redactor.Result result = redactor.Run(TextExtractor.PageContent(Reader, d), resources, TextExtractor.Identity);
-        redactors[page.Reference.Number] = redactor.Found; // its decoded images and fonts are not kept
+        (Redactor.Result result, redactors[page.Reference.Number]) = Redactor.Redact(Reader, TextExtractor.PageContent(Reader, d),
+            resources, areas, obj => c.Add(obj), copies.Count, page.Box.ToArray());
         d.Set("Contents", c.Add(new PdfStream(Filters.FlateEncode(result.Content),
             new PdfDictionary().Set("Filter", new PdfName("FlateDecode")))));
         if (result.Resources is not null)
@@ -1371,6 +1356,22 @@ public sealed class Editor : IPageOwner
             }
             structure.Write(new StructureEdit.Output(o => c.Add(o), c.Reserve, c.Set,
                 (reference, obj) => c.Replaced[reference.Number] = (reference, obj), Current), pageRefs, indexes, numbers);
+        }
+
+        HashSet<int> gone = redactors.Values.SelectMany(traces => traces.Gone).ToHashSet();
+        if (gone.Count > 0)
+        {
+            new Originals(Reader, gone, Current, (number, obj) =>
+            {
+                if (number >= c.Start)
+                {
+                    c.Added[number - c.Start] = obj;
+                }
+                else
+                {
+                    c.Replaced[number] = (c.Replaced.TryGetValue(number, out var old) ? old.Reference : new PdfReference(number), obj);
+                }
+            }, c.Add).Drop();
         }
 
         if (_layers.Count > 0 || _layerChanges.Count > 0)

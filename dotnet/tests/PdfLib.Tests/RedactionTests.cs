@@ -46,6 +46,95 @@ public class RedactionTests
         Assert.Equal("KEEP span\nKEEP in a form\nKEEP last", reader.StructureText(reader.GetStructure()[0]));
     }
 
+    /// <summary>The file with every stream decoded, to look for what should be gone.</summary>
+    private static string All(byte[] data)
+    {
+        var reader = new PdfReader(data);
+        var output = new StringBuilder(Encoding.Latin1.GetString(data));
+        foreach (PdfStream stream in reader.ObjectNumbers.Select(number => reader.Get(number)).OfType<PdfStream>())
+        {
+            try
+            {
+                output.Append(Encoding.Latin1.GetString(reader.DecodeStream(stream)));
+            }
+            catch (PdfSyntaxException)
+            {
+                // one that is damaged on purpose
+            }
+        }
+        return output.ToString();
+    }
+
+    private static string Names(PdfReader reader, int page, string kind)
+    {
+        var resources = (PdfDictionary)reader.Resolve(reader.Pages[page].Get("Resources"));
+        return string.Join(' ', ((PdfDictionary)reader.Resolve(resources.Get(kind))).Keys.Order(StringComparer.Ordinal));
+    }
+
+    /// <summary>Patterns, soft masks, gradients, clips and annotations that hold a secret: see make_hidden.py.</summary>
+    [Fact]
+    public void WhatTheContentDoesNotDrawItself()
+    {
+        byte[] original = File.ReadAllBytes(TestData("redaction/hidden.pdf"));
+        var editor = new Editor(new PdfReader(original));
+        for (int i = 0; i < 10; i++)
+        {
+            editor.Page(i).Redact(50, 50, 50, 50);
+        }
+        byte[] data = editor.ToBytes();
+        Assert.Equal("68058197f2addcac954c417b06e66f7edbdfb38b1517a06877c5a33931abd09b", // as in Python and Java
+            Convert.ToHexString(SHA256.HashData(data)).ToLowerInvariant());
+        string before = All(original), after = All(data);
+        foreach (string secret in new[] { "SECRET", "SEC\0\0\0RET", "60.125", "90.125" }) // words, a mesh, and corners of clips
+        {
+            Assert.Contains(secret, before, StringComparison.Ordinal);
+            Assert.DoesNotContain(secret, after, StringComparison.Ordinal);
+        }
+        foreach (string kept in "01 02 03 04 05 06 07 09 10 16".Split(' '))
+        {
+            Assert.Contains("KEEP" + kept, after, StringComparison.Ordinal);
+        }
+        var reader = new PdfReader(data);
+        // Page 4 also paints with its first pattern before and after what is under the area.
+        Assert.Equal("P0R1 P1R1 P2R1", Names(reader, 3, "Pattern"));
+        Assert.Equal("P0 P1R1 P2R1", Names(reader, 4, "Pattern")); // a small cell that shows whole elsewhere
+        Assert.Equal("G0R1 G1", Names(reader, 5, "ExtGState"));
+        Assert.Equal("Axial Steps", Names(reader, 7, "Shading"));
+        Assert.Single((PdfArray)reader.Pages[9].Get("Annots")!);
+    }
+
+    /// <summary>The resources of other pages, forms and fonts name what a page drew: see make_listed.py.</summary>
+    [Fact]
+    public void OriginalsThatAreOnlyNamedLeaveTheFile()
+    {
+        byte[] original = File.ReadAllBytes(TestData("redaction/listed.pdf"));
+        var editor = new Editor(new PdfReader(original));
+        foreach (int index in Enumerable.Range(0, 15).Select(i => 2 * i).Append(29))
+        {
+            editor.Page(index).Redact(0, 0, 200, 200);
+        }
+        byte[] data = editor.ToBytes();
+        Assert.Equal("6247d5d730496476f5e22019459a2e6b333b29c5b59fbaf8455cdccccee1530b", // as in Python and Java
+            Convert.ToHexString(SHA256.HashData(data)).ToLowerInvariant());
+        string before = All(original), after = All(data);
+        foreach (string word in "KEEP02 KEEP03 KEEP05 KEEP06 KEEP08 KEEP10 KEEP13".Split(' '))
+        {
+            Assert.Contains(word, before, StringComparison.Ordinal);
+            Assert.Contains(word, after, StringComparison.Ordinal);
+        }
+        Assert.Contains("SECRET16", before, StringComparison.Ordinal);
+        Assert.DoesNotContain("SECRET", after, StringComparison.Ordinal);
+    }
+
+    /// <summary>Text extraction follows a font that a graphics state sets, too.</summary>
+    [Fact]
+    public void AFontThatAGraphicsStateSets()
+    {
+        var reader = new PdfReader(File.ReadAllBytes(TestData("redaction/hidden.pdf")));
+        Assert.Equal(new[] { ("SECRET10", 55.0, 80.0), ("KEEP10", 20.0, 150.0) }, TextExtractor.ExtractChunks(reader, reader.Pages[6])
+            .Where(c => c.Text != "SECRET11").Select(c => (c.Text, c.X, c.Y)));
+    }
+
     [Fact]
     public void TextIsRemovedAndTheRestKeepsItsPlace()
     {
@@ -190,13 +279,13 @@ public class RedactionTests
         var resources = new PdfDictionary().Set("XObject", new PdfDictionary().Set("Me", looping));
         looping.Dictionary.Set("Resources", resources);
         var areas = new List<double[]> { new double[] { 0, 0, 50, 50 } };
-        double[] identity = { 1, 0, 0, 1, 0, 0 };
-        Redactor.Result result = new Redactor(reader, areas, Add, _ => { }).Run(Encoding.ASCII.GetBytes("/Me Do"), resources, identity);
+        double[] page = { 0, 0, 100, 100 };
+        Redactor.Result result = Redactor.Redact(reader, Encoding.ASCII.GetBytes("/Me Do"), resources, areas, Add, _ => { }, page).Result;
         Assert.NotNull(result.Resources);
         Assert.True(added.Count <= 20);
         foreach (string junk in new[] { "BT ) Tj ET", "1 2 3 re f [ (a) TJ", "BI /W 1 ID \0", string.Concat(Enumerable.Repeat("q ", 1000)) + "QQQQQ" })
         {
-            new Redactor(reader, areas, Add, _ => { }).Run(Encoding.Latin1.GetBytes(junk), new PdfDictionary(), identity);
+            Redactor.Redact(reader, Encoding.Latin1.GetBytes(junk), new PdfDictionary(), areas, Add, _ => { }, page);
         }
     }
 

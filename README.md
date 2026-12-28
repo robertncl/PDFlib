@@ -29,7 +29,7 @@ same calls produce byte-identical files in every language.
 | Editing: stamps, watermarks, rotation, links, info; incremental update | ✅ | ✅ | ✅ |
 | Moving, deleting and adding pages of an existing document | ✅ | ✅ | ✅ |
 | Editing encrypted files (same passwords, permissions enforced) | ✅ | ✅ | ✅ |
-| Redaction: text, images, paths, forms and annotations removed from areas of a page | ✅ | ✅ | ✅ |
+| Redaction: text, images, paths, forms, patterns, soft masks, gradients and annotations removed from areas of a page | ✅ | ✅ | ✅ |
 | Digital signatures: sign (PAdES B-B; RSA PKCS #1 v1.5, RSA-PSS, or ECDSA on P-256/P-384/P-521) and verify; RFC 3161 time stamps on signatures (B-T) and documents; validation data in a DSS (B-LT, B-LTA); certification (DocMDP) | ✅ | ✅ | ✅ |
 | Tables: wrapped cells, column and row spans, repeated headers, page breaks, rows split across pages | ✅ | ✅ | ✅ |
 | Barcodes: EAN-13, EAN-8, UPC-A, UPC-E (with add-ons), Code 128, GS1-128, Code 39, Interleaved 2 of 5, Codabar, QR Code, Data Matrix, GS1 DataMatrix, PDF417 | ✅ | ✅ | ✅ |
@@ -1390,7 +1390,8 @@ The page's content is rewritten when the document is saved:
   page lacks the font, or nothing says which bytes of its strings are a
   character, a string goes whole or stays whole. A glyph 0 wide, such as an
   accent on the letter before it, reaches from 0.5 em before its place to 1 em
-  after it. So more may be removed than what one sees in the area.
+  after it. Text in a form that sets no font goes whole, as the page sets its
+  size. So more may be removed than what one sees in the area.
 - **Images.** An 8-bit image in gray, RGB or CMYK (also ICC-based, indexed,
   separation, calibrated or Lab), and a 1-bit image or mask of one component, gets a copy with the pixels under the area set
   to zero, its soft mask or stencil mask too; its alternates are dropped. A JPEG, JPEG 2000, JBIG2 or fax image is decoded for
@@ -1400,12 +1401,26 @@ The page's content is rewritten when the document is saved:
 - **Paths.** Subpaths whose bounds (with half the line width for strokes)
   touch an area are removed. A filled rectangle that is not rotated or skewed
   keeps its parts outside the areas, as up to four new rectangles. Clipping
-  paths are kept as they were.
+  paths lose the subpaths that lie inside an area; the others are kept as they
+  were.
 - **Forms.** A form XObject that reaches into an area is copied and its copy
   redacted, under a new name (`Fm1` becomes `Fm1R1`). Other pages that draw the
   form keep the original. An image or form drawn again in the same place is
   copied once.
-- **Annotations** that touch an area are removed, with their pop-ups. A form
+- **Soft masks.** The form that a soft mask of a graphics state is made of is
+  redacted like one that the page draws, in a copy of the graphics state.
+- **Tiling patterns.** Where something painted with a pattern touches an area,
+  the pattern's cell is redacted in a copy: what is under the area in any of its
+  repeats goes from all of them. The pattern stays as it is where a whole cell
+  shows beside the area anyway, as with hatching in a rectangle. A cell that is
+  under the areas more than 16 times, and is not seen elsewhere, is emptied.
+  What the page paints elsewhere with the same pattern gets a copy as well.
+- **Gradients** are clipped to what is outside the areas. Those that can be a
+  picture, made of a mesh or of a table with two inputs, cannot be cut, and are
+  removed whole, as is what the page paints elsewhere with them.
+- **Annotations** that touch an area are removed, with their pop-ups: with their
+  rectangle, or with the points that a line, polygon, ink or text markup
+  annotation is drawn through. A form
   field under an area is an error: flatten the form (`flatten_fields`), save,
   then redact. The page's thumbnail, private application data (`PieceInfo`),
   metadata and associated files (`AF`) are removed. The copies of images and
@@ -1419,9 +1434,12 @@ The page's content is rewritten when the document is saved:
 
 Images and forms that the page draws no more leave its resources, and a whole
 save writes only the objects the document still uses, so what was removed
-leaves the file unless something else still uses it. That is why a redaction
-must be saved whole: `to_bytes(incremental=True)` raises, since an incremental
-update keeps every earlier byte. Flattening and redacting in one edit is also
+leaves the file unless something else still uses it. Often another page only
+names it in its resources, as when all pages share one dictionary of them: such
+names are taken off pages, forms, patterns and Type 3 fonts whose content does
+not mention them, and off the page tree. That is why a redaction must be saved
+whole: `to_bytes(incremental=True)` raises, since an incremental update keeps
+every earlier byte. Flattening and redacting in one edit is also
 refused. Redaction changes the page, so an encrypted file opened with the user
 password needs the *modify* permission.
 
@@ -1433,10 +1451,10 @@ counts as under the areas.
 Not changed: text in other places that says the same thing, such as
 bookmarks, the document's own attached files (also when a page lists one as an
 associated file), its metadata and information, or form field values elsewhere;
-what tiling patterns and the soft masks of graphics states draw; color gradients
-that the content draws itself (`sh`); and annotations that viewers draw outside
-the rectangle that the annotation gives. Check those yourself. All three
-languages write the same bytes for the same redaction.
+and the outlines of clipping paths that lie only partly in an area. An image,
+form or pattern that something else draws too, such as another page or a form
+that no area touches, stays in the file as it was. Check those yourself. All
+three languages write the same bytes for the same redaction.
 
 ## Digital signatures
 
