@@ -148,4 +148,22 @@ public class SvgTests
         Assert.Equal('L', Svg.PathData("M0 0 A1e-300 1e-300 0 0 1 10 0")[1].Kind);
         Assert.Equal('L', Svg.PathData("M-1e308 0 A1 1 0 0 1 1e308 0")[1].Kind);
     }
+
+    [Fact]
+    public void LongTextsAreQuick()
+    {
+        static string Times(string text, int count) => string.Concat(Enumerable.Repeat(text, count));
+
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        _ = new Svg("<svg a=\"" + new string('&', 1_500_000) + "\"/>"); // nothing is a reference, and none ends
+        _ = new Svg("<svg>" + Times("<!x>", 500_000) + "</svg>");
+        // An element with many classes, tried against many rules; and one rule that wants many of many elements.
+        string names = string.Join(" ", Enumerable.Range(0, 40_000).Select(i => $"a{i}"));
+        _ = new Svg($"<svg><style>{Times(".a0.z{fill:red}", 2000)}</style><g class=\"{names}\"/></svg>");
+        string many = $"<svg><style>{Times(".a", 200_000)}{{fill:red}}</style>{Times("<g class='a'/>", 1000)}</svg>";
+        Assert.Contains(Svg.MaxWork.ToString(), Assert.ThrowsAny<ArgumentException>(() => new Svg(many)).Message);
+        Assert.True(watch.Elapsed.TotalSeconds < 10);
+        // References are still found where they end: at most 11 characters after the ampersand.
+        Assert.Equal("A<A&#00000000065;&;&x<>", Svg.Entities("&#x000041;&lt;&#0000000065;&#00000000065;&;&x<>"));
+    }
 }

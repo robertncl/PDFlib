@@ -15,6 +15,7 @@ import java.util.Comparator;
 import java.util.Deque;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -183,6 +184,7 @@ public final class Svg {
         final List<Object> children = new ArrayList<>(); // elements and text, in order
         final List<Node> kids = new ArrayList<>(); // the elements alone
         Node parent;
+        private Set<String> classes; // the names in its class attribute, each once
         int index;
         boolean badUse;
         boolean imageRead;
@@ -201,6 +203,13 @@ public final class Svg {
                 }
             }
             return out.toString();
+        }
+
+        Set<String> classes() {
+            if (classes == null) {
+                classes = new LinkedHashSet<>(words(attr("class", "")));
+            }
+            return classes;
         }
 
         String attr(String key, String fallback) {
@@ -287,8 +296,11 @@ public final class Svg {
                 return out.toString();
             }
             out.append(text, pos, at);
-            int end = text.indexOf(';', at);
-            String name = end > 0 && end <= at + 12 ? text.substring(at + 1, end) : "";
+            int end = at + 1;
+            while (end < text.length() && end < at + 12 && text.charAt(end) != ';') {
+                end++;
+            }
+            String name = end < text.length() && text.charAt(end) == ';' ? text.substring(at + 1, end) : "";
             String value = predefined(name);
             if (value == null && name.length() > 1 && name.charAt(0) == '#') {
                 boolean hexadecimal = name.charAt(1) == 'x' || name.charAt(1) == 'X';
@@ -358,8 +370,11 @@ public final class Svg {
                 pos = end + 3;
             } else if (text.startsWith("<!", pos)) { // a DOCTYPE: its internal subset is skipped, not read
                 int end = text.indexOf('>', pos);
-                int bracket = text.indexOf('[', pos);
-                if (bracket >= 0 && (end < 0 || bracket < end)) {
+                int bracket = pos;
+                while (bracket < end && text.charAt(bracket) != '[') {
+                    bracket++;
+                }
+                if (bracket < end) {
                     int close = text.indexOf(']', bracket);
                     end = close >= 0 ? text.indexOf('>', close) : -1;
                 }
@@ -1276,8 +1291,7 @@ public final class Svg {
                 return false;
             }
             if (!classes.isEmpty()) {
-                List<String> own = words(node.attr("class", ""));
-                return own.containsAll(classes);
+                return node.classes().containsAll(classes);
             }
             return true;
         }
@@ -1536,11 +1550,7 @@ public final class Svg {
         if (node.attrs.containsKey("id")) {
             keys.add("#" + node.attrs.get("id"));
         }
-        for (String name : node.attr("class", "").split(" ", -1)) {
-            if (!name.isEmpty() && !keys.contains("." + name)) {
-                keys.add("." + name);
-            }
-        }
+        node.classes().forEach(name -> keys.add("." + name));
         return keys;
     }
 
@@ -1605,7 +1615,7 @@ public final class Svg {
         for (Map.Entry<String, List<Rule>> entry : buckets.entrySet()) {
             long total = 0;
             for (Rule rule : entry.getValue()) {
-                total += rule.declarations.size() + 1;
+                total += rule.declarations.size() + rule.classes.size() + 1;
             }
             bucketWork.put(entry.getKey(), total);
         }

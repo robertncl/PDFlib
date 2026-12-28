@@ -199,6 +199,15 @@ public sealed class Svg
 
         internal Node(string name) => Name = name;
 
+        /// <summary>The names in its class attribute, each once, in order.</summary>
+        internal List<string> Classes => _classes ??= Words(Attr("class", "")).Distinct(StringComparer.Ordinal).ToList();
+
+        internal bool HasClasses(List<string> names) =>
+            names.TrueForAll((_classSet ??= new HashSet<string>(Classes, StringComparer.Ordinal)).Contains);
+
+        private List<string>? _classes;
+        private HashSet<string>? _classSet;
+
         internal void Add(string key, string value)
         {
             Attrs[key] = value;
@@ -295,8 +304,8 @@ public sealed class Svg
                 return sb.ToString();
             }
             sb.Append(text, pos, at - pos);
-            int end = text.IndexOf(';', at);
-            string name = end > 0 && end <= at + 12 ? text[(at + 1)..end] : "";
+            int end = text.IndexOf(';', at, Math.Min(13, text.Length - at));
+            string name = end > 0 ? text[(at + 1)..end] : "";
             string? value = Predefined(name);
             if (value is null && name.Length > 1 && name[0] == '#')
             {
@@ -383,8 +392,8 @@ public sealed class Svg
             {
                 // A DOCTYPE: its internal subset is skipped, not read.
                 int end = text.IndexOf('>', pos);
-                int bracket = text.IndexOf('[', pos);
-                if (bracket >= 0 && (end < 0 || bracket < end))
+                int bracket = end < 0 ? -1 : text.IndexOf('[', pos, end - pos);
+                if (bracket >= 0)
                 {
                     int close = text.IndexOf(']', bracket);
                     end = close >= 0 ? text.IndexOf('>', close) : -1;
@@ -1468,12 +1477,7 @@ public sealed class Svg
             {
                 return false;
             }
-            if (Classes.Count > 0)
-            {
-                List<string> own = Words(node.Attr("class", ""));
-                return Classes.All(own.Contains);
-            }
-            return true;
+            return Classes.Count == 0 || node.HasClasses(Classes);
         }
     }
 
@@ -1762,13 +1766,7 @@ public sealed class Svg
         {
             keys.Add("#" + id);
         }
-        foreach (string name in node.Attr("class", "").Split(' '))
-        {
-            if (name.Length > 0 && !keys.Contains("." + name))
-            {
-                keys.Add("." + name);
-            }
-        }
+        keys.AddRange(node.Classes.Select(name => "." + name));
         return keys;
     }
 
@@ -1837,7 +1835,7 @@ public sealed class Svg
                 stack.Push(kid);
             }
         }
-        var bucketWork = _buckets.ToDictionary(e => e.Key, e => e.Value.Sum(r => (long)r.Declarations.Count + 1), StringComparer.Ordinal);
+        var bucketWork = _buckets.ToDictionary(e => e.Key, e => e.Value.Sum(r => (long)r.Declarations.Count + r.Classes.Count + 1), StringComparer.Ordinal);
         var work = new Dictionary<long, long>();
         var pending = new List<(Node Node, int Depth, List<(Node Node, int Depth)> Following, int Index)>
         {

@@ -1,6 +1,7 @@
 """SVG drawn as PDF vector graphics: the shared samples, and hostile input."""
 
 import hashlib
+import time
 from pathlib import Path
 
 import pytest
@@ -99,6 +100,21 @@ def test_use_cannot_run_away():
     page = Document().add_page()
     page.draw_svg(Svg(looping), 0, 0)
     assert page.content.data.count(b" re") + page.content.data.count(b" m") < 200
+
+
+def test_long_texts_are_quick():
+    start = time.perf_counter()
+    Svg('<svg a="' + "&" * 1_500_000 + '"/>')  # nothing is a reference, and none ends
+    Svg("<svg>" + "<!x>" * 500_000 + "</svg>")
+    # An element with many classes, tried against many rules; and one rule that wants many of many elements.
+    names = " ".join(f"a{i}" for i in range(40_000))
+    Svg(f'<svg><style>{".a0.z{fill:red}" * 2000}</style><g class="{names}"/></svg>')
+    with pytest.raises(ValueError, match=str(MAX_WORK)):
+        Svg("<svg><style>" + ".a" * 200_000 + "{fill:red}</style>" + "<g class='a'/>" * 1000 + "</svg>")
+    assert time.perf_counter() - start < 10
+    # References are still found where they end: at most 11 characters after the ampersand.
+    text = Svg('<svg a="&#x000041;&lt;&#0000000065;&#00000000065;&;&x<>"/>')._root.attrs["a"]
+    assert text == "A<A&#00000000065;&;&x<>"
 
 
 def test_paths_and_values():
