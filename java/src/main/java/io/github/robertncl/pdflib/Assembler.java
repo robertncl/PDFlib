@@ -16,9 +16,10 @@ import java.util.Map;
  * several copied pages of one source (a font, an image) is copied once. Links from a copied page
  * to another copied page are kept; links to pages left out become null. Bookmarks are kept: the
  * entries that open a copied page, and those above them, point to the copies. Form fields are kept with
- * the pages they are on. Links by name get the page itself, since named destinations are not copied;
- * nor are other document-level features, such as the structure tree. Pages of an encrypted source are
- * copied decrypted; call {@link #encrypt} to encrypt the result.
+ * the pages they are on, and so is the structure tree of a tagged source: the elements with content on
+ * them. Links by name get the page itself, since named destinations are not copied; nor are other
+ * document-level features, such as attachments. Pages of an encrypted source are copied decrypted; call
+ * {@link #encrypt} to encrypt the result.
  *
  * <pre>{@code
  * Assembler out = new Assembler();
@@ -34,6 +35,12 @@ public final class Assembler {
     }
 
     private final List<OutlineSource> outlines = new ArrayList<>();
+
+    // Each addPages call that keeps tags: its first page's position, and that after its last.
+    private record Tagged(int first, int end) {
+    }
+
+    private final List<Tagged> tagged = new ArrayList<>();
 
     private record Selected(PdfReader reader, int index, boolean forms) {
     }
@@ -120,6 +127,17 @@ public final class Assembler {
      * all of the fields are only shown.
      */
     public void addPages(PdfReader reader, int[] indexes, boolean bookmarks, boolean forms) {
+        addPages(reader, indexes, bookmarks, forms, true);
+    }
+
+    /**
+     * As {@link #addPages(PdfReader, int[], boolean, boolean)}. With {@code tags}, as there, the structure tree
+     * of a tagged reader is kept: its elements with content on these pages, and those above them. The elements
+     * of each call come after those of the call before it. A type, attribute class or ID that another reader has
+     * for something else gets a new name, as fields do. The result says that it is tagged ({@code MarkInfo}) if
+     * all of its pages come with tags.
+     */
+    public void addPages(PdfReader reader, int[] indexes, boolean bookmarks, boolean forms, boolean tags) {
         int count = checkedCount(reader);
         for (int index : indexes) {
             if (index < 0 || index >= count) {
@@ -129,6 +147,9 @@ public final class Assembler {
         }
         if (bookmarks && indexes.length > 0) {
             outlines.add(new OutlineSource(reader, pages.size(), indexes.clone()));
+        }
+        if (tags && indexes.length > 0) {
+            tagged.add(new Tagged(pages.size(), pages.size() + indexes.length));
         }
         for (int index : indexes) {
             pages.add(new Selected(reader, index, forms));
@@ -212,7 +233,7 @@ public final class Assembler {
     /**
      * Writes the document. Objects are numbered in a fixed order: the page tree root, the pages,
      * then the form fields that have kids, then each page's objects in the order the copy reaches
-     * them, then the rest of the form, the catalog and info.
+     * them, then the rest of the form, the structure tree, the catalog and info.
      */
     public byte[] toBytes(DocumentInfo info) {
         if (pages.isEmpty()) {
@@ -245,10 +266,22 @@ public final class Assembler {
                 form.add(reader, copiers.get(reader), sources.get(reader));
             }
         }
+        TagCopier.Merged tags = new TagCopier.Merged(writer);
+        for (Tagged call : tagged) {
+            PdfReader reader = pages.get(call.first()).reader();
+            List<TagCopier.TagPage> added = new ArrayList<>();
+            for (int i = call.first(); i < call.end(); i++) {
+                PdfReference source = trees.get(reader).get(pages.get(i).index()).reference();
+                if (source != null) {
+                    added.add(new TagCopier.TagPage(pages.get(i).index(), source.getNumber(), targets.get(i)));
+                }
+            }
+            tags.add(reader, copiers.get(reader), added);
+        }
         for (int i = 0; i < pages.size(); i++) {
             Selected selected = pages.get(i);
             PdfDictionary page = trees.get(selected.reader()).get(selected.index()).page();
-            copiers.get(selected.reader()).copyPage(page, targets.get(i), rootPages);
+            copiers.get(selected.reader()).copyPage(page, targets.get(i), rootPages, tags.pageKey(targets.get(i)));
         }
         writer.set(rootPages, new PdfDictionary()
                 .put("Type", new PdfName("Pages"))
@@ -268,6 +301,7 @@ public final class Assembler {
         if (formRef != null) {
             catalogDict.put("AcroForm", formRef);
         }
+        tags.write(targets.size(), catalogDict);
         PdfReference catalog = writer.add(catalogDict);
         PdfDictionary infoDict = info == null ? null : info.toDictionary();
         PdfReference infoRef = infoDict == null ? null : writer.add(infoDict);

@@ -137,6 +137,7 @@ class PdfReader:
         self._page_list: list[PdfDictionary] | None = None
         self._destinations: _OutlineReader | None = None  # for the named destinations, read once
         self._form: "FormTree | None" = None  # for copying fields, read once
+        self._tags: "TagTree | None" = None  # for copying the structure tree, read once
         self.trailer = PdfDictionary()
         #: True when the cross-reference information had to be rebuilt.
         self.repaired = False
@@ -327,6 +328,13 @@ class PdfReader:
         if self._form is None:
             self._form = FormTree(self)
         return self._form
+
+    def _tag_tree(self) -> "TagTree":
+        from ._tag_copier import TagTree
+
+        if self._tags is None:
+            self._tags = TagTree(self)
+        return self._tags
 
     def outline(self) -> list[OutlineItem]:
         """The document's bookmarks (12.3.3), top-level items first, each with its children."""

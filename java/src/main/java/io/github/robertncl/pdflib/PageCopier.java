@@ -16,7 +16,8 @@ import java.util.Set;
  * gives every object it reaches a new number in the output, copying each object once. It does
  * not follow the page's Parent, nor references to pages, page tree nodes or the catalog that
  * are not being copied (such as link targets), which become null; otherwise one page would pull
- * in the whole source document. Stream lengths are not copied: the writer sets them.
+ * in the whole source document. {@link FormCopier} and {@link TagCopier} say what is copied of the
+ * form and of the structure tree. Stream lengths are not copied: the writer sets them.
  *
  * <p>Copying is iterative (a work queue, not recursion), so long chains of references cannot
  * exhaust the stack.
@@ -29,7 +30,10 @@ final class PageCopier {
     private static final int MAX_INHERIT_DEPTH = 64;
 
     private static final Set<PdfName> SKIPPED_TYPES =
-            Set.of(new PdfName("Page"), new PdfName("Pages"), new PdfName("Catalog"));
+            Set.of(new PdfName("Page"), new PdfName("Pages"), new PdfName("Catalog"), new PdfName("StructElem"),
+                    new PdfName("StructTreeRoot"));
+
+    private static final Set<String> KEYS = Set.of("StructParent", "StructParents"); // in the source's parent tree, not copied
 
     private final PdfReader reader;
     private final PdfWriter writer;
@@ -39,6 +43,13 @@ final class PageCopier {
     private final Map<PdfDictionary, PdfReference> shared = new IdentityHashMap<>();
 
     private FormCopier fields; // the form fields to copy, or null
+    private TagCopier tags; // the structure elements to copy, or null
+
+    // The keys in the parent tree (14.7.4.4) of forms with marked content and of annotations and XObjects that
+    // are content themselves, by the source's object number, and those of them that are copied.
+    final Map<Integer, Integer> formKeys = new HashMap<>();
+    final Map<Integer, Integer> objectKeys = new HashMap<>();
+    final Set<Integer> keyed = new HashSet<>();
 
     PageCopier(PdfReader reader, PdfWriter writer) {
         this.reader = reader;
@@ -56,6 +67,10 @@ final class PageCopier {
         this.fields = fields;
     }
 
+    void setTags(TagCopier tags) {
+        this.tags = tags;
+    }
+
     /** Reserves the copy of an object (its number may be null) that the caller writes. */
     PdfReference registerObject(Integer number) {
         PdfReference ref = writer.reserve();
@@ -65,12 +80,20 @@ final class PageCopier {
         return ref;
     }
 
+    /** Says that references to an object go to {@code target} from now on. */
+    void mapObject(int number, PdfReference target) {
+        map.put(number, target);
+    }
+
     PdfReference copyOf(Integer number) {
         return number == null ? null : map.get(number);
     }
 
-    /** Copies {@code page} into the object {@code target} (reserved in the writer), under {@code parent}. */
-    void copyPage(PdfDictionary page, PdfReference target, PdfReference parent) {
+    /**
+     * Copies {@code page} into the object {@code target} (reserved in the writer), under {@code parent}.
+     * {@code parentKey} is its key in the parent tree if it has tags, else null.
+     */
+    void copyPage(PdfDictionary page, PdfReference target, PdfReference parent, Integer parentKey) {
         PdfDictionary merged = new PdfDictionary();
         for (Map.Entry<String, PdfObject> entry : page.entries().entrySet()) {
             if (!entry.getKey().equals("Parent")) {
@@ -103,6 +126,9 @@ final class PageCopier {
             copy.put("Resources", ref);
         }
         copy.put("Parent", parent);
+        if (parentKey != null) {
+            copy.put("StructParents", parentKey);
+        }
         writer.set(target, copy);
         drain();
     }
@@ -135,7 +161,10 @@ final class PageCopier {
             return PdfNull.INSTANCE;
         }
         if (target instanceof PdfDictionary dict && dict.get("Type") instanceof PdfName type && SKIPPED_TYPES.contains(type)) {
-            return PdfNull.INSTANCE; // a page that is not being copied, the source page tree or catalog
+            return PdfNull.INSTANCE; // a page that is not being copied, the source page tree or catalog, or the structure tree
+        }
+        if (tags != null && tags.isElement(ref.getNumber())) {
+            return PdfNull.INSTANCE; // an element that is not being copied
         }
         PdfReference created = writer.reserve();
         map.put(ref.getNumber(), created);
@@ -151,7 +180,7 @@ final class PageCopier {
         if (obj instanceof PdfStream stream) {
             PdfDictionary dictionary = new PdfDictionary();
             for (Map.Entry<String, PdfObject> entry : stream.getDictionary().entries().entrySet()) {
-                if (!entry.getKey().equals("Length")) {
+                if (!entry.getKey().equals("Length") && !KEYS.contains(entry.getKey())) {
                     dictionary.put(entry.getKey(), copyDirect(entry.getValue()));
                 }
             }
@@ -166,7 +195,7 @@ final class PageCopier {
             String named = new PdfName("Link").equals(dict.get("Subtype")) ? "Dest"
                     : new PdfName("GoTo").equals(dict.get("S")) ? "D" : null;
             for (Map.Entry<String, PdfObject> entry : dict.entries().entrySet()) {
-                if (widget && entry.getKey().equals("Parent")) {
+                if (widget && entry.getKey().equals("Parent") || KEYS.contains(entry.getKey())) {
                     continue;
                 }
                 copy.put(entry.getKey(), copyDirect(entry.getKey().equals(named)
@@ -188,7 +217,18 @@ final class PageCopier {
         while (!queue.isEmpty()) {
             int[] next = queue.poll();
             PdfObject field = fields != null ? fields.copyWidget(next[0]) : null;
-            writer.set(new PdfReference(next[1], 0), field != null ? field : copyDirect(reader.get(next[0])));
+            PdfObject copy = field != null ? field : copyDirect(reader.get(next[0]));
+            putKey(copy, "StructParents", next[0], formKeys);
+            putKey(copy, "StructParent", next[0], objectKeys);
+            writer.set(new PdfReference(next[1], 0), copy);
+        }
+    }
+
+    private void putKey(PdfObject copy, String name, int number, Map<Integer, Integer> keys) {
+        PdfDictionary d = copy instanceof PdfStream stream ? stream.getDictionary() : copy instanceof PdfDictionary dict ? dict : null;
+        if (d != null && keys.containsKey(number)) {
+            d.put(name, keys.get(number));
+            keyed.add(number);
         }
     }
 }

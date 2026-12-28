@@ -8,9 +8,10 @@ to pages left out become null.
 
 Bookmarks (the outline) are kept: each source's entries that open a copied
 page, and the entries above them, point to the copies. Form fields are kept
-with the pages they are on. Links by name get the page itself, since named
-destinations are not copied; nor are other document-level features, such as
-the structure tree. Pages of an encrypted source are copied decrypted; call
+with the pages they are on, and so is the structure tree of a tagged source:
+the elements with content on them. Links by name get the page itself, since
+named destinations are not copied; nor are other document-level features, such
+as attachments. Pages of an encrypted source are copied decrypted; call
 :meth:`Assembler.encrypt` to encrypt the result.
 """
 
@@ -21,6 +22,7 @@ from typing import Iterable
 
 from ._copier import PageCopier
 from ._form_copier import MergedForm
+from ._tag_copier import MergedTags
 from .document import DocumentInfo, _destination, _write_outline
 from .objects import PdfDictionary, PdfName
 from .outline import OutlineItem
@@ -52,6 +54,8 @@ class Assembler:
         self._pages: list[tuple[PdfReader, int, bool]] = []  # with whether to keep its form fields
         # Each add_pages call that keeps bookmarks: (reader, its first page's position, page indexes).
         self._outlines: list[tuple[PdfReader, int, list[int]]] = []
+        # Each add_pages call that keeps tags: its first page's position, and that after its last.
+        self._tagged: list[tuple[int, int]] = []
         self._encryption: tuple[str, str | None, int] | None = None
         self._split_outline: list[OutlineItem] = []  # bookmarks that split() worked out for this part
 
@@ -60,7 +64,7 @@ class Assembler:
         return len(self._pages)
 
     def add_pages(self, reader: PdfReader, pages: Iterable[int] | None = None, bookmarks: bool = True,
-                  forms: bool = True) -> None:
+                  forms: bool = True, tags: bool = True) -> None:
         """Append pages of ``reader``, by zero-based index (all of them, in
         order, if ``pages`` is None). A page may be added more than once.
 
@@ -75,7 +79,13 @@ class Assembler:
         as a field of another reader's gets a new name: ``name_2``, ``name_3``
         and so on. A signed signature field is shown, but is no field any more:
         its signature is of the source file. Without ``forms``, all of the
-        fields are only shown."""
+        fields are only shown.
+
+        With ``tags``, the structure tree of a tagged reader is kept: its elements with
+        content on these pages, and those above them. The elements of each call come after
+        those of the call before it. A type, attribute class or ID that another reader has
+        for something else gets a new name, as fields do. The result says that it is tagged
+        (``MarkInfo``) if all of its pages come with tags."""
         count = len(reader._walk_pages())
         indexes = list(range(count)) if pages is None else list(pages)
         for index in indexes:
@@ -83,6 +93,8 @@ class Assembler:
                 raise IndexError(f"page index {index!r} is out of range for a document of {count} pages")
         if bookmarks and indexes:
             self._outlines.append((reader, len(self._pages), indexes))
+        if tags and indexes:
+            self._tagged.append((len(self._pages), len(self._pages) + len(indexes)))
         self._pages.extend((reader, index, forms) for index in indexes)
 
     def encrypt(self, user_password: str = "", owner_password: str | None = None,
@@ -96,8 +108,8 @@ class Assembler:
 
         Objects are numbered in a fixed order: the page tree root, the pages,
         then the form fields that have kids, then each page's objects in the
-        order the copy reaches them, then the rest of the form, the catalog and
-        the info dictionary.
+        order the copy reaches them, then the rest of the form, the structure
+        tree, the catalog and the info dictionary.
         """
         if not self._pages:
             raise ValueError("a document needs at least one page")
@@ -116,8 +128,17 @@ class Assembler:
         for key, pages in sources.items():
             if any(forms for _, forms in pages):
                 copiers[key].fields = form.add(copiers[key], pages)
+        tags = MergedTags(writer)
+        for first, end in self._tagged:
+            reader = self._pages[first][0]
+            entries = []
+            for i in range(first, end):
+                ref = reader._walk_pages()[self._pages[i][1]][0]
+                if ref is not None:
+                    entries.append((self._pages[i][1], ref.number, targets[i]))
+            tags.add(copiers[id(reader)], entries)
         for (reader, index, _), target in zip(self._pages, targets):
-            copiers[id(reader)].copy_page(reader._walk_pages()[index][1], target, root_pages)
+            copiers[id(reader)].copy_page(reader._walk_pages()[index][1], target, root_pages, tags.page_keys.get(target.number))
         writer.set(root_pages, {"Type": PdfName("Pages"), "Kids": targets, "Count": len(targets)})
         catalog_dict: dict = {"Type": PdfName("Catalog"), "Pages": root_pages}
         items = self._outline()
@@ -128,6 +149,7 @@ class Assembler:
         form_ref = form.write()
         if form_ref is not None:
             catalog_dict["AcroForm"] = form_ref
+        catalog_dict.update(tags.write(len(targets)))
         catalog = writer.add(catalog_dict)
         info_dict = info.to_dictionary() if info is not None else None
         info_ref = writer.add(info_dict) if info_dict is not None else None
