@@ -25,6 +25,8 @@ from pdflib import (
     merge,
     split,
 )
+from test_shared_objects import pdf
+
 
 TESTDATA = Path(__file__).resolve().parents[2] / "testdata"
 
@@ -357,3 +359,28 @@ def test_deep_outline_is_quick():
     reader = PdfReader(merge([source, source]))
     assert time.perf_counter() - start < 5
     assert len(list(flat(reader.outline()))) == 128  # the reader stops at depth 64 (MAX_DEPTH)
+
+
+def test_links_by_name():
+    source = PdfReader(pdf({7: "<</Names[(b)[11 0 R/XYZ null 5(x)](c)<</D[12 0 R/Fit]>>]>>",
+                            10: "<</Type/Page/Parent 2 0 R/MediaBox[0 0 9 9]/Annots[<</Subtype/Link/Dest(b)>><</Subtype/Link/A<</S/GoTo/D(c)>>>><</Subtype/Link/Dest/old>><</Subtype/Link/Dest(none)>>]>>"},
+                           "/Names<</Dests 7 0 R>>/Dests<</old[10 0 R/FitR 1 2 3 4 5 6]>>", pages=3))
+    out = Assembler()
+    out.add_pages(source, [1, 0])  # without the third page
+    reader = PdfReader(out.to_bytes())
+    links = [reader.resolve(link) for link in reader.resolve(reader.pages[1]["Annots"])]
+    first, second = reader.page_references
+    dests = [reader.resolve(link.get("Dest") or link["A"]["D"]) for link in links]
+    assert dests[0].to_bytes() == b"[%d 0 R /XYZ null 5 null]" % first.number
+    assert dests[1].to_bytes() == b"[null /Fit]"
+    assert dests[2].to_bytes() == b"[%d 0 R /FitR 1 2 3 4]" % second.number
+    assert dests[3].to_bytes() == b"(none)"  # there is no such name
+
+
+def test_splitting_with_many_names_is_quick():
+    names = "".join(f"(n{i:05})[{10 + i % 1500} 0 R/Fit]" for i in range(30_000))
+    source = PdfReader(pdf({7: f"<</Names[{names}]>>"}, "/Names<</Dests 7 0 R>>", pages=1500,
+                           page="/Annots[<</Subtype/Link/Dest(n00001)>>]"))
+    start = time.perf_counter()
+    assert len(split(source)) == 1500
+    assert time.perf_counter() - start < 10

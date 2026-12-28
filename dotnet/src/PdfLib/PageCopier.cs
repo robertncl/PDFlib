@@ -158,13 +158,16 @@ internal sealed class PageCopier
                 // A widget annotation's Parent is its form field: following it would pull in
                 // the whole AcroForm field tree, and forms are not copied.
                 bool widget = new PdfName("Widget").Equals(dict.Get("Subtype"));
+                // Named destinations are not copied, so a link by name gets the page itself.
+                string? named = new PdfName("Link").Equals(dict.Get("Subtype")) ? "Dest"
+                    : new PdfName("GoTo").Equals(dict.Get("S")) ? "D" : null;
                 foreach (var (key, value) in dict)
                 {
                     if (widget && key == "Parent")
                     {
                         continue;
                     }
-                    copy.Set(key, CopyDirect(value));
+                    copy.Set(key, CopyDirect(key == named ? _reader.ExplicitDestination(value) : value));
                 }
                 return copy;
             }

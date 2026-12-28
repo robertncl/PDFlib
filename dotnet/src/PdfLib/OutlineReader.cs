@@ -151,6 +151,27 @@ internal sealed class OutlineReader
         return (page, top);
     }
 
+    /// <summary>The array that <paramref name="name"/> stands for (12.3.2.3), or <paramref name="dest"/> if it stands for none.</summary>
+    internal PdfObject Explicit(PdfObject dest, PdfObject name)
+    {
+        PdfObject? found = Named(name);
+        if (found is PdfDictionary d)
+        {
+            found = _reader.Resolve(d.Get("D"));
+        }
+        if (found is not PdfArray array || array.Count < 2 || array[0] is not PdfReference)
+        {
+            return dest;
+        }
+        var output = PdfArray.Of(array[0]);
+        for (int i = 1; i < Math.Min(6, array.Count); i++) // at most FitR and its four numbers
+        {
+            PdfObject item = _reader.Resolve(array[i]);
+            output.Add(item is PdfName or PdfInteger or PdfReal ? item : PdfNull.Instance);
+        }
+        return output;
+    }
+
     private PdfObject? Named(PdfObject name)
     {
         PdfDictionary catalog = _reader.Catalog;

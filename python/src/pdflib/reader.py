@@ -30,7 +30,7 @@ from .objects import (
     PdfStream,
     PdfString,
 )
-from .outline import OutlineItem, read_outline
+from .outline import OutlineItem, _OutlineReader, read_outline
 from .parser import Parser
 from .security import Permission, SecurityHandler
 
@@ -134,6 +134,7 @@ class PdfReader:
         self._bounds: list[int] = [len(self.data)]
         self._pages: list[tuple[PdfReference | None, PdfDictionary]] | None = None
         self._page_list: list[PdfDictionary] | None = None
+        self._destinations: _OutlineReader | None = None  # for the named destinations, read once
         self.trailer = PdfDictionary()
         #: True when the cross-reference information had to be rebuilt.
         self.repaired = False

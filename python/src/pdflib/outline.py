@@ -12,7 +12,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
-from .objects import PdfArray, PdfDictionary, PdfInteger, PdfName, PdfObject, PdfReal, PdfReference, PdfString
+from .objects import NULL, PdfArray, PdfDictionary, PdfInteger, PdfName, PdfObject, PdfReal, PdfReference, PdfString
 
 if TYPE_CHECKING:
     from .reader import PdfReader
@@ -155,6 +155,22 @@ class _OutlineReader:
             if isinstance(kids, PdfArray) and id(kids) not in lists and depth < _MAX_NAME_TREE_DEPTH:
                 lists[id(kids)] = kids
                 stack.extend((kid, depth + 1) for kid in reversed(list(kids)))
+
+
+def explicit_destination(reader: "PdfReader", dest: PdfObject) -> PdfObject:
+    """``dest``, or if it is a name, the array that the name stands for (12.3.2.3): a page and how to show it."""
+    name = reader.resolve(dest)
+    if not isinstance(name, (PdfName, PdfString)):
+        return dest
+    if reader._destinations is None:
+        reader._destinations = _OutlineReader(reader)
+    found = reader._destinations._named(name)
+    if isinstance(found, PdfDictionary):
+        found = reader.resolve(found.get("D"))
+    if not isinstance(found, PdfArray) or len(found) < 2 or not isinstance(found[0], PdfReference):
+        return dest
+    view = [reader.resolve(item) for item in list(found)[1:6]]  # at most FitR and its four numbers
+    return PdfArray([found[0], *(v if isinstance(v, (PdfName, PdfInteger, PdfReal)) else NULL for v in view)])
 
 
 def read_outline(reader: "PdfReader") -> list[OutlineItem]:
