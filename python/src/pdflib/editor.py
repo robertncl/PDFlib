@@ -1,6 +1,7 @@
 """Editing an existing document: drawing over or under the content of its
 pages, rotating pages, adding links and changing the document information,
-then saving the result whole or as an incremental update.
+moving, deleting and adding pages, then saving the result whole or as an
+incremental update.
 
 Implemented from ISO 32000-1:2008: incremental updates (7.5.6), page
 attributes and inheritance (7.7.3.3, 7.7.3.4), form XObjects (8.10), link
@@ -29,7 +30,8 @@ owner password, anything may be changed; opened with the user password, only
 what its permissions allow (Table 22): drawing, rotating, changing the
 information and flattening fields need "modify", links and annotations need
 "annotate", new form fields need both, and filling fields in needs "annotate"
-or "fill forms". Otherwise :class:`PdfPermissionError` is raised.
+or "fill forms". Moving, deleting and adding pages needs "modify" or
+"assemble". Otherwise :class:`PdfPermissionError` is raised.
 """
 
 from __future__ import annotations
@@ -38,7 +40,7 @@ import math
 import os
 import re
 from bisect import bisect_left
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING
@@ -49,7 +51,7 @@ from .forms import (
     form_dictionary, plan_fill,
     record_text, write_fields,
 )
-from .document import DocumentInfo, Page, _destination, _use_font, _write_font
+from .document import DocumentInfo, Page, PageSize, _destination, _use_font, _write_font
 from .filters import flate_encode
 from .colors import Spaces
 from .graphics import Paint, ext_gstates, patterns, shadings
@@ -173,10 +175,10 @@ class EditPage(Page):
     coordinates (points from the lower left corner of the media box's
     coordinate system, before any rotation)."""
 
-    def __init__(self, editor: "Editor", index: int, ref: PdfReference, dictionary: PdfDictionary,
+    def __init__(self, editor: "Editor", source: int | None, ref: PdfReference, dictionary: PdfDictionary,
                  box: tuple[float, float, float, float], rotation: int) -> None:
         super().__init__(editor, box[2] - box[0], box[3] - box[1])
-        self.index = index
+        self._source = source  # its index in the file, or None for a new page
         self.box = box
         self._ref = ref
         self._dictionary = dictionary
@@ -188,6 +190,11 @@ class EditPage(Page):
         self._redactions: list[tuple[float, float, float, float]] = []
         #: Draws under the page's content.
         self.under = _Under(self)
+
+    @property
+    def index(self) -> int:
+        """Where the page is in the document now, from zero. A ValueError if it was deleted."""
+        return self.document._position(self)  # type: ignore[attr-defined]
 
     @property
     def rotation(self) -> int:
@@ -238,7 +245,7 @@ class _Signing:
     signer: Signer | None  # None for a document time stamp
     name: str
     node: _Node | None  # the empty signature field to sign, or None for a new one
-    page: int
+    page: EditPage | None  # the page of a new field
     rect: tuple[float, float, float, float]
     reason: str | None
     location: str | None
@@ -256,7 +263,9 @@ class Editor(Tagging):
         #: Fields set here replace the document's; the others are kept.
         self.info = DocumentInfo()
         self._refs = reader.page_references
-        self._pages: dict[int, EditPage] = {}
+        self._pages: dict[int, EditPage] = {}  # those opened, by their index in the file
+        self._order: list[EditPage | int] = list(range(len(self._refs)))  # the pages: new ones, or indexes in the file
+        self._positions: dict[EditPage | int, int] | None = None  # in _order, found when first needed
         self._fonts: dict[str | TrueTypeFont, str] = {}  # font -> resource name, in order of first use
         self._glyphs: dict[TrueTypeFont, dict[int, str]] = {}  # the glyphs each TrueType font draws
         self._images: dict[int, tuple[str, Image]] = {}  # id(image) -> (resource name, image)
@@ -283,18 +292,98 @@ class Editor(Tagging):
 
     @property
     def page_count(self) -> int:
-        return len(self._refs)
+        return len(self._order)
+
+    def _slot(self, index: int, end: int | None = None) -> int:
+        count = len(self._order)
+        if not isinstance(index, int) or not 0 <= index < (count if end is None else end):
+            raise IndexError(f"page index {index} is out of range for a document of {count} pages")
+        return index
+
+    def _position(self, page: EditPage) -> int:
+        if self._positions is None:
+            self._positions = {slot: i for i, slot in enumerate(self._order)}
+        position = self._positions.get(page if page._source is None else page._source)
+        if position is None:
+            raise ValueError("the page was deleted")
+        return position
+
+    def _edited(self) -> list[EditPage]:
+        """The new pages and those of the file that were opened, without the deleted ones, in order."""
+        pages = (slot if isinstance(slot, EditPage) else self._pages.get(slot) for slot in self._order)
+        return [page for page in pages if page is not None]
+
+    def _arranged(self) -> bool:
+        """Whether pages were moved, deleted or added."""
+        return len(self._order) != len(self._refs) or any(slot != i for i, slot in enumerate(self._order))
+
+    def insert_page(self, index: int, width: float = PageSize.A4[0], height: float = PageSize.A4[1]) -> EditPage:
+        """Add an empty page before the page at ``index``, or after the last page if
+        ``index`` is :attr:`page_count`, and return it, to draw on as on any other."""
+        self._slot(index, len(self._order) + 1)
+        width, height = float(width), float(height)
+        if not (0 < width < math.inf and 0 < height < math.inf):
+            raise ValueError("a page needs a width and a height above zero")
+        dictionary = PdfDictionary({"Type": PdfName("Page"), "MediaBox": [0, 0, width, height],
+                                    "Resources": PdfDictionary()})
+        page = EditPage(self, None, PdfReference(1), dictionary, (0.0, 0.0, width, height), 0)
+        self._order.insert(index, page)
+        self._positions = None
+        return page
+
+    def move_page(self, index: int, to: int) -> None:
+        """Move the page at ``index``, so that it is the page at ``to`` afterwards."""
+        self._slot(index)
+        self._slot(to)
+        self._order.insert(to, self._order.pop(index))
+        self._positions = None
+
+    def delete_page(self, index: int) -> None:
+        """Delete the page at ``index``, and what belongs to it: its annotations, its
+        form fields (a field that is on other pages too stays there), the bookmarks
+        and named destinations that open it, and its content in the structure tree.
+        Links to it on other pages lead nowhere.
+
+        Saved whole, the document no longer has the page's content, unless other
+        pages use it too; an incremental save keeps it in the earlier version of
+        the document that stays in the file."""
+        slot = self._order[self._slot(index)]
+        self._check_deletable(slot)
+        del self._order[index]
+        self._positions = None
+
+    def select_pages(self, indexes: Iterable[int]) -> None:
+        """Keep only the pages at ``indexes``, in that order, and delete the others
+        as :meth:`delete_page` does. ``select_pages(reversed(range(n)))`` turns
+        the order of a document of ``n`` pages around."""
+        chosen = [self._slot(index) for index in indexes]
+        if len(set(chosen)) < len(chosen):
+            raise ValueError("a page can be selected only once")
+        keep = set(chosen)
+        for i, slot in enumerate(self._order):
+            if i not in keep:
+                self._check_deletable(slot)
+        self._order = [self._order[i] for i in chosen]
+        self._positions = None
+
+    def _check_deletable(self, slot: EditPage | int) -> None:
+        page = slot if isinstance(slot, EditPage) else self._pages.get(slot)
+        if page is not None and page._signature:
+            raise ValueError("the page has the new signature field, so it cannot be deleted")
+        if page is not None and self._tagged and page._changed():
+            raise ValueError("the page has new tagged content, so it cannot be deleted in the same edit")
 
     def page(self, index: int) -> EditPage:
         """The page at ``index`` (from zero), to draw on, rotate or add links to."""
-        if not 0 <= index < len(self._refs):
-            raise IndexError(f"page index {index} is out of range for a document of {len(self._refs)} pages")
-        page = self._pages.get(index)
+        slot = self._order[self._slot(index)]
+        if isinstance(slot, EditPage):
+            return slot
+        page = self._pages.get(slot)
         if page is None:
-            ref = self._refs[index]
+            ref = self._refs[slot]
             if ref is None:
                 raise PdfUnsupportedError("the page is not an indirect object, so it cannot be replaced")
-            dictionary = self.reader._page_dicts()[index]
+            dictionary = self.reader._page_dicts()[slot]
             box = _inherited(self.reader, dictionary, "MediaBox")
             box = box if isinstance(box, PdfArray) and len(box) == 4 else ()
             values = [_number(self.reader.resolve(v)) for v in box]
@@ -307,7 +396,7 @@ class Editor(Tagging):
                 raise PdfSyntaxError(f"page {index} has an empty media box")
             rotate = _inherited(self.reader, dictionary, "Rotate")
             rotation = rotate.value % 360 // 90 * 90 if isinstance(rotate, PdfInteger) else 0
-            page = self._pages[index] = EditPage(self, index, ref, dictionary, corners, rotation)
+            page = self._pages[slot] = EditPage(self, slot, ref, dictionary, corners, rotation)
         return page
 
     @property
@@ -323,7 +412,7 @@ class Editor(Tagging):
     def tagged(self, value: bool) -> None:
         if value and not isinstance(self.reader.resolve(self.reader.catalog.get("StructTreeRoot")), PdfDictionary):
             raise ValueError("the document is not tagged: it has no structure tree to add to")
-        if any(page._changed() for page in self._pages.values()):
+        if any(page._changed() for page in self._edited()):
             raise ValueError("set tagged before changing pages")
         if value and not self._tagged:
             self._file_roles = file_roles(self.reader)
@@ -486,7 +575,7 @@ class Editor(Tagging):
                 raise ValueError("an existing field keeps its place: give no rect")
             if node.ref is None or not node.widgets:
                 raise PdfUnsupportedError("the signature field is not an indirect object with a widget")
-            self._signing = _Signing(signer, node.name, node, 0, (0.0, 0.0, 0.0, 0.0), reason, location,
+            self._signing = _Signing(signer, node.name, node, None, (0.0, 0.0, 0.0, 0.0), reason, location,
                                      contact_info, time, timestamp)
             return
         if field is None:
@@ -506,7 +595,7 @@ class Editor(Tagging):
         if rect is not None and target._signature_place is None:
             target._signature_place = place(target, "Form")
         target._signature = True
-        self._signing = _Signing(signer, field, None, page, box, reason, location, contact_info, time, timestamp)
+        self._signing = _Signing(signer, field, None, target, box, reason, location, contact_info, time, timestamp)
 
     def _claim_field_name(self, name: str) -> None:
         if self._field_names is None:
@@ -545,6 +634,16 @@ class Editor(Tagging):
 
         reader = self.reader
         replaced: dict[int, tuple[PdfReference, PdfObject]] = {}
+        edited = self._edited()
+        for page in edited:
+            if page._source is None:
+                page._ref = reserve()
+
+        def put(ref: PdfReference, obj: PdfObject) -> None:
+            if ref.number >= start:
+                set_new(ref, obj)
+            else:
+                replaced[ref.number] = (ref, obj)
 
         def current(obj: PdfObject | None) -> PdfObject:
             """An object as this edit leaves it."""
@@ -556,18 +655,21 @@ class Editor(Tagging):
             return reader.resolve(obj)
 
         signing = self._signing
-        if self._flatten and any(p._redactions for p in self._pages.values()):
+        if self._flatten and any(p._redactions for p in edited):
             raise ValueError("a document cannot be flattened and redacted in one edit: flatten, save, then redact")
         if self._flatten and signing is not None:
             raise ValueError("a document cannot be flattened and signed in one edit: flatten, save, then sign")
         signature_widget: PdfReference | None = None
         signature_key: int | None = None  # in the parent tree
         if self._flatten:
-            if any(p.fields for p in self._pages.values()):
+            if any(p.fields for p in edited):
                 raise ValueError("fields added in this edit cannot be flattened in it: save, then flatten")
             found: dict[int, tuple[PdfArray, bool]] = {}  # by id: whether an array has widgets, however many share it
-            for index, page_dict in enumerate(reader.pages):
-                annots = reader.resolve(page_dict.get("Annots"))
+            page_dicts = reader._page_dicts()
+            for index, slot in enumerate(self._order):
+                if isinstance(slot, EditPage):
+                    continue
+                annots = reader.resolve(page_dicts[slot].get("Annots"))
                 if not isinstance(annots, PdfArray):
                     continue
                 if id(annots) not in found:
@@ -576,7 +678,8 @@ class Editor(Tagging):
                         for d in (reader.resolve(a) for a in annots)))
                 if found[id(annots)][1]:
                     self.page(index)._flatten = True
-        pages = [self._pages[i] for i in sorted(self._pages) if self._pages[i]._changed()]
+            edited = self._edited()
+        pages = [page for page in edited if page._source is None or page._changed()]
         font_refs = {key: _write_font(add, key, self._glyphs) for key in self._fonts
                      if pages or any(f.font is key for f in self._fills.values())}
         image_refs: dict[int, PdfReference] = {}
@@ -696,6 +799,7 @@ class Editor(Tagging):
                     if uri is not None:
                         annot["A"] = {"S": PdfName("URI"), "URI": PdfString(uri.encode("ascii"))}
                     else:
+                        self._position(target)  # a ValueError if it was deleted
                         annot["Dest"] = _destination(target._ref, top)
                     if contents is not None:
                         annot["Contents"] = PdfString.text(contents)
@@ -720,7 +824,7 @@ class Editor(Tagging):
                         d["Tabs"] = PdfName("S")
                 elif "Annots" in d:
                     del d["Annots"]
-            replaced[page._ref.number] = (page._ref, d)
+            put(page._ref, d)
 
         if redactors:
             from .redaction import redact_structure
@@ -747,13 +851,23 @@ class Editor(Tagging):
                 changed["AcroForm"] = form
                 replaced[catalog_ref.number] = (catalog_ref, changed)
 
+        if self._arranged():
+            from ._arrange import Arranger
+
+            refs = self._refs
+            Arranger(reader, [(slot._source, slot._ref) if isinstance(slot, EditPage) else (slot, refs[slot])
+                              for slot in self._order], current, put, add, copies.count).write()
+            if signing is not None and signing.node is not None and current(signing.node.ref) is NULL:
+                raise ValueError("the signature field is on a page that was deleted")
+
         if structure is not None:
-            both = [(layer, page) for page in self._pages.values() for layer in (page.under, page)]
+            both = [(layer, page) for page in edited for layer in (page.under, page)]
             structure.write(reserve, set_new, add, current,
                             lambda ref, obj: replaced.__setitem__(ref.number, (ref, obj)),
                             {id(layer): page._ref for layer, page in both},
                             {id(layer): page.index for layer, page in both},
-                            {ref.number: i for i, ref in reversed(list(enumerate(self._refs))) if ref is not None})
+                            {ref.number: i for i, slot in reversed(list(enumerate(self._order)))
+                             if (ref := slot._ref if isinstance(slot, EditPage) else self._refs[slot]) is not None})
 
         if self._layers or self._layer_changes:
             self._write_layers(layer_refs, catalog_ref, current, replaced)
@@ -797,12 +911,12 @@ class Editor(Tagging):
                                  PdfDictionary({"Font": PdfDictionary({"Helv": font})})))
 
             if signing.node is None:
-                assert signature_widget is not None
+                assert signature_widget is not None and signing.page is not None
                 x1, y1, x2, y2 = signing.rect
                 widget_dict: dict[str, object] = {
                     "Type": PdfName("Annot"), "Subtype": PdfName("Widget"), "FT": PdfName("Sig"),
                     "T": PdfString.text(signing.name), "V": signature, "F": 132, "Rect": list(signing.rect),
-                    "P": self._pages[signing.page]._ref, "AP": {"N": look(x2 - x1, y2 - y1)}}
+                    "P": signing.page._ref, "AP": {"N": look(x2 - x1, y2 - y1)}}
                 if signature_key is not None:
                     widget_dict["StructParent"] = signature_key
                 set_new(signature_widget, widget_dict)
@@ -914,12 +1028,14 @@ class Editor(Tagging):
         """Raises PdfPermissionError if the changes need a permission the document
         does not give (it gives every one to its owner and when not encrypted)."""
         allowed = self.reader.permissions
-        pages = list(self._pages.values())
+        pages = self._edited()
         needs = []
         if (self._flatten or self.info.to_dictionary() is not None or self._layers or self._layer_changes
                 or any(p._redactions for p in pages)
                 or any(p._rotated or p._boxes or p.content.data or p.under.content.data for p in pages)):
             needs.append((Permission.MODIFY, "change its content", Permission.MODIFY))
+        if self._arranged():
+            needs.append((Permission.MODIFY | Permission.ASSEMBLE, "move, delete or add pages", None))
         if any(p.links or p.annotations for p in pages):
             needs.append((Permission.ANNOTATE, "add annotations", Permission.ANNOTATE))
         if any(p.fields for p in pages):
@@ -947,11 +1063,13 @@ class Editor(Tagging):
         if certified is None:
             return
         allowed = certified[0]
-        pages = list(self._pages.values())
+        pages = self._edited()
         refused = None
         if (self._flatten or self.info.to_dictionary() is not None or self._layers or self._layer_changes
                 or any(p._rotated or p._boxes or p.content.data or p.under.content.data for p in pages)):
             refused = "change its content"
+        elif self._arranged():
+            refused = "move, delete or add pages"
         elif any(p.fields for p in pages):
             refused = "add form fields"
         elif any(p.links or p.annotations for p in pages) and allowed < Certification.ANNOTATIONS:
@@ -998,15 +1116,18 @@ class Editor(Tagging):
         byte for byte and the changes are appended to it as an update (7.5.6),
         which keeps earlier versions and signatures intact; otherwise the
         document is written anew, with only the objects it still uses."""
+        if not self._order and self._refs:
+            raise ValueError("a document needs at least one page")
+        edited = self._edited()
         self._check_permissions()
-        if incremental and any(p._redactions for p in self._pages.values()):
+        if incremental and any(p._redactions for p in edited):
             raise ValueError("redaction needs the document saved whole: an incremental save keeps what was removed")
         if incremental:
             self._check_certification()
-        for page in self._pages.values():
+        for page in edited:
             if page._scopes or page.under._scopes:
                 raise ValueError("a scope (opacity, transform, clip or layer) is still open on a page; close it first")
-        check_open(self, [layer for page in self._pages.values() for layer in (page.under, page)])
+        check_open(self, [layer for page in edited for layer in (page.under, page)])
         start = self._first_new_number(incremental)
         replaced, new, info, signature = self._changes(start)
         if start + len(new) >= _MAX_OBJECT_NUMBER:  # with room for an update's cross-reference stream

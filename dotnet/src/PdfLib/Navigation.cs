@@ -387,9 +387,12 @@ internal static class Navigation
         return prefix + (upper ? text.ToUpperInvariant() : text);
     }
 
-    internal static List<string> ReadPageLabels(PdfReader reader)
+    /// <summary>
+    /// The document's page label ranges, which cover its <paramref name="count"/> pages in order: each
+    /// one's first page, style, prefix and first number.
+    /// </summary>
+    internal static List<(int First, PageLabelStyle? Style, string Prefix, long Start)> LabelRanges(PdfReader reader, int count)
     {
-        int count = reader.Pages.Count;
         var ranges = new List<(int First, PageLabelStyle? Style, string Prefix, long Start)>();
         foreach (var (key, value) in TreeEntries(reader, reader.Catalog.Get("PageLabels"), "Nums"))
         {
@@ -408,6 +411,13 @@ internal static class Navigation
         {
             ranges.Insert(0, (0, PageLabelStyle.Decimal, "", 1)); // pages before any range: numbered from 1
         }
+        return ranges;
+    }
+
+    internal static List<string> ReadPageLabels(PdfReader reader)
+    {
+        int count = reader.Pages.Count;
+        var ranges = LabelRanges(reader, count);
         var labels = new List<string>();
         for (int i = 0; i < ranges.Count; i++)
         {

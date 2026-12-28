@@ -29,10 +29,13 @@ public sealed class EditPage : Page
     private readonly double[] _box;
     private readonly UnderLayer _under;
 
-    internal EditPage(Editor editor, int index, PdfReference reference, PdfDictionary dictionary, double[] box, int rotation)
+    private readonly Editor _editor;
+
+    internal EditPage(Editor editor, int? source, PdfReference reference, PdfDictionary dictionary, double[] box, int rotation)
         : base(editor, box[2] - box[0], box[3] - box[1])
     {
-        Index = index;
+        _editor = editor;
+        Source = source;
         Reference = reference;
         Dictionary = dictionary;
         _box = box;
@@ -40,8 +43,12 @@ public sealed class EditPage : Page
         _under = new UnderLayer(this);
     }
 
-    /// <summary>The page's index, from zero.</summary>
-    public int Index { get; }
+    /// <summary>Where the page is in the document now, from zero.</summary>
+    /// <exception cref="InvalidOperationException">The page was deleted.</exception>
+    public int Index => _editor.Position(this);
+
+    /// <summary>The page's index in the file, or null for a new page.</summary>
+    internal int? Source { get; }
 
     /// <summary>The media box: lower left x and y, upper right x and y.</summary>
     public IReadOnlyList<double> Box => _box;
@@ -71,7 +78,7 @@ public sealed class EditPage : Page
         }
     }
 
-    internal PdfReference Reference { get; }
+    internal PdfReference Reference { get; set; }
 
     internal PdfDictionary Dictionary { get; }
 
@@ -134,8 +141,8 @@ public sealed class EditPage : Page
 
 /// <summary>
 /// Edits an existing document: draws over or under the content of its pages, rotates pages, adds
-/// links and changes the document information, then saves the result whole or as an incremental
-/// update.
+/// links, changes the document information, and moves, deletes and adds pages, then saves the result
+/// whole or as an incremental update.
 /// </summary>
 /// <remarks>
 /// <para>Implemented from ISO 32000-1:2008: incremental updates (7.5.6), page attributes and
@@ -154,7 +161,9 @@ public sealed class Editor : IPageOwner
     private static readonly double[] DefaultBox = { 0, 0, 612, 792 }; // US Letter, for a page without a MediaBox
 
     private readonly IReadOnlyList<PdfReference?> _refs;
-    private readonly SortedDictionary<int, EditPage> _pages = new();
+    private readonly Dictionary<int, EditPage> _pages = new(); // those opened, by their index in the file
+    private readonly List<(int? Source, EditPage? New)> _order; // the pages: new ones, or indexes in the file
+    private Dictionary<object, int>? _positions; // in _order, found when first needed
     private readonly List<Font> _fonts = new(); // in order of first use; F1, F2, ...
     private readonly Dictionary<TrueTypeFont, Dictionary<int, string>> _glyphs = new(); // what each TrueType font draws
     private readonly List<Image> _images = new(); // images in order of first use; Im1, Im2, ...
@@ -170,6 +179,7 @@ public sealed class Editor : IPageOwner
     {
         Reader = reader;
         _refs = reader.PageReferences;
+        _order = Enumerable.Range(0, _refs.Count).Select(i => ((int?)i, (EditPage?)null)).ToList();
     }
 
     /// <summary>The reader of the document being edited.</summary>
@@ -179,7 +189,138 @@ public sealed class Editor : IPageOwner
     public DocumentInfo Info { get; } = new();
 
     /// <summary>The number of pages.</summary>
-    public int PageCount => _refs.Count;
+    public int PageCount => _order.Count;
+
+    private void CheckIndex(int index, int end, string name)
+    {
+        if (index < 0 || index >= end)
+        {
+            throw new ArgumentOutOfRangeException(name, $"page index {index} is out of range for a document of {_order.Count} pages");
+        }
+    }
+
+    internal int Position(EditPage page)
+    {
+        if (_positions is null)
+        {
+            _positions = new Dictionary<object, int>();
+            for (int i = 0; i < _order.Count; i++)
+            {
+                _positions[(object?)_order[i].New ?? _order[i].Source!.Value] = i;
+            }
+        }
+        return _positions.TryGetValue(page.Source is int source ? source : page, out int position)
+            ? position : throw new InvalidOperationException("the page was deleted");
+    }
+
+    /// <summary>The new pages and those of the file that were opened, without the deleted ones, in order.</summary>
+    private List<EditPage> Edited() =>
+        _order.Select(s => s.New ?? _pages.GetValueOrDefault(s.Source!.Value)).Where(p => p is not null).ToList()!;
+
+    /// <summary>Whether pages were moved, deleted or added.</summary>
+    private bool Arranged => _order.Count != _refs.Count || _order.Where((s, i) => s.Source != i).Any();
+
+    /// <summary>
+    /// Adds an empty page of the given size (A4 when none is given) before the page at
+    /// <paramref name="index"/>, or after the last page if <paramref name="index"/> is
+    /// <see cref="PageCount"/>, and returns it, to draw on as on any other.
+    /// </summary>
+    public EditPage InsertPage(int index, PageSize? size = null)
+    {
+        PageSize s = size ?? PageSize.A4;
+        return InsertPage(index, s.Width, s.Height);
+    }
+
+    /// <summary>
+    /// Adds an empty page before the page at <paramref name="index"/>, or after the last page if
+    /// <paramref name="index"/> is <see cref="PageCount"/>, and returns it, to draw on as on any other.
+    /// </summary>
+    public EditPage InsertPage(int index, double width, double height)
+    {
+        CheckIndex(index, _order.Count + 1, nameof(index));
+        if (!(width > 0 && double.IsFinite(width) && height > 0 && double.IsFinite(height)))
+        {
+            throw new ArgumentException("a page needs a width and a height above zero");
+        }
+        PdfDictionary dictionary = new PdfDictionary()
+            .Set("Type", new PdfName("Page"))
+            .Set("MediaBox", PdfArray.Of(0, 0, width, height))
+            .Set("Resources", new PdfDictionary());
+        var page = new EditPage(this, null, new PdfReference(1), dictionary, new[] { 0, 0, width, height }, 0);
+        _order.Insert(index, (null, page));
+        _positions = null;
+        return page;
+    }
+
+    /// <summary>Moves the page at <paramref name="index"/>, so that it is the page at <paramref name="to"/> afterwards.</summary>
+    public void MovePage(int index, int to)
+    {
+        CheckIndex(index, _order.Count, nameof(index));
+        CheckIndex(to, _order.Count, nameof(to));
+        var slot = _order[index];
+        _order.RemoveAt(index);
+        _order.Insert(to, slot);
+        _positions = null;
+    }
+
+    /// <summary>
+    /// Deletes the page at <paramref name="index"/>, and what belongs to it: its annotations, its form
+    /// fields (a field that is on other pages too stays there), the bookmarks and named destinations
+    /// that open it, and its content in the structure tree. Links to it on other pages lead nowhere.
+    /// </summary>
+    /// <remarks>
+    /// Saved whole, the document no longer has the page's content, unless other pages use it too; an
+    /// incremental save keeps it in the earlier version of the document that stays in the file.
+    /// </remarks>
+    public void DeletePage(int index)
+    {
+        CheckIndex(index, _order.Count, nameof(index));
+        CheckDeletable(_order[index]);
+        _order.RemoveAt(index);
+        _positions = null;
+    }
+
+    /// <summary>
+    /// Keeps only the pages at <paramref name="indexes"/>, in that order, and deletes the others as
+    /// <see cref="DeletePage"/> does.
+    /// </summary>
+    public void SelectPages(IEnumerable<int> indexes)
+    {
+        int[] chosen = indexes.ToArray();
+        foreach (int index in chosen)
+        {
+            CheckIndex(index, _order.Count, nameof(indexes));
+        }
+        var keep = chosen.ToHashSet();
+        if (keep.Count < chosen.Length)
+        {
+            throw new ArgumentException("a page can be selected only once", nameof(indexes));
+        }
+        for (int i = 0; i < _order.Count; i++)
+        {
+            if (!keep.Contains(i))
+            {
+                CheckDeletable(_order[i]);
+            }
+        }
+        var order = chosen.Select(i => _order[i]).ToList();
+        _order.Clear();
+        _order.AddRange(order);
+        _positions = null;
+    }
+
+    private void CheckDeletable((int? Source, EditPage? New) slot)
+    {
+        EditPage? page = slot.New ?? _pages.GetValueOrDefault(slot.Source!.Value);
+        if (page is { Signature: true })
+        {
+            throw new InvalidOperationException("the page has the new signature field, so it cannot be deleted");
+        }
+        if (page is { Changed: true } && _tags.On)
+        {
+            throw new InvalidOperationException("the page has new tagged content, so it cannot be deleted in the same edit");
+        }
+    }
 
     private readonly Structure.Tags _tags = new(); // what is added; its root is not written itself
     private Dictionary<string, string> _fileRoles = new(); // structure types the document has already
@@ -202,7 +343,7 @@ public sealed class Editor : IPageOwner
             {
                 throw new InvalidOperationException("the document is not tagged: it has no structure tree to add to");
             }
-            if (_pages.Values.Any(p => p.Changed))
+            if (Edited().Exists(p => p.Changed))
             {
                 throw new InvalidOperationException("set Tagged before changing pages");
             }
@@ -268,15 +409,17 @@ public sealed class Editor : IPageOwner
     /// <summary>The page at <paramref name="index"/> (from zero), to draw on, rotate or add links to.</summary>
     public EditPage Page(int index)
     {
-        if (index < 0 || index >= _refs.Count)
+        CheckIndex(index, _order.Count, nameof(index));
+        if (_order[index].New is { } added)
         {
-            throw new ArgumentOutOfRangeException(nameof(index), $"page index {index} is out of range for a document of {_refs.Count} pages");
+            return added;
         }
-        if (!_pages.TryGetValue(index, out EditPage? page))
+        int source = _order[index].Source!.Value;
+        if (!_pages.TryGetValue(source, out EditPage? page))
         {
-            PdfReference reference = _refs[index]
+            PdfReference reference = _refs[source]
                 ?? throw new PdfUnsupportedException("the page is not an indirect object, so it cannot be replaced");
-            PdfDictionary dictionary = Reader.Pages[index];
+            PdfDictionary dictionary = Reader.Pages[source];
             double[] corners = (double[])DefaultBox.Clone();
             if (Inherited(Reader, dictionary, "MediaBox") is PdfArray box && box.Count == 4)
             {
@@ -295,8 +438,8 @@ public sealed class Editor : IPageOwner
                 throw new PdfSyntaxException($"page {index} has an empty media box");
             }
             int rotation = Inherited(Reader, dictionary, "Rotate") is PdfInteger r ? (int)(((r.Value % 360) + 360) % 360 / 90 * 90) : 0;
-            page = new EditPage(this, index, reference, dictionary, corners, rotation);
-            _pages[index] = page;
+            page = new EditPage(this, source, reference, dictionary, corners, rotation);
+            _pages[source] = page;
         }
         return page;
     }
@@ -438,7 +581,7 @@ public sealed class Editor : IPageOwner
 
     /// <summary>A signature to make: see <see cref="Sign(PdfLib.Signer, SignatureOptions?)"/>.</summary>
     /// <remarks>Signer is null for a document time stamp.</remarks>
-    private sealed record Signing(Signer? Signer, string Name, Forms.Node? Node, int Page, double[] Rect,
+    private sealed record Signing(Signer? Signer, string Name, Forms.Node? Node, EditPage? Page, double[] Rect,
         string? Reason, string? Location, string? ContactInfo, DateTimeOffset Time, TimestampAuthority? Timestamp,
         Certification? Certify);
 
@@ -506,7 +649,7 @@ public sealed class Editor : IPageOwner
             {
                 throw new PdfUnsupportedException("the signature field is not an indirect object with a widget");
             }
-            _signing = new Signing(signer, node.Name, node, 0, new double[4], options.Reason, options.Location,
+            _signing = new Signing(signer, node.Name, node, null, new double[4], options.Reason, options.Location,
                 options.ContactInfo, time, options.Timestamp, options.Certify);
             return;
         }
@@ -540,7 +683,7 @@ public sealed class Editor : IPageOwner
             target.SignaturePlace ??= Structure.PlaceOf(target, "Form");
         }
         target.Signature = true;
-        _signing = new Signing(signer, field, null, options.Page, rect, options.Reason, options.Location,
+        _signing = new Signing(signer, field, null, target, rect, options.Reason, options.Location,
             options.ContactInfo, time, options.Timestamp, options.Certify);
     }
 
@@ -802,6 +945,19 @@ public sealed class Editor : IPageOwner
         internal PdfReference Reserve() => Add(PdfNull.Instance);
 
         internal void Set(PdfReference reference, PdfObject obj) => Added[reference.Number - Start] = obj;
+
+        /// <summary>Replaces an object of the file or a new one.</summary>
+        internal void Put(PdfReference reference, PdfObject obj)
+        {
+            if (reference.Number >= Start)
+            {
+                Set(reference, obj);
+            }
+            else
+            {
+                Replaced[reference.Number] = (reference, obj);
+            }
+        }
     }
 
     /// <summary>
@@ -829,7 +985,11 @@ public sealed class Editor : IPageOwner
             }
             return Reader.Resolve(obj);
         }
-        if (_flatten && _pages.Values.Any(p => p.Redactions.Count > 0))
+        foreach (EditPage page in Edited().Where(p => p.Source is null))
+        {
+            page.Reference = c.Reserve();
+        }
+        if (_flatten && Edited().Exists(p => p.Redactions.Count > 0))
         {
             throw new InvalidOperationException(
                 "a document cannot be flattened and redacted in one edit: flatten, save, then redact");
@@ -841,15 +1001,16 @@ public sealed class Editor : IPageOwner
         }
         if (_flatten)
         {
-            if (_pages.Values.Any(p => p.Fields.Count > 0))
+            if (Edited().Exists(p => p.Fields.Count > 0))
             {
                 throw new InvalidOperationException("fields added in this edit cannot be flattened in it: save, then flatten");
             }
             // Whether an array has widgets, however many pages share it.
             var found = new Dictionary<PdfArray, bool>(ReferenceEqualityComparer.Instance);
-            for (int index = 0; index < Reader.Pages.Count; index++)
+            for (int index = 0; index < _order.Count; index++)
             {
-                if (Reader.Resolve(Reader.Pages[index].Get("Annots")) is not PdfArray pageAnnots)
+                if (_order[index].Source is not int source
+                    || Reader.Resolve(Reader.Pages[source].Get("Annots")) is not PdfArray pageAnnots)
                 {
                     continue;
                 }
@@ -864,7 +1025,7 @@ public sealed class Editor : IPageOwner
                 }
             }
         }
-        List<EditPage> changed = _pages.Values.Where(p => p.Changed).ToList();
+        List<EditPage> changed = Edited().Where(p => p.Source is null || p.Changed).ToList();
         var fontRefs = new Dictionary<Font, PdfReference>(ReferenceEqualityComparer.Instance);
         var imageRefs = new Dictionary<Image, PdfReference>(ReferenceEqualityComparer.Instance);
         foreach (Font font in _fonts)
@@ -1088,7 +1249,9 @@ public sealed class Editor : IPageOwner
                     }
                     else
                     {
-                        annot.Set("Dest", Document.Destination(((EditPage)link.Target!).Reference, link.Top));
+                        var target = (EditPage)link.Target!;
+                        Position(target); // an exception if it was deleted
+                        annot.Set("Dest", Document.Destination(target.Reference, link.Top));
                     }
                     if (link.Contents is not null)
                     {
@@ -1131,7 +1294,7 @@ public sealed class Editor : IPageOwner
                     d.Remove("Annots");
                 }
             }
-            c.Replaced[page.Reference.Number] = (page.Reference, d);
+            c.Put(page.Reference, d);
         }
 
         var rootRef = (PdfReference)catalogRef;
@@ -1179,19 +1342,29 @@ public sealed class Editor : IPageOwner
             }
         }
 
+        if (Arranged)
+        {
+            var slots = _order.Select(s => (s.Source, s.New is not null ? s.New.Reference : _refs[s.Source!.Value])).ToList();
+            new PageArranger(Reader, slots, new PageArranger.Output(Current, c.Put, c.Add), o => copies.Count(o)).Write();
+            if (_signing is { Node.Reference: { } signed } && Current(signed) is PdfNull)
+            {
+                throw new InvalidOperationException("the signature field is on a page that was deleted");
+            }
+        }
+
         if (structure is not null)
         {
             var pageRefs = new Dictionary<Page, PdfReference>(ReferenceEqualityComparer.Instance);
             var indexes = new Dictionary<Page, int>(ReferenceEqualityComparer.Instance);
-            foreach (EditPage page in _pages.Values)
+            foreach (EditPage page in Edited())
             {
                 pageRefs[page] = pageRefs[page.Under] = page.Reference;
                 indexes[page] = indexes[page.Under] = page.Index;
             }
             var numbers = new Dictionary<int, int>();
-            for (int i = 0; i < _refs.Count; i++)
+            for (int i = 0; i < _order.Count; i++)
             {
-                if (_refs[i] is { } reference)
+                if ((_order[i].New is { } added ? added.Reference : _refs[_order[i].Source!.Value]) is { } reference)
                 {
                     numbers.TryAdd(reference.Number, i);
                 }
@@ -1254,7 +1427,7 @@ public sealed class Editor : IPageOwner
                     .Set("V", c.Signature)
                     .Set("F", 132)
                     .Set("Rect", PdfArray.Of(r[0], r[1], r[2], r[3]))
-                    .Set("P", _pages[signing.Page].Reference)
+                    .Set("P", signing.Page!.Reference)
                     .Set("AP", new PdfDictionary().Set("N", SignatureLook(c, lines, r[2] - r[0], r[3] - r[1])));
                 if (c.SignatureKey is int signatureKey)
                 {
@@ -1371,22 +1544,27 @@ public sealed class Editor : IPageOwner
     /// </summary>
     public byte[] ToBytes(bool incremental = false)
     {
+        if (_order.Count == 0 && _refs.Count > 0)
+        {
+            throw new InvalidOperationException("a document needs at least one page");
+        }
+        List<EditPage> edited = Edited();
         CheckPermissions();
         if (incremental)
         {
             CheckCertification();
         }
-        if (incremental && _pages.Values.Any(p => p.Redactions.Count > 0))
+        if (incremental && edited.Exists(p => p.Redactions.Count > 0))
         {
             throw new InvalidOperationException(
                 "redaction needs the document saved whole: an incremental save keeps what was removed");
         }
-        if (_pages.Values.Any(p => p.Scopes.Count > 0 || p.Under.Scopes.Count > 0))
+        if (edited.Exists(p => p.Scopes.Count > 0 || p.Under.Scopes.Count > 0))
         {
             throw new InvalidOperationException(
                 "a scope (opacity, transform, clip or layer) is still open on a page; close it first");
         }
-        _tags.CheckOpen(_pages.Values.SelectMany(p => new[] { p, p.Under }));
+        _tags.CheckOpen(edited.SelectMany(p => new[] { p, p.Under }));
         long start = FirstNewNumber(incremental);
         Changes c = GetChanges((int)Math.Min(start, int.MaxValue));
         if (start + c.Added.Count >= int.MaxValue) // with room for an update's cross-reference stream
@@ -1422,18 +1600,23 @@ public sealed class Editor : IPageOwner
         {
             return;
         }
+        List<EditPage> edited = Edited();
         string? refused = null;
         if (_flatten || Info.ToDictionary() is not null || _layers.Count > 0 || _layerChanges.Count > 0
-            || _pages.Values.Any(p => p.RotationChanged || p.Boxes.Count > 0 || p.Content.Data.Length > 0
+            || edited.Exists(p => p.RotationChanged || p.Boxes.Count > 0 || p.Content.Data.Length > 0
                 || p.Under.Content.Data.Length > 0))
         {
             refused = "change its content";
         }
-        else if (_pages.Values.Any(p => p.Fields.Count > 0))
+        else if (Arranged)
+        {
+            refused = "move, delete or add pages";
+        }
+        else if (edited.Exists(p => p.Fields.Count > 0))
         {
             refused = "add form fields";
         }
-        else if (allowed < Certification.Annotations && _pages.Values.Any(p => p.Links.Count > 0 || p.Annotations.Count > 0))
+        else if (allowed < Certification.Annotations && edited.Exists(p => p.Links.Count > 0 || p.Annotations.Count > 0))
         {
             refused = "add annotations";
         }
@@ -1459,15 +1642,20 @@ public sealed class Editor : IPageOwner
     private void CheckPermissions()
     {
         Permission allowed = Reader.Permissions;
+        List<EditPage> edited = Edited();
         bool modify = _flatten || Info.ToDictionary() is not null || _layers.Count > 0 || _layerChanges.Count > 0
-            || _pages.Values.Any(p => p.Redactions.Count > 0 ||
+            || edited.Exists(p => p.Redactions.Count > 0 ||
             p.RotationChanged || p.Boxes.Count > 0 || p.Content.Data.Length > 0 || p.Under.Content.Data.Length > 0);
-        bool annotate = _pages.Values.Any(p => p.Links.Count > 0 || p.Annotations.Count > 0);
-        bool newFields = _pages.Values.Any(p => p.Fields.Count > 0);
+        bool annotate = edited.Exists(p => p.Links.Count > 0 || p.Annotations.Count > 0);
+        bool newFields = edited.Exists(p => p.Fields.Count > 0);
         string? refused = null;
         if (modify && (allowed & Permission.Modify) == 0)
         {
             refused = "change its content";
+        }
+        else if (Arranged && (allowed & (Permission.Modify | Permission.Assemble)) == 0)
+        {
+            refused = "move, delete or add pages";
         }
         else if (annotate && (allowed & Permission.Annotate) == 0)
         {

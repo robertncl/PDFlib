@@ -442,6 +442,71 @@ def structure_pdf():
     return b.out
 
 
+def page_tree_pdf():
+    """Six pages in a tree with nodes between, for moving and deleting pages: page labels, named destinations
+    in a tree and in the old dictionary, bookmarks, fields on one page and on two, and a structure tree."""
+    b = Builder(b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n")
+    b.obj(1, b"<< /Type /Catalog /Pages 2 0 R /PageLabels 20 0 R /Names << /Dests 23 0 R /EmbeddedFiles << /Names [] >> >>"
+             b" /Dests << /Old1 [5 0 R /Fit] /Old2 << /D [6 0 R /FitH 90] >> >> /Outlines 30 0 R /PageMode /UseOutlines"
+             b" /OpenAction << /S /GoTo /D (n1) >> /AcroForm 40 0 R /StructTreeRoot 50 0 R /MarkInfo << /Marked true >> >>")
+    b.obj(2, b"<< /Type /Pages /Kids [3 0 R 7 0 R 8 0 R] /Count 6 /Rotate 90 /CropBox [10 10 190 290] /MediaBox [0 0 200 300] >>")
+    b.obj(3, b"<< /Type /Pages /Parent 2 0 R /Kids [4 0 R 5 0 R 6 0 R] /Count 3 /MediaBox [0 0 210 310]"
+             b" /Resources << /Font << /F1 11 0 R >> >> >>")
+    b.obj(4, b"<< /Type /Page /Parent 3 0 R /Contents 12 0 R /StructParents 0 /Annots 18 0 R >>")
+    b.obj(5, b"<< /Type /Page /Parent 3 0 R /Contents 13 0 R /StructParents 1 /Annots [42 0 R 43 0 R 45 0 R 47 0 R] /Rotate 0 >>")
+    b.obj(6, b"<< /Type /Page /Parent 3 0 R /Contents 14 0 R /StructParents 2 /Annots [44 0 R 46 0 R] >>")
+    b.obj(7, b"<< /Type /Page /Parent 2 0 R /Contents 15 0 R /Resources << /Font << /F1 11 0 R >> >> >>")
+    b.obj(8, b"<< /Type /Pages /Parent 2 0 R /Kids [9 0 R 10 0 R] /Count 2 /Rotate 270 /Resources << /Font << /F1 11 0 R >> >> >>")
+    b.obj(9, b"<< /Type /Page /Parent 8 0 R /Contents 16 0 R >>")
+    b.obj(10, b"<< /Type /Page /Parent 8 0 R /Contents 17 0 R /MediaBox [0 0 400 400] /CropBox [0 0 400 400] >>")
+    b.obj(11, b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
+    for i in range(6):
+        data = b"/P << /MCID 0 >> BDC\nBT /F1 12 Tf 20 200 Td (Page %d) Tj ET\nEMC\n" % (i + 1)
+        b.obj(12 + i, b"<< /Length %d >>\nstream\n" % len(data) + data + b"\nendstream")
+    b.obj(18, b"[<< /Type /Annot /Subtype /Link /Rect [0 0 9 9] /Dest [5 0 R /Fit] >>"
+              b" << /Type /Annot /Subtype /Link /Rect [9 0 18 9] /Dest [6 0 R /Fit] >>]")
+    # The labels i, ii, A-7, A-8, A-9 and B.
+    b.obj(20, b"<< /Kids [21 0 R 22 0 R] >>")
+    b.obj(21, b"<< /Limits [0 2] /Nums [0 << /S /r >> 2 << /S /D /P (A-) /St 7 >>] >>")
+    b.obj(22, b"<< /Limits [5 5] /Nums [5 << /P (B) >>] >>")
+    b.obj(23, b"<< /Kids [24 0 R 25 0 R] >>")
+    b.obj(24, b"<< /Limits [(n0) (n1)] /Names [(n0) [4 0 R /Fit] (n1) [5 0 R /XYZ null 150 null]] >>")
+    b.obj(25, b"<< /Limits [(n2) (n3)] /Names [(n2) << /D [6 0 R /Fit] >> (n3) [7 0 R /Fit]] >>")
+    # One (Two (Two A, Two B), Three), Four.
+    b.obj(30, b"<< /Type /Outlines /First 31 0 R /Last 36 0 R /Count 3 >>")
+    b.obj(31, b"<< /Title (One) /Parent 30 0 R /Next 36 0 R /First 32 0 R /Last 35 0 R /Count 1 /Dest (n0) >>")
+    b.obj(32, b"<< /Title (Two) /Parent 31 0 R /Next 35 0 R /First 33 0 R /Last 34 0 R /Count -2 /A << /S /GoTo /D (n1) >> >>")
+    b.obj(33, b"<< /Title (Two A) /Parent 32 0 R /Next 34 0 R /Dest [5 0 R /XYZ 0 90 0] >>")
+    b.obj(34, b"<< /Title (Two B) /Parent 32 0 R /Prev 33 0 R /Dest [6 0 R /XYZ 0 80 0] >>")
+    b.obj(35, b"<< /Title (Three) /Parent 31 0 R /Prev 32 0 R /Dest /Old1 >>")
+    b.obj(36, b"<< /Title (Four) /Parent 30 0 R /Prev 31 0 R /A << /S /URI /URI (https://example.com/) >> >>")
+    # "both" is on pages 2 and 3; "group" has "a" on page 2 and "b" on page 3; "own" is on page 2.
+    b.obj(40, b"<< /Fields [41 0 R 48 0 R 45 0 R] /CO [45 0 R 46 0 R] /DA (/F1 0 Tf) /DR << /Font << /F1 11 0 R >> >> >>")
+    b.obj(41, b"<< /T (both) /FT /Tx /V (shared) /Kids [43 0 R 44 0 R] >>")
+    widget = b"/Type /Annot /Subtype /Widget /Rect [20 50 90 70]"
+    b.obj(42, b"<< " + widget + b" /T (a) /FT /Tx /V (first) /Parent 48 0 R /P 5 0 R /StructParent 3 >>")
+    b.obj(43, b"<< " + widget + b" /Parent 41 0 R /P 5 0 R >>")
+    b.obj(44, b"<< " + widget + b" /Parent 41 0 R /P 6 0 R >>")
+    b.obj(45, b"<< " + widget + b" /T (own) /FT /Tx /V (only here) >>")
+    b.obj(46, b"<< " + widget + b" /T (b) /FT /Tx /V (second) /Parent 48 0 R /P 6 0 R >>")
+    b.obj(47, b"<< /Type /Annot /Subtype /Text /Rect [90 90 99 99] /Contents (a note on page two) >>")
+    b.obj(48, b"<< /T (group) /Kids [42 0 R 46 0 R] >>")
+    # A document with a part for page 1, one for pages 2 and 3, and one for page 4.
+    b.obj(50, b"<< /Type /StructTreeRoot /K 51 0 R /ParentTree << /Nums [0 [53 0 R] 1 [55 0 R] 2 [55 0 R] 3 57 0 R] >>"
+              b" /ParentTreeNextKey 4 /IDTree << /Names [(p1) 53 0 R (p2) 56 0 R] >> >>")
+    b.obj(51, b"<< /Type /StructElem /S /Document /P 50 0 R /K [52 0 R 54 0 R 58 0 R] >>")
+    b.obj(52, b"<< /Type /StructElem /S /Sect /P 51 0 R /K 53 0 R >>")
+    b.obj(53, b"<< /Type /StructElem /S /P /P 52 0 R /Pg 4 0 R /ID (p1) /K 0 >>")
+    b.obj(54, b"<< /Type /StructElem /S /Sect /P 51 0 R /K [55 0 R 56 0 R << /S /Div /Pg 5 0 R /K [57 0 R] >>] >>")
+    b.obj(55, b"<< /Type /StructElem /S /P /P 54 0 R /Pg 5 0 R /K [0 << /Type /MCR /Pg 6 0 R /MCID 0 >>] >>")
+    b.obj(56, b"<< /Type /StructElem /S /Span /P 54 0 R /Pg 5 0 R /ID (p2) /K 1 >>")
+    b.obj(57, b"<< /Type /StructElem /S /Form /P 54 0 R /K << /Type /OBJR /Obj 42 0 R >> >>")
+    b.obj(58, b"<< /Type /StructElem /S /P /P 51 0 R /Pg 7 0 R /K 0 >>")
+    entries = [n if n in b.offsets else "f" for n in range(1, 59)]
+    b.xref_table([(0, ["f"]), (1, entries)], b"<< /Size 59 /Root 1 0 R >>")
+    return b.out
+
+
 def tagged_redaction_pdf():
     """For redaction: a page whose secrets lie in 0 500 612 800 and are said again
     in every place that can repeat page content. Each says SECRET; the rest says KEEP."""
@@ -1714,6 +1779,7 @@ def main():
         "object-stream-cache.pdf": object_stream_cache(),
         "text.pdf": text_pdf(),
         "structure.pdf": structure_pdf(),
+        "page-tree.pdf": page_tree_pdf(),
         "redaction/tagged.pdf": tagged_redaction_pdf(),
         "lzw.pdf": lzw_pdf(),
         "font.ttf": ttf_font(),

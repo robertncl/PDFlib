@@ -116,7 +116,7 @@ internal sealed class OutlineReader
         _ => null,
     };
 
-    private (int? Page, double? Top) Destination(PdfDictionary item)
+    internal (int? Page, double? Top) Destination(PdfDictionary item)
     {
         PdfObject? dest = _reader.Resolve(item.Get("Dest"));
         if (dest is not (PdfArray or PdfName or PdfString)

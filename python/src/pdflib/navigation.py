@@ -252,8 +252,9 @@ def format_label(style: str | None, prefix: str, number: int) -> str:
     return prefix + (text.upper() if style in ("ROMAN", "LETTERS") else text)
 
 
-def read_page_labels(reader: "PdfReader") -> list[str]:
-    count = len(reader.pages)
+def label_ranges(reader: "PdfReader", count: int) -> list[tuple[int, str | None, str, int]]:
+    """The document's page label ranges, which cover its ``count`` pages in order:
+    each one's first page, style, prefix and first number."""
     ranges: list[tuple[int, str | None, str, int]] = []  # first page, style, prefix, first number
     styles = {code: name for name, code in LABEL_STYLES.items()}
     for key, value in _tree_entries(reader, reader.catalog.get("PageLabels"), "Nums"):
@@ -269,6 +270,12 @@ def read_page_labels(reader: "PdfReader") -> list[str]:
     ranges.sort(key=lambda r: r[0])
     if not ranges or ranges[0][0] != 0:
         ranges.insert(0, (0, "decimal", "", 1))  # pages before any range: numbered from 1
+    return ranges
+
+
+def read_page_labels(reader: "PdfReader") -> list[str]:
+    count = len(reader.pages)
+    ranges = label_ranges(reader, count)
     labels: list[str] = []
     for i, (first, style, prefix, start) in enumerate(ranges):
         end = ranges[i + 1][0] if i + 1 < len(ranges) else count
