@@ -110,12 +110,14 @@ final class Redactor {
     private final Map<PdfStream, Set<List<Double>>> emptied = new IdentityHashMap<>(); // copies with removals
     private final Traces traces = new Traces();
 
-    /** What redacting a page leaves to do in the structure tree. */
+    /** What redacting a page leaves to do in the structure tree and in other resources. */
     static final class Traces {
         /** The marked content something was removed from. */
         final Set<TextExtractor.Mark> hitMarks = new HashSet<>();
         /** What images and forms the page drew are now, by object number: a copy, or empty for no more. */
         final Map<Integer, Optional<PdfReference>> replaced = new LinkedHashMap<>();
+        /** The object numbers of the resources that something was removed from, or that are drawn no more. */
+        final Set<Integer> gone = new HashSet<>();
     }
 
     /** Notes that something was removed from the marked content open now. */
@@ -704,7 +706,7 @@ final class Redactor {
         PdfDictionary changed = resources != null ? copy(resources) : new PdfDictionary();
         names.forEach((kind, used) -> {
             PdfDictionary entries = copy(used.own);
-            used.dropped.forEach(entries::remove);
+            used.dropped.forEach(name -> traces.gone.addAll(Originals.heldBy(entries.remove(name), reader::resolve)));
             used.added.forEach(entries::put);
             changed.put(kind, entries);
         });

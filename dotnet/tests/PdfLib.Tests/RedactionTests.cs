@@ -50,8 +50,19 @@ public class RedactionTests
     private static string All(byte[] data)
     {
         var reader = new PdfReader(data);
-        IEnumerable<PdfStream> streams = reader.ObjectNumbers.Select(number => reader.Get(number)).OfType<PdfStream>();
-        return Encoding.Latin1.GetString(data) + string.Concat(streams.Select(s => Encoding.Latin1.GetString(reader.DecodeStream(s))));
+        var output = new StringBuilder(Encoding.Latin1.GetString(data));
+        foreach (PdfStream stream in reader.ObjectNumbers.Select(number => reader.Get(number)).OfType<PdfStream>())
+        {
+            try
+            {
+                output.Append(Encoding.Latin1.GetString(reader.DecodeStream(stream)));
+            }
+            catch (PdfSyntaxException)
+            {
+                // one that is damaged on purpose
+            }
+        }
+        return output.ToString();
     }
 
     private static string Names(PdfReader reader, int page, string kind)
@@ -90,6 +101,29 @@ public class RedactionTests
         Assert.Equal("G0R1 G1", Names(reader, 5, "ExtGState"));
         Assert.Equal("Axial Steps", Names(reader, 7, "Shading"));
         Assert.Single((PdfArray)reader.Pages[9].Get("Annots")!);
+    }
+
+    /// <summary>The resources of other pages, forms and fonts name what a page drew: see make_listed.py.</summary>
+    [Fact]
+    public void OriginalsThatAreOnlyNamedLeaveTheFile()
+    {
+        byte[] original = File.ReadAllBytes(TestData("redaction/listed.pdf"));
+        var editor = new Editor(new PdfReader(original));
+        foreach (int index in Enumerable.Range(0, 15).Select(i => 2 * i).Append(29))
+        {
+            editor.Page(index).Redact(0, 0, 200, 200);
+        }
+        byte[] data = editor.ToBytes();
+        Assert.Equal("6247d5d730496476f5e22019459a2e6b333b29c5b59fbaf8455cdccccee1530b", // as in Python and Java
+            Convert.ToHexString(SHA256.HashData(data)).ToLowerInvariant());
+        string before = All(original), after = All(data);
+        foreach (string word in "KEEP02 KEEP03 KEEP05 KEEP06 KEEP08 KEEP10 KEEP13".Split(' '))
+        {
+            Assert.Contains(word, before, StringComparison.Ordinal);
+            Assert.Contains(word, after, StringComparison.Ordinal);
+        }
+        Assert.Contains("SECRET16", before, StringComparison.Ordinal);
+        Assert.DoesNotContain("SECRET", after, StringComparison.Ordinal);
     }
 
     /// <summary>Text extraction follows a font that a graphics state sets, too.</summary>

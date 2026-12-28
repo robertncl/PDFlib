@@ -1364,9 +1364,12 @@ The page's content is rewritten when the document is saved:
 
 Images and forms that the page draws no more leave its resources, and a whole
 save writes only the objects the document still uses, so what was removed
-leaves the file unless something else still uses it. That is why a redaction
-must be saved whole: `to_bytes(incremental=True)` raises, since an incremental
-update keeps every earlier byte. Flattening and redacting in one edit is also
+leaves the file unless something else still uses it. Often another page only
+names it in its resources, as when all pages share one dictionary of them: such
+names are taken off pages, forms, patterns and Type 3 fonts whose content does
+not mention them, and off the page tree. That is why a redaction must be saved
+whole: `to_bytes(incremental=True)` raises, since an incremental update keeps
+every earlier byte. Flattening and redacting in one edit is also
 refused. Redaction changes the page, so an encrypted file opened with the user
 password needs the *modify* permission.
 
@@ -1379,9 +1382,9 @@ Not changed: text in other places that says the same thing, such as
 bookmarks, the document's own attached files (also when a page lists one as an
 associated file), its metadata and information, or form field values elsewhere;
 and the outlines of clipping paths that lie only partly in an area. An image,
-form or pattern that another page also names in its resources stays in the file
-as it was, even if that page does not draw it. Check those yourself. All three
-languages write the same bytes for the same redaction.
+form or pattern that something else draws too, such as another page or a form
+that no area touches, stays in the file as it was. Check those yourself. All
+three languages write the same bytes for the same redaction.
 
 ## Digital signatures
 

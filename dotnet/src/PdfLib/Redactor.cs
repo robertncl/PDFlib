@@ -97,6 +97,9 @@ internal sealed class Redactor
 
         /// <summary>What images and forms the page drew are now, by object number: a copy, or null for no more.</summary>
         internal Dictionary<int, PdfReference?> Replaced { get; } = new();
+
+        /// <summary>The object numbers of the resources that something was removed from, or that are drawn no more.</summary>
+        internal HashSet<int> Gone { get; } = new();
     }
 
     internal Traces Found { get; } = new();
@@ -731,6 +734,7 @@ internal sealed class Redactor
             PdfDictionary entries = CountedCopy(used.Own);
             foreach (string name in used.Dropped)
             {
+                Found.Gone.UnionWith(Originals.HeldBy(entries.Get(name), _reader.Resolve));
                 entries.Remove(name);
             }
             foreach (var (name, reference) in used.Added)

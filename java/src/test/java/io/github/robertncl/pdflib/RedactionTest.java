@@ -58,7 +58,11 @@ class RedactionTest {
         StringBuilder out = new StringBuilder(new String(data, StandardCharsets.ISO_8859_1));
         for (int number : reader.getObjectNumbers()) {
             if (reader.get(number) instanceof PdfStream stream) {
-                out.append(new String(reader.decodeStream(stream), StandardCharsets.ISO_8859_1));
+                try {
+                    out.append(new String(reader.decodeStream(stream), StandardCharsets.ISO_8859_1));
+                } catch (PdfSyntaxException e) {
+                    continue; // one that is damaged on purpose
+                }
             }
         }
         return out.toString();
@@ -94,6 +98,25 @@ class RedactionTest {
         assertEquals(Set.of("G0R1", "G1"), names(reader, 5, "ExtGState"));
         assertEquals(Set.of("Axial", "Steps"), names(reader, 7, "Shading"));
         assertEquals(1, ((PdfArray) reader.getPages().get(9).get("Annots")).size());
+    }
+
+    /** The resources of other pages, forms and fonts name what a page drew: see make_listed.py. */
+    @Test
+    void originalsThatAreOnlyNamedLeaveTheFile() throws Exception {
+        byte[] original = Files.readAllBytes(SAMPLE.resolveSibling("listed.pdf"));
+        Editor editor = new Editor(new PdfReader(original));
+        for (int i = 0; i < 30; i += 2) {
+            editor.page(i).redact(0, 0, 200, 200);
+        }
+        editor.page(29).redact(0, 0, 200, 200);
+        byte[] data = editor.toBytes();
+        assertEquals("6247d5d730496476f5e22019459a2e6b333b29c5b59fbaf8455cdccccee1530b", sha256(data)); // as in Python and .NET
+        String before = all(original);
+        String after = all(data);
+        for (String word : "KEEP02 KEEP03 KEEP05 KEEP06 KEEP08 KEEP10 KEEP13".split(" ")) {
+            assertTrue(before.contains(word) && after.contains(word), word);
+        }
+        assertTrue(before.contains("SECRET16") && !after.contains("SECRET"));
     }
 
     /** Text extraction follows a font that a graphics state sets, too. */

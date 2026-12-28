@@ -1036,6 +1036,19 @@ public final class Editor implements PageOwner {
             }, pageRefs, indexes, numbers);
         }
 
+        Set<Integer> gone = new HashSet<>();
+        redactors.values().forEach(traces -> gone.addAll(traces.gone));
+        if (!gone.isEmpty()) {
+            new Originals(reader, gone, current, (number, obj) -> {
+                if (number >= c.start) {
+                    c.added.set(number - c.start, obj);
+                } else {
+                    Replaced old = c.replaced.get(number);
+                    c.replaced.put(number, new Replaced(old != null ? old.ref() : new PdfReference(number, 0), obj));
+                }
+            }, c::add).drop();
+        }
+
         if (!layers.isEmpty() || !layerChanges.isEmpty()) {
             writeLayers(c, layerRefs, (PdfReference) catalogRef, current);
         }

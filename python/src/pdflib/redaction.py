@@ -45,6 +45,7 @@ from ._fonts import EVERYWHERE as _EVERYWHERE
 from ._fonts import bounds as _bounds
 from ._fonts import mapped as _box
 from ._fonts import number as _number
+from ._originals import held_by
 from .content import _num
 from .errors import PdfError, PdfSyntaxError
 from .filters import flate_encode
@@ -267,15 +268,17 @@ class _Picture:
 
 
 class Traces:
-    """What redacting a page leaves to do in the structure tree."""
+    """What redacting a page leaves to do in the structure tree and in other resources."""
 
-    __slots__ = ("hit_marks", "replaced")
+    __slots__ = ("hit_marks", "replaced", "gone")
 
     def __init__(self) -> None:
         #: The marked content something was removed from: the form's object number (0 for the page) and MCID.
         self.hit_marks: set[tuple[int, int]] = set()
         #: What images and forms the page drew are now, by object number: a copy, or None for no more.
         self.replaced: dict[int, PdfReference | None] = {}
+        #: The object numbers of the resources that something was removed from, or that are drawn no more.
+        self.gone: set[int] = set()
 
 
 class Redactor:
@@ -558,7 +561,7 @@ class Redactor:
         for kind, own in used.items():
             entries = self._copy(own.own)
             for name in own.dropped:
-                entries.pop(name, None)
+                self.traces.gone |= held_by(entries.pop(name, None), r)
             for name, ref in own.added.items():
                 entries[name] = ref
             changed[kind] = entries

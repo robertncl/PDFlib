@@ -751,6 +751,18 @@ class Editor(Tagging):
                             {id(layer): page.index for layer, page in both},
                             {ref.number: i for i, ref in reversed(list(enumerate(self._refs))) if ref is not None})
 
+        gone = {number for traces in redactors.values() for number in traces.gone}
+        if gone:
+            from ._originals import Originals
+
+            def set_object(number: int, obj: PdfObject) -> None:
+                if number >= start:
+                    new[number - start] = obj
+                else:
+                    replaced[number] = (replaced[number][0] if number in replaced else PdfReference(number), obj)
+
+            Originals(reader, gone, current, set_object, add).drop()
+
         if self._layers or self._layer_changes:
             self._write_layers(layer_refs, catalog_ref, current, replaced)
         if any(self._validation):

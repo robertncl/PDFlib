@@ -19,6 +19,7 @@ AREAS = [(205, 716, 75, 12), (113, 697, 31.5, 10), (200, 590, 180, 105)]
 
 # The same bytes in the Java and .NET suites.
 REDACTED_SHA256 = "48e8b5fc66e358ef88b1d5fd68ce308abbf83da85ed3ba86082de3c30d645417"
+LISTED_SHA256 = "6247d5d730496476f5e22019459a2e6b333b29c5b59fbaf8455cdccccee1530b"
 HIDDEN_SHA256 = "68058197f2addcac954c417b06e66f7edbdfb38b1517a06877c5a33931abd09b"
 
 
@@ -88,6 +89,18 @@ def test_what_the_content_does_not_draw_itself():
     assert names(5, "ExtGState") == {"G0R1", "G1"}
     assert names(7, "Shading") == {"Axial", "Steps"}
     assert len(reader.pages[9]["Annots"]) == 1
+
+
+def test_originals_that_are_only_named_leave_the_file():
+    """The resources of other pages, forms and fonts name what a page drew: see make_listed.py."""
+    original = SAMPLE.with_name("listed.pdf").read_bytes()
+    editor = Editor(PdfReader(original))
+    for index in [*range(0, 30, 2), 29]:
+        editor.page(index).redact(0, 0, 200, 200)
+    data = editor.to_bytes()
+    assert hashlib.sha256(data).hexdigest() == LISTED_SHA256
+    words = [sorted(set(re.findall(rb"(?:SECRET|KEEP)\d\d", all_bytes(d)))) for d in (original, data)]
+    assert len(words[0]) == 16 and words[1] == [word for word in words[0] if word.startswith(b"KEEP")]
 
 
 def test_text_is_removed_and_the_rest_keeps_its_place():

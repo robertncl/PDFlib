@@ -1180,6 +1180,22 @@ public sealed class Editor : IPageOwner
                 (reference, obj) => c.Replaced[reference.Number] = (reference, obj), Current), pageRefs, indexes, numbers);
         }
 
+        HashSet<int> gone = redactors.Values.SelectMany(traces => traces.Gone).ToHashSet();
+        if (gone.Count > 0)
+        {
+            new Originals(Reader, gone, Current, (number, obj) =>
+            {
+                if (number >= c.Start)
+                {
+                    c.Added[number - c.Start] = obj;
+                }
+                else
+                {
+                    c.Replaced[number] = (c.Replaced.TryGetValue(number, out var old) ? old.Reference : new PdfReference(number), obj);
+                }
+            }, c.Add).Drop();
+        }
+
         if (_layers.Count > 0 || _layerChanges.Count > 0)
         {
             WriteLayers(c, layerRefs, rootRef, Current);
