@@ -43,6 +43,22 @@ internal sealed class PageCopier
         }
     }
 
+    /// <summary>The form fields to copy, if any.</summary>
+    internal FormCopier? Fields { get; set; }
+
+    /// <summary>Reserves the copy of an object that the caller writes.</summary>
+    internal PdfReference RegisterObject(int? number)
+    {
+        PdfReference reference = _writer.Reserve();
+        if (number is int n)
+        {
+            _map.TryAdd(n, reference);
+        }
+        return reference;
+    }
+
+    internal PdfReference? CopyOf(int? number) => number is int n && _map.TryGetValue(n, out PdfReference? copy) ? copy : null;
+
     /// <summary>Copies <paramref name="page"/> into the object <paramref name="target"/> (reserved in the writer), under <paramref name="parent"/>.</summary>
     internal void CopyPage(PdfDictionary page, PdfReference target, PdfReference parent)
     {
@@ -119,7 +135,7 @@ internal sealed class PageCopier
             return mapped;
         }
         PdfObject target = _reader.Get(reference);
-        if (target is PdfNull)
+        if (target is PdfNull || Fields?.LeftOut(reference.Number) == true)
         {
             return PdfNull.Instance;
         }
@@ -134,7 +150,7 @@ internal sealed class PageCopier
     }
 
     /// <summary>Copies a direct object; references in it are queued, not followed now.</summary>
-    private PdfObject CopyDirect(PdfObject obj)
+    internal PdfObject CopyDirect(PdfObject obj)
     {
         switch (obj)
         {
@@ -155,8 +171,8 @@ internal sealed class PageCopier
             case PdfDictionary dict:
             {
                 var copy = new PdfDictionary();
-                // A widget annotation's Parent is its form field: following it would pull in
-                // the whole AcroForm field tree, and forms are not copied.
+                // A widget annotation's Parent is its form field: following it would pull in the whole
+                // AcroForm field tree. FormCopier says which fields are copied.
                 bool widget = new PdfName("Widget").Equals(dict.Get("Subtype"));
                 // Named destinations are not copied, so a link by name gets the page itself.
                 string? named = new PdfName("Link").Equals(dict.Get("Subtype")) ? "Dest"
@@ -185,12 +201,12 @@ internal sealed class PageCopier
         }
     }
 
-    private void Drain()
+    internal void Drain()
     {
         while (_queue.Count > 0)
         {
             var (source, target) = _queue.Dequeue();
-            _writer.Set(target, CopyDirect(_reader.Get(source)));
+            _writer.Set(target, Fields?.CopyWidget(source) ?? CopyDirect(_reader.Get(source)));
         }
     }
 }

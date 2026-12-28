@@ -135,6 +135,7 @@ public final class PdfReader {
     private List<PageEntry> pages;
     private List<PdfDictionary> pageList;
     private OutlineReader destinations; // for the named destinations, read once
+    private FormCopier.Tree form; // for copying fields, read once
     private long xrefStreamBytes;
     private SecurityHandler security;
     private int encryptNumber;
@@ -534,6 +535,13 @@ public final class PdfReader {
     /** The annotations on a page (zero-based index), in the order the page lists them. */
     public List<Annotation> getAnnotations(int page) {
         return Annotation.read(this, page);
+    }
+
+    FormCopier.Tree formTree() {
+        if (form == null) {
+            form = new FormCopier.Tree(this);
+        }
+        return form;
     }
 
     /** {@code dest}, or if it is a name, the array that the name stands for: a page and how to show it. */

@@ -4,9 +4,9 @@ Internal: the public API is :class:`pdflib.Assembler`.
 
 The copy follows references from the page (content streams, resources,
 annotations) and gives every object it reaches a new number in the output,
-copying each object once. A widget annotation's Parent (its form field) is
-dropped too: following it would pull in the whole AcroForm field tree, and
-forms are not copied. It does not follow the page's Parent, nor references
+copying each object once. A widget annotation's Parent (its form field) is not
+followed: that would pull in the whole AcroForm field tree. Which fields are
+copied is for :mod:`pdflib._form_copier` to say. It does not follow the page's Parent, nor references
 to pages, page tree nodes or the catalog that are not being copied (such as link
 targets), which become null; otherwise one page would pull in the whole source
 document. Stream lengths are not copied: the writer sets them.
@@ -18,6 +18,7 @@ references cannot exhaust the stack.
 from __future__ import annotations
 
 from collections import deque
+from typing import TYPE_CHECKING
 
 from .objects import (
     NULL,
@@ -31,6 +32,9 @@ from .objects import (
 from .outline import explicit_destination
 from .reader import PdfReader
 from .writer import PdfWriter
+
+if TYPE_CHECKING:
+    from ._form_copier import FormCopier
 
 __all__ = ["PageCopier", "INHERITABLE"]
 
@@ -58,12 +62,24 @@ class PageCopier:
         # Resources in a page tree node itself, by id: written as one object for all the pages that inherit them.
         self._shared: dict[int, tuple[PdfDictionary, PdfReference]] = {}
         self._queue: deque[tuple[int, PdfReference]] = deque()
+        #: The form fields to copy, if any.
+        self.fields: "FormCopier | None" = None
 
     def register_page(self, source: PdfReference | None, target: PdfReference) -> None:
         """Say that the source page will be copied to ``target``, so references
         to it (from annotations, say) point to the copy."""
         if source is not None:
             self._map.setdefault(source.number, target)  # a page copied twice: links go to the first copy
+
+    def register_object(self, number: int | None) -> PdfReference:
+        """Reserve the copy of an object that the caller writes."""
+        ref = self.writer.reserve()
+        if number is not None:
+            self._map.setdefault(number, ref)
+        return ref
+
+    def copy_of(self, number: int | None) -> PdfReference | None:
+        return self._map.get(number) if number is not None else None
 
     def copy_page(self, page: PdfDictionary, target: PdfReference, parent: PdfReference) -> None:
         """Copy ``page`` into the object ``target`` (reserved in the writer), under ``parent``."""
@@ -114,7 +130,7 @@ class PageCopier:
         if mapped is not None:
             return mapped
         target = self.reader.get(ref)
-        if target is NULL:
+        if target is NULL or self.fields is not None and self.fields.left_out(ref.number):
             return NULL
         if isinstance(target, PdfDictionary) and target.get("Type") in _SKIPPED_TYPES:
             return NULL  # a page that is not being copied, the source page tree or catalog
@@ -140,7 +156,7 @@ class PageCopier:
             named = "Dest" if obj.get("Subtype") == _LINK else "D" if obj.get("S") == _GO_TO else None
             for key, value in obj.items():
                 if widget and key == "Parent":
-                    continue  # the form field; see the module docstring
+                    continue  # see the module docstring
                 copy[key] = self._copy_direct(explicit_destination(self.reader, value) if key == named else value)
             return copy
         if isinstance(obj, PdfArray):
@@ -150,4 +166,5 @@ class PageCopier:
     def _drain(self) -> None:
         while self._queue:
             number, new = self._queue.popleft()
-            self.writer.set(new, self._copy_direct(self.reader.get(number)))
+            field = self.fields.copy(number) if self.fields is not None else None
+            self.writer.set(new, field if field is not None else self._copy_direct(self.reader.get(number)))

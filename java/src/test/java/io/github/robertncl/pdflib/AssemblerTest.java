@@ -194,7 +194,7 @@ class AssemblerTest {
                 dict("Fields", PdfArray.of(r(5), r(7))),
                 dict("FT", n("Tx"), "T", new PdfString("other".getBytes()))));
         Assembler out = new Assembler();
-        out.addPages(source);
+        out.addPages(source, new int[] {0}, true, false);
         PdfReader reader = new PdfReader(out.toBytes());
         PdfDictionary widget = (PdfDictionary) reader.resolve(((PdfArray) reader.getPages().get(0).get("Annots")).items().get(0));
         assertEquals(n("Widget"), widget.get("Subtype"));
@@ -202,6 +202,9 @@ class AssemblerTest {
         for (int number : reader.getObjectNumbers()) {
             assertFalse(reader.get(number) instanceof PdfDictionary d && d.containsKey("FT"));
         }
+        // With the form, only the field that is on the page comes along.
+        PdfReader merged = new PdfReader(Assembler.merge(List.of(source), null));
+        assertEquals(List.of("name"), merged.getFields().stream().map(FormField::name).toList());
     }
 
     @Test
