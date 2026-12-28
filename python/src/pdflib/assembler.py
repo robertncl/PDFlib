@@ -7,8 +7,10 @@ copied once. Links from a copied page to another copied page are kept; links
 to pages left out become null.
 
 Bookmarks (the outline) are kept: each source's entries that open a copied
-page, and the entries above them, point to the copies. Other document-level
-features (named destinations, forms, the structure tree) are not copied. Pages of an encrypted source are copied decrypted; call
+page, and the entries above them, point to the copies. Form fields are kept
+with the pages they are on. Links by name get the page itself, since named
+destinations are not copied; nor are other document-level features, such as
+the structure tree. Pages of an encrypted source are copied decrypted; call
 :meth:`Assembler.encrypt` to encrypt the result.
 """
 
@@ -18,8 +20,9 @@ import os
 from typing import Iterable
 
 from ._copier import PageCopier
+from ._form_copier import MergedForm
 from .document import DocumentInfo, _destination, _write_outline
-from .objects import PdfDictionary, PdfName, PdfReference
+from .objects import PdfDictionary, PdfName
 from .outline import OutlineItem
 from .reader import PdfReader
 from .security import Permission
@@ -46,7 +49,7 @@ class Assembler:
         self.compress = compress
         #: Use object streams and a cross-reference stream; see :attr:`PdfWriter.object_streams`.
         self.object_streams = object_streams
-        self._pages: list[tuple[PdfReader, int]] = []
+        self._pages: list[tuple[PdfReader, int, bool]] = []  # with whether to keep its form fields
         # Each add_pages call that keeps bookmarks: (reader, its first page's position, page indexes).
         self._outlines: list[tuple[PdfReader, int, list[int]]] = []
         self._encryption: tuple[str, str | None, int] | None = None
@@ -56,7 +59,8 @@ class Assembler:
     def page_count(self) -> int:
         return len(self._pages)
 
-    def add_pages(self, reader: PdfReader, pages: Iterable[int] | None = None, bookmarks: bool = True) -> None:
+    def add_pages(self, reader: PdfReader, pages: Iterable[int] | None = None, bookmarks: bool = True,
+                  forms: bool = True) -> None:
         """Append pages of ``reader``, by zero-based index (all of them, in
         order, if ``pages`` is None). A page may be added more than once.
 
@@ -64,7 +68,14 @@ class Assembler:
         to the result's: those that open one of them, pointing to its first
         copy here, and those above them (which open their first entry's page
         if their own page is left out). A bookmark's view becomes the top of its page at the
-        height it gave, or the whole page."""
+        height it gave, or the whole page.
+
+        With ``forms``, the form fields on these pages stay fields, each with
+        the widgets it has on them. One at the top of the form that is called
+        as a field of another reader's gets a new name: ``name_2``, ``name_3``
+        and so on. A signed signature field is shown, but is no field any more:
+        its signature is of the source file. Without ``forms``, all of the
+        fields are only shown."""
         count = len(reader._walk_pages())
         indexes = list(range(count)) if pages is None else list(pages)
         for index in indexes:
@@ -72,7 +83,7 @@ class Assembler:
                 raise IndexError(f"page index {index!r} is out of range for a document of {count} pages")
         if bookmarks and indexes:
             self._outlines.append((reader, len(self._pages), indexes))
-        self._pages.extend((reader, index) for index in indexes)
+        self._pages.extend((reader, index, forms) for index in indexes)
 
     def encrypt(self, user_password: str = "", owner_password: str | None = None,
                 permissions: int = Permission.ALL) -> None:
@@ -84,23 +95,29 @@ class Assembler:
         """Write the document.
 
         Objects are numbered in a fixed order: the page tree root, the pages,
-        then each page's objects in the order the copy reaches them, then the
-        catalog and info dictionary.
+        then the form fields that have kids, then each page's objects in the
+        order the copy reaches them, then the rest of the form, the catalog and
+        the info dictionary.
         """
         if not self._pages:
             raise ValueError("a document needs at least one page")
         writer = PdfWriter(self.version, self.compress, self.object_streams)
         root_pages = writer.reserve()
         targets = [writer.reserve() for _ in self._pages]
-        sources: dict[int, tuple[PageCopier, list[tuple[PdfReference | None, PdfDictionary]]]] = {}
-        for (reader, index), target in zip(self._pages, targets):
-            if id(reader) not in sources:
-                sources[id(reader)] = (PageCopier(reader, writer), reader._walk_pages())
-            copier, pages = sources[id(reader)]
-            copier.register_page(pages[index][0], target)
-        for (reader, index), target in zip(self._pages, targets):
-            copier, pages = sources[id(reader)]
-            copier.copy_page(pages[index][1], target, root_pages)
+        copiers: dict[int, PageCopier] = {}
+        sources: dict[int, list[tuple[PdfDictionary, bool]]] = {}  # pages, by the id of their reader
+        for (reader, index, forms), target in zip(self._pages, targets):
+            if id(reader) not in copiers:
+                copiers[id(reader)] = PageCopier(reader, writer)
+            ref, page = reader._walk_pages()[index]
+            copiers[id(reader)].register_page(ref, target)
+            sources.setdefault(id(reader), []).append((page, forms))
+        form = MergedForm(writer)
+        for key, pages in sources.items():
+            if any(forms for _, forms in pages):
+                copiers[key].fields = form.add(copiers[key], pages)
+        for (reader, index, _), target in zip(self._pages, targets):
+            copiers[id(reader)].copy_page(reader._walk_pages()[index][1], target, root_pages)
         writer.set(root_pages, {"Type": PdfName("Pages"), "Kids": targets, "Count": len(targets)})
         catalog_dict: dict = {"Type": PdfName("Catalog"), "Pages": root_pages}
         items = self._outline()
@@ -108,6 +125,9 @@ class Assembler:
             catalog_dict["Outlines"] = _write_outline(
                 writer, items, lambda item: None if item.page is None else _destination(targets[item.page], item.top))
             catalog_dict["PageMode"] = PdfName("UseOutlines")
+        form_ref = form.write()
+        if form_ref is not None:
+            catalog_dict["AcroForm"] = form_ref
         catalog = writer.add(catalog_dict)
         info_dict = info.to_dictionary() if info is not None else None
         info_ref = writer.add(info_dict) if info_dict is not None else None

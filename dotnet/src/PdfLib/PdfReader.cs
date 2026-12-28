@@ -108,6 +108,7 @@ public sealed class PdfReader
     private IReadOnlyList<PageEntry>? _pages;
     private IReadOnlyList<PdfDictionary>? _pageList;
     private OutlineReader? _destinations; // for the named destinations, read once
+    private FormTree? _form; // for copying fields, read once
     private IReadOnlyList<PdfReference?>? _pageReferences;
     private long _xrefStreamBytes;
 
@@ -481,6 +482,8 @@ public sealed class PdfReader
 
     /// <summary>The annotations on a page (zero-based index), in the order the page lists them.</summary>
     public List<Annotation> GetAnnotations(int page) => Annotation.Read(this, page);
+
+    internal FormTree FormTree => _form ??= new FormTree(this);
 
     /// <summary><paramref name="dest"/>, or if it is a name, the array that the name stands for: a page and how to show it.</summary>
     internal PdfObject ExplicitDestination(PdfObject dest) => Resolve(dest) is var name && name is PdfName or PdfString

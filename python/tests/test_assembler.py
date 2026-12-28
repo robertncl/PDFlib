@@ -157,12 +157,14 @@ def test_widget_does_not_pull_in_the_form_field_tree():
         {"FT": PdfName("Tx"), "T": PdfString(b"other")},
     ], 1)
     out = Assembler()
-    out.add_pages(source)
+    out.add_pages(source, forms=False)
     reader = PdfReader(out.to_bytes())
     widget = reader.resolve(reader.pages[0]["Annots"][0])
     assert widget["Subtype"] == PdfName("Widget")
     assert "Parent" not in widget
     assert not any(isinstance(reader.get(n), PdfDictionary) and "FT" in reader.get(n) for n in reader.object_numbers)
+    # With the form, only the field that is on the page comes along.
+    assert [f.name for f in PdfReader(merge([source])).fields()] == ["name"]
 
 
 def test_cycles_and_long_chains():

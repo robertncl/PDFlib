@@ -19,7 +19,7 @@ same calls produce byte-identical files in every language.
 | Parser and reader | ✅ | ✅ | ✅ |
 | Pages, text and standard 14 fonts | ✅ | ✅ | ✅ |
 | Images (JPEG, PNG, GIF, BMP) | ✅ | ✅ | ✅ |
-| Merge and split (bookmarks kept) | ✅ | ✅ | ✅ |
+| Merge and split (bookmarks and form fields kept) | ✅ | ✅ | ✅ |
 | Encryption (passwords: RC4, AES-128, AES-256; certificates: public-key handler, with RSA or EC keys) | ✅ | ✅ | ✅ |
 | Text extraction | ✅ | ✅ | ✅ |
 | Links and bookmarks (write and read) | ✅ | ✅ | ✅ |
@@ -1651,10 +1651,23 @@ them come too, so the tree keeps its shape. A bookmark whose own page was left
 out opens its first child's page. Each bookmark's view becomes the top of its
 page at the height it gave, or else the whole page. Pass `bookmarks=False`
 (Java: `addPages(reader, indexes, false)`; .NET: `bookmarks: false`) to leave
-them out. Named destinations, forms and the structure tree are not copied. A form field's widget annotation is copied without its
-link to the field, so the source's field tree does not come along. The widget
-still shows its appearance, but it is no longer a working field: its type,
-value and anything else it inherited from the field are left behind.
+them out.
+
+Form fields stay fields. Each keeps the widgets it has on the pages that are copied; one that has none
+there is left out. Names stay as they are, except for a field at the top of the form that is called as
+a field of another reader's: two fields of one name would be one field with one value, so the later one
+becomes `name_2`, `name_3` and so on, and `address.city` becomes `address_2.city`. Pages of one
+reader keep one form however many calls add them, but a page that is added twice shares its fields.
+The fonts that the fields use come along, and so does the order of calculations.
+
+- A signed signature field only shows its picture: the signature is of the source file and could not be
+  valid in another. An empty one stays a field.
+- When a group of radio buttons loses some of its buttons, one that was chosen may be among them: then
+  none is chosen.
+- XFA forms and the document's own scripts are not copied.
+
+Pass `forms=False` (Java: `addPages(reader, indexes, true, false)`; .NET: `forms: false`) for pages whose
+fields should only be shown. Named destinations and the structure tree are not copied.
 
 ## Encryption
 

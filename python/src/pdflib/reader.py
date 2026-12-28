@@ -35,6 +35,7 @@ from .parser import Parser
 from .security import Permission, SecurityHandler
 
 if TYPE_CHECKING:
+    from ._form_copier import FormTree
     from .structure_reader import PageTexts, StructureElement
     from .recipients import CertificateKey
     from .validation import ValidationData
@@ -135,6 +136,7 @@ class PdfReader:
         self._pages: list[tuple[PdfReference | None, PdfDictionary]] | None = None
         self._page_list: list[PdfDictionary] | None = None
         self._destinations: _OutlineReader | None = None  # for the named destinations, read once
+        self._form: "FormTree | None" = None  # for copying fields, read once
         self.trailer = PdfDictionary()
         #: True when the cross-reference information had to be rebuilt.
         self.repaired = False
@@ -318,6 +320,13 @@ class PdfReader:
         from .annotations import read_annotations
 
         return read_annotations(self, page)
+
+    def _form_tree(self) -> "FormTree":
+        from ._form_copier import FormTree
+
+        if self._form is None:
+            self._form = FormTree(self)
+        return self._form
 
     def outline(self) -> list[OutlineItem]:
         """The document's bookmarks (12.3.3), top-level items first, each with its children."""

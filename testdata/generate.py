@@ -566,6 +566,48 @@ def tagged_redaction_pdf():
     return b.out
 
 
+def form_fields_pdf():
+    """Three pages with form fields of every kind of arrangement, for copying the pages to other documents."""
+    b = Builder(b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n")
+    b.obj(1, b"<< /Type /Catalog /Pages 2 0 R /AcroForm 6 0 R >>")
+    b.obj(2, b"<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R] /Count 3 /MediaBox [0 0 200 200] >>")
+    b.obj(3, b"<< /Type /Page /Parent 2 0 R /Annots [10 0 R 12 0 R 21 0 R 30 0 R] >>")
+    b.obj(4, b"<< /Type /Page /Parent 2 0 R /Annots [13 0 R 22 0 R 24 0 R 31 0 R 40 0 R] >>")
+    b.obj(5, b"<< /Type /Page /Parent 2 0 R /Annots [14 0 R 25 0 R << /Subtype /Widget /Rect [0 0 9 9] /Parent 20 0 R >>] >>")
+    # The form dictionary itself gives fields their appearance and alignment. No field uses the font Unused.
+    b.obj(6, b"<< /Fields [10 0 R 11 0 R 20 0 R 30 0 R 31 0 R 26 0 R] /CO [25 0 R 10 0 R 99 0 R 21 0 R] /Q 1 /NeedAppearances true"
+             b" /DA (0 g /Helv 0 Tf) /SigFlags 3 /XFA (no) /DR << /Font << /Helv 7 0 R /My#20Font 8 0 R /Unused 7 0 R >> >> >>")
+    b.obj(7, b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding << /Differences [65 /B 66 /A] >> >>")
+    b.obj(8, b"<< /Type /Font /Subtype /TrueType /BaseFont /Mine /FirstChar 65 /LastChar 65 /Widths [500] /FontDescriptor 9 0 R >>")
+    b.obj(9, b"<< /Type /FontDescriptor /FontName /Mine /Flags 32 >>")
+
+    def widget(number, page, rest):
+        b.obj(number, b"<< /Type /Annot /Subtype /Widget /Rect [%d 20 %d 40] /P %d 0 R " % (10 + number, 20 + number, page)
+              + rest + b" >>")
+
+    # A field that is its own widget, and one with a widget on each page.
+    widget(10, 3, b"/T (name) /FT /Tx /V (Ann)")
+    b.obj(11, b"<< /T (choice) /FT /Btn /Ff 32768 /V /1 /Opt [(red) (green) (blue)] /Kids [12 0 R 13 0 R 14 0 R] >>")
+    for i in range(3):
+        widget(12 + i, 3 + i, b"/Parent 11 0 R /AS /%s /AP << /N << /%d 41 0 R /Off 41 0 R >> >>" % (b"1" if i == 1 else b"Off", i))
+    # Fields in a field: group.first, group.inner.second and group.inner.third.
+    b.obj(20, b"<< /T (group) /FT /Tx /Q 2 /DA (/My#20Font 9 Tf 1 0 0 rg) /Kids [21 0 R 23 0 R] >>")
+    widget(21, 3, b"/T (first) /Parent 20 0 R /V (1) /A << /S /Hide /T [10 0 R 25 0 R] >>")
+    widget(22, 4, b"/Parent 23 0 R /T (second) /DA (/Helv 8 Tf)")
+    b.obj(23, b"<< /T (inner) /Parent 20 0 R /Kids [22 0 R 25 0 R] >>")
+    b.obj(24, b"<< /Type /Annot /Subtype /Link /Rect [0 0 9 9] /Dest [5 0 R /Fit] >>")
+    widget(25, 5, b"/T (third) /Parent 23 0 R /V (3)")
+    b.obj(26, b"<< /T (nowhere) /FT /Tx /V (no page has it) >>")
+    # A signature that is made, and one that is not. The last is no field: it is in no list.
+    widget(30, 3, b"/T (signed) /FT /Sig /V 32 0 R /F 132")
+    widget(31, 4, b"/T (unsigned) /FT /Sig /F 132")
+    b.obj(32, b"<< /Type /Sig /Filter /Adobe.PPKLite /Contents <00> /ByteRange [0 0 0 0] /Name (Signer) >>")
+    widget(40, 4, b"/FT /Tx /Parent 11 0 R")
+    b.obj(41, b"<< /Type /XObject /Subtype /Form /BBox [0 0 10 20] /Length 0 >>\nstream\n\nendstream")
+    b.xref_table([(0, ["f"]), (1, [n if n in b.offsets else "f" for n in range(1, 42)])], b"<< /Size 42 /Root 1 0 R >>")
+    return b.out
+
+
 def lzw_encode(data, early_change=1):
     """LZW (ISO 32000-1 7.4.4.2), for test files: a clear code first, codes
     growing from 9 to 12 bits, a clear code whenever the table fills, and the
@@ -1782,6 +1824,7 @@ def main():
         "page-tree.pdf": page_tree_pdf(),
         "redaction/tagged.pdf": tagged_redaction_pdf(),
         "lzw.pdf": lzw_pdf(),
+        "form-fields.pdf": form_fields_pdf(),
         "font.ttf": ttf_font(),
         "font-bmp.ttf": ttf_font(with_format_12=False),
         "font-restricted.ttf": ttf_font(fs_type=0x0002),

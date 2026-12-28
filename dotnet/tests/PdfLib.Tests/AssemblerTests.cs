@@ -134,7 +134,7 @@ public class AssemblerTests
             Dict("FT", N("Tx"), "T", new PdfString(System.Text.Encoding.ASCII.GetBytes("other"))),
         });
         var output = new Assembler();
-        output.AddPages(source);
+        output.AddPages(source, bookmarks: true, forms: false);
         var reader = new PdfReader(output.ToBytes());
         PdfDictionary widget = Annot(reader, 0);
         Assert.Equal(N("Widget"), widget["Subtype"]);
@@ -143,6 +143,8 @@ public class AssemblerTests
         {
             Assert.False(reader.Get(number) is PdfDictionary d && d.ContainsKey("FT"));
         }
+        // With the form, only the field that is on the page comes along.
+        Assert.Equal(new[] { "name" }, new PdfReader(Assembler.Merge(new[] { source })).GetFields().Select(f => f.Name));
     }
 
     [Fact]
