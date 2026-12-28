@@ -352,6 +352,7 @@ public final class TextExtractor {
                         tm = IDENTITY;
                         tlm = IDENTITY;
                     }
+                    case "gs" -> setFont(ts, graphicsState(resources, args));
                     case "Tf" -> {
                         if (args.size() >= 2 && args.get(args.size() - 2) instanceof PdfName name) {
                             ts.font = font(resources, name.getValue(), DEFAULT_FONT);
@@ -749,9 +750,29 @@ public final class TextExtractor {
         PageFont font(PdfDictionary resources, String name, PdfDictionary missing) {
             PdfDictionary font = resources != null && reader.resolve(resources.get("Font")) instanceof PdfDictionary fontsDict
                     && reader.resolve(fontsDict.get(name)) instanceof PdfDictionary found ? found : missing;
-            if (font == null) {
-                return null;
+            return font == null ? null : load(font);
+        }
+
+        /** The graphics state parameters that a {@code gs} operation names, or null. */
+        PdfDictionary graphicsState(PdfDictionary resources, List<PdfObject> args) {
+            return resources != null && reader.resolve(resources.get("ExtGState")) instanceof PdfDictionary states
+                    && !args.isEmpty() && args.get(args.size() - 1) instanceof PdfName name
+                    && reader.resolve(states.get(name.getValue())) instanceof PdfDictionary state ? state : null;
+        }
+
+        /** The font and size that graphics state parameters may set (8.4.5). */
+        void setFont(TextState ts, PdfDictionary state) {
+            if (state != null && reader.resolve(state.get("Font")) instanceof PdfArray entry && entry.size() == 2
+                    && reader.resolve(entry.get(0)) instanceof PdfDictionary font) {
+                Double size = number(reader.resolve(entry.get(1)));
+                if (size != null) {
+                    ts.font = load(font);
+                    ts.size = size;
+                }
             }
+        }
+
+        private PageFont load(PdfDictionary font) {
             if (!fonts.containsKey(font)) {
                 count(FONT_WORK);
                 PageFont read = null;

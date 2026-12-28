@@ -196,6 +196,49 @@ def test_what_is_too_far_out_is_removed():
     assert left(f"BT /F {tiny} Tf {FAR} Tc 12 12 Td (abc) Tj ET")[0].endswith("12 12 Td [0 <6263>] TJ ET")
 
 
+CELL = "/PatternType 1/PaintType 1/TilingType 1/BBox[0 0 100 100]/XStep 100/YStep 100/Resources<<>>"
+
+
+@pytest.mark.parametrize("cell, data, painted, left, copy", [
+    (CELL, "13 13 1 1 re f 7 w", "12 12 2 2 re f", "", None),
+    (CELL, "13 13 1 1 re f 7 w", "12 12 2 2 re 50 50 5 5 re f", "/PR1 scn 50 50 5 5 re f", "7 w\n"),
+    (CELL, "50 13 1 1 re f 7 w", "12 12 2 2 re 50 50 5 5 re f", "/P scn 50 50 5 5 re f", None),
+    (CELL, "13 13 1 1 re f 7 w", "0 0 200 200 re f", "/P scn 0 0 200 10 re 0 20 200 180 re 0 10 10 10 re 20 10 180 10 re f",
+     None),  # the cell shows whole beside the area
+    (CELL.replace(" 100", " 101"), "13 13 1 1 re f 7 w", "0 0 190 190 re f",
+     "/PR1 scn 0 0 190 10 re 0 20 190 170 re 0 10 10 10 re 20 10 170 10 re f", "7 w\n"),
+    (CELL.replace(" 100", " 1"), "0 0 1 1 re f 7 w", "12 12 2 2 re 50 50 1.5 1.5 re f", "/PR1 scn 50 50 1.5 1.5 re f", "7 w\n"),
+    (CELL.replace(" 100", " .5"), "7 w", "11 11 8 8 re 50 50 .2 .2 re f", "/PR1 scn 50 50 .2 .2 re f", ""),
+    (CELL.replace("/XStep 100", "/XStep 0"), "7 w", "12 12 2 2 re 50 50 5 5 re f", "/PR1 scn 50 50 5 5 re f", ""),
+    (CELL.replace("/Resources<<>>", ""), "7 w", "12 12 2 2 re 50 50 5 5 re f", "/PR1 scn 50 50 5 5 re f", ""),
+    (CELL + "/Filter/FlateDecode", "7 w", "12 12 2 2 re 50 50 5 5 re f", "/PR1 scn 50 50 5 5 re f", ""),
+    (CELL.replace("<<>>", "<</Pattern<</P 5001 0 R>>>>"), "/Pattern cs /P scn 0 0 90 90 re f 7 w",
+     "12 12 2 2 re 50 50 5 5 re f", "/PR1 scn 50 50 5 5 re f",
+     "/Pattern cs\n/PR1 scn\n0 0 90 10 re\n0 20 90 70 re\n0 10 10 10 re\n20 10 70 10 re\nf\n7 w\n"),
+])
+def test_tiling_patterns(cell, data, painted, left, copy):
+    reader = redacted(pdf({5000: stream("", f"/Pattern cs /P scn {painted}"), 5001: stream(cell, data)},
+                          page="/Contents 5000 0 R/Resources<</Pattern<</P 5001 0 R>>>>"))
+    assert content(reader).split() == f"/Pattern cs {left}".split()
+    patterns = reader.resolve(reader.resolve(reader.pages[0]["Resources"])["Pattern"])
+    assert list(patterns) == re.findall(r"/(\w+) scn", left)
+    if copy is not None:
+        assert reader.decode_stream(reader.resolve(patterns["PR1"])).decode() == copy
+
+
+def test_a_pattern_set_again_after_each_restore():
+    name = "N" * 8000
+    for count in (100, 3000):  # its name is written that often
+        file = pdf({5000: stream("", f"/{name} scn " + "q 12 12 2 2 re 50 50 1 1 re f Q " * count),
+                    5001: stream(CELL, "13 13 1 1 re f")},
+                   page=f"/Contents 5000 0 R/Resources<</Pattern<</{name} 5001 0 R>>>>")
+        if count == 100:
+            assert content(redacted(file)).count(name + "R1 scn") == count
+        else:
+            with pytest.raises(PdfSyntaxError, match="more than 2000000 operators"):
+                redacted(file)
+
+
 def test_a_form_has_the_first_six_numbers_of_its_matrix():
     reader = redacted(pdf({5000: stream("", "/Fm Do"), 5001: stream(FORM + "/Resources<<>>/Matrix[1 0 0 1 9 9 1 0 0 1 90 90]",
                                                                     "3 3 1 1 re f 1 w")},

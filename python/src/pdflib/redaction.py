@@ -14,10 +14,18 @@ For each page with areas to redact, the page's content is rewritten:
 * Subpaths under an area are removed, except that filled rectangles of a page
   that is not rotated or skewed keep the parts outside the areas.
 * Forms (XObjects) that reach into an area are rewritten the same way, as new
-  copies; the originals are left for other pages that use them.
+  copies; the originals are left for other pages that use them. So are the
+  forms that soft masks are made of, and the cells of tiling patterns that
+  paint under an area, unless a whole cell shows elsewhere in what they paint.
+  What the page paints elsewhere with such a pattern gets a copy without what
+  is under the areas too: it does not show that, but would keep it in the file.
+* Gradients (``sh``) are clipped to what is outside the areas; those that can
+  be a picture, made of a mesh or a table, are removed whole.
+* Subpaths of a clip that lie inside an area are removed.
 
 Then the areas are painted over (black by default). The editor removes the
-annotations under the areas and the page's thumbnail, and refuses form fields
+annotations under the areas (by their rectangles and the points they are drawn
+through) and the page's thumbnail, and refuses form fields
 under them and incremental saves, which would keep the old content in the file.
 
 What says in words what was removed goes too: the alternate and actual text,
@@ -29,7 +37,7 @@ from __future__ import annotations
 
 import itertools
 import math
-from typing import TYPE_CHECKING, Callable
+from typing import TYPE_CHECKING, Callable, NamedTuple
 
 from ._content import operations
 from ._fonts import _BOTTOM, _TOP, Area
@@ -71,6 +79,18 @@ if TYPE_CHECKING:
 _MAX_FORM_DEPTH = 16
 _MAX_STATE_DEPTH = 256
 _PAINT = {"S", "s", "f", "F", "f*", "B", "B*", "b", "b*", "n"}
+_STROKES = {"S", "s", "B", "B*", "b", "b*"}
+_FILLS = {"f", "F", "f*", "B", "B*", "b", "b*"}
+#: The operators that set the color to fill and to stroke with (8.6.8).
+_FILL_COLORS = {"g", "rg", "k", "cs", "sc", "scn"}
+_STROKE_COLORS = {"G", "RG", "K", "CS", "SC", "SCN"}
+_NOWHERE: Area = (math.inf, math.inf, -math.inf, -math.inf)
+#: A gradient that nothing clips is clipped to this far from the origin.
+_FAR = 100_000.0
+#: The cell of a pattern that is under the areas more often than this is emptied.
+_MAX_CELLS = 16
+#: How often a page is done, to find the patterns that something is removed from after they are used as they are.
+_MAX_PASSES = 4
 
 
 def _apply(m: Matrix, x: float, y: float) -> tuple[float, float]:
@@ -119,6 +139,17 @@ def _subtract(rect: Area, areas: list[Area]) -> list[Area]:
     return pieces
 
 
+def _around(*areas: Area) -> Area:
+    """The bounds of some rectangles."""
+    return (min(a[0] for a in areas), min(a[1] for a in areas), max(a[2] for a in areas), max(a[3] for a in areas))
+
+
+def _meet(a: Area, b: Area) -> Area:
+    """Where two rectangles overlap: of no size if they do not."""
+    x0, y0 = max(a[0], b[0]), max(a[1], b[1])
+    return x0, y0, max(x0, min(a[2], b[2])), max(y0, min(a[3], b[3]))
+
+
 def _hex(data: bytes) -> bytes:
     return b"<" + data.hex().upper().encode() + b">"
 
@@ -157,20 +188,40 @@ class _Subpath:
         self.ctm = ctm
 
 
-class _Names:
-    """The names of the XObjects that a content stream draws in place of its own."""
+class _Ink(NamedTuple):
+    """A pattern to paint with. Its operation is written when something is painted with it."""
 
-    def __init__(self, taken: PdfObject) -> None:
-        self._taken = taken if isinstance(taken, PdfDictionary) else PdfDictionary()
+    name: str
+    before: bytes  # the operands before the name: the color of an uncolored pattern
+    op: bytes
+    pattern: PdfObject
+    number: int  # of its object
+    written: str | None = None  # the pattern the content written so far has set
+
+
+class _Left(NamedTuple):
+    """What stays painted of a path: the bounds of its parts, and whether it fills them and all of them shows."""
+
+    pieces: list[Area]
+    exact: bool
+
+
+class _Names:
+    """The resources of one kind, such as XObjects, that a content stream uses, and those in place of its own."""
+
+    def __init__(self, own: PdfObject) -> None:
+        self.own = own if isinstance(own, PdfDictionary) else PdfDictionary()
+        self.kept: set[str] = set()  # still used as they are
+        self.dropped: set[str] = set()  # used no more, or replaced by copies
         self.added: dict[str, PdfReference] = {}
         self._names: dict[int, str] = {}  # by object number
         self._last: dict[str, int] = {}  # the last number given to each of the content's own names
 
     def new(self, name: str, ref: PdfReference) -> str:
-        """The name of ``ref``, which is drawn in place of ``name``."""
+        """The name of ``ref``, which is used in place of ``name``."""
         if ref.number not in self._names:
             number = self._last.get(name, 0) + 1
-            while f"{name}R{number}" in self._taken or f"{name}R{number}" in self.added:
+            while f"{name}R{number}" in self.own or f"{name}R{number}" in self.added:
                 number += 1
             self._last[name] = number
             self._names[ref.number] = f"{name}R{number}"
@@ -234,9 +285,11 @@ class Redactor:
     many copies can be made of one big object."""
 
     def __init__(self, reader: "PdfReader", areas: list[Area], add: Callable[[PdfObject], PdfReference],
-                 copied: Callable[[PdfObject], None]) -> None:
+                 copied: Callable[[PdfObject], None], page: Area = _EVERYWHERE,
+                 found: dict[int, PdfObject] | None = None) -> None:
         self.reader = reader
         self.areas = areas
+        self.page = page  # the part of the page that shows
         self.add = add
         self.copied = copied
         self.traces = Traces()
@@ -250,10 +303,19 @@ class Redactor:
         self._forms: list[int] = []
         # Copies made, by stream and matrix: an image or form drawn again the same way is copied
         # once (None: drawn no more).
-        self._copies: dict[tuple[int, tuple[float, ...]], PdfReference | None] = {}
+        self._copies: dict[tuple[int, bool, tuple[float, ...]], PdfReference | None] = {}
         self._marks: list[_Mark] = []  # the marked content open now, through the forms being rewritten
         self._removals = 0  # how often something was removed
-        self._emptied: set[tuple[int, tuple[float, ...]]] = set()  # the copies that something was removed from
+        self._emptied: set[tuple[int, bool, tuple[float, ...]]] = set()  # the copies that something was removed from
+        # Copies of patterns by the cells under the areas, and of graphics states by the matrix; None if
+        # nothing in them is under the areas. With the originals, so that their ids stay their own.
+        self._cells: dict[tuple, tuple[PdfObject, PdfReference | None]] = {}
+        self._states: dict[tuple, tuple[PdfObject, PdfReference | None]] = {}
+        # Patterns and meshes that something was removed from, and those used as they are, by id. One that is
+        # used as it is before something is removed from it means that the page has to be done again.
+        self.found: dict[int, PdfObject] = found if found is not None else {}
+        self._plain: dict[int, PdfObject] = {}
+        self.again = False
 
     def _removed(self) -> None:
         """Notes that something was removed from the marked content open now."""
@@ -281,20 +343,24 @@ class Redactor:
 
     # -- content -------------------------------------------------------------------
 
-    def run(self, data: bytes, resources: PdfDictionary | None, ctm: Matrix) -> tuple[bytes, PdfDictionary | None]:
-        """``data`` without what lies in the areas, and the resources it needs: None if
-        they are ``resources`` unchanged, else a new dictionary."""
+    def run(self, data: bytes, resources: PdfDictionary | None, ctm: Matrix, visible: Area = _EVERYWHERE,
+            clear: bool = False            ) -> tuple[bytes, PdfDictionary | None]:
+        """``data`` without what lies in the areas, and the resources it needs: None if they are ``resources``
+        unchanged, else a new dictionary. It shows in ``visible`` only, and in all of it if it is ``clear``."""
         r = self.reader.resolve
         out = bytearray()
-        names = _Names(r(resources.get("XObject")) if resources is not None else PdfNull())
-        kept_names: set[str] = set()  # XObjects still drawn as they are
-        dropped_names: set[str] = set()  # XObjects drawn no more, or replaced by copies
-        stack: list[tuple[Matrix, _TextState, float]] = []
+        names = {kind: _Names(r(resources.get(kind)) if resources is not None else PdfNull())
+                 for kind in ("XObject", "Pattern", "ExtGState", "Shading")}
+        origin = ctm  # where patterns start (8.7.3.1)
+        fill: _Ink | None = None
+        stroke: _Ink | None = None
+        stack: list[tuple[Matrix, _TextState, float, Area, bool, _Ink | None, _Ink | None]] = []
         ts = _TextState()
         tm = tlm = _IDENTITY
         loose: Area | None = None  # how far from there text may be, if something before it has no known width
         line_width = 1.0
         path: list[_Subpath] = []
+        corner: tuple[float, float] | None = None  # where a path goes on after a rectangle
         clip = b""
         base = len(self._marks)
         marks: list[_Mark] = []  # with property lists, in this content
@@ -307,6 +373,8 @@ class Redactor:
                 if op == "m" or op == "re" or not path:
                     path.append(_Subpath(ctm))
                 sub = path[-1]
+                if not sub.raw and len(path) > 1 and op not in ("m", "re") and corner is not None:
+                    sub.points.append(corner)
                 sub.raw.append(raw)
                 nums = [_number(a) for a in args]
                 coords = [v for v in nums if v is not None]
@@ -314,6 +382,7 @@ class Redactor:
                     x, y, w, h = coords[-4:]
                     sub.points += [_apply(ctm, px, py) for px, py in ((x, y), (x + w, y), (x, y + h), (x + w, y + h))]
                     sub.rect = (x, y, w, h)
+                    corner = sub.points[0]
                     path.append(_Subpath(ctm))  # a rectangle closes its subpath (8.5.2.1)
                 else:
                     sub.points += [_apply(ctm, coords[i], coords[i + 1]) for i in range(0, len(coords) - 1, 2)]
@@ -322,17 +391,32 @@ class Redactor:
                 clip = raw
                 continue
             if op in _PAINT:
-                out += self._paint(op, raw, path, clip, line_width)
+                painted, touched, pieces = self._paint(op, raw, path, clip, line_width)
+                if fill and op in _FILLS or stroke and op in _STROKES:
+                    left = _Left([_meet(piece, visible) for piece in pieces],
+                                 clear and op not in _STROKES and self._lone(path) is not None)
+                    if not pieces and touched != _NOWHERE:
+                        left = None  # type: ignore[assignment]
+                    if fill and op in _FILLS:
+                        fill, setting = self._ink(fill, touched, left, origin, names["Pattern"])
+                        out += setting
+                    if stroke and op in _STROKES:
+                        stroke, setting = self._ink(stroke, touched, left, origin, names["Pattern"])
+                        out += setting
+                out += painted
+                if clip and any(sub.points for sub in path):
+                    visible = _meet(visible, _around(*(self._reach(sub, 0.0) for sub in path)))
+                    clear = clear and self._lone(path) is not None
                 path, clip = [], b""
                 continue
             if path:  # a path not painted: drop it, as viewers do
                 path, clip = [], b""
             if op == "q":
                 if len(stack) < _MAX_STATE_DEPTH:
-                    stack.append((ctm, ts.copy(), line_width))
+                    stack.append((ctm, ts.copy(), line_width, visible, clear, fill, stroke))
             elif op == "Q":
                 if stack:
-                    ctm, ts, line_width = stack.pop()
+                    ctm, ts, line_width, visible, clear, fill, stroke = stack.pop()
             elif op == "cm":
                 m = _matrix(args)
                 if m is not None:
@@ -341,6 +425,28 @@ class Redactor:
                 value = _number(args[-1]) if args else None
                 if value is not None:
                     line_width = value
+            elif op in _FILL_COLORS or op in _STROKE_COLORS:
+                ink = self._pattern_ink(args, op, names["Pattern"]) if op in ("scn", "SCN") else None
+                if op in _FILL_COLORS:
+                    fill = ink
+                else:
+                    stroke = ink
+                if ink is not None:
+                    continue
+            elif op == "gs":
+                state = self.extractor.graphics_state(resources, args)
+                if state is not None:
+                    self.extractor.set_font(ts, state)
+                    value = _number(r(state.get("LW")))
+                    if value is not None:
+                        line_width = value
+                    clear = clear and not isinstance(r(state.get("SMask")), PdfDictionary)
+                    if not self._state(args[-1].value, state, resources, ctm, names["ExtGState"], out):  # type: ignore
+                        continue
+            elif op == "sh":
+                if args and isinstance(args[-1], PdfName):
+                    out += self._shade(raw, args[-1].value, ctm, visible, names["Shading"])
+                    continue
             elif op == "BT":
                 tm, loose = _IDENTITY, None
                 tlm = tm
@@ -397,6 +503,9 @@ class Redactor:
                 if not isinstance(items, PdfArray):
                     continue
                 tm, loose, replacement = self._show(items, ts, tm, loose, ctm)
+                fill, stroke, setting = self._inks(fill, stroke, replacement is not None, origin, names["Pattern"],
+                                                   replacement is None or b"<" in replacement)
+                out += setting
                 if replacement is None:
                     out += raw + b"\n"
                 else:
@@ -405,11 +514,13 @@ class Redactor:
             elif op == "Do":
                 if args and isinstance(args[-1], PdfName):
                     name = args[-1].value
-                    kept = self._xobject(resources, name, ctm, names)
-                    if kept == name:
-                        kept_names.add(name)
-                    else:
-                        dropped_names.add(name)
+                    xobjects = names["XObject"]
+                    kept = self._xobject(resources, name, ctm, xobjects, visible, clear)
+                    (xobjects.kept if kept == name else xobjects.dropped).add(name)
+                    if (fill or stroke) and self._takes_color(r(xobjects.own.get(name))):
+                        fill, stroke, setting = self._inks(fill, stroke, kept != name, origin, names["Pattern"],
+                                                           kept is not None)
+                        out += setting
                     if kept is not None:
                         out += PdfName(kept).to_bytes() + b" Do\n"
                 continue
@@ -417,6 +528,10 @@ class Redactor:
                 if _hits(_box(ctm, 0, 0, 1, 1), self.areas):
                     self._removed()
                     continue
+                if (fill or stroke) and args and isinstance(args[0], PdfDictionary) and PdfBoolean(True) in (
+                        r(args[0].get("IM")), r(args[0].get("ImageMask"))):
+                    fill, stroke, setting = self._inks(fill, stroke, False, origin, names["Pattern"])
+                    out += setting
             elif op in ("BMC", "BDC"):
                 self._marks.append(self._mark(op, args, resources, len(out), len(out) + len(raw)))
                 if self._marks[-1].properties is not None:
@@ -430,20 +545,23 @@ class Redactor:
             out += raw + b"\n"
         del self._marks[base:]
         content, new_lists = self._strip_marks(out, marks, kept_lists, resources)
-        dropped_names -= kept_names
-        if not names.added and not dropped_names and not new_lists:
+        used = {}
+        for kind, own in names.items():
+            own.dropped -= own.kept
+            if own.added or own.dropped:
+                used[kind] = own
+        if not used and not new_lists:
             return content, None
         # What is drawn no more leaves the resources, so that it leaves the file too
         # (unless something else still uses it).
         changed = self._copy(resources) if resources is not None else PdfDictionary()
-        if names.added or dropped_names:
-            xobjects = r(changed.get("XObject"))
-            xobjects = self._copy(xobjects) if isinstance(xobjects, PdfDictionary) else PdfDictionary()
-            for name in dropped_names:
-                xobjects.pop(name, None)
-            for name, ref in names.added.items():
-                xobjects[name] = ref
-            changed["XObject"] = xobjects
+        for kind, own in used.items():
+            entries = self._copy(own.own)
+            for name in own.dropped:
+                entries.pop(name, None)
+            for name, ref in own.added.items():
+                entries[name] = ref
+            changed[kind] = entries
         if new_lists:
             lists = self._copy(r(changed["Properties"]))  # type: ignore[arg-type]
             for name, (new_name, properties) in new_lists.items():
@@ -486,45 +604,356 @@ class Redactor:
             stripped += PdfName(copies[mark.name][0]).to_bytes() + b" BDC"
         return bytes(stripped + out[at:]), copies
 
+    # -- patterns, masks and gradients -------------------------------------------------
+
+    def _pattern_ink(self, args: list[PdfObject], op: str, patterns: _Names) -> _Ink | None:
+        if not args or not isinstance(args[-1], PdfName):
+            return None
+        ref = patterns.own.get(args[-1].value)
+        pattern = self.reader.resolve(ref)
+        if not isinstance(pattern, (PdfStream, PdfDictionary)):
+            return None
+        before = b"".join(arg.to_bytes() + b" " for arg in args[:-1])
+        return _Ink(args[-1].value, before, op.encode(), pattern, ref.number if isinstance(ref, PdfReference) else -1)
+
+    @staticmethod
+    def _reach(sub: _Subpath, line_width: float) -> Area:
+        """What painting a subpath can touch."""
+        if not sub.points:
+            return _NOWHERE
+        a, b, c, d, _, _ = sub.ctm
+        margin = line_width / 2 * max(_length(a, b), _length(c, d), 1e-9) if line_width else 0.0
+        if not math.isfinite(margin):
+            return _EVERYWHERE
+        x0, y0, x1, y1 = _bounds([p[0] for p in sub.points], [p[1] for p in sub.points])
+        return x0 - margin, y0 - margin, x1 + margin, y1 + margin
+
+    @staticmethod
+    def _lone(path: list[_Subpath]) -> _Subpath | None:
+        """The rectangle that a path is, if it is one that is not rotated or skewed."""
+        subs = [sub for sub in path if sub.raw]
+        if len(subs) == 1 and subs[0].rect and abs(subs[0].ctm[1]) < 1e-9 and abs(subs[0].ctm[2]) < 1e-9:
+            return subs[0]
+        return None
+
+    def _takes_color(self, stream: PdfObject) -> bool:
+        """Whether an XObject paints with the color that is set where it is drawn."""
+        if not isinstance(stream, PdfStream):
+            return False
+        mask = self.reader.resolve(stream.dictionary.get("ImageMask"))
+        return mask == PdfBoolean(True) or stream.dictionary.get("Subtype") == PdfName("Form")
+
+    def _inks(self, fill: _Ink | None, stroke: _Ink | None, hit: bool, origin: Matrix, patterns: _Names,
+              left: bool = True) -> tuple[_Ink | None, _Ink | None, bytes]:
+        """Both patterns, set for text or an XObject; ``hit`` if some of it is under the areas, and ``left`` if
+        some is not."""
+        setting = b""
+        region = None if hit else _NOWHERE
+        what = _Left([], False) if left else None
+        if fill is not None:
+            fill, setting = self._ink(fill, region, what, origin, patterns)
+        if stroke is not None:
+            stroke, more = self._ink(stroke, region, what, origin, patterns)
+            setting += more
+        return fill, stroke, setting
+
+    def _ink(self, ink: _Ink, region: Area | None, left: _Left | None, origin: Matrix, patterns: _Names
+             ) -> tuple[_Ink, bytes]:
+        """The pattern to paint with, and the operation that sets it if it is not set. What was painted under the
+        areas is in ``region``: nowhere, or not known if it is None. ``left`` is what stays painted, if any does."""
+        hit = region is None or region != _NOWHERE
+        name = ink.name
+        picture = self._picture_of(ink.pattern)
+        if hit or id(picture) in self.found:
+            ref = self._pattern(ink, picture, region if hit else None, left, origin, hit)
+            if ref is not None and left is not None:
+                name = patterns.new(ink.name, ref)
+        elif picture is not None:
+            self._plain[id(picture)] = picture
+        if left is None:
+            patterns.dropped.add(ink.name)
+            return ink, b""
+        (patterns.kept if name == ink.name else patterns.dropped).add(ink.name)
+        if name == ink.written:
+            return ink, b""
+        setting = ink.before + PdfName(name).to_bytes() + b" " + ink.op + b"\n"
+        self.extractor.count(len(setting) // 8)  # one color can be set again after each Q
+        return ink._replace(written=name), setting
+
+    def _picture_of(self, pattern: PdfObject) -> PdfObject | None:
+        """What can hold a picture in a pattern: a cell or a mesh; None for a gradient, as the path that it paints is
+        cut or removed."""
+        if isinstance(pattern, PdfStream):
+            return pattern
+        shading = self.reader.resolve(pattern.get("Shading"))  # type: ignore[attr-defined]
+        return shading if self._can_be_picture(shading) else None
+
+    def _found(self, picture: PdfObject) -> None:
+        """Notes that something is removed from a pattern or mesh."""
+        if id(picture) in self._plain and id(picture) not in self.found:
+            self.again = True
+        self.found[id(picture)] = picture
+
+    def _pattern(self, ink: _Ink, picture: PdfObject | None, region: Area | None, left: _Left | None, origin: Matrix,
+                 hit: bool) -> PdfReference | None:
+        """The copy to use in place of a pattern; None if nothing in it is only under the areas. It is ``hit`` if
+        what it paints is under them, or it was elsewhere."""
+        if picture is None:
+            return None
+        r = self.reader.resolve
+        pattern = ink.pattern
+        cells: list[tuple[float, float]] | None = None
+        matrix, box, step = _IDENTITY, _NOWHERE, (0.0, 0.0)
+        if isinstance(pattern, PdfStream):
+            matrix = _multiply(form_matrix(self.reader, pattern), origin)
+            inverse = _invert(matrix)
+            d = pattern.dictionary
+            own = self._corners(d.get("BBox"))
+            x_step, y_step = _number(r(d.get("XStep"))), _number(r(d.get("YStep")))
+            if inverse is not None and own is not None and x_step and y_step:
+                box, step = own, (abs(x_step), abs(y_step))
+                cells = self._cells_hit(box, step, inverse, region)
+                if cells is None and not hit:
+                    return None  # it repeats too often to be only there
+                # Small cells need only fit in the bounds of what is painted.
+                if left is not None and (left.exact or cells is None):
+                    if self._shows(box, step, matrix, inverse, left.pieces):
+                        return None
+        key = (id(pattern),) if cells is None else (id(pattern), matrix, *cells)
+        if key not in self._cells:
+            self._cells[key] = (pattern, self._cell(ink, matrix, box, step, cells))
+        ref = self._cells[key][1]
+        if ref is not None:
+            self._found(picture)
+        return ref
+
+    def _corners(self, value: PdfObject | None) -> Area | None:
+        """A rectangle's corners, the lower left one first; None if it is none."""
+        r = self.reader.resolve
+        array = r(value)
+        nums = [_number(r(v)) for v in array] if isinstance(array, PdfArray) and len(array) == 4 else [None]
+        if any(v is None for v in nums):
+            return None
+        x0, y0, x1, y1 = nums
+        return min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1)  # type: ignore[type-var, return-value]
+
+    def _can_be_picture(self, shading: PdfObject | None) -> bool:
+        """Whether a shading is made of a mesh (a stream), or of a table with two inputs (8.7.4.5)."""
+        r = self.reader.resolve
+        shading = r(shading)
+        if not isinstance(shading, PdfDictionary) or _number(r(shading.get("ShadingType"))) != 1:
+            return isinstance(shading, PdfStream)
+        value = r(shading.get("Function"))
+        return any(isinstance(f, PdfStream) and _number(r(f.dictionary.get("FunctionType"))) == 0
+                   for f in (map(r, value) if isinstance(value, PdfArray) else (value,)))
+
+    def _shows(self, box: Area, step: tuple[float, float], matrix: Matrix, inverse: Matrix, pieces: list[Area]) -> bool:
+        """Whether a whole cell shows in one of the pieces, by the cells around its middle."""
+        self.extractor.count(len(pieces))
+        for piece in pieces:
+            piece = _meet(piece, self.page)
+            x, y = _apply(inverse, (piece[0] + piece[2]) / 2, (piece[1] + piece[3]) / 2)
+            i, j = (x - box[0]) / step[0], (y - box[1]) / step[1]
+            if not (math.isfinite(i) and math.isfinite(j)):
+                continue
+            i, j = float(math.floor(i)), float(math.floor(j))
+            for di in (-1.0, 0.0, 1.0):
+                for dj in (-1.0, 0.0, 1.0):
+                    place = (1.0, 0.0, 0.0, 1.0, (i + di) * step[0], (j + dj) * step[1])
+                    cell = _box(_multiply(place, matrix), *box)
+                    if piece[0] <= cell[0] and piece[1] <= cell[1] and cell[2] <= piece[2] and cell[3] <= piece[3]:
+                        return True
+        return False
+
+    def _cells_hit(self, box: Area, step: tuple[float, float], inverse: Matrix, region: Area | None
+                   ) -> list[tuple[float, float]] | None:
+        """The cells, by column and row, that an area touches in ``region``; None if there are too many."""
+        cells: dict[tuple[float, float], None] = {}
+        for area in self.areas:
+            if region is not None:
+                if not _hits(region, [area]):
+                    continue
+                area = _meet(region, area)
+            x0, y0, x1, y1 = _box(inverse, *area)
+            ends = ((x0 - box[2]) / step[0], (x1 - box[0]) / step[0], (y0 - box[3]) / step[1], (y1 - box[1]) / step[1])
+            if not all(map(math.isfinite, ends)):
+                return None
+            i0, j0 = float(math.ceil(ends[0])), float(math.ceil(ends[2]))
+            columns, rows = float(math.floor(ends[1])) - i0 + 1, float(math.floor(ends[3])) - j0 + 1
+            if columns * rows > _MAX_CELLS:
+                return None
+            cells.update(((i0 + i, j0 + j), None) for j in range(int(rows)) for i in range(int(columns)))
+            if len(cells) > _MAX_CELLS:
+                return None
+        return list(cells)
+
+    def _cell(self, ink: _Ink, matrix: Matrix, box: Area, step: tuple[float, float],
+              cells: list[tuple[float, float]] | None              ) -> PdfReference | None:
+        """A copy of a pattern without what is under the areas in ``cells``, or empty if they are None; None if
+        nothing is."""
+        pattern = ink.pattern
+        if not isinstance(pattern, PdfStream):  # a mesh of colors, which can be a picture: a pattern that shows nothing
+            self._removed()
+            return self.add(PdfStream(b"", PdfDictionary({
+                "Type": PdfName("Pattern"), "PatternType": 1, "PaintType": 1, "TilingType": 1, "BBox": [0, 0, 1, 1],
+                "XStep": 1, "YStep": 1, "Resources": PdfDictionary()})))
+        data = self.extractor.decoded(pattern) if cells is not None else None
+        resources = self.reader.resolve(pattern.dictionary.get("Resources"))
+        if data is None or not isinstance(resources, PdfDictionary) or ink.number in self._forms \
+                or len(self._forms) >= _MAX_FORM_DEPTH:
+            self._removed()
+            data, resources = b"", PdfDictionary()
+        else:
+            before = self._removals
+            self._forms.append(ink.number)
+            try:
+                for i, j in cells:  # type: ignore[union-attr]
+                    place = _multiply((1.0, 0.0, 0.0, 1.0, i * step[0], j * step[1]), matrix)
+                    data, changed = self.run(data, resources, place, _box(place, *box))
+                    resources = changed if changed is not None else resources
+            finally:
+                self._forms.pop()
+            if self._removals == before:
+                return None
+        d = self._fresh(pattern)
+        d["Resources"] = resources
+        return self.add(PdfStream(flate_encode(data), d))
+
+    def _state(self, name: str, state: PdfDictionary, resources: PdfDictionary | None, ctm: Matrix, states: _Names,
+               out: bytearray) -> bool:
+        """Whether a graphics state can be used as it is. If its soft mask (11.6.5.2) draws under the areas,
+        a copy is used, and the operation is written."""
+        r = self.reader.resolve
+        mask = r(state.get("SMask"))
+        ref = mask.get("G") if isinstance(mask, PdfDictionary) else None
+        form = r(ref)
+        copy = None
+        if isinstance(form, PdfStream):
+            matrix = _multiply(form_matrix(self.reader, form), ctm)
+            if _hits(self._form_box(form, matrix), self.areas):
+                own = isinstance(r(form.dictionary.get("Resources")), PdfDictionary)
+                key = (id(state), matrix) if own and all(map(math.isfinite, matrix)) else None
+                if key is not None and key in self._states:
+                    copy = self._states[key][1]
+                else:
+                    copy = self._masked(state, mask, form, ref, resources, matrix)  # type: ignore[arg-type]
+                    if key is not None:
+                        self._states[key] = (state, copy)
+        if copy is None:
+            states.kept.add(name)
+            return True
+        states.dropped.add(name)
+        out += PdfName(states.new(name, copy)).to_bytes() + b" gs\n"
+        return False
+
+    def _masked(self, state: PdfDictionary, mask: PdfDictionary, form: PdfStream, ref: PdfObject,
+                resources: PdfDictionary | None, matrix: Matrix) -> PdfReference | None:
+        """A copy of a graphics state whose soft mask is without what is under the areas; None if nothing is."""
+        before = self._removals
+        number = ref.number if isinstance(ref, PdfReference) else -1
+        drawn = None
+        if number not in self._forms and len(self._forms) < _MAX_FORM_DEPTH:
+            drawn = self._form(form, number, self.reader.resolve(form.dictionary.get("Resources")), resources, matrix,
+                               False)
+            if self._removals == before:
+                return None
+        if drawn is None:  # it cannot be read, or draws itself
+            d = self._fresh(form)
+            d["Resources"] = PdfDictionary()
+            drawn = self.add(PdfStream(flate_encode(b""), d))
+        state, mask = self._copy(state), self._copy(mask)
+        mask["G"] = drawn
+        state["SMask"] = mask
+        return self.add(state)
+
+    def _shade(self, raw: bytes, name: str, ctm: Matrix, visible: Area, shadings: _Names) -> bytes:
+        """The operation that paints a gradient, clipped to what is outside the areas."""
+        shading = self.reader.resolve(shadings.own.get(name))
+        picture = self._can_be_picture(shading)
+        if not _hits(visible, self.areas) and not (picture and id(shading) in self.found):
+            if picture:
+                self._plain[id(shading)] = shading
+            shadings.kept.add(name)
+            return raw + b"\n"
+        self._removed()
+        inverse = _invert(ctm)
+        pieces: list[Area] = []
+        if picture:
+            self._found(shading)
+        elif inverse is not None:
+            pieces = _subtract(_meet(visible, (-_FAR, -_FAR, _FAR, _FAR)), self.areas)
+        if not pieces:
+            shadings.dropped.add(name)
+            return b""
+        shadings.kept.add(name)
+        self.extractor.count(4 * len(pieces))
+        out = b"q\n"
+        for x0, y0, x1, y1 in pieces:
+            for (x, y), op in zip(((x0, y0), (x1, y0), (x1, y1), (x0, y1)), (b" m ", b" l ", b" l ", b" l h\n")):
+                x, y = _apply(inverse, x, y)  # type: ignore[arg-type]
+                out += _num(x) + b" " + _num(y) + op
+        return out + b"W n\n" + raw + b"\nQ\n"
+
     # -- paths ---------------------------------------------------------------------
 
-    def _paint(self, op: str, raw: bytes, path: list[_Subpath], clip: bytes, line_width: float) -> bytes:
+    def _clipping(self, path: list[_Subpath]) -> bytes:
+        """A path to clip with, without the subpaths that lie inside an area."""
+        subpaths = [s for s in path if s.raw]
+        kept: list[bytes] = []
+        dropped = False
+        for i, sub in enumerate(subpaths):
+            x0, y0, x1, y1 = self._reach(sub, 0.0)
+            goes_on = i + 1 < len(subpaths) and not subpaths[i + 1].raw[0].endswith((b"m", b"re"))
+            if sub.points and not goes_on and any(a[0] <= x0 and a[1] <= y0 and x1 <= a[2] and y1 <= a[3]
+                                                  for a in self.areas):
+                dropped = True
+            else:
+                kept.extend(sub.raw)
+        if dropped:
+            self._removed()
+        return b"\n".join(kept) if kept or not dropped else b"0 0 0 0 re"
+
+    def _paint(self, op: str, raw: bytes, path: list[_Subpath], clip: bytes, line_width: float
+               ) -> tuple[bytes, Area, list[Area]]:
+        """The operations that paint what is outside the areas; the bounds of the subpaths that touched them; and
+        those of what is left."""
         subpaths = [s for s in path if s.raw]
         whole = b"\n".join(raw for s in subpaths for raw in s.raw)
+        clipping = self._clipping(path) if clip else whole
         if op == "n":
-            return whole + b"\n" + (clip + b" " if clip else b"") + raw + b"\n"
-        stroke = op in ("S", "s", "B", "B*", "b", "b*")
-        fill_only = op in ("f", "F", "f*")
+            return clipping + b"\n" + (clip + b" " if clip else b"") + raw + b"\n", _NOWHERE, []
+        touched = _NOWHERE
+        pieces: list[Area] = []
         kept: list[bytes] = []
         changed = False
         for sub in subpaths:
             if not sub.points:
                 kept.extend(sub.raw)
                 continue
-            x0, y0, x1, y1 = bounds = _bounds([p[0] for p in sub.points], [p[1] for p in sub.points])
-            margin = 0.0
-            if stroke:
-                a, b, c, d, _, _ = sub.ctm
-                margin = line_width / 2 * max(_length(a, b), _length(c, d), 1e-9)
-            if math.isfinite(margin) and not _hits((x0 - margin, y0 - margin, x1 + margin, y1 + margin), self.areas):
+            bounds = self._reach(sub, line_width if op in _STROKES else 0.0)
+            if not _hits(bounds, self.areas):
                 kept.extend(sub.raw)
+                pieces.append(bounds)
                 continue
             changed = True
+            touched = _around(touched, bounds)
             self._removed()
             a, b, c, d, e, f = sub.ctm
-            if fill_only and sub.rect and abs(b) < 1e-9 and abs(c) < 1e-9 and a and d and bounds != _EVERYWHERE:
-                for x0, y0, x1, y1 in _subtract(bounds, self.areas):  # back to the path's own space
+            if op not in _STROKES and sub.rect and abs(b) < 1e-9 and abs(c) < 1e-9 and a and d and bounds != _EVERYWHERE:
+                left = _subtract(bounds, self.areas)
+                pieces += left
+                for x0, y0, x1, y1 in left:  # back to the path's own space
                     ux0, ux1 = sorted(((x0 - e) / a, (x1 - e) / a))
                     uy0, uy1 = sorted(((y0 - f) / d, (y1 - f) / d))
                     kept.append(b" ".join(_num(v) for v in (ux0, uy0, ux1 - ux0, uy1 - uy0)) + b" re")
-        if not changed:
-            return whole + b"\n" + (clip + b" " if clip else b"") + raw + b"\n"
+        if not changed and clipping == whole:
+            return whole + b"\n" + (clip + b" " if clip else b"") + raw + b"\n", touched, pieces
         out = b""
         if kept:
             out += b"\n".join(kept) + b"\n" + raw + b"\n"
         if clip:  # the clip takes effect after painting (8.5.4), so it can follow on its own
-            out += whole + b"\n" + clip + b" n\n"
-        return out
+            out += clipping + b"\n" + clip + b" n\n"
+        return out, touched, pieces
 
     # -- text ----------------------------------------------------------------------
 
@@ -550,6 +979,8 @@ class Redactor:
             self.extractor.count(1 + len(data) // 4)
             if not data:
                 continue
+            if font is None and not size and self._forms:  # what the page has set around the form: not known here
+                loose = _EVERYWHERE
             if font is None or not font.splits:
                 # Its glyphs cannot be told apart, so it is kept or taken out whole. All that is known of its length is
                 # that a glyph takes a byte or more, and is up to 1 em wide.
@@ -610,7 +1041,8 @@ class Redactor:
 
     # -- XObjects ------------------------------------------------------------------
 
-    def _xobject(self, resources: PdfDictionary | None, name: str, ctm: Matrix, names: _Names) -> str | None:
+    def _xobject(self, resources: PdfDictionary | None, name: str, ctm: Matrix, names: _Names, visible: Area,
+                 clear: bool) -> str | None:
         """The name to draw in place of ``name``: itself, a redacted copy, or None to draw nothing."""
         r = self.reader.resolve
         xobjects = r(resources.get("XObject")) if resources is not None else None
@@ -637,25 +1069,23 @@ class Redactor:
         if subtype != PdfName("Form"):
             return name
         form_ctm = _multiply(form_matrix(self.reader, stream), ctm)
-        bbox = r(stream.dictionary.get("BBox"))
-        nums = [_number(r(v)) for v in bbox] if isinstance(bbox, PdfArray) and len(bbox) == 4 else []
-        if len(nums) == 4 and all(v is not None for v in nums):
-            x0, y0, x1, y1 = nums  # type: ignore[misc]
-            if not _hits(_box(form_ctm, min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1)), self.areas):
-                return name
+        box = self._form_box(stream, form_ctm)
+        if not _hits(box, self.areas):
+            return name
+        clear = clear and _around(visible, box) == visible and abs(form_ctm[1]) < 1e-9 and abs(form_ctm[2]) < 1e-9
         key = ref.number if isinstance(ref, PdfReference) else -1
         if key in self._forms or len(self._forms) >= _MAX_FORM_DEPTH:
             self._removed()
             return None  # a form that draws itself, or nested too deep: drawn no more
         own = r(stream.dictionary.get("Resources"))
-        copy_key = self._copy_key(stream, form_ctm) if isinstance(own, PdfDictionary) else None
+        copy_key = self._copy_key(stream, form_ctm, clear) if isinstance(own, PdfDictionary) else None
         if copy_key is not None and copy_key in self._copies:
             copy = self._copies[copy_key]
             if copy_key in self._emptied:
                 self._removed()
             return names.new(name, copy) if copy is not None else None
         before = self._removals
-        drawn = self._form(stream, key, own, resources, form_ctm)
+        drawn = self._form(stream, key, own, resources, form_ctm, clear)
         if self._removals > before:
             self._removed()
             if copy_key is not None:
@@ -666,8 +1096,13 @@ class Redactor:
             self.traces.replaced.setdefault(ref.number, drawn)
         return names.new(name, drawn) if drawn is not None else None
 
+    def _form_box(self, stream: PdfStream, form_ctm: Matrix) -> Area:
+        """What a form is clipped to (8.10.1), on the page."""
+        box = self._corners(stream.dictionary.get("BBox"))
+        return _EVERYWHERE if box is None else _box(form_ctm, *box)
+
     def _form(self, stream: PdfStream, key: int, own: PdfObject, resources: PdfDictionary | None,
-              form_ctm: Matrix) -> PdfReference | None:
+              form_ctm: Matrix, clear: bool) -> PdfReference | None:
         """A redacted copy of a form; None if it cannot be read."""
         data = self.extractor.decoded(stream)
         if data is None:
@@ -675,7 +1110,8 @@ class Redactor:
             return None
         self._forms.append(key)
         try:
-            content, changed = self.run(data, own if isinstance(own, PdfDictionary) else resources, form_ctm)
+            content, changed = self.run(data, own if isinstance(own, PdfDictionary) else resources, form_ctm,
+                                        self._form_box(stream, form_ctm), clear)
         finally:
             self._forms.pop()
         d = self._fresh(stream)
@@ -692,10 +1128,10 @@ class Redactor:
         return d
 
     @staticmethod
-    def _copy_key(stream: PdfStream, ctm: Matrix) -> tuple[int, tuple[float, ...]] | None:
+    def _copy_key(stream: PdfStream, ctm: Matrix, clear: bool = False) -> tuple[int, bool, tuple[float, ...]] | None:
         if not all(math.isfinite(v) for v in ctm):
             return None
-        return id(stream), tuple(v + 0.0 for v in ctm)  # + 0.0: -0.0 and 0.0 are the same
+        return id(stream), clear, tuple(v + 0.0 for v in ctm)  # + 0.0: -0.0 and 0.0 are the same
 
     def _picture(self, stream: PdfStream) -> _Picture | None:
         """What an image's samples are; None if it cannot be blanked."""
@@ -849,12 +1285,56 @@ def _components(reader: "PdfReader", value: PdfObject | None) -> int | None:
 
 
 def redact_page(reader: "PdfReader", data: bytes, resources: PdfDictionary | None, areas: list[Area],
-                add: Callable[[PdfObject], PdfReference], copied: Callable[[PdfObject], None]
+                add: Callable[[PdfObject], PdfReference], copied: Callable[[PdfObject], None], page: Area
                 ) -> tuple[bytes, PdfDictionary | None, Traces]:
-    """A page's content without what lies in ``areas``; see :class:`Redactor`, whose decoded
-    images and fonts are not kept for the next page."""
-    redactor = Redactor(reader, areas, add, copied)
-    return *redactor.run(data, resources, _IDENTITY), redactor.traces
+    """The content of a page, which shows in ``page``, without what lies in ``areas``; see :class:`Redactor`,
+    whose decoded images and fonts are not kept for the next page."""
+    found: dict[int, PdfObject] = {}
+    for _ in range(_MAX_PASSES):
+        redactor = Redactor(reader, areas, add, copied, page, found)
+        content, changed = redactor.run(data, resources, _IDENTITY, _EVERYWHERE, True)
+        if not redactor.again:
+            break
+    return content, changed, redactor.traces
+
+
+def annotation_boxes(reader: "PdfReader", annot: PdfDictionary, seen: dict[tuple[int, bool], tuple[PdfArray, Area]]
+                     ) -> list[Area]:
+    """Where an annotation may show: its rectangle, and the bounds of the points that it is drawn through (12.5.6),
+    which viewers draw wherever they are if it has no appearance. ``seen`` keeps the bounds of arrays."""
+    r = reader.resolve
+
+    def bounds(array: PdfArray, deep: bool) -> Area:
+        key = id(array), deep
+        if key not in seen:
+            items = [r(v) for v in array]
+            nums = [n for n in map(_number, items) if n is not None]
+            box = _NOWHERE
+            if len(nums) > 1:
+                box = _bounds(nums[: len(nums) // 2 * 2 : 2], nums[1::2])
+            for item in items if deep else ():
+                if isinstance(item, PdfArray):  # a stroke of an ink annotation, or a step of a path
+                    box = _around(box, bounds(item, False))
+            seen[key] = array, box
+        return seen[key][1]
+
+    boxes = []
+    points = _NOWHERE
+    for key in ("QuadPoints", "L", "CL", "Vertices", "InkList", "Path"):
+        array = r(annot.get(key))
+        if isinstance(array, PdfArray):
+            points = _around(points, bounds(array, key in ("InkList", "Path")))
+    if points != _NOWHERE:
+        style = r(annot.get("BS"))
+        width = _number(r(style.get("W"))) if isinstance(style, PdfDictionary) else None
+        margin = abs(width if width is not None else 1.0) / 2
+        boxes.append((points[0] - margin, points[1] - margin, points[2] + margin, points[3] + margin))
+    rect = r(annot.get("Rect"))
+    nums = [_number(r(v)) for v in rect] if isinstance(rect, PdfArray) and len(rect) == 4 else [None]
+    if all(v is not None for v in nums):
+        x0, y0, x1, y1 = nums
+        boxes.append((min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1)))  # type: ignore[type-var, arg-type]
+    return boxes
 
 
 class _Element:

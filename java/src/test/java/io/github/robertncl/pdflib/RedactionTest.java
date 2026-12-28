@@ -52,6 +52,59 @@ class RedactionTest {
         assertEquals("KEEP span\nKEEP in a form\nKEEP last", reader.structureText(reader.getStructure().get(0)));
     }
 
+    /** The file with every stream decoded, to look for what should be gone. */
+    private static String all(byte[] data) {
+        PdfReader reader = new PdfReader(data);
+        StringBuilder out = new StringBuilder(new String(data, StandardCharsets.ISO_8859_1));
+        for (int number : reader.getObjectNumbers()) {
+            if (reader.get(number) instanceof PdfStream stream) {
+                out.append(new String(reader.decodeStream(stream), StandardCharsets.ISO_8859_1));
+            }
+        }
+        return out.toString();
+    }
+
+    private static Set<String> names(PdfReader reader, int page, String kind) {
+        PdfDictionary resources = (PdfDictionary) reader.resolve(reader.getPages().get(page).get("Resources"));
+        return ((PdfDictionary) reader.resolve(resources.get(kind))).keySet();
+    }
+
+    /** Patterns, soft masks, gradients, clips and annotations that hold a secret: see make_hidden.py. */
+    @Test
+    void whatTheContentDoesNotDrawItself() throws Exception {
+        byte[] original = Files.readAllBytes(SAMPLE.resolveSibling("hidden.pdf"));
+        Editor editor = new Editor(new PdfReader(original));
+        for (int i = 0; i < 10; i++) {
+            editor.page(i).redact(50, 50, 50, 50);
+        }
+        byte[] data = editor.toBytes();
+        assertEquals("68058197f2addcac954c417b06e66f7edbdfb38b1517a06877c5a33931abd09b", sha256(data)); // as in Python and .NET
+        String before = all(original);
+        String after = all(data);
+        for (String secret : List.of("SECRET", "SEC\0\0\0RET", "60.125", "90.125")) { // words, a mesh, and corners of clips
+            assertTrue(before.contains(secret) && !after.contains(secret), secret);
+        }
+        for (String kept : "01 02 03 04 05 06 07 09 10 16".split(" ")) {
+            assertTrue(after.contains("KEEP" + kept), kept);
+        }
+        PdfReader reader = new PdfReader(data);
+        // Page 4 also paints with its first pattern before and after what is under the area.
+        assertEquals(Set.of("P0R1", "P1R1", "P2R1"), names(reader, 3, "Pattern"));
+        assertEquals(Set.of("P0", "P1R1", "P2R1"), names(reader, 4, "Pattern")); // a small cell that shows whole elsewhere
+        assertEquals(Set.of("G0R1", "G1"), names(reader, 5, "ExtGState"));
+        assertEquals(Set.of("Axial", "Steps"), names(reader, 7, "Shading"));
+        assertEquals(1, ((PdfArray) reader.getPages().get(9).get("Annots")).size());
+    }
+
+    /** Text extraction follows a font that a graphics state sets, too. */
+    @Test
+    void aFontThatAGraphicsStateSets() throws Exception {
+        PdfReader reader = new PdfReader(Files.readAllBytes(SAMPLE.resolveSibling("hidden.pdf")));
+        List<String> chunks = TextExtractor.extractChunks(reader, reader.getPages().get(6)).stream()
+                .filter(c -> !c.text().equals("SECRET11")).map(c -> c.text() + " " + c.x() + " " + c.y()).toList();
+        assertEquals(List.of("SECRET10 55.0 80.0", "KEEP10 20.0 150.0"), chunks);
+    }
+
     @Test
     void textIsRemovedAndTheRestKeepsItsPlace() throws Exception {
         PdfReader original = new PdfReader(Files.readAllBytes(SAMPLE));
@@ -215,13 +268,13 @@ class RedactionTest {
         PdfDictionary resources = new PdfDictionary().put("XObject", new PdfDictionary().put("Me", looping));
         looping.getDictionary().put("Resources", resources);
         List<double[]> areas = List.of(new double[] {0, 0, 50, 50});
-        double[] identity = {1, 0, 0, 1, 0, 0};
-        Redactor.Result result = new Redactor(reader, areas, add, copied -> { })
-                .run("/Me Do".getBytes(StandardCharsets.ISO_8859_1), resources, identity);
+        double[] page = {0, 0, 100, 100};
+        Redactor.Result result = Redactor.redact(reader, "/Me Do".getBytes(StandardCharsets.ISO_8859_1), resources,
+                areas, add, copied -> { }, page).result();
         assertTrue(result.resources() != null && added.size() <= 20);
         for (String junk : List.of("BT ) Tj ET", "1 2 3 re f [ (a) TJ", "BI /W 1 ID \0", "q ".repeat(1000) + "QQQQQ")) {
-            new Redactor(reader, areas, add, copied -> { }).run(junk.getBytes(StandardCharsets.ISO_8859_1),
-                    new PdfDictionary(), identity);
+            Redactor.redact(reader, junk.getBytes(StandardCharsets.ISO_8859_1), new PdfDictionary(), areas, add,
+                    copied -> { }, page);
         }
     }
 

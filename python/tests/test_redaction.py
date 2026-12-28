@@ -2,6 +2,7 @@
 
 import hashlib
 import io
+import re
 from pathlib import Path
 
 import pypdf
@@ -18,6 +19,7 @@ AREAS = [(205, 716, 75, 12), (113, 697, 31.5, 10), (200, 590, 180, 105)]
 
 # The same bytes in the Java and .NET suites.
 REDACTED_SHA256 = "48e8b5fc66e358ef88b1d5fd68ce308abbf83da85ed3ba86082de3c30d645417"
+HIDDEN_SHA256 = "68058197f2addcac954c417b06e66f7edbdfb38b1517a06877c5a33931abd09b"
 
 
 def redacted() -> bytes:
@@ -61,6 +63,31 @@ def _objects(reader):
 
 def test_identical_across_languages():
     assert hashlib.sha256(redacted()).hexdigest() == REDACTED_SHA256
+
+
+def test_what_the_content_does_not_draw_itself():
+    """Patterns, soft masks, gradients, clips and annotations that hold a secret: see make_hidden.py."""
+    original = SAMPLE.with_name("hidden.pdf").read_bytes()
+    editor = Editor(PdfReader(original))
+    for index in range(editor.page_count):
+        editor.page(index).redact(50, 50, 50, 50)
+    data = editor.to_bytes()
+    assert hashlib.sha256(data).hexdigest() == HIDDEN_SHA256
+    before, after = all_bytes(original), all_bytes(data)
+    for secret in (b"SECRET", b"SEC\0\0\0RET", b"60.125", b"90.125"):  # words, a mesh, and corners of clips
+        assert secret in before and secret not in after
+    assert sorted(set(re.findall(rb"KEEP\d\d", after))) == sorted(set(re.findall(rb"KEEP\d\d", before)))
+    reader = PdfReader(data)
+
+    def names(page, kind):
+        return set(reader.resolve(reader.resolve(reader.pages[page]["Resources"])[kind]))
+
+    # Page 4 also paints with its first pattern before and after what is under the area.
+    assert names(3, "Pattern") == {"P0R1", "P1R1", "P2R1"}
+    assert names(4, "Pattern") == {"P0", "P1R1", "P2R1"}  # a small cell that shows whole elsewhere
+    assert names(5, "ExtGState") == {"G0R1", "G1"}
+    assert names(7, "Shading") == {"Axial", "Steps"}
+    assert len(reader.pages[9]["Annots"]) == 1
 
 
 def test_text_is_removed_and_the_rest_keeps_its_place():

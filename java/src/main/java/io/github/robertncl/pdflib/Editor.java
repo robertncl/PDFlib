@@ -587,25 +587,10 @@ public final class Editor implements PageOwner {
             Set<Integer> removed) {
         List<double[]> areas = page.redactions;
         List<PdfObject> kept = new ArrayList<>();
+        List<Map<PdfArray, double[]>> seen = List.of(new IdentityHashMap<>(), new IdentityHashMap<>());
         for (PdfObject entry : annots) {
-            if (!(current.apply(entry) instanceof PdfDictionary annot)
-                    || !(reader.resolve(annot.get("Rect")) instanceof PdfArray rect) || rect.size() != 4) {
-                kept.add(entry);
-                continue;
-            }
-            Double[] nums = new Double[4];
-            boolean all = true;
-            for (int i = 0; i < 4; i++) {
-                nums[i] = number(reader.resolve(rect.items().get(i)));
-                all &= nums[i] != null;
-            }
-            if (!all) {
-                kept.add(entry);
-                continue;
-            }
-            double[] box = {Math.min(nums[0], nums[2]), Math.min(nums[1], nums[3]), Math.max(nums[0], nums[2]),
-                Math.max(nums[1], nums[3])};
-            if (Redactor.hits(box, areas)) {
+            if (current.apply(entry) instanceof PdfDictionary annot && Redactor.annotationBoxes(reader, annot, seen).stream()
+                    .anyMatch(box -> Redactor.hits(box, areas))) {
                 if (new PdfName("Widget").equals(annot.get("Subtype"))) {
                     throw new IllegalStateException("a form field lies under a redaction area on page "
                             + (page.getIndex() + 1) + ": flatten the form (flattenFields), save, then redact");
@@ -630,9 +615,10 @@ public final class Editor implements PageOwner {
             out.add(entry);
         }
         PdfDictionary resources = inherited(reader, d, "Resources") instanceof PdfDictionary r ? r : null;
-        Redactor redactor = new Redactor(reader, areas, c::add, copies::count);
-        Redactor.Result result = redactor.run(TextExtractor.pageContent(reader, d), resources, TextExtractor.IDENTITY);
-        redactors.put(page.ref().getNumber(), redactor.traces); // its decoded images and fonts are not kept
+        Redactor.Page redacted = Redactor.redact(reader, TextExtractor.pageContent(reader, d), resources, areas, c::add,
+                copies::count, page.getBox());
+        Redactor.Result result = redacted.result();
+        redactors.put(page.ref().getNumber(), redacted.traces());
         d.put("Contents", c.add(new PdfStream(Filters.flateEncode(result.content()),
                 new PdfDictionary().put("Filter", new PdfName("FlateDecode")))));
         if (result.resources() != null) {

@@ -9,7 +9,7 @@ from pdflib import text as text_module
 from pdflib._cmap import CMap, code_key
 from pdflib._glyph_names import glyph_text
 from pdflib.objects import PdfDictionary, PdfInteger, PdfString
-from pdflib.text import TextChunk, parse_content
+from pdflib.text import TextChunk, extract_chunks, parse_content
 from test_shared_objects import pdf, stream
 
 TESTDATA = Path(__file__).resolve().parents[2] / "testdata"
@@ -182,6 +182,12 @@ def test_type3_font_matrix_scales_widths():
     chunk = reader.extract_chunks(0)[0]
     assert chunk.text == "AB"
     assert chunk.end_x == pytest.approx(20.0)  # two glyphs, each 100 * 0.01 * 10 points wide
+
+
+def test_a_font_that_a_graphics_state_sets():
+    reader = PdfReader((Path(__file__).parent.parent.parent / "testdata" / "redaction" / "hidden.pdf").read_bytes())
+    chunks = extract_chunks(reader, reader.pages[6])
+    assert [(c.text, c.x, c.y) for c in chunks if c.text != "SECRET11"] == [("SECRET10", 55, 80), ("KEEP10", 20, 150)]
 
 
 def test_how_large_type_and_its_spaces_are():

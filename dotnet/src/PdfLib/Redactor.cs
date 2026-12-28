@@ -8,19 +8,43 @@ namespace PdfLib;
 /// place; images have the pixels under an area set to zero when they can be decoded (8-bit gray,
 /// RGB or CMYK), and are removed whole otherwise, as inline images are; subpaths under an area are
 /// removed, except that filled rectangles that are not rotated or skewed keep the parts outside the
-/// areas; forms that reach into an area are rewritten as new copies. See
+/// areas; forms that reach into an area are rewritten as new copies, and so are the forms that soft
+/// masks are made of and the cells of tiling patterns that paint under an area, unless a whole cell
+/// shows elsewhere in what they paint (what the page paints elsewhere with such a pattern gets a copy
+/// without what is under the areas too); gradients are clipped to what is outside the areas, and removed
+/// whole if they can be a picture; subpaths of a clip that lie inside an area are removed. See
 /// <see cref="EditPage.Redact"/>.
 /// </summary>
 internal sealed class Redactor
 {
     private static readonly double[] Everywhere =
         { double.NegativeInfinity, double.NegativeInfinity, double.PositiveInfinity, double.PositiveInfinity };
+    private static readonly double[] Nowhere =
+        { double.PositiveInfinity, double.PositiveInfinity, double.NegativeInfinity, double.NegativeInfinity };
     private static readonly HashSet<string> Paint = new() { "S", "s", "f", "F", "f*", "B", "B*", "b", "b*", "n" };
     private static readonly HashSet<string> Strokes = new() { "S", "s", "B", "B*", "b", "b*" };
-    private static readonly HashSet<string> FillsOnly = new() { "f", "F", "f*" };
+    private static readonly HashSet<string> Fills = new() { "f", "F", "f*", "B", "B*", "b", "b*" };
+
+    /// <summary>The resources that content uses, and gets others in place of.</summary>
+    private static readonly string[] Kinds = { "XObject", "Pattern", "ExtGState", "Shading" };
+
+    /// <summary>A gradient that nothing clips is clipped to this far from the origin.</summary>
+    private const double Far = 100_000;
+
+    /// <summary>The cell of a pattern that is under the areas more often than this is emptied.</summary>
+    private const int MaxCells = 16;
+
+    /// <summary>
+    /// How often a page is done, to find the patterns that something is removed from after they are used as they are.
+    /// </summary>
+    private const int MaxPasses = 4;
+
+    /// <summary>A matrix, and whether all of the copy that it is for shows.</summary>
+    private readonly record struct MatrixKey(bool Clear, double A, double B, double C, double D, double E, double F);
 
     private readonly PdfReader _reader;
     private readonly List<double[]> _areas;
+    private readonly double[] _page; // the part of the page that shows
     private readonly Func<PdfObject, PdfReference> _add;
     private readonly Action<PdfObject> _copied;
     private readonly TextExtractor.Extractor _extractor; // fonts, decoded forms and the limits on work
@@ -32,8 +56,18 @@ internal sealed class Redactor
     private readonly PageImage.Lookups _lookups = new();
     // Copies made, by stream and matrix: an image or form drawn again the same way is copied once
     // (null: drawn no more).
-    private readonly Dictionary<PdfStream, Dictionary<(double, double, double, double, double, double), PdfReference?>> _copies =
+    private readonly Dictionary<PdfStream, Dictionary<MatrixKey, PdfReference?>> _copies =
         new(ReferenceEqualityComparer.Instance);
+    // Copies of patterns by the cells under the areas, and of graphics states by the matrix (null: nothing in
+    // them is under the areas).
+    private readonly Dictionary<PdfObject, Dictionary<string, PdfReference?>> _cells = new(ReferenceEqualityComparer.Instance);
+    private readonly Dictionary<PdfDictionary, Dictionary<MatrixKey, PdfReference?>> _states =
+        new(ReferenceEqualityComparer.Instance);
+    // Patterns and meshes that something was removed from, and those used as they are. One that is used as it is
+    // before something is removed from it means that the page has to be done again.
+    private readonly HashSet<PdfObject> _found;
+    private readonly HashSet<PdfObject> _plain = new(ReferenceEqualityComparer.Instance);
+    private bool _again;
 
     /// <summary>Entries of property lists (14.6) and structure elements (14.7.2) that can repeat their content.</summary>
     internal static readonly string[] Words = { "Alt", "ActualText", "E", "T", "Contents", "Phoneme", "AF" };
@@ -52,7 +86,7 @@ internal sealed class Redactor
 
     private readonly List<Mark> _marks = new(); // open now, through the forms being rewritten
     private int _removals; // how often something was removed
-    private readonly Dictionary<PdfStream, HashSet<(double, double, double, double, double, double)>> _emptied =
+    private readonly Dictionary<PdfStream, HashSet<MatrixKey>> _emptied =
         new(ReferenceEqualityComparer.Instance); // the copies that something was removed from
 
     /// <summary>What redacting a page leaves to do in the structure tree.</summary>
@@ -116,12 +150,34 @@ internal sealed class Redactor
     internal readonly record struct Result(byte[] Content, PdfDictionary? Resources);
 
     /// <summary>
+    /// The content of a page, which shows in <paramref name="page"/>, without what lies in <paramref name="areas"/>;
+    /// and what to do in the structure tree.
+    /// </summary>
+    internal static (Result Result, Traces Found) Redact(PdfReader reader, byte[] data, PdfDictionary? resources,
+        List<double[]> areas, Func<PdfObject, PdfReference> add, Action<PdfObject> copied, double[] page)
+    {
+        var found = new HashSet<PdfObject>(ReferenceEqualityComparer.Instance);
+        for (int pass = 1; ; pass++) // decoded images and fonts are not kept for the next page
+        {
+            var redactor = new Redactor(reader, areas, add, copied, page, found);
+            Result result = redactor.Run(data, resources, TextExtractor.Identity, Everywhere, true);
+            if (!redactor._again || pass == MaxPasses)
+            {
+                return (result, redactor.Found);
+            }
+        }
+    }
+
+    /// <summary>
     /// <paramref name="add"/> makes an object of the new file, and <paramref name="copied"/> counts what is
     /// copied from the old one: many copies can be made of one big object.
     /// </summary>
-    internal Redactor(PdfReader reader, List<double[]> areas, Func<PdfObject, PdfReference> add, Action<PdfObject> copied)
+    private Redactor(PdfReader reader, List<double[]> areas, Func<PdfObject, PdfReference> add, Action<PdfObject> copied,
+        double[] page, HashSet<PdfObject> found)
     {
+        _found = found;
         _reader = reader;
+        _page = page;
         _areas = areas;
         _add = add;
         _copied = copied;
@@ -234,6 +290,17 @@ internal sealed class Redactor
         return pieces;
     }
 
+    /// <summary>The bounds of two rectangles.</summary>
+    private static double[] Around(double[] a, double[] b) =>
+        new[] { Math.Min(a[0], b[0]), Math.Min(a[1], b[1]), Math.Max(a[2], b[2]), Math.Max(a[3], b[3]) };
+
+    /// <summary>Where two rectangles overlap: of no size if they do not.</summary>
+    private static double[] Meet(double[] a, double[] b)
+    {
+        double x0 = Math.Max(a[0], b[0]), y0 = Math.Max(a[1], b[1]);
+        return new[] { x0, y0, Math.Max(x0, Math.Min(a[2], b[2])), Math.Max(y0, Math.Min(a[3], b[3])) };
+    }
+
     private static string Num(double value) => PdfReal.Format(value);
 
     private static byte[] Ascii(string text) => Encoding.Latin1.GetBytes(text);
@@ -251,30 +318,51 @@ internal sealed class Redactor
         }
     }
 
-    private readonly record struct Saved(double[] Ctm, TextExtractor.TextState Text, double LineWidth);
+    private readonly record struct Saved(double[] Ctm, TextExtractor.TextState Text, double LineWidth, double[] Visible,
+        bool Clear, Ink? Fill, Ink? Stroke);
 
-    /// <summary>The names of the XObjects that a content stream draws in place of its own.</summary>
+    /// <summary>
+    /// A pattern to paint with. Its operation is written when something is painted with it: <c>Written</c> is the
+    /// pattern the content written so far has set. <c>Before</c> are the operands before the name: the color of an
+    /// uncolored pattern. <c>Number</c> is that of its object.
+    /// </summary>
+    private sealed record Ink(string Name, byte[] Before, string Op, PdfObject Pattern, int Number, string? Written);
+
+    /// <summary>
+    /// What stays painted of a path: the bounds of its parts, and whether it fills them and all of them shows.
+    /// </summary>
+    private sealed record Left(List<double[]> Pieces, bool Exact);
+
+    /// <summary>The resources of one kind, such as XObjects, that a content stream uses, and those in place of its own.</summary>
     private sealed class Names
     {
-        private readonly PdfDictionary _taken;
         private readonly HashSet<string> _new = new();
         private readonly Dictionary<int, string> _names = new(); // by object number
         private readonly Dictionary<string, int> _last = new(); // the last number given to each name of the content's own
 
-        internal Names(PdfObject? taken)
+        internal Names(PdfObject? own)
         {
-            _taken = taken as PdfDictionary ?? new PdfDictionary();
+            Own = own as PdfDictionary ?? new PdfDictionary();
         }
+
+        internal PdfDictionary Own { get; }
+
+        internal HashSet<string> Kept { get; } = new(); // still used as they are
+
+        internal HashSet<string> Dropped { get; } = new(); // used no more, or replaced by copies
 
         internal List<(string Name, PdfReference Reference)> Added { get; } = new();
 
-        /// <summary>The name of <paramref name="reference"/>, which is drawn in place of <paramref name="name"/>.</summary>
+        /// <summary>Notes that <paramref name="name"/> is used no more if another one, or null, is used in its place.</summary>
+        internal void Use(string name, string? now) => (name == now ? Kept : Dropped).Add(name);
+
+        /// <summary>The name of <paramref name="reference"/>, which is used in place of <paramref name="name"/>.</summary>
         internal string Of(string name, PdfReference reference)
         {
             if (!_names.TryGetValue(reference.Number, out string? found))
             {
                 int number = _last.GetValueOrDefault(name) + 1;
-                while (_taken.ContainsKey(name + "R" + number) || _new.Contains(name + "R" + number))
+                while (Own.ContainsKey(name + "R" + number) || _new.Contains(name + "R" + number))
                 {
                     number++;
                 }
@@ -289,12 +377,16 @@ internal sealed class Redactor
 
     // -- content -------------------------------------------------------------------
 
-    internal Result Run(byte[] data, PdfDictionary? resources, double[] ctm)
+    /// <summary>
+    /// Content that shows in <paramref name="visible"/> only, and in all of it if it is <paramref name="clear"/>.
+    /// </summary>
+    private Result Run(byte[] data, PdfDictionary? resources, double[] ctm, double[] visible, bool clear)
     {
         var output = new MemoryStream();
-        var names = new Names(_reader.Resolve(resources?.Get("XObject")));
-        var keptNames = new HashSet<string>();
-        var droppedNames = new HashSet<string>();
+        Names[] names = Kinds.Select(kind => new Names(_reader.Resolve(resources?.Get(kind)))).ToArray();
+        (Names xobjects, Names patterns, Names states, Names shadings) = (names[0], names[1], names[2], names[3]);
+        double[] origin = ctm; // where patterns start (8.7.3.1)
+        Ink? fill = null, stroke = null;
         var stack = new Stack<Saved>();
         var ts = new TextExtractor.TextState();
         double[] tm = TextExtractor.Identity;
@@ -302,6 +394,7 @@ internal sealed class Redactor
         double[]? loose = null; // how far from there text may be, if something before it has no known width
         double lineWidth = 1;
         var path = new List<Subpath>();
+        (double X, double Y)? corner = null; // where a path goes on after a rectangle
         byte[] clip = Array.Empty<byte>();
         int start = _marks.Count;
         var listed = new List<Mark>(); // marked content with property lists, in this content
@@ -321,6 +414,10 @@ internal sealed class Redactor
                     path.Add(new Subpath(ctm));
                 }
                 Subpath sub = path[^1];
+                if (sub.Raw.Count == 0 && path.Count > 1 && op is not ("m" or "re") && corner is { } from)
+                {
+                    sub.Points.Add(from);
+                }
                 sub.Raw.Add(raw);
                 var coords = new List<double>();
                 foreach (PdfObject arg in args)
@@ -339,6 +436,7 @@ internal sealed class Redactor
                         sub.Points.Add(Apply(ctm, cx, cy));
                     }
                     sub.Rect = new[] { x, y, w, h };
+                    corner = sub.Points[0];
                     path.Add(new Subpath(ctm)); // a rectangle closes its subpath (8.5.2.1)
                 }
                 else
@@ -357,7 +455,28 @@ internal sealed class Redactor
             }
             if (Paint.Contains(op))
             {
-                output.Write(PaintPath(op, raw, path, clip, lineWidth));
+                var (painted, touched, pieces) = PaintPath(op, raw, path, clip, lineWidth);
+                Ink? filling = Fills.Contains(op) ? fill : null, stroking = Strokes.Contains(op) ? stroke : null;
+                if (filling is not null || stroking is not null)
+                {
+                    Left? left = pieces.Count == 0 && !ReferenceEquals(touched, Nowhere) ? null
+                        : new Left(pieces.Select(piece => Meet(piece, visible)).ToList(),
+                            clear && !Strokes.Contains(op) && Lone(path) is not null);
+                    if (filling is not null)
+                    {
+                        fill = SetInk(filling, touched, left, origin, patterns, output);
+                    }
+                    if (stroking is not null)
+                    {
+                        stroke = SetInk(stroking, touched, left, origin, patterns, output);
+                    }
+                }
+                output.Write(painted);
+                if (clip.Length > 0 && path.Any(sub => sub.Points.Count > 0))
+                {
+                    visible = Meet(visible, path.Select(sub => Reach(sub, 0)).Aggregate(Around));
+                    clear = clear && Lone(path) is not null;
+                }
                 path = new List<Subpath>();
                 clip = Array.Empty<byte>();
                 continue;
@@ -372,7 +491,7 @@ internal sealed class Redactor
                 case "q":
                     if (stack.Count < TextExtractor.MaxStateDepth)
                     {
-                        stack.Push(new Saved(ctm, ts.Copy(), lineWidth));
+                        stack.Push(new Saved(ctm, ts.Copy(), lineWidth, visible, clear, fill, stroke));
                     }
                     break;
                 case "Q":
@@ -381,7 +500,8 @@ internal sealed class Redactor
                         Saved saved = stack.Pop();
                         ctm = saved.Ctm;
                         ts = saved.Text;
-                        lineWidth = saved.LineWidth;
+                        (lineWidth, visible, clear) = (saved.LineWidth, saved.Visible, saved.Clear);
+                        (fill, stroke) = (saved.Fill, saved.Stroke);
                     }
                     break;
                 case "cm":
@@ -394,6 +514,39 @@ internal sealed class Redactor
                     if (args.Count > 0 && TextExtractor.Number(args[^1]) is double width)
                     {
                         lineWidth = width;
+                    }
+                    break;
+                case "g" or "rg" or "k" or "cs" or "sc" or "scn": // the color to fill with (8.6.8)
+                    fill = op == "scn" ? PatternInk(args, op, patterns) : null;
+                    if (fill is not null)
+                    {
+                        continue;
+                    }
+                    break;
+                case "G" or "RG" or "K" or "CS" or "SC" or "SCN": // and to stroke with
+                    stroke = op == "SCN" ? PatternInk(args, op, patterns) : null;
+                    if (stroke is not null)
+                    {
+                        continue;
+                    }
+                    break;
+                case "gs":
+                    if (_extractor.GraphicsState(resources, args) is { } state)
+                    {
+                        _extractor.SetFont(ts, state);
+                        lineWidth = TextExtractor.Number(_reader.Resolve(state.Get("LW"))) ?? lineWidth;
+                        clear = clear && _reader.Resolve(state.Get("SMask")) is not PdfDictionary;
+                        if (!SetState(((PdfName)args[^1]).Value, state, resources, ctm, states, output))
+                        {
+                            continue;
+                        }
+                    }
+                    break;
+                case "sh":
+                    if (args.Count > 0 && args[^1] is PdfName shadingName)
+                    {
+                        Shade(raw, shadingName.Value, ctm, visible, shadings, output);
+                        continue;
                     }
                     break;
                 case "BT":
@@ -490,6 +643,8 @@ internal sealed class Redactor
                         items = new[] { args[^1] };
                     }
                     (tm, loose, byte[]? replaced) = Show(items, ts, tm, loose, ctm);
+                    (fill, stroke) = SetInks(fill, stroke, replaced is not null, origin, patterns, output,
+                        replaced is null || replaced.Contains((byte)'<'));
                     if (replaced is null)
                     {
                         output.Write(raw);
@@ -505,14 +660,11 @@ internal sealed class Redactor
                 case "Do":
                     if (args.Count > 0 && args[^1] is PdfName name)
                     {
-                        string? kept = XObject(resources, name.Value, ctm, names);
-                        if (kept == name.Value)
+                        string? kept = XObject(resources, name.Value, ctm, xobjects, visible, clear);
+                        xobjects.Use(name.Value, kept);
+                        if (TakesColor(_reader.Resolve(xobjects.Own.Get(name.Value))))
                         {
-                            keptNames.Add(kept);
-                        }
-                        else
-                        {
-                            droppedNames.Add(name.Value);
+                            (fill, stroke) = SetInks(fill, stroke, kept != name.Value, origin, patterns, output, kept is not null);
                         }
                         if (kept is not null)
                         {
@@ -526,6 +678,10 @@ internal sealed class Redactor
                     {
                         Removed();
                         continue;
+                    }
+                    if (args.Count > 0 && args[0] is PdfDictionary image && (IsTrue(image.Get("IM")) || IsTrue(image.Get("ImageMask"))))
+                    {
+                        (fill, stroke) = SetInks(fill, stroke, false, origin, patterns, output, true);
                     }
                     break;
                 case "BMC" or "BDC":
@@ -555,27 +711,33 @@ internal sealed class Redactor
         _marks.RemoveRange(start, _marks.Count - start);
         var newLists = new List<(string Name, string NewName)>(); // stripped property lists
         byte[] content = StripMarks(output.ToArray(), listed, keptLists, resources, newLists);
-        droppedNames.ExceptWith(keptNames);
-        if (names.Added.Count == 0 && droppedNames.Count == 0 && newLists.Count == 0)
+        foreach (Names used in names)
+        {
+            used.Dropped.ExceptWith(used.Kept);
+        }
+        if (names.All(used => used.Added.Count == 0 && used.Dropped.Count == 0) && newLists.Count == 0)
         {
             return new Result(content, null);
         }
         // What is drawn no more leaves the resources, so that it leaves the file too (unless
         // something else still uses it).
         PdfDictionary changed = resources is not null ? CountedCopy(resources) : new PdfDictionary();
-        if (names.Added.Count > 0 || droppedNames.Count > 0)
+        foreach ((string kind, Names used) in Kinds.Zip(names))
         {
-            PdfDictionary xobjects = _reader.Resolve(changed.Get("XObject")) is PdfDictionary existing
-                ? CountedCopy(existing) : new PdfDictionary();
-            foreach (string name in droppedNames)
+            if (used.Added.Count == 0 && used.Dropped.Count == 0)
             {
-                xobjects.Remove(name);
+                continue;
             }
-            foreach (var (name, reference) in names.Added)
+            PdfDictionary entries = CountedCopy(used.Own);
+            foreach (string name in used.Dropped)
             {
-                xobjects.Set(name, reference);
+                entries.Remove(name);
             }
-            changed.Set("XObject", xobjects);
+            foreach (var (name, reference) in used.Added)
+            {
+                entries.Set(name, reference);
+            }
+            changed.Set(kind, entries);
         }
         if (newLists.Count > 0)
         {
@@ -662,18 +824,485 @@ internal sealed class Redactor
         return copy;
     }
 
+    // -- patterns, masks and gradients -------------------------------------------------
+
+    private bool IsTrue(PdfObject? value) => _reader.Resolve(value) is PdfBoolean { Value: true };
+
+    private Ink? PatternInk(IReadOnlyList<PdfObject> args, string op, Names patterns)
+    {
+        if (args.Count == 0 || args[^1] is not PdfName name)
+        {
+            return null;
+        }
+        PdfObject? reference = patterns.Own.Get(name.Value);
+        PdfObject pattern = _reader.Resolve(reference);
+        if (pattern is not (PdfStream or PdfDictionary))
+        {
+            return null;
+        }
+        var before = new MemoryStream();
+        foreach (PdfObject arg in args.Take(args.Count - 1))
+        {
+            before.Write(arg.ToBytes());
+            before.WriteByte((byte)' ');
+        }
+        return new Ink(name.Value, before.ToArray(), op, pattern, reference is PdfReference r ? r.Number : -1, null);
+    }
+
+    /// <summary>What painting a subpath can touch.</summary>
+    private static double[] Reach(Subpath sub, double lineWidth)
+    {
+        if (sub.Points.Count == 0)
+        {
+            return Nowhere;
+        }
+        double[] m = sub.Ctm;
+        double margin = lineWidth != 0 ? lineWidth / 2
+            * Math.Max(Math.Max(TextExtractor.Length(m[0], m[1]), TextExtractor.Length(m[2], m[3])), 1e-9) : 0;
+        double[] b = double.IsFinite(margin) ? Bounds(sub.Points) : Everywhere;
+        return ReferenceEquals(b, Everywhere) ? b : new[] { b[0] - margin, b[1] - margin, b[2] + margin, b[3] + margin };
+    }
+
+    /// <summary>The rectangle that a path is, if it is one that is not rotated or skewed; or null.</summary>
+    private static Subpath? Lone(List<Subpath> path)
+    {
+        Subpath? found = null;
+        foreach (Subpath sub in path.Where(sub => sub.Raw.Count > 0))
+        {
+            if (found is not null || sub.Rect is null || Math.Abs(sub.Ctm[1]) >= 1e-9 || Math.Abs(sub.Ctm[2]) >= 1e-9)
+            {
+                return null;
+            }
+            found = sub;
+        }
+        return found;
+    }
+
+    /// <summary>Whether an XObject paints with the color that is set where it is drawn.</summary>
+    private bool TakesColor(PdfObject xobject) => xobject is PdfStream stream
+        && (new PdfName("Form").Equals(stream.Dictionary.Get("Subtype")) || IsTrue(stream.Dictionary.Get("ImageMask")));
+
+    /// <summary>
+    /// Sets both patterns for text or an XObject; <paramref name="hit"/> if some of it is under the areas, and
+    /// <paramref name="isLeft"/> if some is not.
+    /// </summary>
+    private (Ink? Fill, Ink? Stroke) SetInks(Ink? fill, Ink? stroke, bool hit, double[] origin, Names patterns,
+        MemoryStream output, bool isLeft)
+    {
+        double[]? region = hit ? null : Nowhere;
+        Left? left = isLeft ? new Left(new(), false) : null;
+        fill = fill is not null ? SetInk(fill, region, left, origin, patterns, output) : null;
+        stroke = stroke is not null ? SetInk(stroke, region, left, origin, patterns, output) : null;
+        return (fill, stroke);
+    }
+
+    /// <summary>
+    /// The pattern to paint with; writes the operation that sets it if it is not set. What was painted under the
+    /// areas is in <paramref name="region"/>: nowhere, or not known if it is null. <paramref name="left"/> is what
+    /// stays painted, if any does.
+    /// </summary>
+    private Ink SetInk(Ink ink, double[]? region, Left? left, double[] origin, Names patterns, MemoryStream output)
+    {
+        bool hit = !ReferenceEquals(region, Nowhere);
+        string name = ink.Name;
+        PdfObject? picture = PictureOf(ink.Pattern);
+        if (picture is not null && (hit || _found.Contains(picture)))
+        {
+            PdfReference? copy = Pattern(ink, picture, hit ? region : null, left, origin, hit);
+            if (copy is not null && left is not null)
+            {
+                name = patterns.Of(ink.Name, copy);
+            }
+        }
+        else if (picture is not null)
+        {
+            _plain.Add(picture);
+        }
+        if (left is null)
+        {
+            patterns.Dropped.Add(ink.Name);
+            return ink;
+        }
+        patterns.Use(ink.Name, name);
+        if (name == ink.Written)
+        {
+            return ink;
+        }
+        byte[] written = new PdfName(name).ToBytes();
+        _extractor.Count((ink.Before.Length + written.Length + ink.Op.Length + 2) / 8); // it can be set again after each Q
+        output.Write(ink.Before);
+        output.Write(written);
+        output.Write(Ascii(" " + ink.Op + "\n"));
+        return ink with { Written = name };
+    }
+
+    /// <summary>
+    /// What can hold a picture in a pattern: a cell or a mesh; null for a gradient, as the path that it paints is cut
+    /// or removed.
+    /// </summary>
+    private PdfObject? PictureOf(PdfObject pattern)
+    {
+        if (pattern is PdfStream)
+        {
+            return pattern;
+        }
+        PdfObject shading = _reader.Resolve(((PdfDictionary)pattern).Get("Shading"));
+        return CanBePicture(shading) ? shading : null;
+    }
+
+    /// <summary>Notes that something is removed from a pattern or mesh.</summary>
+    private void FoundIn(PdfObject picture) => _again |= _found.Add(picture) && _plain.Contains(picture);
+
+    /// <summary>
+    /// The copy to use in place of a pattern; null if nothing in it is only under the areas. It is <paramref name="hit"/>
+    /// if what it paints is under them, or it was elsewhere.
+    /// </summary>
+    private PdfReference? Pattern(Ink ink, PdfObject picture, double[]? region, Left? left, double[] origin, bool hit)
+    {
+        List<(double X, double Y)>? cells = null;
+        double[] matrix = TextExtractor.Identity, box = Nowhere, step = new double[2];
+        if (ink.Pattern is PdfStream stream)
+        {
+            matrix = TextExtractor.Multiply(TextExtractor.FormMatrix(_reader, stream), origin);
+            if (Invert(matrix) is { } inverse && Corners(_reader, stream.Dictionary.Get("BBox")) is { } own
+                && TextExtractor.Number(_reader.Resolve(stream.Dictionary.Get("XStep"))) is double xStep && xStep != 0
+                && TextExtractor.Number(_reader.Resolve(stream.Dictionary.Get("YStep"))) is double yStep && yStep != 0)
+            {
+                box = own;
+                step = new[] { Math.Abs(xStep), Math.Abs(yStep) };
+                cells = CellsHit(box, step, inverse, region);
+                if (cells is null && !hit)
+                {
+                    return null; // it repeats too often to be only there
+                }
+                // Small cells need only fit in the bounds of what is painted.
+                if (left is not null && (left.Exact || cells is null) && Shows(box, step, matrix, inverse, left.Pieces))
+                {
+                    return null;
+                }
+            }
+        }
+        string key = cells is null ? "" : string.Join(' ', matrix.Concat(cells.SelectMany(cell => new[] { cell.X, cell.Y }))
+            .Select(v => BitConverter.DoubleToInt64Bits(v + 0.0)));
+        if (!_cells.TryGetValue(ink.Pattern, out var made))
+        {
+            _cells[ink.Pattern] = made = new();
+        }
+        if (!made.TryGetValue(key, out PdfReference? copy))
+        {
+            made[key] = copy = Cell(ink, matrix, box, step, cells);
+        }
+        if (copy is not null)
+        {
+            FoundIn(picture);
+        }
+        return copy;
+    }
+
+    /// <summary>A rectangle's corners, the lower left one first; null if it is none.</summary>
+    private static double[]? Corners(PdfReader reader, PdfObject? value)
+    {
+        if (reader.Resolve(value) is not PdfArray { Count: 4 } array)
+        {
+            return null;
+        }
+        double?[] v = array.Select(item => TextExtractor.Number(reader.Resolve(item))).ToArray();
+        return v[0] is double a && v[1] is double b && v[2] is double c && v[3] is double d
+            ? new[] { Math.Min(a, c), Math.Min(b, d), Math.Max(a, c), Math.Max(b, d) } : null;
+    }
+
+    /// <summary>Whether a shading is made of a mesh (a stream), or of a table with two inputs (8.7.4.5).</summary>
+    private bool CanBePicture(PdfObject? value)
+    {
+        PdfObject shading = _reader.Resolve(value);
+        if (shading is not PdfDictionary d || TextExtractor.Number(_reader.Resolve(d.Get("ShadingType"))) != 1)
+        {
+            return shading is PdfStream;
+        }
+        PdfObject function = _reader.Resolve(d.Get("Function"));
+        return (function as IEnumerable<PdfObject> ?? new[] { function }).Any(item => _reader.Resolve(item) is PdfStream table
+            && TextExtractor.Number(_reader.Resolve(table.Dictionary.Get("FunctionType"))) == 0);
+    }
+
+    /// <summary>Whether a whole cell shows in one of the pieces, by the cells around its middle.</summary>
+    private bool Shows(double[] box, double[] step, double[] matrix, double[] inverse, List<double[]> pieces)
+    {
+        _extractor.Count(pieces.Count);
+        foreach (double[] all in pieces)
+        {
+            double[] piece = Meet(all, _page);
+            (double x, double y) = Apply(inverse, (piece[0] + piece[2]) / 2, (piece[1] + piece[3]) / 2);
+            double i = Math.Floor((x - box[0]) / step[0]), j = Math.Floor((y - box[1]) / step[1]);
+            if (!double.IsFinite(i) || !double.IsFinite(j))
+            {
+                continue;
+            }
+            for (int di = -1; di <= 1; di++)
+            {
+                for (int dj = -1; dj <= 1; dj++)
+                {
+                    double[] place = TextExtractor.Multiply(
+                        TextExtractor.Translate((i + di) * step[0], (j + dj) * step[1]), matrix);
+                    double[] cell = Box(place, box[0], box[1], box[2], box[3]);
+                    if (piece[0] <= cell[0] && piece[1] <= cell[1] && cell[2] <= piece[2] && cell[3] <= piece[3])
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// The cells, by column and row, that an area touches in <paramref name="region"/>; null if there are too many.
+    /// </summary>
+    private List<(double X, double Y)>? CellsHit(double[] box, double[] step, double[] inverse, double[]? region)
+    {
+        var cells = new List<(double X, double Y)>();
+        foreach (double[] each in _areas)
+        {
+            if (region is not null && !Hits(region, new List<double[]> { each }))
+            {
+                continue;
+            }
+            double[] area = region is not null ? Meet(region, each) : each;
+            double[] on = Box(inverse, area[0], area[1], area[2], area[3]);
+            double[] ends =
+            {
+                (on[0] - box[2]) / step[0], (on[2] - box[0]) / step[0], (on[1] - box[3]) / step[1], (on[3] - box[1]) / step[1],
+            };
+            if (!ends.All(double.IsFinite))
+            {
+                return null;
+            }
+            double i0 = Math.Ceiling(ends[0]), j0 = Math.Ceiling(ends[2]);
+            double columns = Math.Floor(ends[1]) - i0 + 1, rows = Math.Floor(ends[3]) - j0 + 1;
+            if (columns * rows > MaxCells)
+            {
+                return null;
+            }
+            for (int j = 0; j < (int)rows; j++)
+            {
+                for (int i = 0; i < (int)columns; i++)
+                {
+                    (double, double) cell = (i0 + i + 0.0, j0 + j + 0.0);
+                    if (!cells.Contains(cell))
+                    {
+                        cells.Add(cell);
+                    }
+                }
+            }
+            if (cells.Count > MaxCells)
+            {
+                return null;
+            }
+        }
+        return cells;
+    }
+
+    /// <summary>
+    /// A copy of a pattern without what is under the areas in <paramref name="cells"/>, or empty if that is null;
+    /// null if nothing is.
+    /// </summary>
+    private PdfReference? Cell(Ink ink, double[] matrix, double[] box, double[] step, List<(double X, double Y)>? cells)
+    {
+        if (ink.Pattern is not PdfStream stream)
+        {
+            // A mesh of colors, which can be a picture: a pattern that shows nothing.
+            Removed();
+            return _add(new PdfStream(Array.Empty<byte>(), new PdfDictionary().Set("Type", new PdfName("Pattern"))
+                .Set("PatternType", 1).Set("PaintType", 1).Set("TilingType", 1).Set("BBox", PdfArray.Of(0, 0, 1, 1))
+                .Set("XStep", 1).Set("YStep", 1).Set("Resources", new PdfDictionary())));
+        }
+        byte[]? data = cells is not null ? _extractor.Decoded(stream) : null;
+        var resources = _reader.Resolve(stream.Dictionary.Get("Resources")) as PdfDictionary;
+        if (data is null || resources is null || _forms.Contains(ink.Number) || _forms.Count >= TextExtractor.MaxFormDepth)
+        {
+            Removed();
+            data = Array.Empty<byte>();
+            resources = new PdfDictionary();
+        }
+        else
+        {
+            int before = _removals;
+            _forms.Push(ink.Number);
+            try
+            {
+                foreach ((double x, double y) in cells!)
+                {
+                    double[] place = TextExtractor.Multiply(TextExtractor.Translate(x * step[0], y * step[1]), matrix);
+                    Result result = Run(data, resources, place, Box(place, box[0], box[1], box[2], box[3]), false);
+                    data = result.Content;
+                    resources = result.Resources ?? resources;
+                }
+            }
+            finally
+            {
+                _forms.Pop();
+            }
+            if (_removals == before)
+            {
+                return null;
+            }
+        }
+        return _add(new PdfStream(Filters.FlateEncode(data), Fresh(stream).Set("Resources", resources)));
+    }
+
+    /// <summary>
+    /// Whether a graphics state can be used as it is. If its soft mask (11.6.5.2) draws under the areas, a copy is
+    /// used, and the operation is written.
+    /// </summary>
+    private bool SetState(string name, PdfDictionary state, PdfDictionary? resources, double[] ctm, Names names, MemoryStream output)
+    {
+        PdfReference? copy = null;
+        if (_reader.Resolve(state.Get("SMask")) is PdfDictionary mask && _reader.Resolve(mask.Get("G")) is PdfStream form)
+        {
+            double[] matrix = TextExtractor.Multiply(TextExtractor.FormMatrix(_reader, form), ctm);
+            if (Hits(FormBox(form, matrix), _areas))
+            {
+                MatrixKey? key = _reader.Resolve(form.Dictionary.Get("Resources")) is PdfDictionary ? CopyKey(matrix, false) : null;
+                if (!_states.TryGetValue(state, out var made))
+                {
+                    _states[state] = made = new();
+                }
+                if (key is null || !made.TryGetValue(key.Value, out copy))
+                {
+                    copy = Masked(state, mask, form, resources, matrix);
+                    if (key is not null)
+                    {
+                        made[key.Value] = copy;
+                    }
+                }
+            }
+        }
+        if (copy is null)
+        {
+            names.Kept.Add(name);
+            return true;
+        }
+        names.Dropped.Add(name);
+        output.Write(new PdfName(names.Of(name, copy)).ToBytes());
+        output.Write(Ascii(" gs\n"));
+        return false;
+    }
+
+    /// <summary>A copy of a graphics state whose soft mask is without what is under the areas; null if nothing is.</summary>
+    private PdfReference? Masked(PdfDictionary state, PdfDictionary mask, PdfStream form, PdfDictionary? resources, double[] matrix)
+    {
+        int before = _removals;
+        int number = mask.Get("G") is PdfReference r ? r.Number : -1;
+        PdfReference? drawn = null;
+        if (!_forms.Contains(number) && _forms.Count < TextExtractor.MaxFormDepth)
+        {
+            drawn = Form(form, number, _reader.Resolve(form.Dictionary.Get("Resources")), resources, matrix, false);
+            if (_removals == before)
+            {
+                return null;
+            }
+        }
+        // It cannot be read, or draws itself: it draws nothing.
+        drawn ??= _add(new PdfStream(Filters.FlateEncode(Array.Empty<byte>()), Fresh(form).Set("Resources", new PdfDictionary())));
+        PdfDictionary newState = CountedCopy(state);
+        return _add(newState.Set("SMask", CountedCopy(mask).Set("G", drawn)));
+    }
+
+    /// <summary>Writes the operation that paints a gradient, clipped to what is outside the areas.</summary>
+    private void Shade(byte[] raw, string name, double[] ctm, double[] visible, Names shadings, MemoryStream output)
+    {
+        PdfObject shading = _reader.Resolve(shadings.Own.Get(name));
+        bool picture = CanBePicture(shading);
+        if (!Hits(visible, _areas) && !(picture && _found.Contains(shading)))
+        {
+            if (picture)
+            {
+                _plain.Add(shading);
+            }
+            shadings.Kept.Add(name);
+            output.Write(raw);
+            output.WriteByte((byte)'\n');
+            return;
+        }
+        Removed();
+        if (picture)
+        {
+            FoundIn(shading);
+        }
+        double[]? inverse = Invert(ctm);
+        List<double[]> pieces = inverse is not null && !picture
+            ? Subtract(Meet(visible, new[] { -Far, -Far, Far, Far })) : new();
+        if (pieces.Count == 0)
+        {
+            shadings.Dropped.Add(name);
+            return;
+        }
+        shadings.Kept.Add(name);
+        _extractor.Count(4 * pieces.Count);
+        var clip = new StringBuilder("q\n");
+        foreach (double[] p in pieces)
+        {
+            foreach ((double px, double py, string op) in new[]
+                { (p[0], p[1], " m "), (p[2], p[1], " l "), (p[2], p[3], " l "), (p[0], p[3], " l h\n") })
+            {
+                (double x, double y) = Apply(inverse!, px, py);
+                clip.Append(Num(x)).Append(' ').Append(Num(y)).Append(op);
+            }
+        }
+        output.Write(Ascii(clip.Append("W n\n").ToString()));
+        output.Write(raw);
+        output.Write(Ascii("\nQ\n"));
+    }
+
     // -- paths ---------------------------------------------------------------------
 
-    private byte[] PaintPath(string op, byte[] raw, List<Subpath> path, byte[] clip, double lineWidth)
+    private static bool Starts(byte[] raw) => raw[^1] == 'm' || raw.Length > 1 && raw[^2] == 'r' && raw[^1] == 'e';
+
+    /// <summary>
+    /// A path to clip with, without the subpaths that lie inside an area; <paramref name="whole"/> if there are none.
+    /// </summary>
+    private byte[] Clipping(List<Subpath> subpaths, byte[] whole)
+    {
+        var kept = new List<byte[]>();
+        bool dropped = false;
+        for (int i = 0; i < subpaths.Count; i++)
+        {
+            Subpath sub = subpaths[i];
+            double[] b = Reach(sub, 0);
+            bool goesOn = i + 1 < subpaths.Count && !Starts(subpaths[i + 1].Raw[0]);
+            if (sub.Points.Count > 0 && !goesOn && _areas.Any(a => a[0] <= b[0] && a[1] <= b[1] && b[2] <= a[2] && b[3] <= a[3]))
+            {
+                dropped = true;
+            }
+            else
+            {
+                kept.AddRange(sub.Raw);
+            }
+        }
+        if (!dropped)
+        {
+            return whole;
+        }
+        Removed();
+        return kept.Count == 0 ? Ascii("0 0 0 0 re") : Join(kept);
+    }
+
+    /// <summary>
+    /// The operations that paint what is outside the areas; the bounds of the subpaths that touched them; and those of
+    /// what is left.
+    /// </summary>
+    private (byte[] Content, double[] Touched, List<double[]> Pieces) PaintPath(string op, byte[] raw, List<Subpath> path,
+        byte[] clip, double lineWidth)
     {
         List<Subpath> subpaths = path.Where(s => s.Raw.Count > 0).ToList();
         byte[] whole = Join(subpaths.SelectMany(s => s.Raw).ToList());
+        byte[] clipping = clip.Length > 0 ? Clipping(subpaths, whole) : whole;
         if (op == "n")
         {
-            return Painted(whole, clip, raw);
+            return (Painted(clipping, clip, raw), Nowhere, new());
         }
         bool stroke = Strokes.Contains(op);
-        bool fillOnly = FillsOnly.Contains(op);
+        double[] touched = Nowhere;
+        var pieces = new List<double[]>();
         var kept = new List<byte[]>();
         bool changed = false;
         foreach (Subpath sub in subpaths)
@@ -683,25 +1312,23 @@ internal sealed class Redactor
                 kept.AddRange(sub.Raw);
                 continue;
             }
-            double[] bounds = Bounds(sub.Points);
-            double margin = 0;
             double[] m = sub.Ctm;
-            if (stroke)
-            {
-                margin = lineWidth / 2 * Math.Max(Math.Max(TextExtractor.Length(m[0], m[1]), TextExtractor.Length(m[2], m[3])), 1e-9);
-            }
-            if (double.IsFinite(margin)
-                && !Hits(new[] { bounds[0] - margin, bounds[1] - margin, bounds[2] + margin, bounds[3] + margin }, _areas))
+            double[] bounds = Reach(sub, stroke ? lineWidth : 0);
+            if (!Hits(bounds, _areas))
             {
                 kept.AddRange(sub.Raw);
+                pieces.Add(bounds);
                 continue;
             }
             changed = true;
+            touched = Around(touched, bounds);
             Removed();
-            if (fillOnly && sub.Rect is not null && Math.Abs(m[1]) < 1e-9 && Math.Abs(m[2]) < 1e-9 && m[0] != 0
+            if (!stroke && sub.Rect is not null && Math.Abs(m[1]) < 1e-9 && Math.Abs(m[2]) < 1e-9 && m[0] != 0
                 && m[3] != 0 && !ReferenceEquals(bounds, Everywhere))
             {
-                foreach (double[] piece in Subtract(bounds)) // back to the path's own space
+                List<double[]> left = Subtract(bounds);
+                pieces.AddRange(left);
+                foreach (double[] piece in left) // back to the path's own space
                 {
                     double ux0 = (piece[0] - m[4]) / m[0], ux1 = (piece[2] - m[4]) / m[0];
                     double uy0 = (piece[1] - m[5]) / m[3], uy1 = (piece[3] - m[5]) / m[3];
@@ -710,9 +1337,9 @@ internal sealed class Redactor
                 }
             }
         }
-        if (!changed)
+        if (!changed && clipping.AsSpan().SequenceEqual(whole))
         {
-            return Painted(whole, clip, raw);
+            return (Painted(whole, clip, raw), touched, pieces);
         }
         var output = new MemoryStream();
         if (kept.Count > 0)
@@ -724,12 +1351,12 @@ internal sealed class Redactor
         }
         if (clip.Length > 0) // the clip takes effect after painting (8.5.4), so it can follow on its own
         {
-            output.Write(whole);
+            output.Write(clipping);
             output.WriteByte((byte)'\n');
             output.Write(clip);
             output.Write(Ascii(" n\n"));
         }
-        return output.ToArray();
+        return (output.ToArray(), touched, pieces);
     }
 
     private static byte[] Join(List<byte[]> parts)
@@ -792,6 +1419,10 @@ internal sealed class Redactor
             if (data.Length == 0)
             {
                 continue;
+            }
+            if (font is null && size == 0 && _forms.Count > 0) // what the page has set around the form: not known here
+            {
+                loose = Everywhere;
             }
             if (font is not { Splits: true })
             {
@@ -895,7 +1526,7 @@ internal sealed class Redactor
     // -- XObjects ------------------------------------------------------------------
 
     /// <summary>The name to draw in place of <paramref name="name"/>: itself, a redacted copy, or null to draw nothing.</summary>
-    private string? XObject(PdfDictionary? resources, string name, double[] ctm, Names names)
+    private string? XObject(PdfDictionary? resources, string name, double[] ctm, Names names, double[] visible, bool clear)
     {
         PdfObject? reference = (_reader.Resolve(resources?.Get("XObject")) as PdfDictionary)?.Get(name);
         if (_reader.Resolve(reference) is not PdfStream stream)
@@ -909,7 +1540,7 @@ internal sealed class Redactor
             {
                 return name;
             }
-            var imageKey = CopyKey(ctm);
+            var imageKey = CopyKey(ctm, false);
             PdfReference? copy;
             if (imageKey is null || !Cached(stream, imageKey.Value, out copy))
             {
@@ -932,18 +1563,12 @@ internal sealed class Redactor
             return name;
         }
         double[] formCtm = TextExtractor.Multiply(TextExtractor.FormMatrix(_reader, stream), ctm);
-        if (_reader.Resolve(stream.Dictionary.Get("BBox")) is PdfArray bbox && bbox.Count == 4)
+        double[] box = FormBox(stream, formCtm);
+        if (!Hits(box, _areas))
         {
-            double?[] nums = bbox.Select(v => TextExtractor.Number(_reader.Resolve(v))).ToArray();
-            if (nums.All(v => v is not null))
-            {
-                double a = nums[0]!.Value, b = nums[1]!.Value, c = nums[2]!.Value, e = nums[3]!.Value;
-                if (!Hits(Box(formCtm, Math.Min(a, c), Math.Min(b, e), Math.Max(a, c), Math.Max(b, e)), _areas))
-                {
-                    return name;
-                }
-            }
+            return name;
         }
+        clear = clear && Around(visible, box).SequenceEqual(visible) && Math.Abs(formCtm[1]) < 1e-9 && Math.Abs(formCtm[2]) < 1e-9;
         int key = reference is PdfReference r ? r.Number : -1;
         if (_forms.Contains(key) || _forms.Count >= TextExtractor.MaxFormDepth)
         {
@@ -951,11 +1576,11 @@ internal sealed class Redactor
             return null; // a form that draws itself, or nested too deep: drawn no more
         }
         PdfObject own = _reader.Resolve(stream.Dictionary.Get("Resources"));
-        var copyKey = own is PdfDictionary ? CopyKey(formCtm) : null;
+        var copyKey = own is PdfDictionary ? CopyKey(formCtm, clear) : null;
         if (copyKey is null || !Cached(stream, copyKey.Value, out PdfReference? formCopy))
         {
             int before = _removals;
-            formCopy = Form(stream, key, own, resources, formCtm);
+            formCopy = Form(stream, key, own, resources, formCtm, clear);
             if (_removals > before)
             {
                 Removed();
@@ -984,13 +1609,13 @@ internal sealed class Redactor
         return formCopy is not null ? names.Of(name, formCopy) : null;
     }
 
-    private bool Cached(PdfStream stream, (double, double, double, double, double, double) key, out PdfReference? copy)
+    private bool Cached(PdfStream stream, MatrixKey key, out PdfReference? copy)
     {
         copy = null;
         return _copies.TryGetValue(stream, out var byMatrix) && byMatrix.TryGetValue(key, out copy);
     }
 
-    private void Cache(PdfStream stream, (double, double, double, double, double, double) key, PdfReference? copy)
+    private void Cache(PdfStream stream, MatrixKey key, PdfReference? copy)
     {
         if (!_copies.TryGetValue(stream, out var byMatrix))
         {
@@ -999,12 +1624,16 @@ internal sealed class Redactor
         byMatrix[key] = copy;
     }
 
+    /// <summary>What a form is clipped to (8.10.1), on the page.</summary>
+    private double[] FormBox(PdfStream stream, double[] formCtm) =>
+        Corners(_reader, stream.Dictionary.Get("BBox")) is { } b ? Box(formCtm, b[0], b[1], b[2], b[3]) : Everywhere;
+
     /// <summary>The matrix as a key, or null if it is not finite; -0.0 and 0.0 are the same.</summary>
-    private static (double, double, double, double, double, double)? CopyKey(double[] m) =>
-        m.All(double.IsFinite) ? (m[0] + 0.0, m[1] + 0.0, m[2] + 0.0, m[3] + 0.0, m[4] + 0.0, m[5] + 0.0) : null;
+    private static MatrixKey? CopyKey(double[] m, bool clear) => m.All(double.IsFinite)
+        ? new MatrixKey(clear, m[0] + 0.0, m[1] + 0.0, m[2] + 0.0, m[3] + 0.0, m[4] + 0.0, m[5] + 0.0) : null;
 
     /// <summary>A redacted copy of a form; null if it cannot be read.</summary>
-    private PdfReference? Form(PdfStream stream, int key, PdfObject own, PdfDictionary? resources, double[] formCtm)
+    private PdfReference? Form(PdfStream stream, int key, PdfObject own, PdfDictionary? resources, double[] formCtm, bool clear)
     {
         byte[]? data = _extractor.Decoded(stream);
         if (data is null)
@@ -1016,7 +1645,7 @@ internal sealed class Redactor
         Result result;
         try
         {
-            result = Run(data, own as PdfDictionary ?? resources, formCtm);
+            result = Run(data, own as PdfDictionary ?? resources, formCtm, FormBox(stream, formCtm), clear);
         }
         finally
         {
@@ -1035,6 +1664,70 @@ internal sealed class Redactor
     {
         _copied(stream.Dictionary);
         return Without(stream.Dictionary, Stale).Set("Filter", new PdfName("FlateDecode"));
+    }
+
+    // -- annotations ---------------------------------------------------------------
+
+    /// <summary>
+    /// Where an annotation may show: its rectangle, and the bounds of the points that it is drawn through (12.5.6),
+    /// which viewers draw wherever they are if it has no appearance. <paramref name="seen"/> keeps the bounds of arrays,
+    /// on their own and with the arrays in them.
+    /// </summary>
+    internal static List<double[]> AnnotationBoxes(PdfReader reader, PdfDictionary annot, Dictionary<PdfArray, double[]>[] seen)
+    {
+        var boxes = new List<double[]>();
+        double[] points = Nowhere;
+        foreach (string key in new[] { "QuadPoints", "L", "CL", "Vertices", "InkList", "Path" })
+        {
+            if (reader.Resolve(annot.Get(key)) is PdfArray array)
+            {
+                points = Around(points, PointsOf(reader, array, key is "InkList" or "Path", seen));
+            }
+        }
+        if (points[0] <= points[2])
+        {
+            double width = TextExtractor.Number(reader.Resolve((reader.Resolve(annot.Get("BS")) as PdfDictionary)?.Get("W"))) ?? 1.0;
+            double margin = Math.Abs(width) / 2;
+            boxes.Add(new[] { points[0] - margin, points[1] - margin, points[2] + margin, points[3] + margin });
+        }
+        if (Corners(reader, annot.Get("Rect")) is { } rect)
+        {
+            boxes.Add(rect);
+        }
+        return boxes;
+    }
+
+    private static double[] PointsOf(PdfReader reader, PdfArray array, bool deep, Dictionary<PdfArray, double[]>[] seen)
+    {
+        Dictionary<PdfArray, double[]> known = seen[deep ? 1 : 0];
+        if (!known.TryGetValue(array, out double[]? box))
+        {
+            box = Nowhere;
+            var points = new List<(double X, double Y)>();
+            double? x = null;
+            foreach (PdfObject item in array)
+            {
+                PdfObject value = reader.Resolve(item);
+                if (TextExtractor.Number(value) is double v)
+                {
+                    if (x is double first)
+                    {
+                        points.Add((first, v));
+                    }
+                    x = x is null ? v : null;
+                }
+                else if (deep && value is PdfArray inner) // a stroke of an ink annotation, or a step of a path
+                {
+                    box = Around(box, PointsOf(reader, inner, false, seen));
+                }
+            }
+            if (points.Count > 0)
+            {
+                box = Around(box, Bounds(points));
+            }
+            known[array] = box;
+        }
+        return box;
     }
 
     // -- images --------------------------------------------------------------------

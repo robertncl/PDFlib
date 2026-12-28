@@ -7,12 +7,14 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -26,17 +28,34 @@ import java.util.function.Function;
  * place; images have the pixels under an area set to zero when they can be decoded (8-bit gray,
  * RGB or CMYK), and are removed whole otherwise, as inline images are; subpaths under an area are
  * removed, except that filled rectangles that are not rotated or skewed keep the parts outside the
- * areas; forms that reach into an area are rewritten as new copies. See
+ * areas; forms that reach into an area are rewritten as new copies, and so are the forms that soft
+ * masks are made of and the cells of tiling patterns that paint under an area, unless a whole cell
+ * shows elsewhere in what they paint (what the page paints elsewhere with such a pattern gets a copy
+ * without what is under the areas too); gradients are clipped to what is outside the areas, and removed
+ * whole if they can be a picture; subpaths of a clip that lie inside an area are removed. See
  * {@link EditPage#redact(double, double, double, double)}.
  */
 final class Redactor {
 
     private static final double[] EVERYWHERE = {Double.NEGATIVE_INFINITY, Double.NEGATIVE_INFINITY,
         Double.POSITIVE_INFINITY, Double.POSITIVE_INFINITY};
+    private static final double[] NOWHERE = {Double.POSITIVE_INFINITY, Double.POSITIVE_INFINITY,
+        Double.NEGATIVE_INFINITY, Double.NEGATIVE_INFINITY};
     private static final Set<String> PAINT = Set.of("S", "s", "f", "F", "f*", "B", "B*", "b", "b*", "n");
+    private static final Set<String> STROKES = Set.of("S", "s", "B", "B*", "b", "b*");
+    private static final Set<String> FILLS = Set.of("f", "F", "f*", "B", "B*", "b", "b*");
+    /** The resources that content uses, and gets others in place of. */
+    private static final List<String> KINDS = List.of("XObject", "Pattern", "ExtGState", "Shading");
+    /** A gradient that nothing clips is clipped to this far from the origin. */
+    private static final double FAR = 100_000;
+    /** The cell of a pattern that is under the areas more often than this is emptied. */
+    private static final int MAX_CELLS = 16;
+    /** How often a page is done, to find the patterns that something is removed from after they are used as they are. */
+    private static final int MAX_PASSES = 4;
 
     private final PdfReader reader;
     private final List<double[]> areas;
+    private final double[] page; // the part of the page that shows
     private final Function<PdfObject, PdfReference> add;
     private final Consumer<PdfObject> copied;
     private final Extractor extractor; // fonts, decoded forms and the limits on work
@@ -50,6 +69,15 @@ final class Redactor {
     // Copies made, by stream and matrix: an image or form drawn again the same way is copied once
     // (empty: drawn no more).
     private final Map<PdfStream, Map<List<Double>, Optional<PdfReference>>> copies = new IdentityHashMap<>();
+    // Copies of patterns by the cells under the areas, and of graphics states by the matrix (empty: nothing
+    // in them is under the areas).
+    private final Map<PdfObject, Map<List<Double>, Optional<PdfReference>>> cells = new IdentityHashMap<>();
+    private final Map<PdfDictionary, Map<List<Double>, Optional<PdfReference>>> states = new IdentityHashMap<>();
+    // Patterns and meshes that something was removed from, and those used as they are. One that is used as it is
+    // before something is removed from it means that the page has to be done again.
+    private final Set<PdfObject> found;
+    private final Set<PdfObject> plain = Collections.newSetFromMap(new IdentityHashMap<>());
+    private boolean again;
 
     /** Entries of property lists (14.6) and structure elements (14.7.2) that can repeat their content. */
     static final Set<String> WORDS = Set.of("Alt", "ActualText", "E", "T", "Contents", "Phoneme", "AF");
@@ -80,7 +108,7 @@ final class Redactor {
     private final List<Mark> marks = new ArrayList<>(); // open now, through the forms being rewritten
     private int removals; // how often something was removed
     private final Map<PdfStream, Set<List<Double>>> emptied = new IdentityHashMap<>(); // copies with removals
-    final Traces traces = new Traces();
+    private final Traces traces = new Traces();
 
     /** What redacting a page leaves to do in the structure tree. */
     static final class Traces {
@@ -127,13 +155,32 @@ final class Redactor {
     record Result(byte[] content, PdfDictionary resources) {
     }
 
+    /** What is left of a page's content, and what to do in the structure tree. */
+    record Page(Result result, Traces traces) {
+    }
+
+    /** The content of a page, which shows in {@code page}, without what lies in {@code areas}. */
+    static Page redact(PdfReader reader, byte[] data, PdfDictionary resources, List<double[]> areas,
+            Function<PdfObject, PdfReference> add, Consumer<PdfObject> copied, double[] page) {
+        Set<PdfObject> found = Collections.newSetFromMap(new IdentityHashMap<>());
+        for (int pass = 1;; pass++) { // decoded images and fonts are not kept for the next page
+            Redactor redactor = new Redactor(reader, areas, add, copied, page, found);
+            Result result = redactor.run(data, resources, TextExtractor.IDENTITY, EVERYWHERE, true);
+            if (!redactor.again || pass == MAX_PASSES) {
+                return new Page(result, redactor.traces);
+            }
+        }
+    }
+
     /**
      * {@code add} makes an object of the new file, and {@code copied} counts what is copied from the
      * old one: many copies can be made of one big object.
      */
-    Redactor(PdfReader reader, List<double[]> areas, Function<PdfObject, PdfReference> add,
-            Consumer<PdfObject> copied) {
+    private Redactor(PdfReader reader, List<double[]> areas, Function<PdfObject, PdfReference> add,
+            Consumer<PdfObject> copied, double[] page, Set<PdfObject> found) {
+        this.found = found;
         this.reader = reader;
+        this.page = page;
         this.areas = areas;
         this.add = add;
         this.copied = copied;
@@ -234,6 +281,18 @@ final class Redactor {
         return pieces;
     }
 
+    /** The bounds of two rectangles. */
+    private static double[] around(double[] a, double[] b) {
+        return new double[] {Math.min(a[0], b[0]), Math.min(a[1], b[1]), Math.max(a[2], b[2]), Math.max(a[3], b[3])};
+    }
+
+    /** Where two rectangles overlap: of no size if they do not. */
+    private static double[] meet(double[] a, double[] b) {
+        double x0 = Math.max(a[0], b[0]);
+        double y0 = Math.max(a[1], b[1]);
+        return new double[] {x0, y0, Math.max(x0, Math.min(a[2], b[2])), Math.max(y0, Math.min(a[3], b[3]))};
+    }
+
     private static String num(double value) {
         return PdfReal.format(value);
     }
@@ -253,25 +312,49 @@ final class Redactor {
         }
     }
 
-    private record Saved(double[] ctm, TextState text, double lineWidth) {
+    private record Saved(double[] ctm, TextState text, double lineWidth, double[] visible, boolean clear, Ink fill,
+            Ink stroke) {
     }
 
-    /** The names of the XObjects that a content stream draws in place of its own. */
+    /**
+     * A pattern to paint with. Its operation is written when something is painted with it: {@code written} is the
+     * pattern the content written so far has set. {@code before} are the operands before the name: the color of an
+     * uncolored pattern. {@code number} is that of its object.
+     */
+    private record Ink(String name, byte[] before, String op, PdfObject pattern, int number, String written) {
+    }
+
+    /** What stays painted of a path: the bounds of its parts, and whether it fills them and all of them shows. */
+    private record Left(List<double[]> pieces, boolean exact) {
+    }
+
+    /** The patterns to fill and stroke with, and the operations that set them. */
+    private record Inks(Ink fill, Ink stroke, byte[] setting) {
+    }
+
+    /** The resources of one kind, such as XObjects, that a content stream uses, and those in place of its own. */
     private static final class Names {
-        private final PdfDictionary taken;
+        final PdfDictionary own;
+        final Set<String> kept = new HashSet<>(); // still used as they are
+        final Set<String> dropped = new LinkedHashSet<>(); // used no more, or replaced by copies
         final Map<String, PdfReference> added = new LinkedHashMap<>();
         private final Map<Integer, String> names = new HashMap<>(); // by object number
         private final Map<String, Integer> last = new HashMap<>(); // the last number given to each of the content's own
 
-        Names(PdfObject taken) {
-            this.taken = taken instanceof PdfDictionary d ? d : new PdfDictionary();
+        Names(PdfObject own) {
+            this.own = own instanceof PdfDictionary d ? d : new PdfDictionary();
         }
 
-        /** The name of {@code ref}, which is drawn in place of {@code name}. */
+        /** Notes that {@code name} is used no more if another one, or null, is used in its place. */
+        void use(String name, String now) {
+            (name.equals(now) ? kept : dropped).add(name);
+        }
+
+        /** The name of {@code ref}, which is used in place of {@code name}. */
         String of(String name, PdfReference ref) {
             return names.computeIfAbsent(ref.getNumber(), key -> {
                 int number = last.getOrDefault(name, 0) + 1;
-                while (taken.containsKey(name + "R" + number) || added.containsKey(name + "R" + number)) {
+                while (own.containsKey(name + "R" + number) || added.containsKey(name + "R" + number)) {
                     number++;
                 }
                 last.put(name, number);
@@ -283,11 +366,17 @@ final class Redactor {
 
     // -- content -------------------------------------------------------------------
 
-    Result run(byte[] data, PdfDictionary resources, double[] ctm) {
+    /** Content that shows in {@code visible} only, and in all of it if it is {@code clear}. */
+    private Result run(byte[] data, PdfDictionary resources, double[] ctm, double[] visible, boolean clear) {
         ByteArrayOutputStream out = new ByteArrayOutputStream();
-        Names names = new Names(resources != null ? reader.resolve(resources.get("XObject")) : null);
-        Set<String> keptNames = new HashSet<>();
-        Set<String> droppedNames = new HashSet<>();
+        Map<String, Names> names = new LinkedHashMap<>();
+        for (String kind : KINDS) {
+            names.put(kind, new Names(resources != null ? reader.resolve(resources.get(kind)) : null));
+        }
+        Names patterns = names.get("Pattern");
+        double[] origin = ctm; // where patterns start (8.7.3.1)
+        Ink fill = null;
+        Ink stroke = null;
         Deque<Saved> stack = new ArrayDeque<>();
         TextState ts = new TextState();
         double[] tm = TextExtractor.IDENTITY;
@@ -295,6 +384,7 @@ final class Redactor {
         double[] loose = null; // how far from there text may be, if something before it has no known width
         double lineWidth = 1;
         List<Subpath> path = new ArrayList<>();
+        double[] corner = null; // where a path goes on after a rectangle
         byte[] clip = new byte[0];
         int base = marks.size();
         List<Mark> listed = new ArrayList<>(); // marked content with property lists, in this content
@@ -312,6 +402,9 @@ final class Redactor {
                         path.add(new Subpath(ctm));
                     }
                     Subpath sub = path.get(path.size() - 1);
+                    if (sub.raw.isEmpty() && path.size() > 1 && !op.equals("m") && !op.equals("re") && corner != null) {
+                        sub.points.add(corner);
+                    }
                     sub.raw.add(raw);
                     List<Double> coords = new ArrayList<>();
                     for (PdfObject arg : args) {
@@ -326,10 +419,11 @@ final class Redactor {
                         double y = coords.get(k + 1);
                         double w = coords.get(k + 2);
                         double h = coords.get(k + 3);
-                        for (double[] corner : new double[][] {{x, y}, {x + w, y}, {x, y + h}, {x + w, y + h}}) {
-                            sub.points.add(apply(ctm, corner[0], corner[1]));
+                        for (double[] p : new double[][] {{x, y}, {x + w, y}, {x, y + h}, {x + w, y + h}}) {
+                            sub.points.add(apply(ctm, p[0], p[1]));
                         }
                         sub.rect = new double[] {x, y, w, h};
+                        corner = sub.points.get(0);
                         path.add(new Subpath(ctm)); // a rectangle closes its subpath (8.5.2.1)
                     } else {
                         for (int i = 0; i + 1 < coords.size(); i += 2) {
@@ -346,7 +440,35 @@ final class Redactor {
                 }
             }
             if (PAINT.contains(op)) {
-                out.writeBytes(paint(op, raw, path, clip, lineWidth));
+                Painted painted = paint(op, raw, path, clip, lineWidth);
+                Ink filling = FILLS.contains(op) ? fill : null;
+                Ink stroking = STROKES.contains(op) ? stroke : null;
+                if (filling != null || stroking != null) {
+                    Left left = null;
+                    if (!painted.pieces.isEmpty() || painted.touched == NOWHERE) {
+                        left = new Left(new ArrayList<>(), clear && !STROKES.contains(op) && lone(path) != null);
+                        for (double[] piece : painted.pieces) {
+                            left.pieces.add(meet(piece, visible));
+                        }
+                    }
+                    if (filling != null) {
+                        fill = ink(filling, painted.touched, left, origin, patterns, out);
+                    }
+                    if (stroking != null) {
+                        stroke = ink(stroking, painted.touched, left, origin, patterns, out);
+                    }
+                }
+                out.writeBytes(painted.content);
+                if (clip.length > 0) {
+                    double[] clipped = NOWHERE;
+                    for (Subpath sub : path) {
+                        clipped = around(clipped, reach(sub, 0));
+                    }
+                    if (clipped[0] <= clipped[2]) { // there are points
+                        visible = meet(visible, clipped);
+                        clear = clear && lone(path) != null;
+                    }
+                }
                 path = new ArrayList<>();
                 clip = new byte[0];
                 continue;
@@ -358,7 +480,7 @@ final class Redactor {
             switch (op) {
                 case "q" -> {
                     if (stack.size() < TextExtractor.MAX_STATE_DEPTH) {
-                        stack.push(new Saved(ctm, ts.copy(), lineWidth));
+                        stack.push(new Saved(ctm, ts.copy(), lineWidth, visible, clear, fill, stroke));
                     }
                 }
                 case "Q" -> {
@@ -367,6 +489,10 @@ final class Redactor {
                         ctm = saved.ctm();
                         ts = saved.text();
                         lineWidth = saved.lineWidth();
+                        visible = saved.visible();
+                        clear = saved.clear();
+                        fill = saved.fill();
+                        stroke = saved.stroke();
                     }
                 }
                 case "cm" -> {
@@ -379,6 +505,39 @@ final class Redactor {
                     Double value = args.isEmpty() ? null : TextExtractor.number(args.get(args.size() - 1));
                     if (value != null) {
                         lineWidth = value;
+                    }
+                }
+                case "g", "rg", "k", "cs", "sc", "scn" -> { // the color to fill with (8.6.8)
+                    fill = op.equals("scn") ? patternInk(args, op, patterns) : null;
+                    if (fill != null) {
+                        continue;
+                    }
+                }
+                case "G", "RG", "K", "CS", "SC", "SCN" -> { // and to stroke with
+                    stroke = op.equals("SCN") ? patternInk(args, op, patterns) : null;
+                    if (stroke != null) {
+                        continue;
+                    }
+                }
+                case "gs" -> {
+                    PdfDictionary state = extractor.graphicsState(resources, args);
+                    if (state != null) {
+                        extractor.setFont(ts, state);
+                        Double value = TextExtractor.number(reader.resolve(state.get("LW")));
+                        if (value != null) {
+                            lineWidth = value;
+                        }
+                        clear = clear && !(reader.resolve(state.get("SMask")) instanceof PdfDictionary);
+                        if (!state(((PdfName) args.get(args.size() - 1)).getValue(), state, resources, ctm,
+                                names.get("ExtGState"), out)) {
+                            continue;
+                        }
+                    }
+                }
+                case "sh" -> {
+                    if (!args.isEmpty() && args.get(args.size() - 1) instanceof PdfName name) {
+                        shade(raw, name.getValue(), ctm, visible, names.get("Shading"), out);
+                        continue;
                     }
                 }
                 case "BT" -> {
@@ -465,6 +624,10 @@ final class Redactor {
                     Shown shown = show(items, ts, tm, loose, ctm);
                     tm = shown.tm;
                     loose = shown.loose;
+                    Inks inks = inks(fill, stroke, shown.replacement != null, origin, patterns, shown.left);
+                    fill = inks.fill;
+                    stroke = inks.stroke;
+                    out.writeBytes(inks.setting);
                     if (shown.replacement == null) {
                         out.writeBytes(raw);
                     } else {
@@ -476,11 +639,14 @@ final class Redactor {
                 }
                 case "Do" -> {
                     if (!args.isEmpty() && args.get(args.size() - 1) instanceof PdfName name) {
-                        String kept = xobject(resources, name.getValue(), ctm, names);
-                        if (name.getValue().equals(kept)) {
-                            keptNames.add(kept);
-                        } else {
-                            droppedNames.add(name.getValue());
+                        Names xobjects = names.get("XObject");
+                        String kept = xobject(resources, name.getValue(), ctm, xobjects, visible, clear);
+                        xobjects.use(name.getValue(), kept);
+                        if (takesColor(reader.resolve(xobjects.own.get(name.getValue())))) {
+                            Inks inks = inks(fill, stroke, !name.getValue().equals(kept), origin, patterns, kept != null);
+                            fill = inks.fill;
+                            stroke = inks.stroke;
+                            out.writeBytes(inks.setting);
                         }
                         if (kept != null) {
                             out.writeBytes(new PdfName(kept).toBytes());
@@ -493,6 +659,13 @@ final class Redactor {
                     if (hits(box(ctm, 0, 0, 1, 1), areas)) {
                         removed();
                         continue;
+                    }
+                    if (!args.isEmpty() && args.get(0) instanceof PdfDictionary d
+                            && (isTrue(d.get("IM")) || isTrue(d.get("ImageMask")))) {
+                        Inks inks = inks(fill, stroke, false, origin, patterns, true);
+                        fill = inks.fill;
+                        stroke = inks.stroke;
+                        out.writeBytes(inks.setting);
                     }
                 }
                 case "BMC", "BDC" -> {
@@ -521,22 +694,20 @@ final class Redactor {
         marks.subList(base, marks.size()).clear();
         Map<String, String> newLists = new LinkedHashMap<>(); // stripped property lists: name -> name of the copy
         byte[] content = stripMarks(out.toByteArray(), listed, keptLists, resources, newLists);
-        droppedNames.removeAll(keptNames);
-        if (names.added.isEmpty() && droppedNames.isEmpty() && newLists.isEmpty()) {
+        names.values().forEach(used -> used.dropped.removeAll(used.kept));
+        names.values().removeIf(used -> used.added.isEmpty() && used.dropped.isEmpty());
+        if (names.isEmpty() && newLists.isEmpty()) {
             return new Result(content, null);
         }
         // What is drawn no more leaves the resources, so that it leaves the file too (unless
         // something else still uses it).
         PdfDictionary changed = resources != null ? copy(resources) : new PdfDictionary();
-        if (!names.added.isEmpty() || !droppedNames.isEmpty()) {
-            PdfDictionary xobjects = reader.resolve(changed.get("XObject")) instanceof PdfDictionary x
-                    ? copy(x) : new PdfDictionary();
-            for (String name : droppedNames) {
-                xobjects.remove(name);
-            }
-            names.added.forEach(xobjects::put);
-            changed.put("XObject", xobjects);
-        }
+        names.forEach((kind, used) -> {
+            PdfDictionary entries = copy(used.own);
+            used.dropped.forEach(entries::remove);
+            used.added.forEach(entries::put);
+            changed.put(kind, entries);
+        });
         if (!newLists.isEmpty()) {
             PdfDictionary old = (PdfDictionary) reader.resolve(changed.get("Properties"));
             PdfDictionary lists = copy(old);
@@ -595,32 +766,466 @@ final class Redactor {
         return stripped.toByteArray();
     }
 
+    // -- patterns, masks and gradients -------------------------------------------------
+
+    private boolean isTrue(PdfObject value) {
+        return PdfBoolean.TRUE.equals(reader.resolve(value));
+    }
+
+    private Ink patternInk(List<PdfObject> args, String op, Names patterns) {
+        if (args.isEmpty() || !(args.get(args.size() - 1) instanceof PdfName name)) {
+            return null;
+        }
+        PdfObject ref = patterns.own.get(name.getValue());
+        PdfObject pattern = reader.resolve(ref);
+        if (!(pattern instanceof PdfStream) && !(pattern instanceof PdfDictionary)) {
+            return null;
+        }
+        ByteArrayOutputStream before = new ByteArrayOutputStream();
+        for (PdfObject arg : args.subList(0, args.size() - 1)) {
+            before.writeBytes(arg.toBytes());
+            before.write(' ');
+        }
+        return new Ink(name.getValue(), before.toByteArray(), op, pattern,
+                ref instanceof PdfReference r ? r.getNumber() : -1, null);
+    }
+
+    /** What painting a subpath can touch. */
+    private static double[] reach(Subpath sub, double lineWidth) {
+        if (sub.points.isEmpty()) {
+            return NOWHERE;
+        }
+        double[] m = sub.ctm;
+        double margin = lineWidth != 0 ? lineWidth / 2
+                * Math.max(Math.max(TextExtractor.length(m[0], m[1]), TextExtractor.length(m[2], m[3])), 1e-9) : 0;
+        double[] b = Double.isFinite(margin) ? bounds(sub.points) : EVERYWHERE;
+        return b == EVERYWHERE ? b : new double[] {b[0] - margin, b[1] - margin, b[2] + margin, b[3] + margin};
+    }
+
+    /** The rectangle that a path is, if it is one that is not rotated or skewed; or null. */
+    private static Subpath lone(List<Subpath> path) {
+        Subpath found = null;
+        for (Subpath sub : path) {
+            if (!sub.raw.isEmpty()) {
+                if (found != null || sub.rect == null || Math.abs(sub.ctm[1]) >= 1e-9 || Math.abs(sub.ctm[2]) >= 1e-9) {
+                    return null;
+                }
+                found = sub;
+            }
+        }
+        return found;
+    }
+
+    /** Whether an XObject paints with the color that is set where it is drawn. */
+    private boolean takesColor(PdfObject stream) {
+        return stream instanceof PdfStream s && (new PdfName("Form").equals(s.getDictionary().get("Subtype"))
+                || isTrue(s.getDictionary().get("ImageMask")));
+    }
+
+    /**
+     * Both patterns, set for text or an XObject; {@code hit} if some of it is under the areas, and {@code isLeft} if
+     * some is not.
+     */
+    private Inks inks(Ink fill, Ink stroke, boolean hit, double[] origin, Names patterns, boolean isLeft) {
+        ByteArrayOutputStream setting = new ByteArrayOutputStream();
+        double[] region = hit ? null : NOWHERE;
+        Left left = isLeft ? new Left(List.of(), false) : null;
+        Ink filling = fill != null ? ink(fill, region, left, origin, patterns, setting) : null;
+        Ink stroking = stroke != null ? ink(stroke, region, left, origin, patterns, setting) : null;
+        return new Inks(filling, stroking, setting.toByteArray());
+    }
+
+    /**
+     * The pattern to paint with; writes the operation that sets it if it is not set. What was painted under the
+     * areas is in {@code region}: nowhere, or not known if it is null. {@code left} is what stays painted, if any does.
+     */
+    private Ink ink(Ink ink, double[] region, Left left, double[] origin, Names patterns, ByteArrayOutputStream out) {
+        boolean hit = region != NOWHERE;
+        String name = ink.name;
+        PdfObject picture = pictureOf(ink.pattern);
+        if (picture != null && (hit || found.contains(picture))) {
+            PdfReference copy = pattern(ink, picture, hit ? region : null, left, origin, hit);
+            if (copy != null && left != null) {
+                name = patterns.of(ink.name, copy);
+            }
+        } else if (picture != null) {
+            plain.add(picture);
+        }
+        if (left == null) {
+            patterns.dropped.add(ink.name);
+            return ink;
+        }
+        patterns.use(ink.name, name);
+        if (name.equals(ink.written)) {
+            return ink;
+        }
+        byte[] written = new PdfName(name).toBytes();
+        extractor.count((ink.before.length + written.length + ink.op.length() + 2) / 8); // it can be set again after each Q
+        out.writeBytes(ink.before);
+        out.writeBytes(written);
+        out.writeBytes(ascii(" " + ink.op + "\n"));
+        return new Ink(ink.name, ink.before, ink.op, ink.pattern, ink.number, name);
+    }
+
+    /**
+     * What can hold a picture in a pattern: a cell or a mesh; null for a gradient, as the path that it paints is cut
+     * or removed.
+     */
+    private PdfObject pictureOf(PdfObject pattern) {
+        if (pattern instanceof PdfStream) {
+            return pattern;
+        }
+        PdfObject shading = reader.resolve(((PdfDictionary) pattern).get("Shading"));
+        return canBePicture(shading) ? shading : null;
+    }
+
+    /** Notes that something is removed from a pattern or mesh. */
+    private void found(PdfObject picture) {
+        if (found.add(picture) && plain.contains(picture)) {
+            again = true;
+        }
+    }
+
+    /**
+     * The copy to use in place of a pattern; null if nothing in it is only under the areas. It is {@code hit} if what
+     * it paints is under them, or it was elsewhere.
+     */
+    private PdfReference pattern(Ink ink, PdfObject picture, double[] region, Left left, double[] origin, boolean hit) {
+        List<double[]> under = null;
+        double[] matrix = TextExtractor.IDENTITY;
+        double[] box = NOWHERE;
+        double[] step = new double[2];
+        if (ink.pattern instanceof PdfStream stream) {
+            matrix = TextExtractor.multiply(TextExtractor.formMatrix(reader, stream), origin);
+            double[] inverse = invert(matrix);
+            PdfDictionary d = stream.getDictionary();
+            double[] own = corners(reader, d.get("BBox"));
+            Double xStep = TextExtractor.number(reader.resolve(d.get("XStep")));
+            Double yStep = TextExtractor.number(reader.resolve(d.get("YStep")));
+            if (inverse != null && own != null && xStep != null && xStep != 0 && yStep != null && yStep != 0) {
+                box = own;
+                step = new double[] {Math.abs(xStep), Math.abs(yStep)};
+                under = cellsHit(box, step, inverse, region);
+                if (under == null && !hit) {
+                    return null; // it repeats too often to be only there
+                }
+                // Small cells need only fit in the bounds of what is painted.
+                if (left != null && (left.exact || under == null) && shows(box, step, matrix, inverse, left.pieces)) {
+                    return null;
+                }
+            }
+        }
+        List<Double> key = new ArrayList<>();
+        if (under != null) {
+            for (double v : matrix) {
+                key.add(v + 0.0);
+            }
+            for (double[] cell : under) {
+                key.add(cell[0]);
+                key.add(cell[1]);
+            }
+        }
+        Map<List<Double>, Optional<PdfReference>> made = cells.computeIfAbsent(ink.pattern, p -> new HashMap<>());
+        Optional<PdfReference> copy = made.get(key);
+        if (copy == null) {
+            copy = Optional.ofNullable(cell(ink, matrix, box, step, under));
+            made.put(key, copy);
+        }
+        if (copy.isPresent()) {
+            found(picture);
+        }
+        return copy.orElse(null);
+    }
+
+    /** A rectangle's corners, the lower left one first; null if it is none. */
+    private static double[] corners(PdfReader reader, PdfObject value) {
+        if (!(reader.resolve(value) instanceof PdfArray array) || array.size() != 4) {
+            return null;
+        }
+        Double[] v = new Double[4];
+        for (int i = 0; i < 4; i++) {
+            v[i] = TextExtractor.number(reader.resolve(array.get(i)));
+            if (v[i] == null) {
+                return null;
+            }
+        }
+        return new double[] {Math.min(v[0], v[2]), Math.min(v[1], v[3]), Math.max(v[0], v[2]), Math.max(v[1], v[3])};
+    }
+
+    /** Whether a shading is made of a mesh (a stream), or of a table with two inputs (8.7.4.5). */
+    private boolean canBePicture(PdfObject shading) {
+        PdfObject resolved = reader.resolve(shading);
+        Double type = resolved instanceof PdfDictionary d ? TextExtractor.number(reader.resolve(d.get("ShadingType"))) : null;
+        if (type == null || type != 1) {
+            return resolved instanceof PdfStream;
+        }
+        PdfObject value = reader.resolve(((PdfDictionary) resolved).get("Function"));
+        for (PdfObject item : value instanceof PdfArray functions ? functions.items() : List.of(value)) {
+            if (reader.resolve(item) instanceof PdfStream f) {
+                Double kind = TextExtractor.number(reader.resolve(f.getDictionary().get("FunctionType")));
+                if (kind != null && kind == 0) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /** Whether a whole cell shows in one of the pieces, by the cells around its middle. */
+    private boolean shows(double[] box, double[] step, double[] matrix, double[] inverse, List<double[]> pieces) {
+        extractor.count(pieces.size());
+        for (double[] all : pieces) {
+            double[] piece = meet(all, page);
+            double[] middle = apply(inverse, (piece[0] + piece[2]) / 2, (piece[1] + piece[3]) / 2);
+            double i = Math.floor((middle[0] - box[0]) / step[0]);
+            double j = Math.floor((middle[1] - box[1]) / step[1]);
+            if (!Double.isFinite(i) || !Double.isFinite(j)) {
+                continue;
+            }
+            for (int di = -1; di <= 1; di++) {
+                for (int dj = -1; dj <= 1; dj++) {
+                    double[] cell = box(TextExtractor.multiply(TextExtractor.translate((i + di) * step[0], (j + dj) * step[1]),
+                            matrix), box[0], box[1], box[2], box[3]);
+                    if (piece[0] <= cell[0] && piece[1] <= cell[1] && cell[2] <= piece[2] && cell[3] <= piece[3]) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    /** The cells, by column and row, that an area touches in {@code region}; null if there are too many. */
+    private List<double[]> cellsHit(double[] box, double[] step, double[] inverse, double[] region) {
+        Set<List<Double>> found = new LinkedHashSet<>();
+        for (double[] each : areas) {
+            double[] area = each;
+            if (region != null) {
+                if (!hits(region, List.of(area))) {
+                    continue;
+                }
+                area = meet(region, area);
+            }
+            double[] on = box(inverse, area[0], area[1], area[2], area[3]);
+            double[] ends = {(on[0] - box[2]) / step[0], (on[2] - box[0]) / step[0], (on[1] - box[3]) / step[1],
+                (on[3] - box[1]) / step[1]};
+            for (double end : ends) {
+                if (!Double.isFinite(end)) {
+                    return null;
+                }
+            }
+            double i0 = Math.ceil(ends[0]);
+            double j0 = Math.ceil(ends[2]);
+            double columns = Math.floor(ends[1]) - i0 + 1;
+            double rows = Math.floor(ends[3]) - j0 + 1;
+            if (columns * rows > MAX_CELLS) {
+                return null;
+            }
+            for (int j = 0; j < (int) rows; j++) {
+                for (int i = 0; i < (int) columns; i++) {
+                    found.add(List.of(i0 + i + 0.0, j0 + j + 0.0));
+                }
+            }
+            if (found.size() > MAX_CELLS) {
+                return null;
+            }
+        }
+        List<double[]> out = new ArrayList<>();
+        found.forEach(cell -> out.add(new double[] {cell.get(0), cell.get(1)}));
+        return out;
+    }
+
+    /**
+     * A copy of a pattern without what is under the areas in {@code cells}, or empty if that is null; null if
+     * nothing is.
+     */
+    private PdfReference cell(Ink ink, double[] matrix, double[] box, double[] step, List<double[]> cells) {
+        if (!(ink.pattern instanceof PdfStream stream)) {
+            // A mesh of colors, which can be a picture: a pattern that shows nothing.
+            removed();
+            return add.apply(new PdfStream(new byte[0], new PdfDictionary().put("Type", new PdfName("Pattern"))
+                    .put("PatternType", 1).put("PaintType", 1).put("TilingType", 1).put("BBox", PdfArray.of(0, 0, 1, 1))
+                    .put("XStep", 1).put("YStep", 1).put("Resources", new PdfDictionary())));
+        }
+        byte[] data = cells != null ? extractor.decoded(stream) : null;
+        PdfDictionary resources = reader.resolve(stream.getDictionary().get("Resources")) instanceof PdfDictionary r ? r : null;
+        if (data == null || resources == null || forms.contains(ink.number) || forms.size() >= TextExtractor.MAX_FORM_DEPTH) {
+            removed();
+            data = new byte[0];
+            resources = new PdfDictionary();
+        } else {
+            int before = removals;
+            forms.push(ink.number);
+            try {
+                for (double[] at : cells) {
+                    double[] place = TextExtractor.multiply(TextExtractor.translate(at[0] * step[0], at[1] * step[1]), matrix);
+                    Result result = run(data, resources, place, box(place, box[0], box[1], box[2], box[3]), false);
+                    data = result.content();
+                    resources = result.resources() != null ? result.resources() : resources;
+                }
+            } finally {
+                forms.pop();
+            }
+            if (removals == before) {
+                return null;
+            }
+        }
+        return add.apply(new PdfStream(Filters.flateEncode(data), fresh(stream).put("Resources", resources)));
+    }
+
+    /**
+     * Whether a graphics state can be used as it is. If its soft mask (11.6.5.2) draws under the areas, a copy is
+     * used, and the operation is written.
+     */
+    private boolean state(String name, PdfDictionary state, PdfDictionary resources, double[] ctm, Names names,
+            ByteArrayOutputStream out) {
+        Optional<PdfReference> copy = Optional.empty();
+        if (reader.resolve(state.get("SMask")) instanceof PdfDictionary mask
+                && reader.resolve(mask.get("G")) instanceof PdfStream form) {
+            double[] matrix = TextExtractor.multiply(TextExtractor.formMatrix(reader, form), ctm);
+            if (hits(formBox(form, matrix), areas)) {
+                List<Double> key = reader.resolve(form.getDictionary().get("Resources")) instanceof PdfDictionary
+                        ? copyKey(matrix, false) : null;
+                copy = key != null ? states.getOrDefault(state, Map.of()).get(key) : null;
+                if (copy == null) {
+                    copy = Optional.ofNullable(masked(state, mask, form, resources, matrix));
+                    if (key != null) {
+                        states.computeIfAbsent(state, s -> new HashMap<>()).put(key, copy);
+                    }
+                }
+            }
+        }
+        if (copy.isEmpty()) {
+            names.kept.add(name);
+            return true;
+        }
+        names.dropped.add(name);
+        out.writeBytes(new PdfName(names.of(name, copy.get())).toBytes());
+        out.writeBytes(ascii(" gs\n"));
+        return false;
+    }
+
+    /** A copy of a graphics state whose soft mask is without what is under the areas; null if nothing is. */
+    private PdfReference masked(PdfDictionary state, PdfDictionary mask, PdfStream form, PdfDictionary resources,
+            double[] matrix) {
+        int before = removals;
+        int number = mask.get("G") instanceof PdfReference r ? r.getNumber() : -1;
+        PdfReference drawn = null;
+        if (!forms.contains(number) && forms.size() < TextExtractor.MAX_FORM_DEPTH) {
+            drawn = form(form, number, reader.resolve(form.getDictionary().get("Resources")), resources, matrix, false);
+            if (removals == before) {
+                return null;
+            }
+        }
+        if (drawn == null) { // it cannot be read, or draws itself
+            drawn = add.apply(new PdfStream(Filters.flateEncode(new byte[0]), fresh(form).put("Resources", new PdfDictionary())));
+        }
+        PdfDictionary newState = copy(state);
+        return add.apply(newState.put("SMask", copy(mask).put("G", drawn)));
+    }
+
+    /** Writes the operation that paints a gradient, clipped to what is outside the areas. */
+    private void shade(byte[] raw, String name, double[] ctm, double[] visible, Names shadings, ByteArrayOutputStream out) {
+        PdfObject shading = reader.resolve(shadings.own.get(name));
+        boolean picture = canBePicture(shading);
+        if (!hits(visible, areas) && !(picture && found.contains(shading))) {
+            if (picture) {
+                plain.add(shading);
+            }
+            shadings.kept.add(name);
+            out.writeBytes(raw);
+            out.write('\n');
+            return;
+        }
+        removed();
+        if (picture) {
+            found(shading);
+        }
+        double[] inverse = invert(ctm);
+        List<double[]> pieces = inverse != null && !picture
+                ? subtract(meet(visible, new double[] {-FAR, -FAR, FAR, FAR})) : List.of();
+        if (pieces.isEmpty()) {
+            shadings.dropped.add(name);
+            return;
+        }
+        shadings.kept.add(name);
+        extractor.count(4 * pieces.size());
+        StringBuilder clip = new StringBuilder("q\n");
+        for (double[] p : pieces) {
+            double[][] corners = {{p[0], p[1]}, {p[2], p[1]}, {p[2], p[3]}, {p[0], p[3]}};
+            for (int i = 0; i < 4; i++) {
+                double[] at = apply(inverse, corners[i][0], corners[i][1]);
+                clip.append(num(at[0])).append(' ').append(num(at[1])).append(i == 0 ? " m " : i < 3 ? " l " : " l h\n");
+            }
+        }
+        out.writeBytes(ascii(clip.append("W n\n").toString()));
+        out.writeBytes(raw);
+        out.writeBytes(ascii("\nQ\n"));
+    }
+
     // -- paths ---------------------------------------------------------------------
 
-    private byte[] paint(String op, byte[] raw, List<Subpath> path, byte[] clip, double lineWidth) {
+    /**
+     * The operations that paint what is outside the areas; the bounds of the subpaths that touched them; and those of
+     * what is left.
+     */
+    private record Painted(byte[] content, double[] touched, List<double[]> pieces) {
+    }
+
+    private static byte[] join(List<byte[]> parts) {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        for (int i = 0; i < parts.size(); i++) {
+            if (i > 0) {
+                out.write('\n');
+            }
+            out.writeBytes(parts.get(i));
+        }
+        return out.toByteArray();
+    }
+
+    private static boolean starts(byte[] raw) {
+        int n = raw.length;
+        return raw[n - 1] == 'm' || n > 1 && raw[n - 2] == 'r' && raw[n - 1] == 'e';
+    }
+
+    /** A path to clip with, without the subpaths that lie inside an area; {@code whole} if there are none. */
+    private byte[] clipping(List<Subpath> subpaths, byte[] whole) {
+        List<byte[]> kept = new ArrayList<>();
+        boolean dropped = false;
+        for (int i = 0; i < subpaths.size(); i++) {
+            Subpath sub = subpaths.get(i);
+            double[] b = reach(sub, 0);
+            boolean goesOn = i + 1 < subpaths.size() && !starts(subpaths.get(i + 1).raw.get(0));
+            if (!sub.points.isEmpty() && !goesOn && areas.stream().anyMatch(a -> a[0] <= b[0] && a[1] <= b[1]
+                    && b[2] <= a[2] && b[3] <= a[3])) {
+                dropped = true;
+            } else {
+                kept.addAll(sub.raw);
+            }
+        }
+        if (!dropped) {
+            return whole;
+        }
+        removed();
+        return kept.isEmpty() ? ascii("0 0 0 0 re") : join(kept);
+    }
+
+    private Painted paint(String op, byte[] raw, List<Subpath> path, byte[] clip, double lineWidth) {
         List<Subpath> subpaths = new ArrayList<>();
+        List<byte[]> all = new ArrayList<>();
         for (Subpath s : path) {
             if (!s.raw.isEmpty()) {
                 subpaths.add(s);
+                all.addAll(s.raw);
             }
         }
-        ByteArrayOutputStream whole = new ByteArrayOutputStream();
-        boolean first = true;
-        for (Subpath s : subpaths) {
-            for (byte[] r : s.raw) {
-                if (!first) {
-                    whole.write('\n');
-                }
-                whole.writeBytes(r);
-                first = false;
-            }
-        }
-        byte[] wholeBytes = whole.toByteArray();
+        byte[] wholeBytes = join(all);
+        byte[] clipping = clip.length > 0 ? clipping(subpaths, wholeBytes) : wholeBytes;
         if (op.equals("n")) {
-            return painted(wholeBytes, clip, raw);
+            return new Painted(painted(clipping, clip, raw), NOWHERE, List.of());
         }
-        boolean stroke = Set.of("S", "s", "B", "B*", "b", "b*").contains(op);
-        boolean fillOnly = Set.of("f", "F", "f*").contains(op);
+        double[] touched = NOWHERE;
+        List<double[]> pieces = new ArrayList<>();
         List<byte[]> kept = new ArrayList<>();
         boolean changed = false;
         for (Subpath sub : subpaths) {
@@ -628,22 +1233,21 @@ final class Redactor {
                 kept.addAll(sub.raw);
                 continue;
             }
-            double[] bounds = bounds(sub.points);
-            double margin = 0;
             double[] m = sub.ctm;
-            if (stroke) {
-                margin = lineWidth / 2 * Math.max(Math.max(TextExtractor.length(m[0], m[1]), TextExtractor.length(m[2], m[3])), 1e-9);
-            }
-            if (Double.isFinite(margin) && !hits(new double[] {bounds[0] - margin, bounds[1] - margin,
-                bounds[2] + margin, bounds[3] + margin}, areas)) {
+            double[] bounds = reach(sub, STROKES.contains(op) ? lineWidth : 0);
+            if (!hits(bounds, areas)) {
                 kept.addAll(sub.raw);
+                pieces.add(bounds);
                 continue;
             }
             changed = true;
+            touched = around(touched, bounds);
             removed();
-            if (fillOnly && sub.rect != null && Math.abs(m[1]) < 1e-9 && Math.abs(m[2]) < 1e-9 && m[0] != 0
+            if (!STROKES.contains(op) && sub.rect != null && Math.abs(m[1]) < 1e-9 && Math.abs(m[2]) < 1e-9 && m[0] != 0
                     && m[3] != 0 && bounds != EVERYWHERE) {
-                for (double[] piece : subtract(bounds)) { // back to the path's own space
+                List<double[]> left = subtract(bounds);
+                pieces.addAll(left);
+                for (double[] piece : left) { // back to the path's own space
                     double ux0 = (piece[0] - m[4]) / m[0];
                     double ux1 = (piece[2] - m[4]) / m[0];
                     double uy0 = (piece[1] - m[5]) / m[3];
@@ -655,28 +1259,23 @@ final class Redactor {
                 }
             }
         }
-        if (!changed) {
-            return painted(wholeBytes, clip, raw);
+        if (!changed && Arrays.equals(clipping, wholeBytes)) {
+            return new Painted(painted(wholeBytes, clip, raw), touched, pieces);
         }
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         if (!kept.isEmpty()) {
-            for (int i = 0; i < kept.size(); i++) {
-                if (i > 0) {
-                    out.write('\n');
-                }
-                out.writeBytes(kept.get(i));
-            }
+            out.writeBytes(join(kept));
             out.write('\n');
             out.writeBytes(raw);
             out.write('\n');
         }
         if (clip.length > 0) { // the clip takes effect after painting (8.5.4), so it can follow on its own
-            out.writeBytes(wholeBytes);
+            out.writeBytes(clipping);
             out.write('\n');
             out.writeBytes(clip);
             out.writeBytes(ascii(" n\n"));
         }
-        return out.toByteArray();
+        return new Painted(out.toByteArray(), touched, pieces);
     }
 
     private static byte[] painted(byte[] whole, byte[] clip, byte[] raw) {
@@ -696,9 +1295,9 @@ final class Redactor {
 
     /**
      * What showing text comes to: the text matrix after it, how far from there text may be (null if it is just
-     * there), and the replacement TJ operation if glyphs were taken out (null if not).
+     * there), and the replacement TJ operation if glyphs were taken out (null if not), with whether any are left.
      */
-    private record Shown(double[] tm, double[] loose, byte[] replacement) {
+    private record Shown(double[] tm, double[] loose, byte[] replacement, boolean left) {
     }
 
     /** Shows items as TJ does. */
@@ -722,6 +1321,9 @@ final class Redactor {
             extractor.count(1 + data.length / 4);
             if (data.length == 0) {
                 continue;
+            }
+            if (font == null && size == 0 && !forms.isEmpty()) { // what the page has set around the form: not known here
+                loose = EVERYWHERE;
             }
             if (font == null || !font.splits()) {
                 // Its glyphs cannot be told apart, so it is kept or taken out whole. All that is known of its length is
@@ -777,7 +1379,7 @@ final class Redactor {
             }
         }
         if (!changed) {
-            return new Shown(tm, loose, null);
+            return new Shown(tm, loose, null, true);
         }
         HexFormat hex = HexFormat.of().withUpperCase();
         StringBuilder body = new StringBuilder("[");
@@ -800,7 +1402,7 @@ final class Redactor {
             }
         }
         body.append("] TJ");
-        return new Shown(tm, loose, ascii(body.toString()));
+        return new Shown(tm, loose, ascii(body.toString()), body.indexOf("<") >= 0);
     }
 
     /** Whether a glyph that may be as far from its place as {@code loose} says touches an area. */
@@ -813,7 +1415,8 @@ final class Redactor {
     // -- XObjects ------------------------------------------------------------------
 
     /** The name to draw in place of {@code name}: itself, a redacted copy, or null to draw nothing. */
-    private String xobject(PdfDictionary resources, String name, double[] ctm, Names names) {
+    private String xobject(PdfDictionary resources, String name, double[] ctm, Names names, double[] visible,
+            boolean clear) {
         PdfDictionary xobjects = resources != null && reader.resolve(resources.get("XObject")) instanceof PdfDictionary x
                 ? x : null;
         PdfObject ref = xobjects != null ? xobjects.get(name) : null;
@@ -825,7 +1428,7 @@ final class Redactor {
             if (!hits(box(ctm, 0, 0, 1, 1), areas)) {
                 return name;
             }
-            List<Double> key = copyKey(ctm);
+            List<Double> key = copyKey(ctm, false);
             Optional<PdfReference> copy = key != null ? copies.getOrDefault(stream, Map.of()).get(key) : null;
             if (copy == null) {
                 PdfStream blanked = blankImage(stream, ctm);
@@ -844,29 +1447,23 @@ final class Redactor {
             return name;
         }
         double[] formCtm = TextExtractor.multiply(TextExtractor.formMatrix(reader, stream), ctm);
-        if (reader.resolve(stream.getDictionary().get("BBox")) instanceof PdfArray bbox && bbox.items().size() == 4) {
-            Double[] nums = new Double[4];
-            boolean all = true;
-            for (int i = 0; i < 4; i++) {
-                nums[i] = TextExtractor.number(reader.resolve(bbox.items().get(i)));
-                all &= nums[i] != null;
-            }
-            if (all && !hits(box(formCtm, Math.min(nums[0], nums[2]), Math.min(nums[1], nums[3]),
-                    Math.max(nums[0], nums[2]), Math.max(nums[1], nums[3])), areas)) {
-                return name;
-            }
+        double[] box = formBox(stream, formCtm);
+        if (!hits(box, areas)) {
+            return name;
         }
+        boolean allClear = clear && Arrays.equals(around(visible, box), visible) && Math.abs(formCtm[1]) < 1e-9
+                && Math.abs(formCtm[2]) < 1e-9;
         int key = ref instanceof PdfReference r ? r.getNumber() : -1;
         if (forms.contains(key) || forms.size() >= TextExtractor.MAX_FORM_DEPTH) {
             removed();
             return null; // a form that draws itself, or nested too deep: drawn no more
         }
         PdfObject own = reader.resolve(stream.getDictionary().get("Resources"));
-        List<Double> copyKey = own instanceof PdfDictionary ? copyKey(formCtm) : null;
+        List<Double> copyKey = own instanceof PdfDictionary ? copyKey(formCtm, allClear) : null;
         Optional<PdfReference> copy = copyKey != null ? copies.getOrDefault(stream, Map.of()).get(copyKey) : null;
         if (copy == null) {
             int before = removals;
-            copy = Optional.ofNullable(form(stream, key, own, resources, formCtm));
+            copy = Optional.ofNullable(form(stream, key, own, resources, formCtm, allClear));
             if (removals > before) {
                 removed();
                 if (copyKey != null) {
@@ -885,8 +1482,15 @@ final class Redactor {
         return copy.map(made -> names.of(name, made)).orElse(null);
     }
 
+    /** What a form is clipped to (8.10.1), on the page. */
+    private double[] formBox(PdfStream stream, double[] formCtm) {
+        double[] b = corners(reader, stream.getDictionary().get("BBox"));
+        return b == null ? EVERYWHERE : box(formCtm, b[0], b[1], b[2], b[3]);
+    }
+
     /** A redacted copy of a form; null if it cannot be read. */
-    private PdfReference form(PdfStream stream, int key, PdfObject own, PdfDictionary resources, double[] formCtm) {
+    private PdfReference form(PdfStream stream, int key, PdfObject own, PdfDictionary resources, double[] formCtm,
+            boolean clear) {
         byte[] data = extractor.decoded(stream);
         if (data == null) {
             removed();
@@ -895,7 +1499,7 @@ final class Redactor {
         forms.push(key);
         Result result;
         try {
-            result = run(data, own instanceof PdfDictionary o ? o : resources, formCtm);
+            result = run(data, own instanceof PdfDictionary o ? o : resources, formCtm, formBox(stream, formCtm), clear);
         } finally {
             forms.pop();
         }
@@ -913,9 +1517,10 @@ final class Redactor {
         return d.put("Filter", new PdfName("FlateDecode"));
     }
 
-    /** The matrix as a key, or null if it is not finite; -0.0 and 0.0 are the same. */
-    private static List<Double> copyKey(double[] ctm) {
-        List<Double> key = new ArrayList<>(6);
+    /** The matrix, and whether all of the copy shows, as a key; null if it is not finite. -0.0 and 0.0 are the same. */
+    private static List<Double> copyKey(double[] ctm, boolean clear) {
+        List<Double> key = new ArrayList<>(7);
+        key.add(clear ? 1.0 : 0.0);
         for (double v : ctm) {
             if (!Double.isFinite(v)) {
                 return null;
@@ -923,6 +1528,61 @@ final class Redactor {
             key.add(v + 0.0);
         }
         return key;
+    }
+
+    // -- annotations ---------------------------------------------------------------
+
+    /**
+     * Where an annotation may show: its rectangle, and the bounds of the points that it is drawn through (12.5.6),
+     * which viewers draw wherever they are if it has no appearance. {@code seen} keeps the bounds of arrays, on their
+     * own and with the arrays in them.
+     */
+    static List<double[]> annotationBoxes(PdfReader reader, PdfDictionary annot, List<Map<PdfArray, double[]>> seen) {
+        List<double[]> boxes = new ArrayList<>();
+        double[] points = NOWHERE;
+        for (String key : List.of("QuadPoints", "L", "CL", "Vertices", "InkList", "Path")) {
+            if (reader.resolve(annot.get(key)) instanceof PdfArray array) {
+                points = around(points, pointsOf(reader, array, key.equals("InkList") || key.equals("Path"), seen));
+            }
+        }
+        if (points[0] <= points[2]) {
+            Double width = reader.resolve(annot.get("BS")) instanceof PdfDictionary style
+                    ? TextExtractor.number(reader.resolve(style.get("W"))) : null;
+            double margin = Math.abs(width != null ? width : 1.0) / 2;
+            boxes.add(new double[] {points[0] - margin, points[1] - margin, points[2] + margin, points[3] + margin});
+        }
+        double[] rect = corners(reader, annot.get("Rect"));
+        if (rect != null) {
+            boxes.add(rect);
+        }
+        return boxes;
+    }
+
+    private static double[] pointsOf(PdfReader reader, PdfArray array, boolean deep, List<Map<PdfArray, double[]>> seen) {
+        Map<PdfArray, double[]> known = seen.get(deep ? 1 : 0);
+        double[] box = known.get(array);
+        if (box == null) {
+            box = NOWHERE;
+            List<double[]> points = new ArrayList<>();
+            Double x = null;
+            for (PdfObject item : array) {
+                PdfObject value = reader.resolve(item);
+                Double v = TextExtractor.number(value);
+                if (v != null && x != null) {
+                    points.add(new double[] {x, v});
+                    x = null;
+                } else if (v != null) {
+                    x = v;
+                } else if (deep && value instanceof PdfArray inner) { // a stroke of an ink annotation, or a step of a path
+                    box = around(box, pointsOf(reader, inner, false, seen));
+                }
+            }
+            if (!points.isEmpty()) {
+                box = around(box, bounds(points));
+            }
+            known.put(array, box);
+        }
+        return box;
     }
 
     // -- images --------------------------------------------------------------------

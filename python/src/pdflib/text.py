@@ -320,6 +320,8 @@ class _Extractor:
                     ctm = _multiply(m, ctm)
             elif op == "BT":
                 tm = tlm = _IDENTITY
+            elif op == "gs":
+                self.set_font(ts, self.graphics_state(resources, args))
             elif op == "Tf":
                 if len(args) >= 2 and isinstance(args[-2], PdfName):
                     ts.font = self._font(resources, args[-2].value, _DEFAULT_FONT)
@@ -604,8 +606,27 @@ class _Extractor:
         font = r(fonts.get(name)) if isinstance(fonts, PdfDictionary) else default
         if not isinstance(font, PdfDictionary):
             font = default
-        if font is None:
+        return None if font is None else self._load(font)
+
+    def graphics_state(self, resources: PdfDictionary | None, args: list[PdfObject]) -> PdfDictionary | None:
+        """The graphics state parameters that a ``gs`` operation names."""
+        r = self.reader.resolve
+        states = r(resources.get("ExtGState")) if resources is not None else None
+        if not isinstance(states, PdfDictionary) or not args or not isinstance(args[-1], PdfName):
             return None
+        state = r(states.get(args[-1].value))
+        return state if isinstance(state, PdfDictionary) else None
+
+    def set_font(self, ts: _TextState, state: PdfDictionary | None) -> None:
+        """The font and size that graphics state parameters may set (8.4.5)."""
+        r = self.reader.resolve
+        entry = r(state.get("Font")) if state is not None else None
+        if isinstance(entry, PdfArray) and len(entry) == 2:
+            font, size = r(entry[0]), number(r(entry[1]))
+            if isinstance(font, PdfDictionary) and size is not None:
+                ts.font, ts.size = self._load(font), size
+
+    def _load(self, font: PdfDictionary) -> Font | None:
         entry = self._fonts.get(id(font))
         if entry is None:
             self.count(_FONT_WORK)
