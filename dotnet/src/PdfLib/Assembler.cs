@@ -9,9 +9,9 @@ namespace PdfLib;
 /// pages of one source (a font, an image) is copied once. Links from a copied page to another
 /// copied page are kept; links to pages left out become null. Bookmarks are kept: the entries
 /// that open a copied page, and those above them, point to the copies. Form fields are kept with the
-/// pages they are on. Links by name get the page itself, since named destinations are not copied; nor
-/// are other document-level features, such as the structure tree. Pages of an encrypted source are
-/// copied decrypted; call <see cref="Encrypt"/> to encrypt the result.
+/// pages they are on, and so is the structure tree of a tagged source: the elements with content on them.
+/// Links by name get the page itself, since named destinations are not copied; nor are other
+/// document-level features, such as attachments. Pages of an encrypted source are copied decrypted; call <see cref="Encrypt"/> to encrypt the result.
 /// <code>
 /// var output = new Assembler();
 /// output.AddPages(PdfReader.Open("a.pdf"));          // every page
@@ -25,6 +25,8 @@ public sealed class Assembler
     private readonly List<(PdfReader Reader, int Index, bool Forms)> _pages = new();
     // Each AddPages call that keeps bookmarks: its reader, its first page's position, its pages.
     private readonly List<(PdfReader Reader, int First, int[] Indexes)> _outlines = new();
+    // Each AddPages call that keeps tags: its first page's position, and that after its last.
+    private readonly List<(int First, int End)> _tagged = new();
     private (string User, string? Owner, Permission Permissions)? _encryption;
     private List<OutlineItem> _splitOutline = new(); // bookmarks that Split worked out for this part
 
@@ -61,9 +63,9 @@ public sealed class Assembler
     /// <summary>Appends every page of <paramref name="reader"/>, in order, with its bookmarks.</summary>
     public void AddPages(PdfReader reader) => AddPages(reader, bookmarks: true);
 
-    /// <summary>Appends every page of <paramref name="reader"/>, in order; see <see cref="AddPages(PdfReader, int[], bool, bool)"/>.</summary>
-    public void AddPages(PdfReader reader, bool bookmarks, bool forms = true) =>
-        AddPages(reader, Enumerable.Range(0, CheckedCount(reader)).ToArray(), bookmarks, forms);
+    /// <summary>Appends every page of <paramref name="reader"/>, in order; see <see cref="AddPages(PdfReader, int[], bool, bool, bool)"/>.</summary>
+    public void AddPages(PdfReader reader, bool bookmarks, bool forms = true, bool tags = true) =>
+        AddPages(reader, Enumerable.Range(0, CheckedCount(reader)).ToArray(), bookmarks, forms, tags);
 
     /// <summary>Appends pages of <paramref name="reader"/> by zero-based index, with their bookmarks. A page may be added more than once.</summary>
     public void AddPages(PdfReader reader, params int[] indexes) => AddPages(reader, indexes, true);
@@ -80,8 +82,14 @@ public sealed class Assembler
     /// on them. One at the top of the form that is called as a field of another reader's gets a new name:
     /// <c>name_2</c>, <c>name_3</c> and so on. A signed signature field is shown, but is no field any more: its
     /// signature is of the source file. Without <paramref name="forms"/>, all of the fields are only shown.
+    /// <para>With <paramref name="tags"/>, the structure tree of a tagged reader is kept: its elements with content
+    /// on these pages, and those above them. One that has content on other pages too is kept without
+    /// its title, texts and attached files, a table's summary and user properties, as they can say what is there.
+    /// The elements of each call come after those of the call before it. A type, attribute class or ID that another
+    /// reader has for something else gets a new name, as fields do. The result says that it is tagged
+    /// (<c>MarkInfo</c>) if all of its pages come with tags.</para>
     /// </remarks>
-    public void AddPages(PdfReader reader, int[] indexes, bool bookmarks, bool forms = true)
+    public void AddPages(PdfReader reader, int[] indexes, bool bookmarks, bool forms = true, bool tags = true)
     {
         int count = CheckedCount(reader);
         foreach (int index in indexes)
@@ -95,6 +103,10 @@ public sealed class Assembler
         if (bookmarks && indexes.Length > 0)
         {
             _outlines.Add((reader, _pages.Count, (int[])indexes.Clone()));
+        }
+        if (tags && indexes.Length > 0)
+        {
+            _tagged.Add((_pages.Count, _pages.Count + indexes.Length));
         }
         foreach (int index in indexes)
         {
@@ -177,7 +189,7 @@ public sealed class Assembler
     /// <summary>
     /// Writes the document. Objects are numbered in a fixed order: the page tree root, the pages,
     /// then the form fields that have kids, then each page's objects in the order the copy reaches them,
-    /// then the rest of the form, the catalog and info.
+    /// then the rest of the form, the structure tree, the catalog and info.
     /// </summary>
     public byte[] ToBytes(DocumentInfo? info = null)
     {
@@ -216,11 +228,25 @@ public sealed class Assembler
                 form.Add(reader, source.Copier, source.Pages);
             }
         }
+        var tags = new MergedTags(writer);
+        foreach (var (first, end) in _tagged)
+        {
+            PdfReader reader = _pages[first].Reader;
+            var added = new List<(int Index, int Number, PdfReference Copy)>();
+            for (int i = first; i < end; i++)
+            {
+                if (sources[reader].Tree[_pages[i].Index].Reference is { } page)
+                {
+                    added.Add((_pages[i].Index, page.Number, targets[i]));
+                }
+            }
+            tags.Add(reader, sources[reader].Copier, added);
+        }
         for (int i = 0; i < _pages.Count; i++)
         {
             var (reader, index, _) = _pages[i];
             var source = sources[reader];
-            source.Copier.CopyPage(source.Tree[index].Page, targets[i], rootPages);
+            source.Copier.CopyPage(source.Tree[index].Page, targets[i], rootPages, tags.PageKey(targets[i]));
         }
         writer.Set(rootPages, new PdfDictionary()
             .Set("Type", new PdfName("Pages"))
@@ -240,6 +266,7 @@ public sealed class Assembler
         {
             catalogDict.Set("AcroForm", formReference);
         }
+        tags.Write(targets.Count, catalogDict);
         PdfReference catalog = writer.Add(catalogDict);
         PdfDictionary? infoDict = info?.ToDictionary();
         PdfReference? infoRef = infoDict is null ? null : writer.Add(infoDict);

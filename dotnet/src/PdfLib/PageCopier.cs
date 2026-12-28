@@ -9,7 +9,8 @@ namespace PdfLib;
 /// gives every object it reaches a new number in the output, copying each object once. It does
 /// not follow the page's Parent, nor references to pages, page tree nodes or the catalog that are
 /// not being copied (such as link targets), which become null; otherwise one page would pull in
-/// the whole source document. Stream lengths are not copied: the writer sets them. Copying is
+/// the whole source document. <see cref="FormCopier"/> and <see cref="TagCopier"/> say what is copied of
+/// the form and of the structure tree. Stream lengths are not copied: the writer sets them. Copying is
 /// iterative (a work queue, not recursion), so long chains of references cannot exhaust the stack.
 /// </remarks>
 internal sealed class PageCopier
@@ -19,7 +20,10 @@ internal sealed class PageCopier
 
     private const int MaxInheritDepth = 64;
 
-    private static readonly HashSet<PdfName> SkippedTypes = new() { new("Page"), new("Pages"), new("Catalog") };
+    private static readonly HashSet<PdfName> SkippedTypes = new()
+    {
+        new("Page"), new("Pages"), new("Catalog"), new("StructElem"), new("StructTreeRoot"),
+    };
 
     private readonly PdfReader _reader;
     private readonly PdfWriter _writer;
@@ -46,6 +50,18 @@ internal sealed class PageCopier
     /// <summary>The form fields to copy, if any.</summary>
     internal FormCopier? Fields { get; set; }
 
+    /// <summary>The structure elements to copy, if any.</summary>
+    internal TagCopier? Tags { get; set; }
+
+    /// <summary>The keys in the parent tree (14.7.4.4) of forms with marked content, by the source's object number.</summary>
+    internal Dictionary<int, int> FormKeys { get; } = new();
+
+    /// <summary>As <see cref="FormKeys"/>, for annotations and XObjects that are content themselves.</summary>
+    internal Dictionary<int, int> ObjectKeys { get; } = new();
+
+    /// <summary>The objects with keys that are copied.</summary>
+    internal HashSet<int> Keyed { get; } = new();
+
     /// <summary>Reserves the copy of an object that the caller writes.</summary>
     internal PdfReference RegisterObject(int? number)
     {
@@ -57,10 +73,14 @@ internal sealed class PageCopier
         return reference;
     }
 
+    /// <summary>Says that references to an object go to <paramref name="target"/> from now on.</summary>
+    internal void MapObject(int number, PdfReference target) => _map[number] = target;
+
     internal PdfReference? CopyOf(int? number) => number is int n && _map.TryGetValue(n, out PdfReference? copy) ? copy : null;
 
     /// <summary>Copies <paramref name="page"/> into the object <paramref name="target"/> (reserved in the writer), under <paramref name="parent"/>.</summary>
-    internal void CopyPage(PdfDictionary page, PdfReference target, PdfReference parent)
+    /// <remarks><paramref name="parentKey"/> is its key in the parent tree, if it has tags.</remarks>
+    internal void CopyPage(PdfDictionary page, PdfReference target, PdfReference parent, int? parentKey)
     {
         var merged = new PdfDictionary();
         foreach (var (key, value) in page)
@@ -101,6 +121,10 @@ internal sealed class PageCopier
             copy.Set("Resources", shared);
         }
         copy.Set("Parent", parent);
+        if (parentKey is int own)
+        {
+            copy.Set("StructParents", own);
+        }
         _writer.Set(target, copy);
         Drain();
     }
@@ -141,7 +165,11 @@ internal sealed class PageCopier
         }
         if (target is PdfDictionary dict && dict.Get("Type") is PdfName type && SkippedTypes.Contains(type))
         {
-            return PdfNull.Instance; // a page that is not being copied, the source page tree or catalog
+            return PdfNull.Instance; // a page that is not being copied, the source page tree or catalog, or the structure tree
+        }
+        if (Tags?.IsElement(reference.Number) == true)
+        {
+            return PdfNull.Instance; // an element that is not being copied
         }
         PdfReference created = _writer.Reserve();
         _map[reference.Number] = created;
@@ -161,7 +189,7 @@ internal sealed class PageCopier
                 var dictionary = new PdfDictionary();
                 foreach (var (key, value) in stream.Dictionary)
                 {
-                    if (key != "Length")
+                    if (key is not ("Length" or "StructParent" or "StructParents"))
                     {
                         dictionary.Set(key, CopyDirect(value));
                     }
@@ -179,9 +207,9 @@ internal sealed class PageCopier
                     : new PdfName("GoTo").Equals(dict.Get("S")) ? "D" : null;
                 foreach (var (key, value) in dict)
                 {
-                    if (widget && key == "Parent")
+                    if ((widget && key == "Parent") || key is "StructParent" or "StructParents")
                     {
-                        continue;
+                        continue; // the parent tree is not copied
                     }
                     copy.Set(key, CopyDirect(key == named ? _reader.ExplicitDestination(value) : value));
                 }
@@ -206,7 +234,20 @@ internal sealed class PageCopier
         while (_queue.Count > 0)
         {
             var (source, target) = _queue.Dequeue();
-            _writer.Set(target, Fields?.CopyWidget(source) ?? CopyDirect(_reader.Get(source)));
+            PdfObject copy = Fields?.CopyWidget(source) ?? CopyDirect(_reader.Get(source));
+            SetKey(copy, "StructParents", source, FormKeys);
+            SetKey(copy, "StructParent", source, ObjectKeys);
+            _writer.Set(target, copy);
+        }
+    }
+
+    private void SetKey(PdfObject copy, string name, int number, Dictionary<int, int> keys)
+    {
+        PdfDictionary? d = copy is PdfStream stream ? stream.Dictionary : copy as PdfDictionary;
+        if (d is not null && keys.TryGetValue(number, out int key))
+        {
+            d.Set(name, key);
+            Keyed.Add(number);
         }
     }
 }

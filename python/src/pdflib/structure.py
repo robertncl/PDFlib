@@ -559,12 +559,15 @@ def file_roles(reader: "PdfReader") -> dict[str, str]:
 
 
 def resolve_role(reader: "PdfReader", role_map: PdfDictionary, name: str) -> str:
-    """The standard type ``name`` stands for (14.7.3), or the last name its chain leads to."""
-    for _ in range(32):
-        if name in STANDARD_TYPES:
+    """The standard type ``name`` stands for (14.7.3), or the last name its chain leads to; itself if that
+    is a loop. A file can use the name of a standard type for something else, so that is looked up as well."""
+    found, seen = name, {name}
+    while len(seen) <= 32:
+        mapped = reader.resolve(role_map.get(found))
+        if not isinstance(mapped, PdfName) or mapped.value == found:
             break
-        mapped = reader.resolve(role_map.get(name))
-        if not isinstance(mapped, PdfName):
-            break
-        name = mapped.value
-    return name
+        if mapped.value in seen:
+            return name
+        found = mapped.value
+        seen.add(found)
+    return found

@@ -76,6 +76,16 @@ public class StructureReaderTests
     }
 
     [Fact]
+    public void RoleMapHoldsForStandardTypesToo()
+    {
+        string[] types = { "Caption", "P", "Span", "X", "A" };
+        PdfReader reader = new SharedObjectsTests.Pdf { Catalog = "/StructTreeRoot 6 0 R" }
+            .Put(6, "<</K[20 0 R 21 0 R 22 0 R 23 0 R 24 0 R]/RoleMap<</Caption/P/P/P/X/Title/Title/H1/A/B/B/A>>>>")
+            .Put(20, types.Length, i => $"<</S/{types[i]}/Pg 10 0 R/K 0>>").Open();
+        Assert.Equal(new[] { "P", "P", "Span", "H1", "A" }, reader.GetStructure().Select(e => e.Role));
+    }
+
+    [Fact]
     public void UntaggedAndDeep()
     {
         var plain = new Document();

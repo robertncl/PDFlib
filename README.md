@@ -19,7 +19,7 @@ same calls produce byte-identical files in every language.
 | Parser and reader | ✅ | ✅ | ✅ |
 | Pages, text and standard 14 fonts | ✅ | ✅ | ✅ |
 | Images (JPEG, PNG, GIF, BMP) | ✅ | ✅ | ✅ |
-| Merge and split (bookmarks and form fields kept) | ✅ | ✅ | ✅ |
+| Merge and split (bookmarks, form fields and tags kept) | ✅ | ✅ | ✅ |
 | Encryption (passwords: RC4, AES-128, AES-256; certificates: public-key handler, with RSA or EC keys) | ✅ | ✅ | ✅ |
 | Text extraction | ✅ | ✅ | ✅ |
 | Links and bookmarks (write and read) | ✅ | ✅ | ✅ |
@@ -1685,7 +1685,25 @@ The fonts that the fields use come along, and so does the order of calculations.
 - XFA forms and the document's own scripts are not copied.
 
 Pass `forms=False` (Java: `addPages(reader, indexes, true, false)`; .NET: `forms: false`) for pages whose
-fields should only be shown. Named destinations and the structure tree are not copied.
+fields should only be shown.
+
+Tags come along as well: the elements of a tagged source's structure tree that have content on the pages
+that are copied, and those above them. An element that goes over several pages keeps what is on the copied
+ones. If some are left out, it does not keep its title, its texts (`Alt`, `ActualText`, `E`) and attached
+files, nor a table's summary and user properties: they can say what is on the pages that are left out. Elements without content, such as empty table cells, go with the content before them, or else after
+them. The elements of each `add_pages` call come after those of the call before it, and pages that are
+added in another order than the source's have their elements in that order.
+
+- Types with a role, attribute classes and IDs that another source has for something else get a new name
+  (`Heading_2`), and so do the IDs of a page that is added again. The headers of table cells follow their IDs.
+- The result says that it is tagged, and has a language, if all of its pages come with tags and their sources
+  say so. If they do not have one language, the elements at the top say theirs.
+- A reference to an element that is left out becomes null. Content that says it is on no page of the file is
+  left out. A tree of more than 1,000,000 nodes is not copied, nor are elements more than 200 levels deep.
+- A merged file may still not meet PDF/UA: its metadata and title are yours to give.
+
+Pass `tags=False` (Java: `addPages(reader, indexes, true, true, false)`; .NET: `tags: false`) to leave them out.
+Named destinations are not copied.
 
 ## Encryption
 

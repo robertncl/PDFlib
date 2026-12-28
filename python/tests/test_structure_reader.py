@@ -103,6 +103,14 @@ def test_role_map():
         doc.to_bytes()
 
 
+def test_role_map_holds_for_standard_types_too():
+    types = "Caption P Span X A".split()
+    reader = PdfReader(pdf({
+        6: "<</K[20 0 R 21 0 R 22 0 R 23 0 R 24 0 R]/RoleMap<</Caption/P/P/P/X/Title/Title/H1/A/B/B/A>>>>",
+        **{number: f"<</S/{name}/Pg 10 0 R/K 0>>" for number, name in enumerate(types, 20)}}, catalog="/StructTreeRoot 6 0 R"))
+    assert [e.role for e in reader.structure()] == ["P", "P", "Span", "H1", "A"]
+
+
 def test_untagged_and_deep(monkeypatch):
     doc = Document()
     doc.add_page()
