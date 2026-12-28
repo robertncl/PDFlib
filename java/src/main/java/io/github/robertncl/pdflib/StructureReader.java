@@ -73,15 +73,21 @@ final class StructureReader {
         return found;
     }
 
-    /** The standard type {@code name} stands for (14.7.3), or the last name its chain leads to. */
+    /**
+     * The standard type {@code name} stands for (14.7.3), or the last name its chain leads to; itself if that is a
+     * loop. A file can use the name of a standard type for something else, so that is looked up as well.
+     */
     static String resolveRole(PdfReader reader, PdfDictionary roleMap, String name) {
-        for (int i = 0; i < 32 && !Structure.STANDARD_TYPES.contains(name); i++) {
-            if (!(reader.resolve(roleMap.get(name)) instanceof PdfName mapped)) {
-                break;
+        String found = name;
+        Set<String> seen = new HashSet<>(Set.of(name));
+        while (seen.size() <= 32 && reader.resolve(roleMap.get(found)) instanceof PdfName mapped
+                && !mapped.getValue().equals(found)) {
+            found = mapped.getValue();
+            if (!seen.add(found)) {
+                return name;
             }
-            name = mapped.getValue();
         }
-        return name;
+        return found;
     }
 
     private Integer page(PdfObject obj, Integer otherwise) {

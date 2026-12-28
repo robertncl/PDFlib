@@ -69,18 +69,23 @@ internal sealed class StructureReader
         return found;
     }
 
-    /// <summary>The standard type <paramref name="name"/> stands for (14.7.3), or the last name its chain leads to.</summary>
+    /// <summary>
+    /// The standard type <paramref name="name"/> stands for (14.7.3), or the last name its chain leads to; itself if
+    /// that is a loop. A file can use the name of a standard type for something else, so that is looked up as well.
+    /// </summary>
     internal static string ResolveRole(PdfReader reader, PdfDictionary roleMap, string name)
     {
-        for (int i = 0; i < 32 && !Structure.StandardTypes.Contains(name); i++)
+        string found = name;
+        var seen = new HashSet<string> { name };
+        while (seen.Count <= 32 && reader.Resolve(roleMap.Get(found)) is PdfName mapped && mapped.Value != found)
         {
-            if (reader.Resolve(roleMap.Get(name)) is not PdfName mapped)
+            found = mapped.Value;
+            if (!seen.Add(found))
             {
-                break;
+                return name;
             }
-            name = mapped.Value;
         }
-        return name;
+        return found;
     }
 
     private int? PageOf(PdfObject? obj, int? otherwise) =>
