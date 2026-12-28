@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.RegularExpressions;
 using static PdfLib.Tests.TestUtil;
 
 namespace PdfLib.Tests;
@@ -40,9 +41,9 @@ public class AssemblerTagsTests
     // The same documents in the Python and Java suites.
     [Theory]
     [InlineData("merged", "c9f186f4fa4e3e4c6a9257ee9defdfbb70df0d6d40a1dae14f56b4de911b053f")]
-    [InlineData("picked", "85531a38254d5ff82281a33cbc1382da2f0be9c6da7d22531bb017b3187993ba")]
+    [InlineData("picked", "286f54a2bdd4a834fc04c415e7d585fddd65abdb073b621a9ed72312becd1fad")]
     [InlineData("plain", "6648cc6857861e137a33ec7b351224b603f161db93c6aad365cc329da9300880")]
-    [InlineData("split", "0c22c1d95939b974f902e9f9cec3236b2c0692cf94e134b3c345fc0f8db9fe0f")]
+    [InlineData("split", "212b7af4fc80356d1234fae0f9201092ff282face9d169899fbc427aa2b5ef88")]
     public void SameInEveryLanguage(string name, string expected) =>
         Assert.Equal(expected, Convert.ToHexString(SHA256.HashData(Built(name))).ToLowerInvariant());
 
@@ -188,6 +189,44 @@ public class AssemblerTagsTests
         Assert.False(reader.Pages[6].ContainsKey("StructParents"));
     }
 
+    /// <summary>Two pages, with elements that say what is on both of them, on one, or on none.</summary>
+    private static PdfReader CutDocument() => Tagged(2, "20 0 R")
+        .Put(20, "<</S/Document/K[21 0 R 22 0 R 23 0 R 24 0 R]/T(both T)/Alt(both Alt)/ActualText(both ActualText)/E(both E)"
+            + "/Phoneme(both Phoneme)/AF[30 0 R]/Lang(en)/A[<</O/Table/Summary(both Summary)/RowSpan 1>>0"
+            + "<</O/UserProperties/P[<</N(n)/V(both V)>>]>>1 31 0 R]>>")
+        .Put(21, "<</S/P/K 0/Pg 10 0 R/Alt(one Alt)/A 32 0 R>>")
+        .Put(22, "<</S/Figure/Pg 11 0 R/Alt(two Alt)>>").Put(23, "<</S/Figure/Alt(none Alt)>>")
+        .Put(24, "<</S/Table/K[<</S/TD/K 1/Pg 11 0 R/A 33 0 R>><</S/TD/T(two T)>>]"
+            + "/ActualText(two ActualText)/A 31 0 R>>")
+        .Put(30, "<</Type/Filespec/F(both F)>>").Put(31, "<</O/PrintField/Desc(any Desc)/Role/tv>>")
+        .Put(32, "<</O/UserProperties/P[<</N(n)/V(one V)>>]>>")
+        .Put(33, "<</O/UserProperties/P[<</N(n)/V(two V)>>]>>").Open();
+
+    private static string Said(byte[] data) => string.Join(", ", Regex.Matches(Encoding.Latin1.GetString(data),
+        @"(?<=\()(any|both|none|one|two) \w+(?=\))").Select(m => m.Value).Distinct().OrderBy(s => s, StringComparer.Ordinal));
+
+    [Fact]
+    public void ElementsThatAreCutDoNotSayWhatIsLeftOut()
+    {
+        List<byte[]> parts = Assembler.Split(CutDocument());
+        Assert.Equal(new[] { "one Alt, one V", "any Desc, two ActualText, two T, two V" }, parts.Select(Said));
+        Assert.Equal(new[] { "Document[P[0.0] Figure[] Figure[]]", "Document[Table[TD[0.1] TD[]]]" }, parts.Select(Tree));
+        Assert.Equal("e1853be8b7e090ed6ceb9595e73c65859e291aaa83cf5f0cce8761b2422ee8e1", // as in Python and Java
+            Convert.ToHexString(SHA256.HashData(parts.SelectMany(part => part).ToArray())).ToLowerInvariant());
+        // With all of the pages nothing is left out, in any order; pages that are added apart are cut.
+        const string every = "any Desc, both ActualText, both Alt, both E, both F, both Phoneme, both Summary, both T, both V, "
+            + "none Alt, one Alt, one V, two ActualText, two Alt, two T, two V";
+        Assert.Equal(every, Said(Assembler.Merge(new[] { CutDocument() })));
+        var turned = new Assembler();
+        turned.AddPages(CutDocument(), 1, 0);
+        Assert.Equal(every, Said(turned.ToBytes()));
+        var apart = new Assembler();
+        PdfReader reader = CutDocument();
+        apart.AddPages(reader, 0);
+        apart.AddPages(reader, 1);
+        Assert.Equal("any Desc, one Alt, one V, two ActualText, two T, two V", Said(apart.ToBytes()));
+    }
+
     [Fact]
     public void WithoutTags()
     {
@@ -244,6 +283,11 @@ public class AssemblerTagsTests
             .Put(92, $"<</O/Table/Headers 93 0 R/X({Times("x", 9000)})>>").Put(93, $"[{Times("(a)", 3000)}]")
             .Put(94, $"({Times("y", 50_000)})").Put(95, $"[{Times("/big ", 200)}]").Open();
         Assert.True(Assembler.Merge(new[] { cells, cells }).Length < 1_500_000);
+        // One list of attributes that are left out of many elements.
+        PdfReader tables = Tagged(2, Refs(100, 300))
+            .Put(100, 300, _ => "<</S/Table/K[0<</Type/MCR/MCID 0/Pg 11 0 R>>]/Pg 10 0 R/A 91 0 R>>")
+            .Put(91, $"[{Times("92 0 R ", 200)}]").Put(92, $"<</O/Table/Summary(a)/X({Times("x", 9000)})>>").Open();
+        Assert.All(Assembler.Split(tables), part => Assert.True(part.Length < 100_000));
         PdfReader deep = Tagged(2, "100 0 R").Put(100, 5000, i => $"<</S/P/K[{101 + i} 0 R]/Pg 11 0 R>>").Open();
         Assert.False(new PdfReader(Assembler.Merge(new[] { deep })).Catalog.ContainsKey("StructTreeRoot"));
         Assert.True(watch.Elapsed.TotalSeconds < 10);

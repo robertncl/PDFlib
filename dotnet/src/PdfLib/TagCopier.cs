@@ -31,6 +31,9 @@ internal sealed class TagNode
     /// <summary>The index after the last node in it.</summary>
     internal int End { get; set; }
 
+    /// <summary>How much content is in it; 1 for content.</summary>
+    internal int Count { get; set; }
+
     /// <summary>None if the content is an object, such as an annotation.</summary>
     internal int Mcid { get; init; } = None;
 
@@ -80,6 +83,9 @@ internal sealed class TagTree
 
     /// <summary>Each element before what is in it, in reading order.</summary>
     internal List<TagNode> Nodes { get; } = new();
+
+    /// <summary>How much content there is.</summary>
+    internal int Count { get; private set; }
 
     /// <summary>The object numbers of the elements.</summary>
     internal HashSet<int> Numbers { get; } = new();
@@ -197,13 +203,19 @@ internal sealed class TagTree
             if (node.Dictionary is null)
             {
                 full[i] = true;
+                node.Count = 1;
                 after = i;
             }
             if (node.Parent >= 0)
             {
                 TagNode above = Nodes[node.Parent];
                 above.End = Math.Max(above.End, node.End);
+                above.Count += node.Count;
                 full[node.Parent] |= full[i];
+            }
+            else
+            {
+                Count += node.Count;
             }
         }
         int before = None;
@@ -293,7 +305,9 @@ internal sealed class TagTree
 /// <remarks>
 /// <para>An element of a structure tree (ISO 32000-1, 14.7) is copied if some of its content is on a copied page, with
 /// the elements above it, and with only that content. An element without any content, such as an empty table cell,
-/// goes with the content before it in the element it is in, or else after it.</para>
+/// goes with the content before it in the element it is in, or else after it. An element that has content on other
+/// pages too is cut: it does not keep its title, texts and attached files, nor a table's summary and user properties,
+/// as they can say what is on the pages that are left out.</para>
 /// <para>Each call that adds pages gets its own elements, so that the reading order of the result follows its pages.
 /// What the trees name is kept apart: the later of two types, classes or IDs that have one name but not one meaning
 /// gets a new name. The parent tree (14.7.4.4) is made anew.</para>
@@ -345,6 +359,12 @@ internal sealed class TagCopier
 
         /// <summary>Attributes with new IDs, by the old; null: as before.</summary>
         internal Dictionary<PdfObject, PdfReference?> Changed { get; } = new(ReferenceEqualityComparer.Instance);
+
+        /// <summary>The same, for elements that are cut.</summary>
+        internal Dictionary<PdfObject, PdfReference?> Bare { get; } = new(ReferenceEqualityComparer.Instance);
+
+        /// <summary>The elements here that have content on other pages too.</summary>
+        internal HashSet<int> Cut { get; } = new();
 
         internal bool InOrder => _order is null;
 
@@ -491,7 +511,45 @@ internal sealed class TagCopier
                 part.Kids[parent] = part.Kids[parent].OrderBy(k => kept[k]).ToList();
             }
         }
+        FindCut(part);
         _merged.TakeIds(names, ids, part);
+    }
+
+    /// <summary>
+    /// Finds the elements of a part that have content on other pages too. One without any content counts as the
+    /// element it is in, or as cut if it says that it is on another page.
+    /// </summary>
+    private void FindCut(Part part)
+    {
+        var here = new Dictionary<int, int> { [None] = 0 }; // how much content of each element is on the pages
+        foreach (int number in part.PageNumbers)
+        {
+            foreach (int i in Tree.Pages.TryGetValue(number, out List<int>? found) ? found : new List<int>())
+            {
+                int above = Tree.Nodes[i].Parent;
+                for (int at = above; here.TryAdd(at, 0); at = Tree.Nodes[at].Parent)
+                {
+                }
+                here[above]++;
+            }
+        }
+        foreach (int i in here.Keys.Where(k => k != None).OrderByDescending(k => k).ToList())
+        {
+            here[Tree.Nodes[i].Parent] += here[i];
+        }
+        if (here[None] < Tree.Count)
+        {
+            part.Cut.Add(None);
+        }
+        foreach (int i in part.Elements) // each after the one it is in
+        {
+            TagNode node = Tree.Nodes[i];
+            if (node.Count > 0 ? here.GetValueOrDefault(i) < node.Count : part.Cut.Contains(node.Parent)
+                || (node.Dictionary!.Get("Pg") is PdfReference page && !part.Pages.ContainsKey(page.Number)))
+            {
+                part.Cut.Add(i);
+            }
+        }
     }
 
     private void Keep(Dictionary<int, int> kept, int node, int place)
@@ -522,14 +580,19 @@ internal sealed class TagCopier
     private PdfDictionary Copy(Part part, int index, PdfReference reference)
     {
         TagNode node = Tree.Nodes[index];
+        bool cut = part.Cut.Contains(index);
         var d = new PdfDictionary();
         foreach (var (key, value) in node.Dictionary!)
         {
+            if (cut && Redactor.Words.Contains(key))
+            {
+                continue;
+            }
             PdfObject? changed = key switch
             {
                 "S" => Type(value, node.Dictionary.ContainsKey("NS")),
                 "ID" => _reader.Resolve(value) is PdfString id && part.Ids.TryGetValue(Key(id), out string? own) ? Id(own) : null,
-                "A" => Attributes(part, value),
+                "A" => Attributes(part, value, cut),
                 "C" => ClassList(value),
                 "P" or "K" or "Pg" => PdfNull.Instance,
                 _ => null,
@@ -659,35 +722,84 @@ internal sealed class TagCopier
         return now.Equals(name) ? name : now;
     }
 
-    /// <summary>An element's attributes, a dictionary or an array (14.7.5), or null if there are no new IDs in them.</summary>
-    private PdfReference? Attributes(Part part, PdfObject value)
+    /// <summary>
+    /// An element's attributes, a dictionary or an array (14.7.5), or null if they are as before: see <see cref="Attribute"/>.
+    /// </summary>
+    private PdfObject? Attributes(Part part, PdfObject value, bool cut)
     {
         PdfObject old = _reader.Resolve(value);
-        if (part.Ids.Count == 0 || old is not PdfArray array)
+        if (part.Ids.Count == 0 && !cut)
         {
-            return part.Ids.Count == 0 ? null : Attribute(part, old);
+            return null;
         }
-        if (!part.Changed.TryGetValue(old, out PdfReference? reference))
+        if (old is not PdfArray array)
         {
-            List<PdfReference?> found = array.Select(item => Attribute(part, _reader.Resolve(item))).ToList();
-            if (found.Exists(r => r is not null))
+            return Attribute(part, old, cut);
+        }
+        Dictionary<PdfObject, PdfReference?> done = cut ? part.Bare : part.Changed;
+        if (!done.TryGetValue(old, out PdfReference? reference))
+        {
+            List<PdfObject?> found = array.Select(item => Attribute(part, _reader.Resolve(item), cut)).ToList();
+            if (found.Exists(now => now is not null))
             {
                 var list = new PdfArray();
                 for (int i = 0; i < array.Count; i++)
                 {
+                    if (found[i] is PdfNull || (i > 0 && found[i - 1] is PdfNull && _reader.Resolve(array[i]) is PdfInteger))
+                    {
+                        continue; // left out, with its revision number
+                    }
                     list.Add(found[i] ?? _copier.CopyDirect(array[i]));
                 }
                 reference = _merged.Writer.Add(list);
             }
-            part.Changed[old] = reference;
+            done[old] = reference;
         }
         return reference;
     }
 
-    /// <summary>A dictionary of attributes, if its Headers, the IDs of a cell's headers (14.8.5.7), are new; else null.</summary>
-    private PdfReference? Attribute(Part part, PdfObject old)
+    /// <summary>
+    /// Some attributes, if they have new Headers or are of an element that is cut and say what is in it; else null.
+    /// Then a table's summary and a field's description are left out, and user properties are PdfNull.
+    /// </summary>
+    private PdfObject? Attribute(Part part, PdfObject old, bool cut)
     {
-        if (old is not PdfDictionary d || _reader.Resolve(d.Get("Headers")) is not PdfArray headers)
+        if ((cut && old is PdfStream stream ? stream.Dictionary : old) is not PdfDictionary d)
+        {
+            return null;
+        }
+        if (cut && new PdfName("UserProperties").Equals(_reader.Resolve(d.Get("O"))))
+        {
+            return PdfNull.Instance;
+        }
+        PdfReference? headers = Headers(part, d);
+        bool says = cut && (d.ContainsKey("Summary") || d.ContainsKey("Desc"));
+        if (headers is null && !says)
+        {
+            return null;
+        }
+        Dictionary<PdfObject, PdfReference?> done = says ? part.Bare : part.Changed;
+        if (!done.TryGetValue(old, out PdfReference? reference))
+        {
+            var copy = new PdfDictionary();
+            foreach (var (key, value) in d)
+            {
+                bool without = (headers is not null && key == "Headers") || (says && key is ("Summary" or "Desc"));
+                copy.Set(key, without ? PdfNull.Instance : _copier.CopyDirect(value));
+            }
+            if (headers is not null)
+            {
+                copy.Set("Headers", headers);
+            }
+            done[old] = reference = _merged.Writer.Add(copy);
+        }
+        return reference;
+    }
+
+    /// <summary>The IDs of a cell's headers (14.8.5.7), or null if there are no new ones.</summary>
+    private PdfReference? Headers(Part part, PdfDictionary d)
+    {
+        if (part.Ids.Count == 0 || _reader.Resolve(d.Get("Headers")) is not PdfArray headers)
         {
             return null;
         }
@@ -696,20 +808,7 @@ internal sealed class TagCopier
             part.Changed[headers] = changed = Changed(headers, item => item is not PdfString id ? null
                 : part.Ids.TryGetValue(Key(id), out string? own) ? Id(own) : item);
         }
-        if (changed is null)
-        {
-            return null;
-        }
-        if (!part.Changed.TryGetValue(old, out PdfReference? reference))
-        {
-            var copy = new PdfDictionary();
-            foreach (var (key, value) in d)
-            {
-                copy.Set(key, key == "Headers" ? PdfNull.Instance : _copier.CopyDirect(value));
-            }
-            part.Changed[old] = reference = _merged.Writer.Add(copy.Set("Headers", changed));
-        }
-        return reference;
+        return changed;
     }
 
     /// <summary>An ID as text: a character for each byte.</summary>

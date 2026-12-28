@@ -83,9 +83,11 @@ public sealed class Assembler
     /// <c>name_2</c>, <c>name_3</c> and so on. A signed signature field is shown, but is no field any more: its
     /// signature is of the source file. Without <paramref name="forms"/>, all of the fields are only shown.
     /// <para>With <paramref name="tags"/>, the structure tree of a tagged reader is kept: its elements with content
-    /// on these pages, and those above them. The elements of each call come after those of the call before it. A
-    /// type, attribute class or ID that another reader has for something else gets a new name, as fields do. The
-    /// result says that it is tagged (<c>MarkInfo</c>) if all of its pages come with tags.</para>
+    /// on these pages, and those above them. One that has content on other pages too is kept without
+    /// its title, texts and attached files, a table's summary and user properties, as they can say what is there.
+    /// The elements of each call come after those of the call before it. A type, attribute class or ID that another
+    /// reader has for something else gets a new name, as fields do. The result says that it is tagged
+    /// (<c>MarkInfo</c>) if all of its pages come with tags.</para>
     /// </remarks>
     public void AddPages(PdfReader reader, int[] indexes, bool bookmarks, bool forms = true, bool tags = true)
     {

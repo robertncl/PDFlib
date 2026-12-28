@@ -20,7 +20,9 @@ import java.util.TreeMap;
  *
  * <p>An element of a structure tree (ISO 32000-1, 14.7) is copied if some of its content is on a copied page, with
  * the elements above it, and with only that content. An element without any content, such as an empty table cell,
- * goes with the content before it in the element it is in, or else after it.
+ * goes with the content before it in the element it is in, or else after it. An element that has content on other
+ * pages too is cut: it does not keep its title, texts and attached files, nor a table's summary and user properties,
+ * as they can say what is on the pages that are left out.
  *
  * <p>Each call that adds pages gets its own elements, so that the reading order of the result follows its pages.
  * What the trees name is kept apart: the later of two types, classes or IDs that have one name but not one meaning
@@ -44,6 +46,7 @@ final class TagCopier {
         int number = NONE; // of an element's object
         int depth;
         int end; // the index after the last node in it
+        int count; // how much content is in it; 1 for content
         int mcid = NONE; // NONE if the content is an object, such as an annotation
         int target = NONE; // the object number of that object, or of the form that has the marked content
 
@@ -62,6 +65,7 @@ final class TagCopier {
 
         private final PdfReader reader;
         private final List<Node> nodes = new ArrayList<>(); // each element before what is in it, in reading order
+        private int count; // how much content there is
         private final Set<Integer> numbers = new HashSet<>(); // the object numbers of the elements
         private final Map<Integer, List<Integer>> pages = new HashMap<>(); // the content on each page, by object number
         private final Map<Integer, List<Integer>> followers = new HashMap<>(); // elements without content, by what they go with
@@ -186,12 +190,16 @@ final class TagCopier {
                 node.end = Math.max(node.end, i + 1);
                 if (node.dictionary == null) {
                     full[i] = true;
+                    node.count = 1;
                     after = i;
                 }
                 if (node.parent >= 0) {
                     Node above = nodes.get(node.parent);
                     above.end = Math.max(above.end, node.end);
+                    above.count += node.count;
                     full[node.parent] |= full[i];
+                } else {
+                    count += node.count;
                 }
             }
             int before = NONE;
@@ -256,7 +264,9 @@ final class TagCopier {
         final Map<Integer, PdfReference> refs = new LinkedHashMap<>(); // the elements in the result, by index
         final Map<Integer, List<Integer>> kids = new HashMap<>(); // what each element here has; NONE: those at the top
         final Map<String, String> ids = new HashMap<>(); // new ones, by the old
+        Set<Integer> cut = Set.of(); // the elements here that have content on other pages too, by index
         final Map<PdfObject, PdfReference> changed = new IdentityHashMap<>(); // attributes with new IDs, by the old; null: as before
+        final Map<PdfObject, PdfReference> bare = new IdentityHashMap<>(); // the same, for elements that are cut
 
         Part(TagCopier source, List<TagPage> copies) {
             this.source = source;
@@ -375,7 +385,42 @@ final class TagCopier {
         if (part.order != null) {
             part.kids.values().forEach(below -> below.sort(Comparator.comparing(kept::get)));
         }
+        part.cut = cut(part);
         merged.takeIds(ids, part);
+    }
+
+    /**
+     * The elements of a part that have content on other pages too. One without any content counts as
+     * the element it is in, or as cut if it says that it is on another page.
+     */
+    private Set<Integer> cut(Part part) {
+        TreeMap<Integer, Integer> here = new TreeMap<>(Map.of(NONE, 0)); // how much content of each element is on the pages
+        for (int number : part.pages.keySet()) {
+            for (int i : tree.pages.getOrDefault(number, List.of())) {
+                int above = tree.nodes.get(i).parent;
+                for (int at = above; !here.containsKey(at); at = tree.nodes.get(at).parent) {
+                    here.put(at, 0);
+                }
+                here.merge(above, 1, Integer::sum);
+            }
+        }
+        for (int i : List.copyOf(here.descendingKeySet())) {
+            if (i != NONE) {
+                here.merge(tree.nodes.get(i).parent, here.get(i), Integer::sum);
+            }
+        }
+        Set<Integer> cut = new HashSet<>();
+        if (here.get(NONE) < tree.count) {
+            cut.add(NONE);
+        }
+        for (int i : part.refs.keySet()) { // each after the one it is in
+            Node node = tree.nodes.get(i);
+            if (node.count > 0 ? here.getOrDefault(i, 0) < node.count : cut.contains(node.parent)
+                    || node.dictionary.get("Pg") instanceof PdfReference page && !part.pages.containsKey(page.getNumber())) {
+                cut.add(i);
+            }
+        }
+        return cut;
     }
 
     private void keep(Map<Integer, Integer> kept, int node, int place) {
@@ -398,14 +443,18 @@ final class TagCopier {
 
     private PdfDictionary copy(Part part, int index, PdfReference ref) {
         Node node = tree.nodes.get(index);
+        boolean cut = part.cut.contains(index);
         PdfDictionary d = new PdfDictionary();
         for (Map.Entry<String, PdfObject> entry : node.dictionary.entries().entrySet()) {
+            if (cut && Redactor.WORDS.contains(entry.getKey())) {
+                continue;
+            }
             PdfObject value = entry.getValue();
             PdfObject changed = switch (entry.getKey()) {
                 case "S" -> type(value, node.dictionary.containsKey("NS"));
                 case "ID" -> reader.resolve(value) instanceof PdfString id && part.ids.containsKey(key(id))
                         ? id(part.ids.get(key(id))) : null;
-                case "A" -> attributes(part, value);
+                case "A" -> attributes(part, value, cut);
                 case "C" -> classList(value);
                 case "P", "K", "Pg" -> PdfNull.INSTANCE;
                 default -> null;
@@ -503,33 +552,72 @@ final class TagCopier {
         return now.equals(name) ? name : now;
     }
 
-    /** An element's attributes, a dictionary or an array (14.7.5), or null if there are no new IDs in them. */
-    private PdfObject attributes(Part part, PdfObject value) {
+    /** An element's attributes, a dictionary or an array (14.7.5), or null if they are as before: see {@link #attribute}. */
+    private PdfObject attributes(Part part, PdfObject value, boolean cut) {
         PdfObject old = reader.resolve(value);
-        if (part.ids.isEmpty() || !(old instanceof PdfArray array)) {
-            return part.ids.isEmpty() ? null : attribute(part, old);
+        if (part.ids.isEmpty() && !cut) {
+            return null;
         }
-        if (!part.changed.containsKey(old)) {
-            List<PdfReference> found = new ArrayList<>();
+        if (!(old instanceof PdfArray array)) {
+            return attribute(part, old, cut);
+        }
+        Map<PdfObject, PdfReference> done = cut ? part.bare : part.changed;
+        if (!done.containsKey(old)) {
+            List<PdfObject> found = new ArrayList<>();
             for (PdfObject item : array) {
-                found.add(attribute(part, reader.resolve(item)));
+                found.add(attribute(part, reader.resolve(item), cut));
             }
             PdfReference ref = null;
-            if (found.stream().anyMatch(r -> r != null)) {
+            if (found.stream().anyMatch(now -> now != null)) {
                 PdfArray list = new PdfArray();
                 for (int i = 0; i < array.size(); i++) {
+                    if (found.get(i) == PdfNull.INSTANCE || i > 0 && found.get(i - 1) == PdfNull.INSTANCE
+                            && reader.resolve(array.get(i)) instanceof PdfInteger) {
+                        continue; // left out, with its revision number
+                    }
                     list.add(found.get(i) != null ? found.get(i) : copier.copyDirect(array.get(i)));
                 }
                 ref = merged.writer.add(list);
             }
-            part.changed.put(old, ref);
+            done.put(old, ref);
         }
-        return part.changed.get(old);
+        return done.get(old);
     }
 
-    /** A dictionary of attributes, if its Headers, the IDs of a cell's headers (14.8.5.7), are new; else null. */
-    private PdfReference attribute(Part part, PdfObject old) {
-        if (!(old instanceof PdfDictionary d) || !(reader.resolve(d.get("Headers")) instanceof PdfArray headers)) {
+    /**
+     * Some attributes, if they have new Headers or are of an element that is cut and say what is in it; else
+     * null. Then a table's summary and a field's description are left out, and user properties are PdfNull.
+     */
+    private PdfObject attribute(Part part, PdfObject old, boolean cut) {
+        if (!((cut && old instanceof PdfStream stream ? stream.getDictionary() : old) instanceof PdfDictionary d)) {
+            return null;
+        }
+        if (cut && new PdfName("UserProperties").equals(reader.resolve(d.get("O")))) {
+            return PdfNull.INSTANCE;
+        }
+        PdfReference headers = headers(part, d);
+        boolean says = cut && (d.containsKey("Summary") || d.containsKey("Desc"));
+        if (headers == null && !says) {
+            return null;
+        }
+        Map<PdfObject, PdfReference> done = says ? part.bare : part.changed;
+        if (!done.containsKey(old)) {
+            PdfDictionary copy = new PdfDictionary();
+            d.entries().forEach((key, value) -> {
+                boolean without = headers != null && key.equals("Headers") || says && (key.equals("Summary") || key.equals("Desc"));
+                copy.put(key, without ? PdfNull.INSTANCE : copier.copyDirect(value));
+            });
+            if (headers != null) {
+                copy.put("Headers", headers);
+            }
+            done.put(old, merged.writer.add(copy));
+        }
+        return done.get(old);
+    }
+
+    /** The IDs of a cell's headers (14.8.5.7), or null if there are no new ones. */
+    private PdfReference headers(Part part, PdfDictionary d) {
+        if (part.ids.isEmpty() || !(reader.resolve(d.get("Headers")) instanceof PdfArray headers)) {
             return null;
         }
         if (!part.changed.containsKey(headers)) {
@@ -544,16 +632,7 @@ final class TagCopier {
             }
             part.changed.put(headers, changed ? merged.writer.add(list) : null);
         }
-        PdfReference changed = part.changed.get(headers);
-        if (changed == null) {
-            return null;
-        }
-        if (!part.changed.containsKey(old)) {
-            PdfDictionary copy = new PdfDictionary();
-            d.entries().forEach((key, value) -> copy.put(key, key.equals("Headers") ? PdfNull.INSTANCE : copier.copyDirect(value)));
-            part.changed.put(old, merged.writer.add(copy.put("Headers", changed)));
-        }
-        return part.changed.get(old);
+        return part.changed.get(headers);
     }
 
     /** An ID as text: a character for each byte. */

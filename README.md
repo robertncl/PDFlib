@@ -1671,7 +1671,8 @@ fields should only be shown.
 
 Tags come along as well: the elements of a tagged source's structure tree that have content on the pages
 that are copied, and those above them. An element that goes over several pages keeps what is on the copied
-ones. Elements without content, such as empty table cells, go with the content before them, or else after
+ones. If some are left out, it does not keep its title, its texts (`Alt`, `ActualText`, `E`) and attached
+files, nor a table's summary and user properties: they can say what is on the pages that are left out. Elements without content, such as empty table cells, go with the content before them, or else after
 them. The elements of each `add_pages` call come after those of the call before it, and pages that are
 added in another order than the source's have their elements in that order.
 

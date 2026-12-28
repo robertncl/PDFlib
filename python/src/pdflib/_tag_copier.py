@@ -3,7 +3,9 @@
 Internal: used by :class:`pdflib.Assembler`. An element of a structure tree (ISO 32000-1:2008, 14.7)
 is copied if some of its content is on a copied page, with the elements above it, and with only that
 content. An element without any content, such as an empty table cell, goes with the content before it
-in the element it is in, or else after it.
+in the element it is in, or else after it. An element that has content on other pages too is cut: it
+does not keep its title, texts and attached files, nor a table's summary and user properties, as they
+can say what is on the pages that are left out.
 
 Each call that adds pages gets its own elements, so that the reading order of the result follows its
 pages. What the trees name is kept apart: the later of two types, classes or IDs that have one name
@@ -17,6 +19,7 @@ from typing import TYPE_CHECKING, Union
 from ._form_copier import _free
 from .objects import (NULL, PdfArray, PdfBoolean, PdfDictionary, PdfInteger, PdfName, PdfObject, PdfReference,
                       PdfStream, PdfString)
+from .redaction import _WORDS
 from .structure import STANDARD_TYPES, resolve_role
 
 if TYPE_CHECKING:
@@ -34,7 +37,7 @@ _MAX_MCID = 0x7FFFFFFF
 
 
 class _Element:
-    __slots__ = ("dictionary", "number", "parent", "depth", "page", "end")
+    __slots__ = ("dictionary", "number", "parent", "depth", "page", "end", "count")
 
     def __init__(self, dictionary: PdfDictionary, number: int | None, parent: int, depth: int, page: int | None) -> None:
         self.dictionary = dictionary
@@ -43,6 +46,7 @@ class _Element:
         self.depth = depth
         self.page = page  # the object number of the page that its content is on
         self.end = 0  # the index after the last one in it
+        self.count = 0  # how much content is in it
 
 
 class _Content:
@@ -65,6 +69,7 @@ class TagTree:
         self.reader = reader
         r = reader.resolve
         self.nodes: list[_Node] = []  # each element before what is in it, in reading order
+        self.count = 0  # how much content there is
         self.numbers: dict[int, int] = {}  # indexes of the elements by object number
         self.pages: dict[int, list[int]] = {}  # indexes of the content on each page, by object number
         self.followers: dict[int, list[int]] = {}  # elements without content, by the content they go with
@@ -153,7 +158,10 @@ class TagTree:
                 above = nodes[node.parent]
                 assert isinstance(above, _Element)
                 above.end = max(above.end, node.end if isinstance(node, _Element) else i + 1)
+                above.count += node.count if isinstance(node, _Element) else 1
                 full[node.parent] |= full[i]
+            elif isinstance(node, _Element):
+                self.count += node.count
         before = -1
         for i, node in enumerate(nodes):
             if isinstance(node, _Content):
@@ -188,8 +196,10 @@ class _Part:
         self.refs: dict[int, PdfReference] = {}  # the elements in the result, by index
         self.kids: dict[int, list[int]] = {}  # what each element here has, by index; -1: the elements at the top
         self.ids: dict[bytes, str] = {}  # new ones, by the old
+        self.cut: set[int] = set()  # the elements here that have content on other pages too, by index
         # Attributes with new IDs, by the id of the old, with the old itself; None: as before.
         self.changed: dict[int, tuple[PdfObject, PdfReference | None]] = {}
+        self.bare: dict[int, tuple[PdfObject, PdfReference | None]] = {}  # the same, for elements that are cut
 
 
 class TagCopier:
@@ -273,7 +283,32 @@ class TagCopier:
         if order is not None:
             for below in part.kids.values():
                 below.sort(key=lambda i: (kept[i], i))
+        part.cut = self._cut(part)
         self.merged.take_ids(ids, part)
+
+    def _cut(self, part: _Part) -> set[int]:
+        """The elements of a part that have content on other pages too. One without any content
+        counts as the element it is in, or as cut if it says that it is on another page."""
+        nodes = self.tree.nodes
+        here = {-1: 0}  # how much content of each element is on the pages
+        for number in part.pages:
+            for i in self.tree.pages.get(number, ()):
+                at = above = nodes[i].parent
+                while at not in here:
+                    here[at] = 0
+                    at = nodes[at].parent
+                here[above] += 1
+        for i in sorted(here, reverse=True)[:-1]:  # without the root
+            here[nodes[i].parent] += here[i]
+        cut = {-1} if here[-1] < self.tree.count else set()
+        for i in part.refs:  # each after the one it is in
+            node = nodes[i]
+            assert isinstance(node, _Element)
+            page = node.dictionary.get("Pg")
+            if (here.get(i, 0) < node.count if node.count else
+                    node.parent in cut or isinstance(page, PdfReference) and page.number not in part.pages):
+                cut.add(i)
+        return cut
 
     def write(self, part: _Part) -> list[PdfReference]:
         """Write a part's elements, when all parts are arranged. Returns those at the top."""
@@ -287,7 +322,7 @@ class TagCopier:
     def _copy(self, part: _Part, i: int, refs: dict[int, PdfReference], kids: list[int]) -> PdfDictionary:
         node = self.tree.nodes[i]
         assert isinstance(node, _Element)
-        copy = self.copier._copy_direct
+        copy, cut = self.copier._copy_direct, i in part.cut
         d = PdfDictionary()
         for key, value in node.dictionary.items():
             if key == "S":
@@ -297,10 +332,11 @@ class TagCopier:
                 new = part.ids.get(name.value) if isinstance(name, PdfString) else None
                 d["ID"] = _id(new) if new is not None else copy(value)
             elif key == "A":
-                d["A"] = self._attributes(part, value) or copy(value)
+                attributes = self._attributes(part, value, cut)
+                d["A"] = attributes if attributes is not None else copy(value)
             elif key == "C":
                 d["C"] = self._class_list(value) or copy(value)
-            elif key not in ("P", "K", "Pg"):
+            elif key not in ("P", "K", "Pg") and not (cut and key in _WORDS):
                 d[key] = copy(value)
         d["P"] = refs[node.parent] if node.parent >= 0 else self.merged.root
         if node.parent < 0 and "Lang" not in d and self.merged.languages_differ and self.tree.language is not None:
@@ -373,21 +409,55 @@ class TagCopier:
         new = self._classes[name.value]
         return name if new == name else new
 
-    def _attributes(self, part: _Part, value: PdfObject) -> PdfObject | None:
-        """An element's attributes, a dictionary or an array (14.7.5), if there are new IDs in them."""
-        old = self.copier.reader.resolve(value)
-        if not part.ids or not isinstance(old, PdfArray):
-            return self._attribute(part, old) if part.ids else None
-        if id(old) not in part.changed:
-            new = [self._attribute(part, self.copier.reader.resolve(item)) for item in old]
-            part.changed[id(old)] = (old, None if all(ref is None for ref in new) else self.merged.writer.add(PdfArray(
-                [ref if ref is not None else self.copier._copy_direct(item) for ref, item in zip(new, old)])))
-        return part.changed[id(old)][1]
+    def _attributes(self, part: _Part, value: PdfObject, cut: bool) -> PdfObject | None:
+        """An element's attributes, a dictionary or an array (14.7.5), if they are not as before:
+        see :meth:`_attribute`."""
+        resolve = self.copier.reader.resolve
+        old = resolve(value)
+        if not part.ids and not cut:
+            return None
+        if not isinstance(old, PdfArray):
+            return self._attribute(part, old, cut)
+        done = part.bare if cut else part.changed
+        if id(old) not in done:
+            new = [self._attribute(part, resolve(item), cut) for item in old]
+            ref = None
+            if any(now is not None for now in new):
+                items = []
+                for i, item in enumerate(old):
+                    if new[i] is NULL or i > 0 and new[i - 1] is NULL and isinstance(resolve(item), PdfInteger):
+                        continue  # left out, with its revision number
+                    items.append(new[i] if new[i] is not None else self.copier._copy_direct(item))
+                ref = self.merged.writer.add(PdfArray(items))
+            done[id(old)] = (old, ref)
+        return done[id(old)][1]
 
-    def _attribute(self, part: _Part, old: PdfObject) -> PdfReference | None:
-        """A dictionary of attributes, if its Headers, the IDs of a cell's headers (14.8.5.7), are new."""
-        headers = self.copier.reader.resolve(old.get("Headers")) if isinstance(old, PdfDictionary) else None
-        if not isinstance(old, PdfDictionary) or not isinstance(headers, PdfArray):
+    def _attribute(self, part: _Part, old: PdfObject, cut: bool) -> PdfObject | None:
+        """Some attributes, if they have new Headers or are of an element that is cut and say what
+        is in it. Then a table's summary and a field's description are left out, and user properties
+        are NULL."""
+        d = old.dictionary if cut and isinstance(old, PdfStream) else old
+        if not isinstance(d, PdfDictionary):
+            return None
+        if cut and self.copier.reader.resolve(d.get("O")) == PdfName("UserProperties"):
+            return NULL
+        headers = self._headers(part, d)
+        says = cut and ("Summary" in d or "Desc" in d)
+        if headers is None and not says:
+            return None
+        done = part.bare if says else part.changed
+        if id(old) not in done:
+            without = (("Summary", "Desc") if says else ()) + (("Headers",) if headers is not None else ())
+            copy = PdfDictionary({key: NULL if key in without else self.copier._copy_direct(v) for key, v in d.items()})
+            if headers is not None:
+                copy["Headers"] = headers
+            done[id(old)] = (old, self.merged.writer.add(copy))
+        return done[id(old)][1]
+
+    def _headers(self, part: _Part, d: PdfDictionary) -> PdfReference | None:
+        """The IDs of a cell's headers (14.8.5.7), if there are new ones."""
+        headers = self.copier.reader.resolve(d.get("Headers"))
+        if not part.ids or not isinstance(headers, PdfArray):
             return None
         if id(headers) not in part.changed:
             ids = [self.copier.reader.resolve(item) for item in headers]
@@ -395,14 +465,7 @@ class TagCopier:
                    for item in ids]
             part.changed[id(headers)] = (headers, self.merged.writer.add(PdfArray(new)) if any(
                 a is not b for a, b in zip(ids, new)) else None)
-        changed = part.changed[id(headers)][1]
-        if changed is None:
-            return None
-        if id(old) not in part.changed:
-            d = PdfDictionary({key: NULL if key == "Headers" else self.copier._copy_direct(v) for key, v in old.items()})
-            d["Headers"] = changed
-            part.changed[id(old)] = (old, self.merged.writer.add(d))
-        return part.changed[id(old)][1]
+        return part.changed[id(headers)][1]
 
 
 class MergedTags:

@@ -132,10 +132,11 @@ public final class Assembler {
 
     /**
      * As {@link #addPages(PdfReader, int[], boolean, boolean)}. With {@code tags}, as there, the structure tree
-     * of a tagged reader is kept: its elements with content on these pages, and those above them. The elements
-     * of each call come after those of the call before it. A type, attribute class or ID that another reader has
-     * for something else gets a new name, as fields do. The result says that it is tagged ({@code MarkInfo}) if
-     * all of its pages come with tags.
+     * of a tagged reader is kept: its elements with content on these pages, and those above them. One that has
+     * content on other pages too is kept without its title, texts and attached files, a table's summary and user
+     * properties, as they can say what is there. The elements of each call come after those of the call
+     * before it. A type, attribute class or ID that another reader has for something else gets a new name, as
+     * fields do. The result says that it is tagged ({@code MarkInfo}) if all of its pages come with tags.
      */
     public void addPages(PdfReader reader, int[] indexes, boolean bookmarks, boolean forms, boolean tags) {
         int count = checkedCount(reader);

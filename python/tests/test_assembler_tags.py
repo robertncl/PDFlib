@@ -1,6 +1,7 @@
 """The structure tree kept with the pages that are merged, split or picked."""
 
 import hashlib
+import re
 import time
 from pathlib import Path
 
@@ -18,10 +19,12 @@ LETTER = (DATA / "letter.pdf").read_bytes()
 # The same documents in the Java and .NET suites.
 SHA256 = {
     "merged": "c9f186f4fa4e3e4c6a9257ee9defdfbb70df0d6d40a1dae14f56b4de911b053f",
-    "picked": "85531a38254d5ff82281a33cbc1382da2f0be9c6da7d22531bb017b3187993ba",
+    "picked": "286f54a2bdd4a834fc04c415e7d585fddd65abdb073b621a9ed72312becd1fad",
     "plain": "6648cc6857861e137a33ec7b351224b603f161db93c6aad365cc329da9300880",
-    "split": "0c22c1d95939b974f902e9f9cec3236b2c0692cf94e134b3c345fc0f8db9fe0f",
+    "split": "212b7af4fc80356d1234fae0f9201092ff282face9d169899fbc427aa2b5ef88",
 }
+
+CUT = "e1853be8b7e090ed6ceb9595e73c65859e291aaa83cf5f0cce8761b2422ee8e1"  # the parts of cut_document()
 
 
 def built(name: str) -> bytes:
@@ -162,6 +165,49 @@ def test_picked():
     assert "StructParents" not in reader.pages[6]
 
 
+def cut_document() -> PdfReader:
+    """Two pages, with elements that say what is on both of them, on one, or on none."""
+    return PdfReader(pdf({
+        3: "<</K 20 0 R>>",
+        20: "<</S/Document/K[21 0 R 22 0 R 23 0 R 24 0 R]/T(both T)/Alt(both Alt)/ActualText(both ActualText)/E(both E)"
+            "/Phoneme(both Phoneme)/AF[30 0 R]/Lang(en)/A[<</O/Table/Summary(both Summary)/RowSpan 1>>0"
+            "<</O/UserProperties/P[<</N(n)/V(both V)>>]>>1 31 0 R]>>",
+        21: "<</S/P/K 0/Pg 10 0 R/Alt(one Alt)/A 32 0 R>>", 22: "<</S/Figure/Pg 11 0 R/Alt(two Alt)>>",
+        23: "<</S/Figure/Alt(none Alt)>>",
+        24: "<</S/Table/K[<</S/TD/K 1/Pg 11 0 R/A 33 0 R>><</S/TD/T(two T)>>]/ActualText(two ActualText)/A 31 0 R>>",
+        30: "<</Type/Filespec/F(both F)>>", 31: "<</O/PrintField/Desc(any Desc)/Role/tv>>",
+        32: "<</O/UserProperties/P[<</N(n)/V(one V)>>]>>", 33: "<</O/UserProperties/P[<</N(n)/V(two V)>>]>>"},
+        catalog="/StructTreeRoot 3 0 R", pages=2))
+
+
+def said(data: bytes) -> "list[str]":
+    return sorted(set(re.findall(r"\(((?:any|both|none|one|two) \w+)\)", data.decode("latin-1"))))
+
+
+def test_elements_that_are_cut_do_not_say_what_is_left_out():
+    parts = split(cut_document())
+    assert [said(part) for part in parts] == [["one Alt", "one V"], ["any Desc", "two ActualText", "two T", "two V"]]
+    assert [tree(part) for part in parts] == ["Document[P[0.0] Figure[] Figure[]]", "Document[Table[TD[0.1] TD[]]]"]
+    reader = PdfReader(parts[0])
+    document = reader.resolve(reader.resolve(reader.catalog["StructTreeRoot"])["K"])
+    assert sorted(document.keys()) == ["A", "K", "Lang", "P", "S"]
+    assert [reader.resolve(item).to_bytes() for item in reader.resolve(document["A"])] == [
+        b"<< /O /Table /RowSpan 1 >>", b"0", b"<< /O /PrintField /Role /tv >>"]
+    assert hashlib.sha256(b"".join(parts)).hexdigest() == CUT
+    # With all of the pages nothing is left out, in any order; pages that are added apart are cut.
+    every = ["any Desc", "both ActualText", "both Alt", "both E", "both F", "both Phoneme", "both Summary", "both T", "both V",
+             "none Alt", "one Alt", "one V", "two ActualText", "two Alt", "two T", "two V"]
+    assert said(merge([cut_document()])) == every
+    out = Assembler()
+    out.add_pages(cut_document(), [1, 0])
+    assert said(out.to_bytes()) == every
+    out = Assembler()
+    reader = cut_document()
+    out.add_pages(reader, [0])
+    out.add_pages(reader, [1])
+    assert said(out.to_bytes()) == sorted(said(parts[0]) + said(parts[1]))
+
+
 def test_without_tags():
     reader = PdfReader(built("plain"))
     assert "StructTreeRoot" not in reader.catalog and "MarkInfo" not in reader.catalog and "Lang" not in reader.catalog
@@ -208,6 +254,11 @@ def test_damaged_trees_stay_small():
         93: f"[{'(a)' * 3000}]", 94: f"({'y' * 50_000})", 95: f"[{'/big ' * 200}]"},
         refs(100, 400), "/ClassMap<</big 94 0 R>>")
     assert len(merge([cells, cells])) < 1_500_000
+    # One list of attributes that are left out of many elements.
+    tables = document(2, {
+        **{100 + i: "<</S/Table/K[0<</Type/MCR/MCID 0/Pg 11 0 R>>]/Pg 10 0 R/A 91 0 R>>" for i in range(300)},
+        91: f"[{'92 0 R ' * 200}]", 92: f"<</O/Table/Summary(a)/X({'x' * 9000})>>"}, refs(100, 400))
+    assert max(map(len, split(tables))) < 100_000
     deep = document(2, {100 + i: f"<</S/P/K[{101 + i} 0 R]/Pg 11 0 R>>" for i in range(5000)}, "100 0 R")
     assert "StructTreeRoot" not in PdfReader(merge([deep])).catalog  # nothing in it
     assert time.perf_counter() - start < 10

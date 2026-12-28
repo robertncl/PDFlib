@@ -17,6 +17,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
 import java.util.TreeSet;
+import java.util.regex.MatchResult;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 import org.apache.pdfbox.Loader;
@@ -31,9 +33,9 @@ class AssemblerTagsTest {
     // The same documents in the Python and .NET suites.
     private static final Map<String, String> SHA256 = Map.of(
             "merged", "c9f186f4fa4e3e4c6a9257ee9defdfbb70df0d6d40a1dae14f56b4de911b053f",
-            "picked", "85531a38254d5ff82281a33cbc1382da2f0be9c6da7d22531bb017b3187993ba",
+            "picked", "286f54a2bdd4a834fc04c415e7d585fddd65abdb073b621a9ed72312becd1fad",
             "plain", "6648cc6857861e137a33ec7b351224b603f161db93c6aad365cc329da9300880",
-            "split", "0c22c1d95939b974f902e9f9cec3236b2c0692cf94e134b3c345fc0f8db9fe0f");
+            "split", "212b7af4fc80356d1234fae0f9201092ff282face9d169899fbc427aa2b5ef88");
 
     private static final String ALL = "Document[Heading=H1[0.0] Body=P[0.1 2.0] Unknown=Other[] "
             + "Table[TR[TH#h1[0.2] TH#h2[0.3]] TR[TD[0.4] TD[1.0]] TR[TD[1.1] TD[]]] Note#n1[1.2] "
@@ -222,6 +224,50 @@ class AssemblerTagsTest {
         assertFalse(reader.getPages().get(6).containsKey("StructParents"));
     }
 
+    /** Two pages, with elements that say what is on both of them, on one, or on none. */
+    private static PdfReader cutDocument() {
+        return tagged(2, "20 0 R", "")
+                .put(20, "<</S/Document/K[21 0 R 22 0 R 23 0 R 24 0 R]/T(both T)/Alt(both Alt)/ActualText(both ActualText)/E(both E)"
+                    + "/Phoneme(both Phoneme)/AF[30 0 R]/Lang(en)/A[<</O/Table/Summary(both Summary)/RowSpan 1>>0"
+                    + "<</O/UserProperties/P[<</N(n)/V(both V)>>]>>1 31 0 R]>>")
+                .put(21, "<</S/P/K 0/Pg 10 0 R/Alt(one Alt)/A 32 0 R>>")
+                .put(22, "<</S/Figure/Pg 11 0 R/Alt(two Alt)>>").put(23, "<</S/Figure/Alt(none Alt)>>")
+                .put(24, "<</S/Table/K[<</S/TD/K 1/Pg 11 0 R/A 33 0 R>><</S/TD/T(two T)>>]"
+                    + "/ActualText(two ActualText)/A 31 0 R>>")
+                .put(30, "<</Type/Filespec/F(both F)>>").put(31, "<</O/PrintField/Desc(any Desc)/Role/tv>>")
+                .put(32, "<</O/UserProperties/P[<</N(n)/V(one V)>>]>>")
+                .put(33, "<</O/UserProperties/P[<</N(n)/V(two V)>>]>>").open();
+    }
+
+    private static String said(byte[] data) {
+        return Pattern.compile("(?<=\\()(any|both|none|one|two) \\w+(?=\\))").matcher(new String(data, StandardCharsets.ISO_8859_1))
+                .results().map(MatchResult::group).distinct().sorted().collect(Collectors.joining(", "));
+    }
+
+    @Test
+    void elementsThatAreCutDoNotSayWhatIsLeftOut() throws Exception {
+        List<byte[]> parts = Assembler.split(cutDocument(), 1);
+        assertEquals(List.of("one Alt, one V", "any Desc, two ActualText, two T, two V"),
+                parts.stream().map(AssemblerTagsTest::said).toList());
+        assertEquals(List.of("Document[P[0.0] Figure[] Figure[]]", "Document[Table[TD[0.1] TD[]]]"),
+                parts.stream().map(AssemblerTagsTest::tree).toList());
+        ByteArrayOutputStream both = new ByteArrayOutputStream();
+        parts.forEach(both::writeBytes);
+        assertEquals("e1853be8b7e090ed6ceb9595e73c65859e291aaa83cf5f0cce8761b2422ee8e1", SignatureTest.sha256(both.toByteArray())); // as in Python and .NET
+        // With all of the pages nothing is left out, in any order; pages that are added apart are cut.
+        String every = "any Desc, both ActualText, both Alt, both E, both F, both Phoneme, both Summary, both T, both V, "
+                + "none Alt, one Alt, one V, two ActualText, two Alt, two T, two V";
+        assertEquals(every, said(Assembler.merge(List.of(cutDocument()), null)));
+        Assembler turned = new Assembler();
+        turned.addPages(cutDocument(), 1, 0);
+        assertEquals(every, said(turned.toBytes()));
+        Assembler apart = new Assembler();
+        PdfReader reader = cutDocument();
+        apart.addPages(reader, 0);
+        apart.addPages(reader, 1);
+        assertEquals("any Desc, one Alt, one V, two ActualText, two T, two V", said(apart.toBytes()));
+    }
+
     @Test
     void withoutTags() throws Exception {
         PdfReader reader = new PdfReader(built("plain"));
@@ -278,6 +324,12 @@ class AssemblerTagsTest {
                     .put(92, "<</O/Table/Headers 93 0 R/X(" + "x".repeat(9000) + ")>>").put(93, "[" + "(a)".repeat(3000) + "]")
                     .put(94, "(" + "y".repeat(50_000) + ")").put(95, "[" + "/big ".repeat(200) + "]").open();
             assertTrue(Assembler.merge(List.of(cells, cells), null).length < 1_500_000);
+            // One list of attributes that are left out of many elements.
+            PdfReader tables = tagged(2, refs(100, 300), "")
+                    .put(100, 300, i -> "<</S/Table/K[0<</Type/MCR/MCID 0/Pg 11 0 R>>]/Pg 10 0 R/A 91 0 R>>")
+                    .put(91, "[" + "92 0 R ".repeat(200) + "]")
+                    .put(92, "<</O/Table/Summary(a)/X(" + "x".repeat(9000) + ")>>").open();
+            assertTrue(Assembler.split(tables, 1).stream().allMatch(part -> part.length < 100_000));
             PdfReader deep = tagged(2, "100 0 R", "").put(100, 5000, i -> "<</S/P/K[" + (101 + i) + " 0 R]/Pg 11 0 R>>").open();
             assertFalse(new PdfReader(Assembler.merge(List.of(deep), null)).getCatalog().containsKey("StructTreeRoot"));
         });
