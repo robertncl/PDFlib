@@ -1,12 +1,13 @@
 package io.github.robertncl.pdflib;
 
 /**
- * A color to draw with, in a device color space (ISO 32000-1:2008, 8.6.4): gray, RGB (a
- * {@link Color}) or CMYK. Each component is from 0 to 1.
+ * A color to draw with: gray, RGB (a {@link Color}) or CMYK of a device (ISO 32000-1:2008, 8.6.4),
+ * with components from 0 to 1, or a color made by a {@link SpotColor}, {@link LabColors} or an
+ * {@link IccProfile}.
  */
-public sealed interface Paint permits Color, Paint.Gray, Paint.Cmyk {
+public sealed interface Paint permits Color, Paint.Gray, Paint.Cmyk, SpaceColor {
 
-    /** The components: one for gray, three for RGB, four for CMYK. */
+    /** The components: one for gray, three for RGB, four for CMYK; for a {@link SpaceColor}, those of its space. */
     double[] components();
 
     /** A shade of gray, from 0 (black) to 1 (white). */

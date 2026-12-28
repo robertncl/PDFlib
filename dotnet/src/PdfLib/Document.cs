@@ -52,6 +52,9 @@ public class Page
     /// <summary>Whether a CMYK color was used, which PDF/A with an sRGB output intent forbids.</summary>
     internal bool UsesCmyk { get; private set; }
 
+    /// <summary>The ColorSpace resources this page uses, besides the devices' spaces.</summary>
+    internal UsedSpaces ColorSpaces { get; } = new();
+
     private int _rotation;
 
     internal SortedDictionary<PageBox, double[]> Boxes { get; } = new(); // x, y, width, height, in the spec's order
@@ -1126,12 +1129,12 @@ public class Page
     internal bool HasShadings => _shadings.Count > 0;
 
     /// <summary>The Shading resources for this page's gradients, in order of first use.</summary>
-    internal PdfDictionary ShadingResources()
+    internal PdfDictionary ShadingResources(WrittenSpaces spaces)
     {
         var resources = new PdfDictionary();
         foreach (var (name, gradient) in _shadings)
         {
-            resources.Set(name, gradient.ToDictionary());
+            resources.Set(name, gradient.ToDictionary(spaces));
         }
         return resources;
     }
@@ -1192,9 +1195,9 @@ public class Page
     /// <summary>
     /// The ExtGState resources: for opacities, stroking (CA) and nonstroking (ca) alike; for blend
     /// modes, BM; for soft masks, a luminosity SMask whose group, a form painting the gradient, is
-    /// added with <paramref name="add"/>.
+    /// added to the document.
     /// </summary>
-    internal PdfDictionary ExtGStateResources(Func<PdfObject, PdfReference> add)
+    internal PdfDictionary ExtGStateResources(WrittenSpaces spaces)
     {
         var states = new PdfDictionary();
         foreach (var (name, alpha) in _opacities)
@@ -1212,10 +1215,10 @@ public class Page
                 .Set("BBox", PdfArray.Of(mask.BBox[0], mask.BBox[1], mask.BBox[2], mask.BBox[3]))
                 .Set("Group", new PdfDictionary().Set("Type", new PdfName("Group"))
                     .Set("S", new PdfName("Transparency")).Set("CS", new PdfName("DeviceGray")))
-                .Set("Resources", new PdfDictionary().Set("Shading", new PdfDictionary().Set("Sh1", mask.Gradient.ToDictionary())));
+                .Set("Resources", new PdfDictionary().Set("Shading", new PdfDictionary().Set("Sh1", mask.Gradient.ToDictionary(spaces))));
             var group = new PdfStream(new ContentBuilder().PaintShading("Sh1").Data, dict);
             states.Set(name, new PdfDictionary().Set("Type", new PdfName("ExtGState")).Set("SMask", new PdfDictionary()
-                .Set("Type", new PdfName("Mask")).Set("S", new PdfName("Luminosity")).Set("G", add(group))));
+                .Set("Type", new PdfName("Mask")).Set("S", new PdfName("Luminosity")).Set("G", spaces.Add(group))));
         }
         return states;
     }
@@ -1260,12 +1263,7 @@ public class Page
             }
             return;
         }
-        var paint = (Paint)value;
-        if (paint.IsCmyk)
-        {
-            UsesCmyk = true;
-        }
-        Content.SetPaint(paint, stroke);
+        UsesCmyk |= ColorSpaces.SetPaint(Content, (Paint)value, stroke);
     }
 
     /// <summary>Whether two lists of numbers (or both null) hold the same values, 0 and -0 alike.</summary>
@@ -1292,13 +1290,13 @@ public class Page
     /// <summary>Whether this page strokes or fills with patterns (Pattern resources).</summary>
     internal bool HasPatterns => _patterns.Count > 0;
 
-    /// <summary>The Pattern resources: tiling patterns added with <paramref name="add"/>, shading patterns direct.</summary>
-    internal PdfDictionary PatternResources(Func<PdfObject, PdfReference> add)
+    /// <summary>The Pattern resources: tiling patterns added to the document, shading patterns direct.</summary>
+    internal PdfDictionary PatternResources(WrittenSpaces spaces)
     {
         var resources = new PdfDictionary();
         foreach (var (name, use) in _patterns)
         {
-            resources.Set(name, use.Pattern.ToPattern(use.Matrix, add));
+            resources.Set(name, use.Pattern.ToPattern(use.Matrix, spaces));
         }
         return resources;
     }
@@ -1773,6 +1771,7 @@ public sealed class Document : IPageOwner
             }
         }
         var annotationKeys = new Structure.AnnotationKeys(parentKeys.Count);
+        var spaces = new WrittenSpaces(o => writer.Add(o), _pdfa is not null);
         foreach (Page page in _pages)
         {
             PdfReference content = writer.Add(new PdfStream(page.Content.Data));
@@ -1844,15 +1843,19 @@ public sealed class Document : IPageOwner
             }
             if (page.HasExtGStates)
             {
-                resources.Set("ExtGState", page.ExtGStateResources(o => writer.Add(o)));
+                resources.Set("ExtGState", page.ExtGStateResources(spaces));
             }
             if (page.HasShadings)
             {
-                resources.Set("Shading", page.ShadingResources());
+                resources.Set("Shading", page.ShadingResources(spaces));
             }
             if (page.HasPatterns)
             {
-                resources.Set("Pattern", page.PatternResources(o => writer.Add(o)));
+                resources.Set("Pattern", page.PatternResources(spaces));
+            }
+            if (page.ColorSpaces.Names.Count > 0)
+            {
+                resources.Set("ColorSpace", spaces.Resources(page.ColorSpaces));
             }
             if (page.Layers.Count > 0)
             {

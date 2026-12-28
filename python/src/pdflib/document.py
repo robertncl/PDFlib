@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Any, Callable, Mapping, Sequence
 
 from .barcodes import Barcode, LinearBarcode
 from .annotations import _Ink, _Line, _Markup, _New, _Note, _Shape, _Text, _box, _color, write_annotations
+from .colors import ColorSpace, SpaceColor, Spaces, UsedSpaces
 from .content import ContentBuilder
 from .forms import (
     _Checkbox, _Choice, _FieldFonts, _NewField, _Objects, _RadioGroup, _TextField, form_dictionary, record_text, write_fields,
@@ -108,12 +109,7 @@ class DocumentInfo:
         return d if len(d) else None
 
 
-def _check_color(color: Paint) -> tuple[float, ...]:
-    """A color for drawing: gray, RGB or CMYK (see :mod:`pdflib.graphics`)."""
-    return check_paint(color)
-
-
-def _check_fill(value: "Paint | Pattern") -> "tuple[float, ...] | Pattern":
+def _check_fill(value: "Paint | Pattern") -> "tuple[float, ...] | SpaceColor | Pattern":
     """A color or a pattern (a tiling pattern or a gradient) to stroke or fill with."""
     return value if isinstance(value, Pattern) else check_paint(value)
 
@@ -153,6 +149,7 @@ class Page:
         self.shadings: dict[str, Gradient] = {}
         #: Pattern resources (8.7.3) this page uses: resource name -> (pattern, its matrix), in order of first use.
         self.patterns: dict[str, tuple[Pattern, Matrix]] = {}
+        self._spaces = UsedSpaces()
         # The resource of each pattern drawn with each matrix, to find it again at once.
         self._pattern_names: dict[tuple[int, Matrix], str] = {}
         # The same for gradients that fill shapes, and for soft masks with their boxes.
@@ -792,7 +789,7 @@ class Page:
         """
         if not isinstance(gradient, Gradient):
             raise TypeError("gradient must be a LinearGradient or a RadialGradient")
-        if len(gradient.colors[0]) != 1:
+        if not gradient.gray:
             raise ValueError("a soft mask's gradient is gray: 0 hides, 1 shows")
         bbox = area_in(self._matrix(), self._area())
         key = (id(gradient), tuple(bbox))
@@ -861,7 +858,12 @@ class Page:
         c.clip(even_odd).end_path()
         return GraphicsScope(self)
 
-    def _paint(self, color: "Paint | Pattern", stroke: bool) -> None:
+    @property
+    def color_spaces(self) -> dict[str, ColorSpace]:
+        """The color spaces this page uses besides the devices': resource name -> space, in order of first use."""
+        return self._spaces.names
+
+    def _paint(self, color: "Paint | SpaceColor | Pattern", stroke: bool) -> None:
         if isinstance(color, Pattern):
             matrix = self._matrix()
             key = (id(color), matrix)  # the pattern stays alive in self.patterns, so its id is its own
@@ -874,10 +876,8 @@ class Page:
                 self._cmyk = True
             (self.content.set_stroke_pattern if stroke else self.content.set_fill_pattern)(resource)
             return
-        values = _check_color(color)
-        if len(values) == 4:
+        if set_paint(self.content, check_paint(color), stroke, self._spaces):
             self._cmyk = True
-        set_paint(self.content, values, stroke)
 
 
 def _link_rect(x: float, y: float, width: float, height: float) -> tuple[float, float, float, float]:
@@ -1336,7 +1336,8 @@ class Document(Tagging):
         """Lay out the objects. The order is fixed so every language writes the same bytes:
         page tree root, the pages, fonts, images (each soft mask before its image),
         layers, then per page its content, links, annotations and fields (each field's
-        font before its first field), then the outline, catalog and info."""
+        font before its first field), and what its resources use for the first time,
+        then the outline, catalog and info."""
         writer = PdfWriter(self.version, self.compress, self.object_streams)
         pages_ref = writer.reserve()
         page_refs = {id(page): writer.reserve() for page in self.pages}  # links may point ahead
@@ -1355,6 +1356,7 @@ class Document(Tagging):
                 raise ValueError("layers (optional content) need PDF 1.5 or later")
             layer_refs, oc_properties = _layers.write_properties(writer.add, self._layers, self._radio_groups,
                                                                  bool(self._pdfa))
+        spaces = Spaces(writer.add, bool(self._pdfa))
         kids = []
         # In a tagged document, each page with marked content has a key in the parent tree (14.7.4.4).
         parent_keys: dict[int, int] = {}
@@ -1396,11 +1398,13 @@ class Document(Tagging):
             if page.images:
                 resources["XObject"] = PdfDictionary({r: image_refs[id(i)] for r, i in page.images.items()})
             if page.ext_gstates or page.blend_modes or page.soft_masks:
-                resources["ExtGState"] = ext_gstates(page.ext_gstates, page.blend_modes, page.soft_masks, writer.add)
+                resources["ExtGState"] = ext_gstates(page.ext_gstates, page.blend_modes, page.soft_masks, spaces)
             if page.shadings:
-                resources["Shading"] = shadings(page.shadings)
+                resources["Shading"] = shadings(page.shadings, spaces)
             if page.patterns:
-                resources["Pattern"] = patterns(page.patterns, writer.add)
+                resources["Pattern"] = patterns(page.patterns, spaces)
+            if page.color_spaces:
+                resources["ColorSpace"] = spaces.resources(page.color_spaces)
             if page.properties:
                 resources["Properties"] = _layers.properties_resources(page.properties, layer_refs)
             page_dict = {

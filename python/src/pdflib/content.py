@@ -90,6 +90,18 @@ class ContentBuilder:
     def set_stroke_cmyk(self, c: float, m: float, y: float, k: float) -> "ContentBuilder":
         return self._op(b"K", c, m, y, k)
 
+    def set_fill_color(self, resource_name: str, *components: float) -> "ContentBuilder":
+        """Fill with a color of a ColorSpace resource (8.6.8): ``/name cs c1 … cn scn``."""
+        self._out += PdfName(resource_name).to_bytes() + b" "
+        self._op(b"cs")
+        return self._op(b"scn", *components)
+
+    def set_stroke_color(self, resource_name: str, *components: float) -> "ContentBuilder":
+        """Stroke with a color of a ColorSpace resource (8.6.8): ``/name CS c1 … cn SCN``."""
+        self._out += PdfName(resource_name).to_bytes() + b" "
+        self._op(b"CS")
+        return self._op(b"SCN", *components)
+
     def set_fill_pattern(self, resource_name: str) -> "ContentBuilder":
         """Fill with a Pattern resource (8.7.3.2): ``/Pattern cs /name scn``."""
         self._out += b"/Pattern "

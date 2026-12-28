@@ -49,7 +49,7 @@ same calls produce byte-identical files in every language.
 | HTML and CSS to PDF (basic: blocks, inline styles, lists, tables, images, links, floats, flex) | ✅ | ✅ | ✅ |
 | Page labels, page boxes and rotation, page layout and mode, viewer preferences | ✅ | ✅ | ✅ |
 | File attachments (embedded files; PDF/A-3 associated files) | ✅ | ✅ | ✅ |
-| Vector graphics: paths, circles, ellipses, polygons, rounded rectangles, dashes, caps, joins; gray, RGB and CMYK; opacity, blend modes and soft masks; transforms; clipping; linear and radial gradients; tiling and gradient patterns | ✅ | ✅ | ✅ |
+| Vector graphics: paths, circles, ellipses, polygons, rounded rectangles, dashes, caps, joins; gray, RGB, CMYK, spot, Lab and ICC colors; opacity, blend modes and soft masks; transforms; clipping; linear and radial gradients; tiling and gradient patterns | ✅ | ✅ | ✅ |
 | Layers (optional content): visibility, printing, locking, nesting, radio groups; annotations and fields in layers; on new and edited documents; an existing file's layers shown, hidden or locked; read | ✅ | ✅ | ✅ |
 | SVG drawn as vector graphics: shapes, paths and arcs, groups, `use` and symbols, viewports, transforms, colors, gradients, dashes, opacity, clipping, text, `data:` images, CSS | ✅ | ✅ | ✅ |
 
@@ -348,7 +348,8 @@ with page.clip(Shape().circle(150, 150, 60)):           # draw only inside the c
     page.draw_image(logo, 90, 90, width=120)
 ```
 
-A color is a gray level (`0.5`), an RGB triple or a CMYK quadruple, each component from 0 to 1.
+A color is a gray level (`0.5`), an RGB triple or a CMYK quadruple, each component from 0 to 1, or a
+[spot, Lab or ICC color](#spot-lab-and-icc-colors).
 `draw_shape` strokes and fills any `Shape`: subpaths of lines, Bézier curves, rectangles
 (optionally rounded), ellipses, circles and polygons, with the nonzero or even-odd rule
 (`even_odd=True`). Lines take a width, a dash pattern (`dash`, `dash_phase`), a cap (`"butt"`,
@@ -440,8 +441,38 @@ coordinates in force where they are used, so a pattern inside `rotated` turns wi
 `new ShapeStyle { FillPattern = checks, StrokePattern = rainbow }`. Each is a colored tiling pattern
 (PatternType 1, 8.7.3.3) or a shading pattern (PatternType 2, 8.7.3.4).
 
-Not yet: text filled with patterns, uncolored tiling patterns, images or text in a pattern cell, soft masks from drawings or images (rather than gradients), knockout and
-isolated groups, and ICC-based or spot colors.
+### Spot, Lab and ICC colors
+
+A `SpotColor` is an ink of its own on the press, such as a PANTONE color or varnish. `LabColors` are
+colors as the eye sees them, and an `IccProfile` has the colors of the device it describes. Their
+colors go wherever a paint does: text, shapes, lines, barcodes, gradients and pattern cells:
+
+```python
+from pdflib import IccProfile, LabColors, SpotColor
+
+red = SpotColor("PANTONE 185 C", (0, 0.91, 0.76, 0))    # the ink's name, and what it looks like without it
+page.draw_text("Sale", 72, 700, color=red.tint())       # the full ink
+page.draw_rect(72, 600, 200, 50, stroke=None, fill=red.tint(0.3))
+
+teal = LabColors().color(60, -40, -10)                  # lightness 0 to 100, a and b -128 to 127
+press = IccProfile.open("coated.icc")                   # gray, RGB or CMYK, up to version 4
+page.draw_circle(300, 400, 50, stroke=teal, fill=press.color(0, 0.6, 1, 0))
+```
+
+Java: `new SpotColor("PANTONE 185 C", Paint.cmyk(0, 0.91, 0.76, 0)).tint(0.3)`, `new LabColors().color(…)`,
+`IccProfile.open(path).color(…)`. .NET: `new SpotColor("PANTONE 185 C", Paint.Cmyk(0, 0.91, 0.76, 0)).Tint(0.3)`,
+`new LabColors().Color(…)`, `IccProfile.Open(path).Color(…)`.
+
+Make one object for each ink or profile and use it throughout the document, which then holds it once. A
+spot color may look like a gray, RGB, CMYK, Lab or ICC color; its tints are blends of that color and white.
+The stops of a gradient must all be of one space. These are Separation, Lab and ICCBased color spaces
+(ISO 32000-1, 8.6.6.4, 8.6.5.4 and 8.6.5.5). PDF/A allows them all, but not a spot color that looks like a
+CMYK color, nor two looks for one ink. Only the header of a profile is checked. Annotations, form fields,
+tables and HTML take RGB colors only, and images keep theirs without a profile. Not yet: DeviceN, for
+mixes of several inks.
+
+Not yet: text filled with patterns, uncolored tiling patterns, images or text in a pattern cell, soft
+masks from drawings or images (rather than gradients), and knockout and isolated groups.
 
 Layers (optional content, ISO 32000-1 8.11) are parts of a page a viewer can show or hide:
 
@@ -989,7 +1020,7 @@ conformant:
 - standard (non-embedded) fonts, including the default Helvetica, so pass a `TrueTypeFont`;
 - encryption;
 - form fields and free-text or stamp annotations in a standard font, so give them a `TrueTypeFont`;
-- CMYK images and CMYK colors, since the output intent is sRGB;
+- CMYK images and CMYK colors, since the output intent is sRGB (CMYK of an `IccProfile` is fine);
 - PDF 2.0;
 - pages larger than 14,400 points.
 

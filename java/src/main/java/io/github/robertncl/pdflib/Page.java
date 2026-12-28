@@ -40,6 +40,7 @@ public class Page {
     private final Map<Gradient, Map<java.util.List<Double>, String>> maskNames = new java.util.IdentityHashMap<>();
     final List<GraphicsScope> scopes = new java.util.ArrayList<>(); // opacity, transformation, clipping, layers
     private final Map<String, Layer> properties = new LinkedHashMap<>(); // layers drawn in, in order of first use
+    final ColorSpace.Used colorSpaces = new ColorSpace.Used(); // ColorSpace resources, besides the devices'
     boolean cmyk; // whether a CMYK color was used, which PDF/A with an sRGB intent forbids
     private int rotation;
     final java.util.EnumMap<PageBox, double[]> boxes = new java.util.EnumMap<>(PageBox.class); // x, y, width, height
@@ -1062,7 +1063,7 @@ public class Page {
         if (gradient == null) {
             throw new IllegalArgumentException("a gradient is needed");
         }
-        if (gradient.colors.get(0).length != 1) {
+        if (!gradient.isGray()) {
             throw new IllegalArgumentException("a soft mask's gradient is gray: 0 hides, 1 shows");
         }
         double[] bbox = areaIn(matrix(), area());
@@ -1215,9 +1216,9 @@ public class Page {
     }
 
     /** The Shading resources for this page's gradients, in order of first use. */
-    PdfDictionary shadingResources() {
+    PdfDictionary shadingResources(ColorSpace.Written spaces) {
         PdfDictionary resources = new PdfDictionary();
-        shadings.forEach((name, gradient) -> resources.put(name, gradient.toDictionary()));
+        shadings.forEach((name, gradient) -> resources.put(name, gradient.toDictionary(spaces)));
         return resources;
     }
 
@@ -1285,9 +1286,9 @@ public class Page {
     /**
      * The ExtGState resources: for opacities, stroking (CA) and nonstroking (ca) alike; for blend
      * modes, BM; for soft masks, a luminosity SMask whose group, a form painting the gradient, is
-     * added with {@code add}.
+     * added to the document.
      */
-    PdfDictionary extGStateResources(java.util.function.Function<PdfObject, PdfReference> add) {
+    PdfDictionary extGStateResources(ColorSpace.Written spaces) {
         PdfDictionary states = new PdfDictionary();
         extGStates.forEach((name, alpha) -> states.put(name, new PdfDictionary()
                 .put("Type", new PdfName("ExtGState")).put("CA", new PdfReal(alpha)).put("ca", new PdfReal(alpha))));
@@ -1299,10 +1300,10 @@ public class Page {
                     .put("Group", new PdfDictionary().put("Type", new PdfName("Group"))
                             .put("S", new PdfName("Transparency")).put("CS", new PdfName("DeviceGray")))
                     .put("Resources", new PdfDictionary().put("Shading",
-                            new PdfDictionary().put("Sh1", mask.gradient().toDictionary())));
+                            new PdfDictionary().put("Sh1", mask.gradient().toDictionary(spaces))));
             PdfStream group = new PdfStream(new ContentBuilder().paintShading("Sh1").getData(), dict);
             states.put(name, new PdfDictionary().put("Type", new PdfName("ExtGState")).put("SMask", new PdfDictionary()
-                    .put("Type", new PdfName("Mask")).put("S", new PdfName("Luminosity")).put("G", add.apply(group))));
+                    .put("Type", new PdfName("Mask")).put("S", new PdfName("Luminosity")).put("G", spaces.add(group))));
         });
         return states;
     }
@@ -1348,10 +1349,7 @@ public class Page {
             }
             return;
         }
-        if (color instanceof Paint.Cmyk) {
-            cmyk = true;
-        }
-        content.setPaint((Paint) color, stroke);
+        cmyk |= colorSpaces.setPaint(content, (Paint) color, stroke);
     }
 
     /** Whether two lists of numbers (or both null) hold the same values, 0 and -0 alike. */
@@ -1375,15 +1373,15 @@ public class Page {
         return !patterns.isEmpty();
     }
 
-    /** The Pattern resources: tiling patterns added with {@code add}, shading patterns direct. */
-    PdfDictionary patternResources(java.util.function.Function<PdfObject, PdfReference> add) {
+    /** The Pattern resources: tiling patterns added to the document, shading patterns direct. */
+    PdfDictionary patternResources(ColorSpace.Written spaces) {
         PdfDictionary resources = new PdfDictionary();
         patterns.forEach((name, use) -> {
             if (use.pattern() instanceof TilingPattern tile) {
-                resources.put(name, add.apply(tile.toStream(use.matrix())));
+                resources.put(name, spaces.add(tile.toStream(use.matrix(), spaces)));
             } else {
                 PdfDictionary d = new PdfDictionary().put("Type", new PdfName("Pattern")).put("PatternType", 2)
-                        .put("Shading", ((Gradient) use.pattern()).toDictionary());
+                        .put("Shading", ((Gradient) use.pattern()).toDictionary(spaces));
                 if (use.matrix() != null) {
                     double[] m = use.matrix();
                     d.put("Matrix", PdfArray.of(m[0], m[1], m[2], m[3], m[4], m[5]));

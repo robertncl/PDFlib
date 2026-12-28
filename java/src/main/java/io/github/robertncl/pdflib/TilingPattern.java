@@ -19,6 +19,7 @@ public final class TilingPattern implements Pattern {
     private final double xStep;
     private final double yStep;
     private final ContentBuilder content = new ContentBuilder();
+    private final ColorSpace.Used spaces = new ColorSpace.Used();
     private boolean cmyk;
 
     /** A cell repeated without gaps. */
@@ -42,8 +43,7 @@ public final class TilingPattern implements Pattern {
         if (color == null) {
             throw new IllegalArgumentException("a color is needed");
         }
-        cmyk |= color instanceof Paint.Cmyk;
-        content.setPaint(color, stroke);
+        cmyk |= spaces.setPaint(content, color, stroke);
     }
 
     /** Fills {@code shape} in the cell with {@code color}. */
@@ -92,13 +92,16 @@ public final class TilingPattern implements Pattern {
     }
 
     /** The pattern stream (Table 75), mapped to the page by {@code matrix} (null for none). */
-    PdfStream toStream(double[] matrix) {
+    PdfStream toStream(double[] matrix, ColorSpace.Written written) {
         if (content.getData().length == 0) {
             throw new IllegalStateException("a tiling pattern needs something drawn in its cell");
         }
         PdfDictionary d = new PdfDictionary().put("Type", new PdfName("Pattern")).put("PatternType", 1)
                 .put("PaintType", 1).put("TilingType", 1).put("BBox", PdfArray.of(0, 0, width, height))
                 .put("XStep", xStep).put("YStep", yStep).put("Resources", new PdfDictionary());
+        if (!spaces.isEmpty()) {
+            d.put("Resources", new PdfDictionary().put("ColorSpace", written.resources(spaces)));
+        }
         if (matrix != null) {
             d.put("Matrix", PdfArray.of(matrix[0], matrix[1], matrix[2], matrix[3], matrix[4], matrix[5]));
         }

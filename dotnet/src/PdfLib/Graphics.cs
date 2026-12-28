@@ -1,8 +1,9 @@
 namespace PdfLib;
 
 /// <summary>
-/// A color to draw with, in a device color space (ISO 32000-1:2008, 8.6.4): gray, RGB or CMYK.
-/// Each component is from 0 to 1. A <see cref="Color"/> converts to an RGB paint.
+/// A color to draw with: gray, RGB or CMYK of a device (ISO 32000-1:2008, 8.6.4), with components
+/// from 0 to 1, or a color made by a <see cref="SpotColor"/>, <see cref="LabColors"/> or an
+/// <see cref="IccProfile"/>. A <see cref="Color"/> converts to an RGB paint.
 /// </summary>
 public readonly struct Paint : IEquatable<Paint>
 {
@@ -18,9 +19,19 @@ public readonly struct Paint : IEquatable<Paint>
             }
         }
         _components = components;
+        Space = null;
     }
 
-    /// <summary>The components: one for gray, three for RGB, four for CMYK.</summary>
+    internal Paint(ColorSpace space, params double[] components)
+    {
+        _components = components;
+        Space = space;
+    }
+
+    /// <summary>The color space that made this color, or null for gray, RGB or CMYK of a device.</summary>
+    public ColorSpace? Space { get; }
+
+    /// <summary>The components: one for gray, three for RGB, four for CMYK; for a color of a <see cref="Space"/>, those it has there.</summary>
     public IReadOnlyList<double> Components => _components ?? new[] { 0.0 };
 
     /// <summary>A shade of gray, from 0 (black) to 1 (white).</summary>
@@ -37,10 +48,13 @@ public readonly struct Paint : IEquatable<Paint>
     public static implicit operator Paint(Color color) => new(color.Red, color.Green, color.Blue);
 
     /// <summary>Whether this is a CMYK color.</summary>
-    public bool IsCmyk => Components.Count == 4;
+    public bool IsCmyk => Space is null && Components.Count == 4;
+
+    /// <summary>Whether this is, or stands for, a CMYK color of a device.</summary>
+    internal bool UsesCmyk => Space?.UsesCmyk ?? IsCmyk;
 
     /// <inheritdoc/>
-    public bool Equals(Paint other) => Components.SequenceEqual(other.Components);
+    public bool Equals(Paint other) => ReferenceEquals(Space, other.Space) && Components.SequenceEqual(other.Components);
 
     /// <inheritdoc/>
     public override bool Equals(object? obj) => obj is Paint p && Equals(p);
@@ -56,10 +70,13 @@ public readonly struct Paint : IEquatable<Paint>
         return hash.ToHashCode();
     }
 
-    /// <summary>Equality of components.</summary>
+    /// <inheritdoc/>
+    public override string ToString() => $"{Space?.ToString() ?? "Paint"} ({string.Join(", ", Components)})";
+
+    /// <summary>Equality of components and space.</summary>
     public static bool operator ==(Paint a, Paint b) => a.Equals(b);
 
-    /// <summary>Inequality of components.</summary>
+    /// <summary>Inequality of components or space.</summary>
     public static bool operator !=(Paint a, Paint b) => !a.Equals(b);
 }
 

@@ -99,6 +99,10 @@ public sealed class ContentBuilder
     /// <summary>Sets the fill or stroke color in its device color space (8.6.8): g/G, rg/RG or k/K.</summary>
     public ContentBuilder SetPaint(Paint paint, bool stroke)
     {
+        if (paint.Space is not null)
+        {
+            throw new ArgumentException("a color of a ColorSpace needs the name of its resource: see SetFillColor", nameof(paint));
+        }
         IReadOnlyList<double> v = paint.Components;
         return v.Count switch
         {
@@ -106,6 +110,21 @@ public sealed class ContentBuilder
             3 => stroke ? SetStrokeRgb(v[0], v[1], v[2]) : SetFillRgb(v[0], v[1], v[2]),
             _ => stroke ? SetStrokeCmyk(v[0], v[1], v[2], v[3]) : SetFillCmyk(v[0], v[1], v[2], v[3]),
         };
+    }
+
+    /// <summary>Fills with a color of a ColorSpace resource (8.6.8): <c>/name cs c1 … cn scn</c>.</summary>
+    public ContentBuilder SetFillColor(string resourceName, params double[] components) =>
+        SetColor(resourceName, "cs", "scn", components);
+
+    /// <summary>Strokes with a color of a ColorSpace resource (8.6.8): <c>/name CS c1 … cn SCN</c>.</summary>
+    public ContentBuilder SetStrokeColor(string resourceName, params double[] components) =>
+        SetColor(resourceName, "CS", "SCN", components);
+
+    private ContentBuilder SetColor(string resourceName, string space, string color, double[] components)
+    {
+        new PdfName(resourceName).WriteTo(_output);
+        _output.WriteByte((byte)' ');
+        return Op(space).Op(color, components);
     }
 
     /// <summary>f*</summary>
