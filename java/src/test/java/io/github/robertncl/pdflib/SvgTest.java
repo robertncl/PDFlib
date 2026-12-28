@@ -6,11 +6,15 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTimeout;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.List;
+import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 import org.junit.jupiter.api.Test;
 
 class SvgTest {
@@ -153,5 +157,24 @@ class SvgTest {
         // Arcs too large or too small to work out are lines.
         assertEquals('L', Svg.pathData("M0 0 A1e-300 1e-300 0 0 1 10 0").get(1).kind());
         assertEquals('L', Svg.pathData("M-1e308 0 A1 1 0 0 1 1e308 0").get(1).kind());
+    }
+
+    private static Svg svg(String text) {
+        return new Svg(text.getBytes(StandardCharsets.UTF_8));
+    }
+
+    @Test
+    void longTextsAreQuick() {
+        assertTimeout(Duration.ofSeconds(10), () -> {
+            svg("<svg a=\"" + "&".repeat(1_500_000) + "\"/>"); // nothing is a reference, and none ends
+            svg("<svg>" + "<!x>".repeat(500_000) + "</svg>");
+            // An element with many classes, tried against many rules; and one rule that wants many of many elements.
+            String names = IntStream.range(0, 40_000).mapToObj(i -> "a" + i).collect(Collectors.joining(" "));
+            svg("<svg><style>" + ".a0.z{fill:red}".repeat(2000) + "</style><g class=\"" + names + "\"/></svg>");
+            fails("<svg><style>" + ".a".repeat(200_000) + "{fill:red}</style>" + "<g class='a'/>".repeat(1000) + "</svg>",
+                    String.valueOf(Svg.MAX_WORK));
+        });
+        // References are still found where they end: at most 11 characters after the ampersand.
+        assertEquals("A<A&#00000000065;&;&x<>", Svg.entities("&#x000041;&lt;&#0000000065;&#00000000065;&;&x<>"));
     }
 }

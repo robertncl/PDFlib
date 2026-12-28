@@ -131,7 +131,7 @@ def _error(message: str) -> ValueError:
 
 
 class _Node:
-    __slots__ = ("attrs", "children", "kids", "name", "parent")
+    __slots__ = ("_classes", "attrs", "children", "kids", "name", "parent")
 
     def __init__(self, name: str, attrs: dict[str, str]) -> None:
         self.name = name
@@ -139,6 +139,13 @@ class _Node:
         self.children: list[_Node | str] = []  # elements and text, in order
         self.kids: list[_Node] = []  # the elements alone
         self.parent: _Node | None = None
+        self._classes: dict[str, None] | None = None
+
+    def classes(self) -> dict[str, None]:
+        """The names in its class attribute, each once."""
+        if self._classes is None:
+            self._classes = dict.fromkeys(c for c in self.attrs.get("class", "").split(" ") if c)
+        return self._classes
 
     def elements(self) -> list[_Node]:
         return self.kids
@@ -188,8 +195,8 @@ def _entities(text: str) -> str:
             out.append(text[pos:])
             return "".join(out)
         out.append(text[pos:at])
-        end = text.find(";", at)
-        name = text[at + 1:end] if 0 < end <= at + 12 else ""
+        end = text.find(";", at, at + 13)
+        name = text[at + 1:end] if end > 0 else ""
         value = _PREDEFINED.get(name)
         if value is None and len(name) > 1 and name[0] == "#":
             hexadecimal = name[1] in "xX"
@@ -240,8 +247,8 @@ def _parse_xml(text: str) -> _Node:
             pos = end + 3
         elif text.startswith("<!", pos):  # a DOCTYPE: its internal subset is skipped, not read
             end = text.find(">", pos)
-            bracket = text.find("[", pos)
-            if bracket >= 0 and (end < 0 or bracket < end):
+            bracket = text.find("[", pos, max(end, pos))
+            if bracket >= 0:
                 close = text.find("]", bracket)
                 end = text.find(">", close) if close >= 0 else -1
             if end < 0:
@@ -878,7 +885,7 @@ class _Rule:
         if self.id is not None and node.attrs.get("id") != self.id:
             return False
         if self.classes:
-            own = [c for c in node.attrs.get("class", "").split(" ") if c]
+            own = node.classes()
             return all(c in own for c in self.classes)
         return True
 
@@ -1071,10 +1078,7 @@ class Svg:
         keys = ["*", node.name]
         if "id" in node.attrs:
             keys.append("#" + node.attrs["id"])
-        for name in node.attrs.get("class", "").split(" "):
-            if name and "." + name not in keys:
-                keys.append("." + name)
-        return keys
+        return keys + ["." + name for name in node.classes()]
 
     def _candidates(self, node: _Node) -> list[_Rule]:
         """The style rules that may match ``node``, in the order they apply."""
@@ -1111,7 +1115,8 @@ class Svg:
                     ancestor = ancestor.parent
             stack.extend(node.kids)
         work: dict[tuple[int, int], int] = {}
-        bucket_work = {key: sum(len(rule.declarations) + 1 for rule in rules) for key, rules in self._buckets.items()}
+        bucket_work = {key: sum(len(rule.declarations) + len(rule.classes) + 1 for rule in rules)
+                       for key, rules in self._buckets.items()}
 
         def edges(node: _Node, depth: int) -> list[tuple[_Node, int]]:
             out = [(kid, depth) for kid in node.kids]
