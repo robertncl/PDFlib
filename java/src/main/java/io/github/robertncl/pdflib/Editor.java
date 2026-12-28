@@ -780,6 +780,7 @@ public final class Editor implements PageOwner {
             taken.addAll(fontDict.keySet());
         }
         Forms.FieldFonts fieldFonts = new Forms.FieldFonts(c::add, fontRefs, taken);
+        ColorSpace.Written spaces = new ColorSpace.Written(c::add, false);
         Forms.applyFills(new ArrayList<>(fills.values()), c::add, (ref, original) -> {
             Replaced entry = c.replaced.get(ref.getNumber());
             if (entry == null) {
@@ -851,13 +852,16 @@ public final class Editor implements PageOwner {
                         own.put("XObject", imageDict);
                     }
                     if (layer.hasExtGStates()) {
-                        own.put("ExtGState", layer.extGStateResources(c::add));
+                        own.put("ExtGState", layer.extGStateResources(spaces));
                     }
                     if (layer.hasShadings()) {
-                        own.put("Shading", layer.shadingResources());
+                        own.put("Shading", layer.shadingResources(spaces));
                     }
                     if (layer.hasPatterns()) {
-                        own.put("Pattern", layer.patternResources(c::add));
+                        own.put("Pattern", layer.patternResources(spaces));
+                    }
+                    if (!layer.colorSpaces.isEmpty()) {
+                        own.put("ColorSpace", spaces.resources(layer.colorSpaces));
                     }
                     if (!layer.getLayers().isEmpty()) {
                         own.put("Properties", Layers.propertiesResources(layer.getLayers(), layerRefs));

@@ -15,7 +15,7 @@ public abstract class Pattern
     internal abstract bool UsesCmyk { get; }
 
     /// <summary>The pattern object, mapped to the page by <paramref name="matrix"/> (null for none).</summary>
-    internal abstract PdfObject ToPattern(double[]? matrix, Func<PdfObject, PdfReference> add);
+    internal abstract PdfObject ToPattern(double[]? matrix, WrittenSpaces spaces);
 
     private protected static PdfDictionary WithMatrix(PdfDictionary d, double[]? matrix)
     {
@@ -44,6 +44,7 @@ public sealed class TilingPattern : Pattern
     private readonly double _xStep;
     private readonly double _yStep;
     private readonly ContentBuilder _content = new();
+    private readonly UsedSpaces _spaces = new();
     private bool _cmyk;
 
     /// <summary>Makes an empty cell; <paramref name="xStep"/> and <paramref name="yStep"/> default to its size.</summary>
@@ -61,11 +62,7 @@ public sealed class TilingPattern : Pattern
 
     internal override bool UsesCmyk => _cmyk;
 
-    private void SetPaint(Paint color, bool stroke)
-    {
-        _cmyk |= color.IsCmyk;
-        _content.SetPaint(color, stroke);
-    }
+    private void SetPaint(Paint color, bool stroke) => _cmyk |= _spaces.SetPaint(_content, color, stroke);
 
     /// <summary>Fills <paramref name="shape"/> in the cell with <paramref name="color"/>.</summary>
     public TilingPattern Fill(Shape shape, Paint color, bool evenOdd = false)
@@ -113,8 +110,8 @@ public sealed class TilingPattern : Pattern
         return this;
     }
 
-    /// <summary>The pattern stream (Table 75), added with <paramref name="add"/>.</summary>
-    internal override PdfObject ToPattern(double[]? matrix, Func<PdfObject, PdfReference> add)
+    /// <summary>The pattern stream (Table 75), added to the document.</summary>
+    internal override PdfObject ToPattern(double[]? matrix, WrittenSpaces spaces)
     {
         byte[] data = _content.Data;
         if (data.Length == 0)
@@ -124,6 +121,10 @@ public sealed class TilingPattern : Pattern
         var d = new PdfDictionary().Set("Type", new PdfName("Pattern")).Set("PatternType", 1).Set("PaintType", 1)
             .Set("TilingType", 1).Set("BBox", PdfArray.Of(0, 0, _width, _height)).Set("XStep", _xStep).Set("YStep", _yStep)
             .Set("Resources", new PdfDictionary());
-        return add(new PdfStream(data, WithMatrix(d, matrix)));
+        if (_spaces.Names.Count > 0)
+        {
+            d.Set("Resources", new PdfDictionary().Set("ColorSpace", spaces.Resources(_spaces)));
+        }
+        return spaces.Add(new PdfStream(data, WithMatrix(d, matrix)));
     }
 }

@@ -51,6 +51,7 @@ from .forms import (
 )
 from .document import DocumentInfo, Page, _destination, _use_font, _write_font
 from .filters import flate_encode
+from .colors import Spaces
 from .graphics import Paint, ext_gstates, patterns, shadings
 from .errors import PdfPermissionError, PdfSyntaxError, PdfUnsupportedError
 from .fonts import StandardFont
@@ -597,6 +598,7 @@ class Editor(Tagging):
         acro = acro if isinstance(acro, PdfDictionary) else None
         dr = reader.resolve(acro.get("DR")) if acro is not None else None
         taken = reader.resolve(dr.get("Font")) if isinstance(dr, PdfDictionary) else None
+        spaces = Spaces(add)
         field_fonts = _FieldFonts(add, font_refs, dict(taken) if isinstance(taken, PdfDictionary) else None)
         apply_fills(reader, list(self._fills.values()), add, replaced, field_fonts)
         structure = StructureEdit(reader, self, self._file_roles) if self._tagged else None
@@ -640,11 +642,13 @@ class Editor(Tagging):
                     if layer.images:
                         own["XObject"] = PdfDictionary({r: image_refs[id(i)] for r, i in layer.images.items()})
                     if layer.ext_gstates or layer.blend_modes or layer.soft_masks:
-                        own["ExtGState"] = ext_gstates(layer.ext_gstates, layer.blend_modes, layer.soft_masks, add)
+                        own["ExtGState"] = ext_gstates(layer.ext_gstates, layer.blend_modes, layer.soft_masks, spaces)
                     if layer.shadings:
-                        own["Shading"] = shadings(layer.shadings)
+                        own["Shading"] = shadings(layer.shadings, spaces)
                     if layer.patterns:
-                        own["Pattern"] = patterns(layer.patterns, add)
+                        own["Pattern"] = patterns(layer.patterns, spaces)
+                    if layer.color_spaces:
+                        own["ColorSpace"] = spaces.resources(layer.color_spaces)
                     if layer.properties:
                         own["Properties"] = _layers.properties_resources(layer.properties, layer_refs)
                     form_dict = PdfDictionary({

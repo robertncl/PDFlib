@@ -9,6 +9,7 @@ from .signatures import CertificateInfo, Certification, SignatureInfo, Signer, T
 from .structure import MarkedContent, StructureGroup
 from .tables import Cell, Table, TableResult
 from .assembler import Assembler, merge, split
+from .colors import IccProfile, LabColors, SpaceColor, SpotColor
 from .content import ContentBuilder
 from .graphics import GraphicsScope, LinearGradient, Pattern, RadialGradient, Shape, TilingPattern
 from .document import Bookmark, Document, DocumentInfo, Page, PageSize
@@ -85,6 +86,10 @@ __all__ = [
     "split",
     "Image",
     "ImageFormatError",
+    "IccProfile",
+    "LabColors",
+    "SpaceColor",
+    "SpotColor",
     "ContentBuilder",
     "GraphicsScope",
     "LinearGradient",

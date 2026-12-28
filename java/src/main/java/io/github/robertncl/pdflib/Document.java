@@ -489,7 +489,7 @@ public final class Document implements PageOwner {
      * Writes the document. The objects are laid out in a fixed order so every language writes the
      * same bytes: page tree root, the pages, fonts, images (each soft mask before its image),
      * layers, then per page its content, links, annotations and fields (each field font before its
-     * first field), then the outline, catalog and info.
+     * first field), and what its resources use for the first time, then the outline, catalog and info.
      */
     public byte[] toBytes() {
         if (pages.isEmpty()) {
@@ -583,6 +583,7 @@ public final class Document implements PageOwner {
             }
         }
         Structure.AnnotationKeys annotationKeys = new Structure.AnnotationKeys(parentKeys.size());
+        ColorSpace.Written spaces = new ColorSpace.Written(writer::add, pdfa != null);
         for (Page page : pages) {
             PdfReference content = writer.add(new PdfStream(page.getContent().getData()));
             PdfArray annots = new PdfArray();
@@ -633,13 +634,16 @@ public final class Document implements PageOwner {
                 resources.put("XObject", xobjects);
             }
             if (page.hasExtGStates()) {
-                resources.put("ExtGState", page.extGStateResources(writer::add));
+                resources.put("ExtGState", page.extGStateResources(spaces));
             }
             if (page.hasShadings()) {
-                resources.put("Shading", page.shadingResources());
+                resources.put("Shading", page.shadingResources(spaces));
             }
             if (page.hasPatterns()) {
-                resources.put("Pattern", page.patternResources(writer::add));
+                resources.put("Pattern", page.patternResources(spaces));
+            }
+            if (!page.colorSpaces.isEmpty()) {
+                resources.put("ColorSpace", spaces.resources(page.colorSpaces));
             }
             if (!page.getLayers().isEmpty()) {
                 resources.put("Properties", Layers.propertiesResources(page.getLayers(), layerRefs));

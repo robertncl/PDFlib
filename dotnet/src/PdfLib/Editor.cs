@@ -901,6 +901,7 @@ public sealed class Editor : IPageOwner
             taken.AddRange(drFonts.Keys);
         }
         var fieldFonts = new Forms.FieldFonts(c.Add, fontRefs, taken);
+        var spaces = new WrittenSpaces(c.Add, false);
         Forms.ApplyFills(_fills.Select(f => f.Fill), c.Add, (reference, original) =>
         {
             if (!c.Replaced.TryGetValue(reference.Number, out var entry))
@@ -982,15 +983,19 @@ public sealed class Editor : IPageOwner
                     }
                     if (layer.HasExtGStates)
                     {
-                        own.Set("ExtGState", layer.ExtGStateResources(c.Add));
+                        own.Set("ExtGState", layer.ExtGStateResources(spaces));
                     }
                     if (layer.HasShadings)
                     {
-                        own.Set("Shading", layer.ShadingResources());
+                        own.Set("Shading", layer.ShadingResources(spaces));
                     }
                     if (layer.HasPatterns)
                     {
-                        own.Set("Pattern", layer.PatternResources(c.Add));
+                        own.Set("Pattern", layer.PatternResources(spaces));
+                    }
+                    if (layer.ColorSpaces.Names.Count > 0)
+                    {
+                        own.Set("ColorSpace", spaces.Resources(layer.ColorSpaces));
                     }
                     if (layer.Layers.Count > 0)
                     {

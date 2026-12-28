@@ -6,7 +6,8 @@
 A :class:`Shape` is a path made of lines, Bézier curves, rectangles and
 ellipses: :meth:`Page.draw_shape` strokes or fills it, and :meth:`Page.clip`
 limits later drawing to it. Colors are gray (one number), RGB (three) or CMYK
-(four), each component from 0 to 1. Ellipses are drawn as four Bézier curves,
+(four), each component from 0 to 1, or made by a :class:`~pdflib.SpotColor`,
+:class:`~pdflib.LabColors` or :class:`~pdflib.IccProfile`. Ellipses are drawn as four Bézier curves,
 with control points at 4(√2 − 1)/3 of each radius from the ends, which is off
 by less than 0.03% of the radius.
 
@@ -19,10 +20,11 @@ transparent, blended, faded, moved or clipped. Use it in a ``with`` statement.
 from __future__ import annotations
 
 import math
-from typing import TYPE_CHECKING, Callable, Sequence, Union
+from typing import TYPE_CHECKING, Sequence, Union
 
+from .colors import SpaceColor, Spaces, UsedSpaces, device_space
 from .content import ContentBuilder
-from .objects import PdfDictionary, PdfName, PdfObject, PdfReference, PdfStream
+from .objects import PdfDictionary, PdfName, PdfObject, PdfStream
 
 if TYPE_CHECKING:
     from .document import Page
@@ -30,8 +32,9 @@ if TYPE_CHECKING:
 __all__ = ["Shape", "GraphicsScope", "Paint", "Pattern", "TilingPattern", "Gradient", "LinearGradient",
            "RadialGradient"]
 
-#: A color: gray as a number or a 1-tuple, RGB as a 3-tuple, CMYK as a 4-tuple; components from 0 to 1.
-Paint = Union[float, Sequence[float]]
+#: A color: gray as a number or a 1-tuple, RGB as a 3-tuple, CMYK as a 4-tuple, components from 0 to 1; or
+#: a color made by a :class:`SpotColor`, :class:`LabColors` or :class:`IccProfile`.
+Paint = Union[float, Sequence[float], SpaceColor]
 
 # Control points of a quarter ellipse as Bézier curves: this fraction of the radius from each end.
 _KAPPA = 4 * (math.sqrt(2) - 1) / 3
@@ -52,8 +55,11 @@ BLEND_MODES = {
 Matrix = tuple[float, float, float, float, float, float]
 
 
-def check_paint(color: Paint) -> tuple[float, ...]:
-    """A color's components, checked: one (gray), three (RGB) or four (CMYK) numbers from 0 to 1."""
+def check_paint(color: Paint) -> "tuple[float, ...] | SpaceColor":
+    """A color's components, checked: one (gray), three (RGB) or four (CMYK) numbers from 0 to 1.
+    A color of another space, which was checked when it was made, stays what it is."""
+    if isinstance(color, SpaceColor):
+        return color
     if isinstance(color, (int, float)):
         color = (color,)
     values = tuple(float(c) for c in color)
@@ -62,14 +68,20 @@ def check_paint(color: Paint) -> tuple[float, ...]:
     return values
 
 
-def set_paint(c: ContentBuilder, color: tuple[float, ...], stroke: bool) -> None:
-    """Set the stroking or nonstroking color in its device color space (8.6.8)."""
+def set_paint(c: ContentBuilder, color: "tuple[float, ...] | SpaceColor", stroke: bool, spaces: UsedSpaces) -> bool:
+    """Set the stroking or nonstroking color in its color space (8.6.8), which ``spaces`` gives a name if
+    it is not a device's. Returns whether it is, or stands for, a color of DeviceCMYK."""
+    if isinstance(color, SpaceColor):
+        name = spaces.name(color.space)
+        (c.set_stroke_color if stroke else c.set_fill_color)(name, *color.components)
+        return color.space.cmyk
     if len(color) == 1:
         (c.set_stroke_gray if stroke else c.set_fill_gray)(color[0])
     elif len(color) == 3:
         (c.set_stroke_rgb if stroke else c.set_fill_rgb)(*color)
     else:
         (c.set_stroke_cmyk if stroke else c.set_fill_cmyk)(*color)
+    return len(color) == 4
 
 
 def _finite(*values: float) -> None:
@@ -217,7 +229,7 @@ class Pattern:
     def cmyk(self) -> bool:
         raise NotImplementedError
 
-    def to_pattern(self, matrix: Matrix, add: Callable[[PdfObject], PdfReference]) -> PdfObject:
+    def to_pattern(self, matrix: Matrix, spaces: Spaces) -> PdfObject:
         """The pattern object, mapped to the page by ``matrix``."""
         raise NotImplementedError
 
@@ -235,7 +247,7 @@ class TilingPattern(Pattern):
         page.draw_rect(72, 600, 200, 100, stroke=None, fill=checks)
     """
 
-    __slots__ = ("width", "height", "x_step", "y_step", "content", "_cmyk")
+    __slots__ = ("width", "height", "x_step", "y_step", "content", "_cmyk", "_spaces")
 
     def __init__(self, width: float, height: float, x_step: float | None = None, y_step: float | None = None) -> None:
         self.width, self.height = float(width), float(height)
@@ -246,15 +258,14 @@ class TilingPattern(Pattern):
             raise ValueError("a tiling pattern's size and steps are finite numbers above 0")
         self.content = ContentBuilder()
         self._cmyk = False
+        self._spaces = UsedSpaces()
 
     @property
     def cmyk(self) -> bool:
         return self._cmyk
 
     def _paint(self, color: Paint, stroke: bool) -> None:
-        values = check_paint(color)
-        self._cmyk |= len(values) == 4
-        set_paint(self.content, values, stroke)
+        self._cmyk |= set_paint(self.content, check_paint(color), stroke, self._spaces)
 
     def fill(self, shape: "Shape", color: Paint, even_odd: bool = False) -> "TilingPattern":
         """Fill ``shape`` in the cell with ``color``."""
@@ -282,16 +293,18 @@ class TilingPattern(Pattern):
         c.restore_state()
         return self
 
-    def to_pattern(self, matrix: Matrix, add: Callable[[PdfObject], PdfReference]) -> PdfObject:
-        """The pattern stream (Table 75), added with ``add``."""
+    def to_pattern(self, matrix: Matrix, spaces: Spaces) -> PdfObject:
+        """The pattern stream (Table 75), added to the document."""
         if not self.content.data:
             raise ValueError("a tiling pattern needs something drawn in its cell")
         d = PdfDictionary({"Type": PdfName("Pattern"), "PatternType": 1, "PaintType": 1, "TilingType": 1,
                            "BBox": [0, 0, self.width, self.height], "XStep": self.x_step, "YStep": self.y_step,
                            "Resources": PdfDictionary()})
+        if self._spaces.names:
+            d["Resources"] = PdfDictionary({"ColorSpace": spaces.resources(self._spaces.names)})
         if matrix != _IDENTITY:
             d["Matrix"] = list(matrix)
-        return add(PdfStream(self.content.data, d))
+        return spaces.add(PdfStream(self.content.data, d))
 
 
 class Gradient(Pattern):
@@ -300,7 +313,8 @@ class Gradient(Pattern):
     also a :class:`Pattern`, to stroke or fill shapes with.
 
     ``stops`` are (offset, color) pairs: offsets from 0 to 1 in increasing
-    order, and colors all gray, all RGB or all CMYK. Before the first stop the
+    order, and colors all gray, all RGB, all CMYK, or all made by one
+    :class:`SpotColor`, :class:`LabColors` or :class:`IccProfile`. Before the first stop the
     first color holds, after the last the last color. With ``extend`` (the
     default) the colors at the ends carry on beyond them; otherwise nothing is
     painted there."""
@@ -310,12 +324,14 @@ class Gradient(Pattern):
         if len(stops) < 2:
             raise ValueError("a gradient needs at least two stops")
         offsets = [float(offset) for offset, _ in stops]
-        colors = [check_paint(color) for _, color in stops]
+        paints = [check_paint(color) for _, color in stops]
+        colors = [p.components if isinstance(p, SpaceColor) else p for p in paints]
+        spaces = [p.space if isinstance(p, SpaceColor) else None for p in paints]
         if not all(math.isfinite(o) and 0 <= o <= 1 for o in offsets) or any(
                 b <= a for a, b in zip(offsets, offsets[1:])):
             raise ValueError("gradient stops have offsets from 0 to 1, in increasing order")
-        if len({len(c) for c in colors}) != 1:
-            raise ValueError("a gradient's colors must all be gray, all RGB or all CMYK")
+        if len({len(c) for c in colors}) != 1 or any(space is not spaces[0] for space in spaces):
+            raise ValueError("a gradient's colors must all be gray, all RGB, all CMYK or of one color space")
         if offsets[0] > 0:
             offsets.insert(0, 0.0)
             colors.insert(0, colors[0])
@@ -324,6 +340,7 @@ class Gradient(Pattern):
             colors.append(colors[-1])
         self.offsets = offsets
         self.colors = colors
+        self.space = spaces[0]  # None for a device's
         self.extend = bool(extend)
 
     def _coords(self) -> list[float]:
@@ -331,16 +348,20 @@ class Gradient(Pattern):
 
     @property
     def cmyk(self) -> bool:
-        return len(self.colors[0]) == 4
+        return self.space.cmyk if self.space is not None else len(self.colors[0]) == 4
 
-    def to_pattern(self, matrix: Matrix, add: Callable[[PdfObject], PdfReference]) -> PdfObject:
+    @property
+    def gray(self) -> bool:
+        return self.space is None and len(self.colors[0]) == 1
+
+    def to_pattern(self, matrix: Matrix, spaces: Spaces) -> PdfObject:
         """The shading pattern dictionary (Table 76)."""
-        d = PdfDictionary({"Type": PdfName("Pattern"), "PatternType": 2, "Shading": self.to_dictionary()})
+        d = PdfDictionary({"Type": PdfName("Pattern"), "PatternType": 2, "Shading": self.to_dictionary(spaces)})
         if matrix != _IDENTITY:
             d["Matrix"] = list(matrix)
         return d
 
-    def to_dictionary(self) -> PdfDictionary:
+    def to_dictionary(self, spaces: Spaces) -> PdfDictionary:
         """The shading dictionary (Table 78, 80, 81), its colors blended by
         exponential interpolation (Type 2 functions), joined by a stitching
         function (Type 3) when there are more than two stops (7.10)."""
@@ -351,9 +372,9 @@ class Gradient(Pattern):
         else:
             function = PdfDictionary({"FunctionType": 3, "Domain": [0, 1], "Functions": segments,
                                       "Bounds": self.offsets[1:-1], "Encode": [0, 1] * len(segments)})
-        space = {1: "DeviceGray", 3: "DeviceRGB", 4: "DeviceCMYK"}[len(self.colors[0])]
+        space = PdfName(device_space(len(self.colors[0]))) if self.space is None else spaces.ref(self.space)
         return PdfDictionary({"ShadingType": 2 if isinstance(self, LinearGradient) else 3,
-                              "ColorSpace": PdfName(space), "Coords": self._coords(), "Function": function,
+                              "ColorSpace": space, "Coords": self._coords(), "Function": function,
                               "Extend": [self.extend, self.extend]})
 
 
@@ -390,14 +411,14 @@ class RadialGradient(Gradient):
         return list(self.circles)
 
 
-def patterns(used: dict[str, tuple[Pattern, Matrix]], add: Callable[[PdfObject], PdfReference]) -> PdfDictionary:
-    """The Pattern resources: tiling patterns added with ``add``, shading patterns direct."""
-    return PdfDictionary({name: pattern.to_pattern(matrix, add) for name, (pattern, matrix) in used.items()})
+def patterns(used: dict[str, tuple[Pattern, Matrix]], spaces: Spaces) -> PdfDictionary:
+    """The Pattern resources: tiling patterns added to the document, shading patterns direct."""
+    return PdfDictionary({name: pattern.to_pattern(matrix, spaces) for name, (pattern, matrix) in used.items()})
 
 
-def shadings(gradients: dict[str, Gradient]) -> PdfDictionary:
+def shadings(gradients: dict[str, Gradient], spaces: Spaces) -> PdfDictionary:
     """The Shading resources for gradients."""
-    return PdfDictionary({name: gradient.to_dictionary() for name, gradient in gradients.items()})
+    return PdfDictionary({name: gradient.to_dictionary(spaces) for name, gradient in gradients.items()})
 
 
 class SoftMask:
@@ -433,23 +454,23 @@ def area_in(matrix: Matrix, area: tuple[float, float, float, float]) -> tuple[fl
 
 def ext_gstates(states: dict[str, float], blends: dict[str, str] | None = None,
                 masks: dict[str, SoftMask] | None = None,
-                add: Callable[[PdfObject], PdfReference] | None = None) -> PdfDictionary:
+                spaces: Spaces | None = None) -> PdfDictionary:
     """The ExtGState resources: for opacities, stroking (CA) and nonstroking (ca)
     alike; for blend modes, BM; for soft masks, a luminosity SMask whose group,
-    a form painting the gradient, is added with ``add``."""
+    a form painting the gradient, is added to the document."""
     resources = PdfDictionary({name: PdfDictionary({"Type": PdfName("ExtGState"), "CA": alpha, "ca": alpha})
                                for name, alpha in states.items()})
     for name, mode in (blends or {}).items():
         resources[name] = PdfDictionary({"Type": PdfName("ExtGState"), "BM": PdfName(mode)})
     for name, mask in (masks or {}).items():
-        assert add is not None
+        assert spaces is not None
         group = PdfStream(ContentBuilder().paint_shading("Sh1").data, PdfDictionary({
             "Type": PdfName("XObject"), "Subtype": PdfName("Form"), "BBox": list(mask.bbox),
             "Group": PdfDictionary({"Type": PdfName("Group"), "S": PdfName("Transparency"),
                                     "CS": PdfName("DeviceGray")}),
-            "Resources": PdfDictionary({"Shading": PdfDictionary({"Sh1": mask.gradient.to_dictionary()})})}))
+            "Resources": PdfDictionary({"Shading": PdfDictionary({"Sh1": mask.gradient.to_dictionary(spaces)})})}))
         resources[name] = PdfDictionary({"Type": PdfName("ExtGState"), "SMask": PdfDictionary({
-            "Type": PdfName("Mask"), "S": PdfName("Luminosity"), "G": add(group)})})
+            "Type": PdfName("Mask"), "S": PdfName("Luminosity"), "G": spaces.add(group)})})
     return resources
 
 

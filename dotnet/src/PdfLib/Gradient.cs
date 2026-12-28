@@ -5,7 +5,8 @@ namespace PdfLib;
 /// <see cref="RadialGradient"/>, and <see cref="Page.FillGradient"/>.
 /// </summary>
 /// <remarks>
-/// The stops are offsets from 0 to 1 in increasing order, with colors all gray, all RGB or all CMYK.
+/// The stops are offsets from 0 to 1 in increasing order, with colors all gray, all RGB, all CMYK, or
+/// all made by one <see cref="SpotColor"/>, <see cref="LabColors"/> or <see cref="IccProfile"/>.
 /// Before the first stop the first color holds, after the last the last color. With
 /// <c>extend</c> (the default) the colors at the ends carry on beyond them; otherwise nothing is
 /// painted there.
@@ -17,6 +18,7 @@ public abstract class Gradient : Pattern
 
     private readonly List<double> _offsets = new();
     private readonly List<double[]> _colors = new();
+    private readonly ColorSpace? _space; // null for a device's
     private readonly bool _extend;
 
     private protected Gradient(IReadOnlyList<Stop> stops, bool extend)
@@ -25,6 +27,7 @@ public abstract class Gradient : Pattern
         {
             throw new ArgumentException("a gradient needs at least two stops");
         }
+        _space = stops[0].Color.Space;
         for (int i = 0; i < stops.Count; i++)
         {
             double offset = stops[i].Offset;
@@ -35,9 +38,9 @@ public abstract class Gradient : Pattern
             _offsets.Add(offset);
             _colors.Add(stops[i].Color.Components.ToArray());
         }
-        if (_colors.Select(c => c.Length).Distinct().Count() != 1)
+        if (_colors.Select(c => c.Length).Distinct().Count() != 1 || stops.Any(s => !ReferenceEquals(s.Color.Space, _space)))
         {
-            throw new ArgumentException("a gradient's colors must all be gray, all RGB or all CMYK");
+            throw new ArgumentException("a gradient's colors must all be gray, all RGB, all CMYK or of one color space");
         }
         if (_offsets[0] > 0)
         {
@@ -56,15 +59,15 @@ public abstract class Gradient : Pattern
 
     private protected abstract int ShadingType { get; }
 
-    internal bool IsCmyk => _colors[0].Length == 4;
+    internal bool IsCmyk => _space?.UsesCmyk ?? _colors[0].Length == 4;
 
-    internal bool IsGray => _colors[0].Length == 1;
+    internal bool IsGray => _space is null && _colors[0].Length == 1;
 
     internal override bool UsesCmyk => IsCmyk;
 
     /// <summary>The shading pattern dictionary (Table 76).</summary>
-    internal override PdfObject ToPattern(double[]? matrix, Func<PdfObject, PdfReference> add) =>
-        WithMatrix(new PdfDictionary().Set("Type", new PdfName("Pattern")).Set("PatternType", 2).Set("Shading", ToDictionary()), matrix);
+    internal override PdfObject ToPattern(double[]? matrix, WrittenSpaces spaces) =>
+        WithMatrix(new PdfDictionary().Set("Type", new PdfName("Pattern")).Set("PatternType", 2).Set("Shading", ToDictionary(spaces)), matrix);
 
     private protected static void Finite(params double[] values)
     {
@@ -74,20 +77,18 @@ public abstract class Gradient : Pattern
         }
     }
 
-    private static PdfArray Reals(IEnumerable<double> values) => new(values.Select(v => (object?)new PdfReal(v)));
-
     /// <summary>
     /// The shading dictionary (Tables 78, 80, 81), its colors blended by exponential interpolation
     /// (Type 2 functions), joined by a stitching function (Type 3) when there are more than two
     /// stops (7.10).
     /// </summary>
-    internal PdfDictionary ToDictionary()
+    internal PdfDictionary ToDictionary(WrittenSpaces spaces)
     {
         var segments = new List<PdfDictionary>();
         for (int i = 0; i + 1 < _colors.Count; i++)
         {
             segments.Add(new PdfDictionary().Set("FunctionType", 2).Set("Domain", PdfArray.Of(0, 1))
-                .Set("C0", Reals(_colors[i])).Set("C1", Reals(_colors[i + 1])).Set("N", 1));
+                .Set("C0", ColorSpace.Reals(_colors[i])).Set("C1", ColorSpace.Reals(_colors[i + 1])).Set("N", 1));
         }
         PdfDictionary function;
         if (segments.Count == 1)
@@ -103,18 +104,13 @@ public abstract class Gradient : Pattern
                 encode.Add(1);
             }
             function = new PdfDictionary().Set("FunctionType", 3).Set("Domain", PdfArray.Of(0, 1))
-                .Set("Functions", new PdfArray(segments)).Set("Bounds", Reals(_offsets.Skip(1).Take(_offsets.Count - 2)))
+                .Set("Functions", new PdfArray(segments)).Set("Bounds", ColorSpace.Reals(_offsets.Skip(1).Take(_offsets.Count - 2)))
                 .Set("Encode", encode);
         }
-        string space = _colors[0].Length switch
-        {
-            1 => "DeviceGray",
-            3 => "DeviceRGB",
-            _ => "DeviceCMYK",
-        };
+        PdfObject space = _space is null ? ColorSpace.Device(_colors[0].Length) : spaces.Reference(_space);
         PdfBoolean ends = _extend ? PdfBoolean.True : PdfBoolean.False;
-        return new PdfDictionary().Set("ShadingType", ShadingType).Set("ColorSpace", new PdfName(space))
-            .Set("Coords", Reals(Coords)).Set("Function", function).Set("Extend", PdfArray.Of(ends, ends));
+        return new PdfDictionary().Set("ShadingType", ShadingType).Set("ColorSpace", space)
+            .Set("Coords", ColorSpace.Reals(Coords)).Set("Function", function).Set("Extend", PdfArray.Of(ends, ends));
     }
 }
 

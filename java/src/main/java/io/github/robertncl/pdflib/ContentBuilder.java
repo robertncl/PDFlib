@@ -99,6 +99,9 @@ public final class ContentBuilder {
 
     /** Sets the fill or stroke color in its device color space (8.6.8). */
     public ContentBuilder setPaint(Paint paint, boolean stroke) {
+        if (paint instanceof SpaceColor) {
+            throw new IllegalArgumentException("a color of a ColorSpace needs the name of its resource: see setFillColor");
+        }
         double[] v = paint.components();
         if (v.length == 1) {
             return stroke ? setStrokeGray(v[0]) : setFillGray(v[0]);
@@ -107,6 +110,20 @@ public final class ContentBuilder {
             return stroke ? setStrokeRgb(v[0], v[1], v[2]) : setFillRgb(v[0], v[1], v[2]);
         }
         return stroke ? setStrokeCmyk(v[0], v[1], v[2], v[3]) : setFillCmyk(v[0], v[1], v[2], v[3]);
+    }
+
+    /** Fills with a color of a ColorSpace resource (8.6.8): {@code /name cs c1 … cn scn}. */
+    public ContentBuilder setFillColor(String resourceName, double... components) {
+        new PdfName(resourceName).writeTo(out);
+        out.write(' ');
+        return op("cs").op("scn", components);
+    }
+
+    /** Strokes with a color of a ColorSpace resource (8.6.8): {@code /name CS c1 … cn SCN}. */
+    public ContentBuilder setStrokeColor(String resourceName, double... components) {
+        new PdfName(resourceName).writeTo(out);
+        out.write(' ');
+        return op("CS").op("SCN", components);
     }
 
     public ContentBuilder setFillGray(double gray) {
