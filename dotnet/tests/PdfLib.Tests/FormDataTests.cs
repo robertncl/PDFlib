@@ -173,7 +173,7 @@ public class FormDataTests
 
     /// <summary>Small files can give very many fields the same long value, or very long names.</summary>
     [Fact]
-    public void SharedValuesAreBounded()
+    public void SharedValuesAreQuick()
     {
         var clock = System.Diagnostics.Stopwatch.StartNew();
         string fields = string.Concat(Enumerable.Range(0, 2000).Select(i => $"<</T(a{i})/V 2 0 R>>"));

@@ -148,7 +148,7 @@ def test_nothing_outside_is_read():
     assert data.values == {"x": ("&a;&b;",)}
 
 
-def test_shared_values_are_bounded():
+def test_shared_values_are_quick():
     """Small files can give very many fields the same long value, or very long names."""
     start = time.perf_counter()
     fields = b"".join(b"<</T(a%d)/V 2 0 R>>" % i for i in range(2000))

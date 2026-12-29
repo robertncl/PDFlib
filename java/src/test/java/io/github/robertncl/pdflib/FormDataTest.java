@@ -193,7 +193,7 @@ class FormDataTest {
 
     /** Small files can give very many fields the same long value, or very long names. */
     @Test
-    void sharedValuesAreBounded() {
+    void sharedValuesAreQuick() {
         assertTimeout(Duration.ofSeconds(10), () -> {
             StringBuilder fields = new StringBuilder();
             for (int i = 0; i < 2000; i++) {
