@@ -10,6 +10,7 @@ public sealed class PdfString : PdfObject, IEquatable<PdfString>
 {
     private readonly byte[] _value;
     private string? _text; // ToText(), once worked out; the value never changes
+    private string? _characters; // the same for Characters()
 
     /// <summary>Makes a string object from bytes.</summary>
     public PdfString(byte[] value, bool hex = false)
@@ -69,6 +70,9 @@ public sealed class PdfString : PdfObject, IEquatable<PdfString>
     /// and each would otherwise get its own copy.
     /// </remarks>
     public string ToText() => _text ??= DecodeText();
+
+    /// <summary>The bytes as characters, as in a URI; kept like <see cref="ToText"/>.</summary>
+    internal string Characters() => _characters ??= System.Text.Encoding.Latin1.GetString(_value);
 
     private string DecodeText()
     {

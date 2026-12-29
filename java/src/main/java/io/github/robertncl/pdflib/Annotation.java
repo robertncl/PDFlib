@@ -87,7 +87,7 @@ public record Annotation(String subtype, double[] rect, String contents, String 
             return null;
         }
         return reader.resolve(action.get("URI")) instanceof PdfString s
-                ? new String(s.getValue(), StandardCharsets.ISO_8859_1) : null;
+                ? s.characters() : null;
     }
 
     // -- writing -------------------------------------------------------------------------------

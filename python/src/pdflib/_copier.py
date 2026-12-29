@@ -28,6 +28,7 @@ from .objects import (
     PdfInteger,
     PdfName,
     PdfObject,
+    PdfReal,
     PdfReference,
     PdfStream,
 )
@@ -57,6 +58,12 @@ _MAX_INHERIT_DEPTH = 64
 _DEFAULT_MEDIA_BOX = (0, 0, 612, 792)
 
 
+def _is_short(value: PdfObject) -> bool:
+    """Whether every page can have its own copy of a value: it is a number, a reference or a box."""
+    items = value if isinstance(value, PdfArray) else [value]
+    return len(items) <= 4 and all(item is NULL or isinstance(item, (PdfInteger, PdfReal, PdfReference)) for item in items)
+
+
 class PageCopier:
     """Copies pages of one reader into one writer, sharing objects between them."""
 
@@ -64,8 +71,9 @@ class PageCopier:
         self.reader = reader
         self.writer = writer
         self._map: dict[int, PdfReference] = {}
-        # Resources in a page tree node itself, by id: written as one object for all the pages that inherit them.
-        self._shared: dict[int, tuple[PdfDictionary, PdfReference]] = {}
+        # Resources and long values in a page tree node itself, by id: written as one object for all the
+        # pages that inherit them.
+        self._shared: dict[int, tuple[PdfObject, PdfReference]] = {}
         self._queue: deque[tuple[int, PdfReference]] = deque()
         #: The form fields to copy, if any.
         self.fields: "FormCopier | None" = None
@@ -103,27 +111,25 @@ class PageCopier:
         """Copy ``page`` into the object ``target`` (reserved in the writer), under ``parent``. ``parent_key``
         is its key in the parent tree, if it has tags."""
         merged = PdfDictionary()
-        shared: PdfDictionary | None = None
+        shared: dict[str, PdfObject] = {}
         for key, value in page.items():
             if key != "Parent":
                 merged[key] = value
         for key in INHERITABLE:
             if key not in merged:
                 inherited = self._inherited(page, key)
-                if key == "Resources" and isinstance(inherited, PdfDictionary):
-                    shared = inherited
-                elif inherited is not None:
-                    merged[key] = inherited
-        if "MediaBox" not in merged:
+                if inherited is not None:
+                    (merged if _is_short(inherited) else shared)[key] = inherited
+        if "MediaBox" not in merged and "MediaBox" not in shared:
             merged["MediaBox"] = list(_DEFAULT_MEDIA_BOX)
         merged["Type"] = PdfName("Page")
         copy = self._copy_direct(merged)
         assert isinstance(copy, PdfDictionary)
-        if shared is not None:
-            if id(shared) not in self._shared:
-                self._shared[id(shared)] = (shared, self.writer.reserve())
-                self.writer.set(self._shared[id(shared)][1], self._copy_direct(shared))
-            copy["Resources"] = self._shared[id(shared)][1]
+        for key, value in shared.items():
+            if id(value) not in self._shared:
+                self._shared[id(value)] = (value, self.writer.reserve())
+                self.writer.set(self._shared[id(value)][1], self._copy_direct(value))
+            copy[key] = self._shared[id(value)][1]
         copy["Parent"] = parent
         if parent_key is not None:
             copy["StructParents"] = parent_key

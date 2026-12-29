@@ -2024,10 +2024,23 @@ public sealed class Document : IPageOwner
             T item = order[i].Item;
             visible[item] = childrenOf(item).Sum(c => 1 + (open(c) ? visible[c] : 0));
         }
+        // A long title that several items have, as a small file can make very many do, is written once.
+        var times = new Dictionary<string, int>(ReferenceEqualityComparer.Instance);
+        foreach (string text in order.Select(placed => title(placed.Item)).Where(text => text.Length > 100))
+        {
+            times[text] = times.GetValueOrDefault(text) + 1;
+        }
+        var titles = new Dictionary<string, PdfReference>(ReferenceEqualityComparer.Instance);
         foreach (Placed<T> placed in order)
         {
             T item = placed.Item;
-            var entry = new PdfDictionary().Set("Title", PdfString.Text(title(item))).Set("Parent", placed.Parent);
+            string text = title(item);
+            if (times.GetValueOrDefault(text) > 1 && !titles.ContainsKey(text))
+            {
+                titles[text] = writer.Add(PdfString.Text(text));
+            }
+            PdfObject shown = titles.TryGetValue(text, out PdfReference? shared) ? shared : PdfString.Text(text);
+            var entry = new PdfDictionary().Set("Title", shown).Set("Parent", placed.Parent);
             if (placed.Index > 0)
             {
                 entry.Set("Prev", refs[placed.Siblings[placed.Index - 1]]);

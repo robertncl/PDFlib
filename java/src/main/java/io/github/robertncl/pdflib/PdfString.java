@@ -16,6 +16,7 @@ public final class PdfString extends PdfObject {
     private final byte[] value;
     private final boolean hex;
     private String text; // toText(), once worked out; the value never changes
+    private String characters; // the same for characters()
 
     public PdfString(byte[] value) {
         this(value, false);
@@ -90,6 +91,16 @@ public final class PdfString extends PdfObject {
         if (found == null) {
             found = decodeText();
             text = found;
+        }
+        return found;
+    }
+
+    /** The bytes as characters, as in a URI; kept like {@link #toText()}. */
+    String characters() {
+        String found = characters;
+        if (found == null) {
+            found = new String(value, StandardCharsets.ISO_8859_1);
+            characters = found;
         }
         return found;
     }

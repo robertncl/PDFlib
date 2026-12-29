@@ -784,11 +784,24 @@ public final class Document implements PageOwner {
             }
             visible.put(item, count);
         }
+        // A long title that several items have, as a small file can make very many do, is written once.
+        Map<String, Integer> times = new java.util.IdentityHashMap<>();
+        for (Placed<T> placed : order) {
+            if (title.apply(placed.item()).length() > 100) {
+                times.merge(title.apply(placed.item()), 1, Integer::sum);
+            }
+        }
+        Map<String, PdfReference> titles = new java.util.IdentityHashMap<>();
         for (Placed<T> placed : order) {
             T item = placed.item();
             List<T> siblings = placed.siblings();
+            String text = title.apply(item);
+            if (times.getOrDefault(text, 0) > 1 && !titles.containsKey(text)) {
+                titles.put(text, writer.add(PdfString.text(text)));
+            }
             PdfDictionary entry = new PdfDictionary()
-                    .put("Title", PdfString.text(title.apply(item))).put("Parent", placed.parent());
+                    .put("Title", titles.containsKey(text) ? titles.get(text) : PdfString.text(text))
+                    .put("Parent", placed.parent());
             if (placed.index() > 0) {
                 entry.put("Prev", refs.get(siblings.get(placed.index() - 1)));
             }
