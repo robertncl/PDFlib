@@ -17,7 +17,7 @@ import java.util.Map;
  * to another copied page are kept; links to pages left out become null. Bookmarks are kept: the
  * entries that open a copied page, and those above them, point to the copies. Form fields are kept with
  * the pages they are on, and so is the structure tree of a tagged source: the elements with content on
- * them. Links by name get the page itself, since named destinations are not copied; nor are other
+ * them. The layers that the pages use keep their settings: whether each is hidden, say. Links by name get the page itself, since named destinations are not copied; nor are other
  * document-level features, such as attachments. Pages of an encrypted source are copied decrypted; call
  * {@link #encrypt} to encrypt the result.
  *
@@ -234,7 +234,8 @@ public final class Assembler {
     /**
      * Writes the document. Objects are numbered in a fixed order: the page tree root, the pages,
      * then the form fields that have kids, then each page's objects in the order the copy reaches
-     * them, then the rest of the form, the structure tree, the catalog and info.
+     * them, then the rest of the form, the structure tree, the layers above those of the pages, the
+     * catalog and info.
      */
     public byte[] toBytes(DocumentInfo info) {
         if (pages.isEmpty()) {
@@ -304,6 +305,10 @@ public final class Assembler {
             catalogDict.put("AcroForm", formRef);
         }
         tags.write(targets.size(), catalogDict);
+        Layers.Settings layers = LayerCopier.copied(readers.stream().map(copiers::get).toList(), LayerCopier.VIEW);
+        if (layers != null) {
+            catalogDict.put("OCProperties", layers.properties());
+        }
         PdfReference catalog = writer.add(catalogDict);
         PdfDictionary infoDict = info == null ? null : info.toDictionary();
         PdfReference infoRef = infoDict == null ? null : writer.add(infoDict);

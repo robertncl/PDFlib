@@ -779,8 +779,8 @@ public sealed class Editor : IPageOwner
 
     // -- the changes ------------------------------------------------------------
 
-    /// <summary>Adds the new layers to the catalog's OCProperties, keeping the file's own.</summary>
-    private void WriteLayers(Changes c, Dictionary<Layer, PdfReference> refs, PdfReference catalogRef,
+    /// <summary>Adds the new layers and those of inserted pages to the catalog's OCProperties, keeping the file's own.</summary>
+    private void WriteLayers(Changes c, Dictionary<Layer, PdfReference> refs, LayerSettings? inserted, PdfReference catalogRef,
         Func<PdfObject?, PdfObject> current)
     {
         var original = (PdfDictionary)current(catalogRef);
@@ -788,7 +788,7 @@ public sealed class Editor : IPageOwner
         PdfObject? entry = catalog.Get("OCProperties");
         PdfObject existing = current(entry);
         PdfDictionary properties = existing is PdfDictionary d ? Copy(d) : new PdfDictionary();
-        if (_layers.Count > 0)
+        if (_layers.Count > 0 || inserted is not null)
         {
             var groups = new List<object?>();
             if (current(properties.Get("OCGs")) is PdfArray old)
@@ -796,6 +796,7 @@ public sealed class Editor : IPageOwner
                 groups.AddRange(old);
             }
             groups.AddRange(_layers.Select(layer => refs[layer]));
+            groups.AddRange(inserted?.Groups ?? new List<PdfObject>());
             properties.Set("OCGs", new PdfArray(groups));
         }
         PdfObject? configEntry = properties.Get("D");
@@ -807,6 +808,7 @@ public sealed class Editor : IPageOwner
         }
         PdfDictionary config = OptionalContent.Configuration(_layers, _radioGroups, refs, false, changed,
             o => current(o));
+        inserted?.AddTo(config, o => current(o));
         if (configEntry is PdfReference configRef && baseConfig is PdfDictionary)
         {
             c.Replaced[configRef.Number] = (configRef, config);
@@ -1518,9 +1520,10 @@ public sealed class Editor : IPageOwner
             }, c.Add).Drop();
         }
 
-        if (_layers.Count > 0 || _layerChanges.Count > 0)
+        LayerSettings? insertedLayers = inserter?.Layers();
+        if (_layers.Count > 0 || _layerChanges.Count > 0 || insertedLayers is not null)
         {
-            WriteLayers(c, layerRefs, rootRef, Current);
+            WriteLayers(c, layerRefs, insertedLayers, rootRef, Current);
         }
         if (_validation.Any(items => items.Count > 0))
         {

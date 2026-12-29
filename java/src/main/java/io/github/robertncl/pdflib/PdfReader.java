@@ -137,6 +137,7 @@ public final class PdfReader {
     private OutlineReader destinations; // for the named destinations, read once
     private FormCopier.Tree form; // for copying fields, read once
     private TagCopier.Tree tags; // for copying the structure tree, read once
+    private LayerCopier.Tree layers; // for copying the layers' settings, read once
     private long xrefStreamBytes;
     private SecurityHandler security;
     private int encryptNumber;
@@ -536,6 +537,13 @@ public final class PdfReader {
     /** The annotations on a page (zero-based index), in the order the page lists them. */
     public List<Annotation> getAnnotations(int page) {
         return Annotation.read(this, page);
+    }
+
+    LayerCopier.Tree layerTree() {
+        if (layers == null) {
+            layers = new LayerCopier.Tree(this);
+        }
+        return layers;
     }
 
     TagCopier.Tree tagTree() {

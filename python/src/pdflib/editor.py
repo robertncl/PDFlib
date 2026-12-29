@@ -961,8 +961,9 @@ class Editor(Tagging):
 
             Originals(reader, gone, current, set_object, add).drop()
 
-        if self._layers or self._layer_changes:
-            self._write_layers(layer_refs, catalog_ref, current, replaced)
+        inserted_layers = inserter.layers() if inserter is not None else None
+        if self._layers or self._layer_changes or inserted_layers is not None:
+            self._write_layers(layer_refs, inserted_layers, catalog_ref, current, replaced)
         if any(self._validation):
             from .validation import write_dss
 
@@ -1050,19 +1051,19 @@ class Editor(Tagging):
                     slot._flatten = True
         return inserter
 
-    def _write_layers(self, refs: dict[int, PdfReference], catalog_ref: PdfReference,
+    def _write_layers(self, refs: dict[int, PdfReference], inserted: "_layers.Settings | None", catalog_ref: PdfReference,
                       current: Callable[[PdfObject | None], PdfObject],
                       replaced: dict[int, tuple[PdfReference, PdfObject]]) -> None:
-        """Add the new layers to the catalog's OCProperties, keeping the file's own, and
-        change the states of its own as asked."""
+        """Add the new layers and those of inserted pages to the catalog's OCProperties, keeping
+        the file's own, and change the states of its own as asked."""
         catalog = PdfDictionary(current(catalog_ref))  # type: ignore[arg-type]
         entry = catalog.get("OCProperties")
         existing = current(entry)
         properties = PdfDictionary(existing) if isinstance(existing, PdfDictionary) else PdfDictionary()
-        if self._layers:
+        added = [refs[id(layer)] for layer in self._layers] + (inserted.groups if inserted is not None else [])
+        if added:
             groups = current(properties.get("OCGs"))
-            properties["OCGs"] = PdfArray((list(groups) if isinstance(groups, PdfArray) else [])
-                                          + [refs[id(layer)] for layer in self._layers])
+            properties["OCGs"] = PdfArray([*(groups if isinstance(groups, PdfArray) else ()), *added])
         config_entry = properties.get("D")
         config = current(config_entry)
         base = config if isinstance(config, PdfDictionary) else None
@@ -1070,6 +1071,8 @@ class Editor(Tagging):
             base = _layers.change_states(base if base is not None else PdfDictionary(), self._layer_changes,
                                          current)
         config = _layers.configuration(self._layers, self._radio_groups, refs, False, base, current)
+        if inserted is not None:
+            inserted.add_to(config, current)
         if isinstance(config_entry, PdfReference) and isinstance(current(config_entry), PdfDictionary):
             replaced[config_entry.number] = (config_entry, config)
         else:

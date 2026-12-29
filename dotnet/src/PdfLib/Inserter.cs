@@ -3,8 +3,8 @@ namespace PdfLib;
 /// <summary>
 /// Copies pages of other documents that an <see cref="Editor"/> puts into its own, as <see cref="Assembler"/> copies them.
 /// What comes with them joins what the document has: form fields its form (ISO 32000-1:2008, 12.7), structure elements its
-/// structure tree (14.7) and bookmarks its outline (12.3.3). Names that the document uses for something else are changed in
-/// the copies.
+/// structure tree (14.7), bookmarks its outline (12.3.3) and the settings of layers its configuration for them (8.11.4.3).
+/// Names that the document uses for something else are changed in the copies.
 /// </summary>
 internal sealed class Inserter
 {
@@ -37,6 +37,7 @@ internal sealed class Inserter
     private readonly List<Copied> _pages;
     private readonly Dictionary<int, int> _kept;
     private readonly StructureEdit.Output _output;
+    private readonly Dictionary<PdfReader, PageCopier> _copiers = new(ReferenceEqualityComparer.Instance);
     private MergedTags? _tags;
 
     /// <summary>
@@ -63,7 +64,7 @@ internal sealed class Inserter
     /// </summary>
     internal void CopyPages(IEnumerable<string> names, Func<int> firstKey)
     {
-        var copiers = new Dictionary<PdfReader, PageCopier>(ReferenceEqualityComparer.Instance);
+        Dictionary<PdfReader, PageCopier> copiers = _copiers;
         foreach (var (_, target, insertion, index) in _pages)
         {
             if (!copiers.TryGetValue(insertion.Reader, out PageCopier? copier))
@@ -122,6 +123,10 @@ internal sealed class Inserter
         }
         Form = form.WriteFields();
     }
+
+    /// <summary>What the layers that were copied need in the document's configuration, when all else is copied; or null.</summary>
+    internal LayerSettings? Layers() => LayerCopier.Copied(
+        _pages.GroupBy(page => page.Insertion.Reader).Select(group => _copiers[group.Key]), _reader.LayerTree.ConfigIntents);
 
     /// <summary>Adds what the inserted fields need to a form dictionary, beside the fields themselves.</summary>
     internal void JoinForm(PdfDictionary form)

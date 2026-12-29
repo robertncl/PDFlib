@@ -15,8 +15,8 @@ import java.util.function.IntSupplier;
 /**
  * Copies pages of other documents that an {@link Editor} puts into its own, as {@link Assembler} copies them.
  * What comes with them joins what the document has: form fields its form (ISO 32000-1:2008, 12.7), structure
- * elements its structure tree (14.7) and bookmarks its outline (12.3.3). Names that the document uses for
- * something else are changed in the copies.
+ * elements its structure tree (14.7), bookmarks its outline (12.3.3) and the settings of layers its configuration
+ * for them (8.11.4.3). Names that the document uses for something else are changed in the copies.
  */
 final class Inserter {
 
@@ -46,6 +46,7 @@ final class Inserter {
     private final List<Copied> pages;
     private final Map<Integer, Integer> kept;
     private final StructureEdit.Output out;
+    private final Map<PdfReader, PageCopier> copiers = new LinkedHashMap<>();
     private PdfDictionary form;
     private TagCopier.Merged tags;
 
@@ -75,7 +76,6 @@ final class Inserter {
      * fields that the edit adds, and {@code firstKey} gives the first key its parent tree does not use.
      */
     void copyPages(Set<String> names, IntSupplier firstKey) {
-        Map<PdfReader, PageCopier> copiers = new LinkedHashMap<>();
         Map<PdfReader, List<FormCopier.FormPage>> sources = new LinkedHashMap<>();
         Map<Insertion, List<TagCopier.TagPage>> calls = new LinkedHashMap<>();
         for (Copied page : pages) {
@@ -125,6 +125,11 @@ final class Inserter {
             }
         }
         form = fields.writeFields();
+    }
+
+    /** What the layers that were copied need in the document's configuration, when all else is copied; or null. */
+    Layers.Settings layers() {
+        return LayerCopier.copied(copiers.values(), reader.layerTree().configIntents());
     }
 
     /** Adds what the inserted fields need to a form dictionary, beside the fields themselves. */

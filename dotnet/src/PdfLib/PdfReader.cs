@@ -110,6 +110,7 @@ public sealed class PdfReader
     private OutlineReader? _destinations; // for the named destinations, read once
     private FormTree? _form; // for copying fields, read once
     private TagTree? _tags; // for copying the structure tree, read once
+    private LayerTree? _layers; // for copying the layers' settings, read once
     private IReadOnlyList<PdfReference?>? _pageReferences;
     private long _xrefStreamBytes;
 
@@ -483,6 +484,8 @@ public sealed class PdfReader
 
     /// <summary>The annotations on a page (zero-based index), in the order the page lists them.</summary>
     public List<Annotation> GetAnnotations(int page) => Annotation.Read(this, page);
+
+    internal LayerTree LayerTree => _layers ??= new LayerTree(this);
 
     internal TagTree TagTree => _tags ??= new TagTree(this);
 

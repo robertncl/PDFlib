@@ -20,6 +20,7 @@ references cannot exhaust the stack.
 from __future__ import annotations
 
 from collections import deque
+from collections.abc import KeysView
 from typing import TYPE_CHECKING
 
 from .objects import (
@@ -85,7 +86,7 @@ class PageCopier:
         self.form_keys: dict[int, int] = {}
         self.object_keys: dict[int, int] = {}
         self.keyed: set[int] = set()  # those of them that are copied
-        #: Whether the pages go into the reader's own document: then the copies use the streams it has.
+        #: Whether the pages go into the reader's own document: then the copies use the streams and layers it has.
         self.within = False
 
     def register_page(self, source: PdfReference | None, target: PdfReference) -> None:
@@ -108,6 +109,16 @@ class PageCopier:
 
     def copy_of(self, number: int | None) -> PdfReference | None:
         return self._map.get(number) if number is not None else None
+
+    def copied(self) -> KeysView[int]:
+        """The numbers of the source's objects that have a copy."""
+        return self._map.keys()
+
+    def copy_object(self, obj: PdfObject) -> PdfObject:
+        """Copy an object that is no part of a page, with what it uses."""
+        copy = self._copy_direct(obj)
+        self._drain()
+        return copy
 
     def copy_page(self, page: PdfDictionary, target: PdfReference, parent: PdfReference,
                   parent_key: int | None = None) -> None:
@@ -166,8 +177,8 @@ class PageCopier:
             return NULL  # a page that is not being copied, the source page tree or catalog, or the structure tree
         if self.tags is not None and ref.number in self.tags.tree.numbers:
             return NULL  # an element that is not being copied
-        if self.within and isinstance(target, PdfStream) and ref.number not in self.form_keys and (
-                ref.number not in self.object_keys):
+        if self.within and (isinstance(target, PdfStream) and ref.number not in self.form_keys and (
+                ref.number not in self.object_keys) or ref.number in self.reader._layer_tree().groups):
             return ref
         new = self.writer.reserve()
         self._map[ref.number] = new
