@@ -110,7 +110,7 @@ def test_long_texts_are_quick():
     names = " ".join(f"a{i}" for i in range(40_000))
     Svg(f'<svg><style>{".a0.z{fill:red}" * 2000}</style><g class="{names}"/></svg>')
     with pytest.raises(ValueError, match=str(MAX_WORK)):
-        Svg(f'<svg><style>{".a" * 200_000}{{fill:red}}</style>{"<g class='a'/>" * 1000}</svg>')
+        Svg("<svg><style>" + ".a" * 200_000 + "{fill:red}</style>" + "<g class='a'/>" * 1000 + "</svg>")
     assert time.perf_counter() - start < 10
     # References are still found where they end: at most 11 characters after the ampersand.
     text = Svg('<svg a="&#x000041;&lt;&#0000000065;&#00000000065;&;&x<>"/>')._root.attrs["a"]

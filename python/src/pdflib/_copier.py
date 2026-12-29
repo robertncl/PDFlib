@@ -6,7 +6,8 @@ The copy follows references from the page (content streams, resources,
 annotations) and gives every object it reaches a new number in the output,
 copying each object once. A widget annotation's Parent (its form field) is not
 followed: that would pull in the whole AcroForm field tree. Which fields are
-copied is for :mod:`pdflib._form_copier` to say. It does not follow the page's Parent, nor references
+copied is for :mod:`pdflib._form_copier` to say, and :mod:`pdflib._tag_copier`
+copies the structure tree. It does not follow the page's Parent, nor references
 to pages, page tree nodes or the catalog that are not being copied (such as link
 targets), which become null; otherwise one page would pull in the whole source
 document. Stream lengths are not copied: the writer sets them.
@@ -24,6 +25,7 @@ from .objects import (
     NULL,
     PdfArray,
     PdfDictionary,
+    PdfInteger,
     PdfName,
     PdfObject,
     PdfReference,
@@ -35,13 +37,16 @@ from .writer import PdfWriter
 
 if TYPE_CHECKING:
     from ._form_copier import FormCopier
+    from ._tag_copier import TagCopier
 
 __all__ = ["PageCopier", "INHERITABLE"]
 
-_SKIPPED_TYPES = (PdfName("Page"), PdfName("Pages"), PdfName("Catalog"))
+_SKIPPED_TYPES = (PdfName("Page"), PdfName("Pages"), PdfName("Catalog"), PdfName("StructElem"), PdfName("StructTreeRoot"))
 _WIDGET = PdfName("Widget")
 _LINK = PdfName("Link")
 _GO_TO = PdfName("GoTo")
+
+_KEYS = ("StructParent", "StructParents")  # in the source's parent tree, which is not copied
 
 #: Page attributes a page can inherit from its ancestors in the page tree (7.7.3.4).
 INHERITABLE = ("Resources", "MediaBox", "CropBox", "Rotate")
@@ -64,6 +69,13 @@ class PageCopier:
         self._queue: deque[tuple[int, PdfReference]] = deque()
         #: The form fields to copy, if any.
         self.fields: "FormCopier | None" = None
+        #: The structure elements to copy, if any.
+        self.tags: "TagCopier | None" = None
+        #: The keys in the parent tree (14.7.4.4) of forms with marked content and of annotations and
+        #: XObjects that are content themselves, by the source's object number.
+        self.form_keys: dict[int, int] = {}
+        self.object_keys: dict[int, int] = {}
+        self.keyed: set[int] = set()  # those of them that are copied
 
     def register_page(self, source: PdfReference | None, target: PdfReference) -> None:
         """Say that the source page will be copied to ``target``, so references
@@ -78,11 +90,18 @@ class PageCopier:
             self._map.setdefault(number, ref)
         return ref
 
+    def map_object(self, number: int | None, target: PdfReference) -> None:
+        """Say that references to an object go to ``target`` from now on."""
+        if number is not None:
+            self._map[number] = target
+
     def copy_of(self, number: int | None) -> PdfReference | None:
         return self._map.get(number) if number is not None else None
 
-    def copy_page(self, page: PdfDictionary, target: PdfReference, parent: PdfReference) -> None:
-        """Copy ``page`` into the object ``target`` (reserved in the writer), under ``parent``."""
+    def copy_page(self, page: PdfDictionary, target: PdfReference, parent: PdfReference,
+                  parent_key: int | None = None) -> None:
+        """Copy ``page`` into the object ``target`` (reserved in the writer), under ``parent``. ``parent_key``
+        is its key in the parent tree, if it has tags."""
         merged = PdfDictionary()
         shared: PdfDictionary | None = None
         for key, value in page.items():
@@ -106,6 +125,8 @@ class PageCopier:
                 self.writer.set(self._shared[id(shared)][1], self._copy_direct(shared))
             copy["Resources"] = self._shared[id(shared)][1]
         copy["Parent"] = parent
+        if parent_key is not None:
+            copy["StructParents"] = parent_key
         self.writer.set(target, copy)
         self._drain()
 
@@ -133,7 +154,9 @@ class PageCopier:
         if target is NULL or self.fields is not None and self.fields.left_out(ref.number):
             return NULL
         if isinstance(target, PdfDictionary) and target.get("Type") in _SKIPPED_TYPES:
-            return NULL  # a page that is not being copied, the source page tree or catalog
+            return NULL  # a page that is not being copied, the source page tree or catalog, or the structure tree
+        if self.tags is not None and ref.number in self.tags.tree.numbers:
+            return NULL  # an element that is not being copied
         new = self.writer.reserve()
         self._map[ref.number] = new
         self._queue.append((ref.number, new))
@@ -146,7 +169,7 @@ class PageCopier:
         if isinstance(obj, PdfStream):
             dictionary = PdfDictionary()
             for key, value in obj.dictionary.items():
-                if key != "Length":
+                if key != "Length" and key not in _KEYS:
                     dictionary[key] = self._copy_direct(value)
             return PdfStream(obj.data, dictionary)
         if isinstance(obj, PdfDictionary):
@@ -155,7 +178,7 @@ class PageCopier:
             # Named destinations are not copied, so a link by name gets the page itself.
             named = "Dest" if obj.get("Subtype") == _LINK else "D" if obj.get("S") == _GO_TO else None
             for key, value in obj.items():
-                if widget and key == "Parent":
+                if widget and key == "Parent" or key in _KEYS:
                     continue  # see the module docstring
                 copy[key] = self._copy_direct(explicit_destination(self.reader, value) if key == named else value)
             return copy
@@ -167,4 +190,9 @@ class PageCopier:
         while self._queue:
             number, new = self._queue.popleft()
             field = self.fields.copy(number) if self.fields is not None else None
-            self.writer.set(new, field if field is not None else self._copy_direct(self.reader.get(number)))
+            copy = field if field is not None else self._copy_direct(self.reader.get(number))
+            for keys, name in ((self.form_keys, "StructParents"), (self.object_keys, "StructParent")):
+                if number in keys and isinstance(copy, (PdfDictionary, PdfStream)):
+                    (copy.dictionary if isinstance(copy, PdfStream) else copy)[name] = PdfInteger(keys[number])
+                    self.keyed.add(number)
+            self.writer.set(new, copy)

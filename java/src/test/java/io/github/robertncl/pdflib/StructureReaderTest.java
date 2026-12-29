@@ -78,6 +78,16 @@ class StructureReaderTest {
     }
 
     @Test
+    void roleMapHoldsForStandardTypesToo() {
+        List<String> types = List.of("Caption", "P", "Span", "X", "A");
+        SharedObjectsTest.Pdf pdf = new SharedObjectsTest.Pdf();
+        pdf.catalog = "/StructTreeRoot 6 0 R";
+        pdf.put(6, "<</K[20 0 R 21 0 R 22 0 R 23 0 R 24 0 R]/RoleMap<</Caption/P/P/P/X/Title/Title/H1/A/B/B/A>>>>")
+                .put(20, types.size(), i -> "<</S/" + types.get(i) + "/Pg 10 0 R/K 0>>");
+        assertEquals(List.of("P", "P", "Span", "H1", "A"), pdf.open().getStructure().stream().map(StructureElement::role).toList());
+    }
+
+    @Test
     void untaggedAndDeep() {
         Document plain = new Document();
         plain.addPage();

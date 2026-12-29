@@ -397,7 +397,7 @@ final class FormCopier {
     }
 
     /** {@code name} with the first number, from 2, that neither the result nor the document has. */
-    private static String free(String name, Map<String, Integer> last, Predicate<String> taken, Predicate<String> own) {
+    static String free(String name, Map<String, Integer> last, Predicate<String> taken, Predicate<String> own) {
         int number = last.getOrDefault(name, 1) + 1;
         while (taken.test(name + "_" + number) || own.test(name + "_" + number)) {
             number++;
