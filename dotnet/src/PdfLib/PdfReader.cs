@@ -475,6 +475,24 @@ public sealed class PdfReader
     public List<FormField> GetFields() => Forms.Read(this);
 
     /// <summary>
+    /// The values of the document's form, to write as an FDF or XFDF file. Left out are push buttons,
+    /// signatures and the fields that say they are not to be exported.
+    /// </summary>
+    public FormData GetFormData()
+    {
+        var data = new FormData();
+        foreach (FormField f in GetFields())
+        {
+            if (f.Kind is "checkbox" or "radio" or "text" or "combo" or "list" && (f.Flags & Forms.NoExport) == 0
+                && !data.Values.ContainsKey(f.Name))
+            {
+                data.Add(f.Name, f.Values, f.Kind is "checkbox" or "radio");
+            }
+        }
+        return data;
+    }
+
+    /// <summary>
     /// The document's signatures, each checked: see <see cref="SignatureInfo"/>. Empty signature
     /// fields are left out.
     /// </summary>

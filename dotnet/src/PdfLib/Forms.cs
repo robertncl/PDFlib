@@ -21,17 +21,20 @@ internal static class Forms
     internal const int Combo = 1 << 17;
     internal const int Edit = 1 << 18;
     internal const int MultiSelect = 1 << 21;
+    internal const int NoExport = 1 << 2;
 
     private const int Print = 4; // annotation flags (12.5.3)
     private const int Hidden = 2;
     private static readonly double[] Selected = { 0.6, 0.75, 0.86 }; // the background of a chosen item in a list box
     private const double Kappa = 0.5522847498;
     private const int MaxDepth = 64;
-    private const int MaxNodes = 100_000;
+    internal const int MaxNodes = 100_000;
     // Fields can share what they name: an array of kids, or a parent with a long name. So these count every use.
     private const int MaxKids = 5 * MaxNodes;
-    private const long MaxNameBytes = 64 * 1024 * 1024; // of all the full names together, as the file has them
+    internal const long MaxNameBytes = 64 * 1024 * 1024; // of all the full names together, as the file has them
     private const int MaxStates = 10 * MaxNodes; // of all the buttons of groups together
+
+    private const long MaxStreamBytes = 64 * 1024 * 1024; // of all the values that are streams together
 
     /// <summary>
     /// The most characters that the fields an editor fills in may draw together: a field draws its
@@ -95,18 +98,18 @@ internal static class Forms
 
     internal static int Flags(PdfObject? obj) => obj is PdfInteger i ? unchecked((int)i.Value) : 0;
 
+    /// <summary>The terminal fields of the form, in the order of the field tree.</summary>
+    internal static List<Node> FieldNodes(PdfReader reader) =>
+        reader.Resolve(reader.Catalog.Get("AcroForm")) is PdfDictionary acro
+            && reader.Resolve(acro.Get("Fields")) is PdfArray fields ? TreeNodes(reader, fields) : new List<Node>();
+
     /// <summary>
-    /// The terminal fields of the form, in the order of the field tree. Loops, depth and size are
+    /// The terminal fields of a tree, that of a form or of an FDF file. Loops, depth and size are
     /// bounded, so a damaged or hostile tree cannot hang the reader.
     /// </summary>
-    internal static List<Node> FieldNodes(PdfReader reader)
+    internal static List<Node> TreeNodes(PdfReader reader, PdfArray fields)
     {
         var output = new List<Node>();
-        if (reader.Resolve(reader.Catalog.Get("AcroForm")) is not PdfDictionary acro
-            || reader.Resolve(acro.Get("Fields")) is not PdfArray fields)
-        {
-            return output;
-        }
         var seen = new HashSet<int>();
         var stack = new Stack<(PdfObject Item, string ParentName, long ParentBytes, Dictionary<string, PdfObject> Inherited, int Depth)>();
         for (int i = fields.Count - 1; i >= 0; i--)
@@ -248,12 +251,87 @@ internal static class Forms
         return new[] { Math.Min(v[0], v[2]), Math.Min(v[1], v[3]), Math.Max(v[0], v[2]), Math.Max(v[1], v[3]) };
     }
 
-    private static string? ValueText(PdfObject? obj) => obj switch
+    /// <summary>
+    /// Reads the values of fields as text: strings, names, and text streams (7.9.3). A string without
+    /// a byte order mark can be in an <paramref name="encoding"/> that an FDF file names.
+    /// </summary>
+    internal sealed class ValueReader(PdfReader reader, string? encoding = null)
     {
-        PdfString s => s.ToText(),
-        PdfName n => n.Value,
-        _ => null,
-    };
+        // A stream or an array is read once, however many fields share it.
+        private readonly Dictionary<PdfObject, string?> _streams = new(ReferenceEqualityComparer.Instance);
+        private readonly Dictionary<PdfObject, List<string>> _arrays = new(ReferenceEqualityComparer.Instance);
+        private long _left = MaxStreamBytes;
+
+        /// <summary>The texts of a value, which can be an array of them.</summary>
+        internal IReadOnlyList<string> All(PdfObject? obj)
+        {
+            if (obj is not PdfArray array)
+            {
+                return Text(obj) is { } text ? new[] { text } : Array.Empty<string>();
+            }
+            if (!_arrays.TryGetValue(array, out List<string>? found))
+            {
+                _arrays[array] = found = array.Select(item => Text(reader.Resolve(item))).OfType<string>().ToList();
+            }
+            return found;
+        }
+
+        private string? Text(PdfObject? obj)
+        {
+            switch (obj)
+            {
+                case PdfString s:
+                    return encoding is null ? s.ToText() : Decoded(s, encoding);
+                case PdfName n:
+                    return n.Value;
+                case PdfStream stream:
+                    if (!_streams.TryGetValue(stream, out string? found))
+                    {
+                        _streams[stream] = found = StreamText(stream);
+                    }
+                    return found;
+                default:
+                    return null;
+            }
+        }
+
+        private static string Decoded(PdfString text, string encoding)
+        {
+            byte[] data = text.Value.ToArray();
+            string name = Xml.Lower(encoding).Replace('-', '_');
+            bool marked = data is [0xFE, 0xFF, ..] or [0xEF, 0xBB, 0xBF, ..];
+            if (marked || (name != "utf_16" && data.All(b => b < 0x80)))
+            {
+                return text.ToText();
+            }
+            if (name is not ("utf_8" or "utf_16"))
+            {
+                throw new PdfUnsupportedException($"values in the encoding {encoding} are not supported");
+            }
+            byte[] mark = name == "utf_8" ? new byte[] { 0xEF, 0xBB, 0xBF } : new byte[] { 0xFE, 0xFF };
+            return new PdfString(mark.Concat(data).ToArray()).ToText();
+        }
+
+        /// <summary>The text of a stream, or null if it is damaged or the streams are too long.</summary>
+        private string? StreamText(PdfStream stream)
+        {
+            if (_left < 0)
+            {
+                return null;
+            }
+            byte[] data;
+            try
+            {
+                data = reader.DecodeStream(stream);
+            }
+            catch (PdfException)
+            {
+                return null;
+            }
+            _left -= data.Length;
+            return _left >= 0 ? new PdfString(data).ToText() : null;
+        }
+    }
 
     /// <summary>The normal appearances of a button's widget, by state.</summary>
     private static PdfDictionary? Looks(PdfReader reader, Widget widget) =>
@@ -307,29 +385,15 @@ internal static class Forms
         Dictionary<int, int> pages = WidgetPages(reader);
         var output = new List<FormField>();
         // What an array or dictionary holds is read once, however many fields share it.
-        var valuesOf = new Dictionary<PdfArray, List<string>>(ReferenceEqualityComparer.Instance);
+        var texts = new ValueReader(reader);
         var optionsOf = new Dictionary<PdfArray, List<string>>(ReferenceEqualityComparer.Instance);
         var statesOf = new Dictionary<PdfDictionary, List<string>>(ReferenceEqualityComparer.Instance);
         int states = 0;
         foreach (Node node in FieldNodes(reader))
         {
             string kind = node.Kind();
-            PdfObject? v = node.Get("V");
-            string? value;
-            List<string>? values;
-            if (v is PdfArray array)
-            {
-                if (!valuesOf.TryGetValue(array, out values))
-                {
-                    valuesOf[array] = values = array.Select(item => ValueText(reader.Resolve(item))).OfType<string>().ToList();
-                }
-                value = values.Count > 0 ? values[0] : null;
-            }
-            else
-            {
-                value = ValueText(v);
-                values = value is not null ? new List<string> { value } : new List<string>();
-            }
+            IReadOnlyList<string> values = texts.All(node.Get("V"));
+            string? value = values.Count > 0 ? values[0] : null;
             List<string>? options = null;
             if (kind is "checkbox" or "radio")
             {
@@ -1321,17 +1385,20 @@ internal static class Forms
         }
         if (kind is "checkbox" or "radio")
         {
+            List<string> first = OnStates(reader, node.Widgets, 1);
+            bool bare = kind == "checkbox" && first.Count == 0; // no appearances: any state may be the one that is on
             string state = value switch
             {
                 bool when kind == "radio" =>
                     throw new ArgumentException($"field '{node.Name}' is a radio group: give the value of a button"),
-                true => OnStates(reader, node.Widgets, 1).FirstOrDefault("Yes"),
+                true => first.FirstOrDefault("Yes"),
                 false => "Off",
                 string text => text,
                 _ => throw new ArgumentException("a check box or radio button takes a bool or the name of a state"),
             };
             var widgetStates = node.Widgets
-                .Select(w => new PdfName(Looks(reader, w) is PdfDictionary looks && looks.ContainsKey(state) ? state : "Off")).ToList();
+                .Select(w => new PdfName(
+                    bare || (Looks(reader, w) is PdfDictionary looks && looks.ContainsKey(state)) ? state : "Off")).ToList();
             if (value is string && state != "Off" && !widgetStates.Exists(s => s.Value == state))
             {
                 List<string> states = OnStates(reader, node.Widgets, 21);
@@ -1352,6 +1419,10 @@ internal static class Forms
         int flags = Flags(node.Get("Ff"));
         // The options given for a list box.
         IReadOnlyList<string>? chosen = value is string one ? new[] { one } : kind == "list" ? value as IReadOnlyList<string> : null;
+        if (kind == "list" && value is "" && !filling.OptionsOf(node.Get("Opt")).Index.ContainsKey(""))
+        {
+            chosen = Array.Empty<string>();
+        }
         if (chosen is null)
         {
             throw new ArgumentException($"field '{node.Name}' takes text");
@@ -1406,6 +1477,10 @@ internal static class Forms
                 {
                     shown = new string('*', length);
                 }
+                if (multiline) // a carriage return is a line break too, and how many programs write one
+                {
+                    shown = shown.Replace("\r\n", "\n", StringComparison.Ordinal).Replace('\r', '\n');
+                }
             }
             else
             {
@@ -1415,7 +1490,7 @@ internal static class Forms
                     indexes = new[] { index };
                     shown = options.Shown[index];
                 }
-                else if ((flags & Edit) == 0)
+                else if (shown.Length > 0 && (flags & Edit) == 0)
                 {
                     throw new ArgumentException($"'{value}' is not one of the options of field '{node.Name}'");
                 }

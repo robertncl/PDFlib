@@ -1,0 +1,33 @@
+tree.fdf: påske.pdf
+person.name = [Zoë 日本 😀]
+person.city = [København]
+notes = [one\rtwo\rend]
+agree/ = [Yes]
+size = [L]
+colors = [Red] [Größe]
+empty =
+none = []
+money = [€ 5]
+twice = [2]
+flat.fdf: form.pdf
+person.name = [Zoë 日本]
+person.city = [Oslo]
+agree/ = [Yes]
+tree.xfdf: a & b.pdf
+person.name = [Zoë <日本> 😀]
+person.city = [<b>&amp; Oslo]
+notes = [one\rtwo\nend]
+colors = [Red] [ Blue ]
+agree = [Yes]
+empty =
+none = []
+rich =
+utf16.xfdf: a & b.pdf
+person.name = [Zoë <日本> 😀]
+person.city = [<b>&amp; Oslo]
+notes = [one\rtwo\nend]
+colors = [Red] [ Blue ]
+agree = [Yes]
+empty =
+none = []
+rich =

@@ -50,6 +50,7 @@ from .forms import (
     _FieldFonts, _Fill, _Filling, _Node, _Objects, _check_name, _field_nodes, _form, _rect_of, apply_fills,
     flatten_page, form_dictionary, plan_fill, record_text, write_fields,
 )
+from .form_data import FormData, _values
 from .document import DocumentInfo, Page, PageSize, _destination, _use_font, _write_font
 from .filters import flate_encode
 from .colors import Spaces
@@ -442,10 +443,11 @@ class Editor(Tagging):
         """Fill in the field with the full name ``name`` (as :meth:`PdfReader.fields`
         gives it): text for a text field or a choice; True, False or a state name
         for a check box; the value of a button for a radio group (``"Off"`` for
-        none); a sequence of options for a list box, empty for none, with more
-        than one only if the list box takes several. The field gets a new appearance, drawn in the standard font its
-        default appearance names (Helvetica if it names another font), or in
-        ``font``, which is then embedded and becomes the field's font.
+        none); a sequence of options for a list box, with more than one only if
+        the list box takes several. An empty text or sequence chooses none. The
+        field gets a new appearance, drawn in the standard font its default
+        appearance names (Helvetica if it names another font), or in ``font``,
+        which is then embedded and becomes the field's font.
 
         Raises ValueError if there is no such field or it cannot take the value."""
         node = self._fields().get(name)
@@ -455,6 +457,26 @@ class Editor(Tagging):
             raise TypeError("font is a TrueTypeFont")
         fill = self._fills[name] = plan_fill(self._filling, node, value, font)
         record_text(self._use_font, fill.font, fill.texts, fill.typed, fill.lines)
+
+    def set_fields(self, data: FormData, font: TrueTypeFont | None = None) -> list[str]:
+        """Fill in the fields that form data has values for, as :meth:`set_field`
+        does; those it lists without a value stay as they are. Fields that show text are
+        drawn in ``font`` if given.
+
+        Returns the names of those that could not be set: the document has no such
+        field, or it cannot take the value."""
+        failed = []
+        for name, value in data.values.items():
+            values = _values(value)
+            if not values:
+                continue
+            node = self._fields().get(name)
+            shows_text = node is not None and node.kind(self.reader) not in ("checkbox", "radio")
+            try:
+                self.set_field(name, values[0] if len(values) == 1 else values, font if shows_text else None)
+            except ValueError:
+                failed.append(name)
+        return failed
 
     def add_layer(self, name: str, visible: bool = True, *, printable: bool | None = None, locked: bool = False,
                   parent: Layer | None = None) -> Layer:

@@ -501,7 +501,8 @@ public sealed class Editor : IPageOwner
 
     /// <summary>
     /// Chooses the options of a list box, by its full name: none if <paramref name="values"/> is
-    /// empty, and more than one only if the list box takes several. The options are drawn in
+    /// empty, and more than one only if the list box takes several. (An empty text chooses none of a
+    /// choice's options.) The options are drawn in
     /// <paramref name="font"/> if it is given, which is then embedded.
     /// </summary>
     /// <exception cref="ArgumentException">There is no such field, or it cannot take the values.</exception>
@@ -510,6 +511,36 @@ public sealed class Editor : IPageOwner
 
     /// <summary>Checks or unchecks a check box, by its full name.</summary>
     public void SetField(string name, bool isChecked) => SetFieldValue(name, isChecked);
+
+    /// <summary>
+    /// Fills in the fields that form data has values for, as <see cref="SetField(string, string)"/>
+    /// does; those it lists without a value stay as they are. Text is drawn in <paramref name="font"/>
+    /// if it is given, which is then embedded.
+    /// </summary>
+    /// <returns>
+    /// The names of those that could not be set: the document has no such field, or it cannot take the value.
+    /// </returns>
+    public List<string> SetFields(FormData data, TrueTypeFont? font = null)
+    {
+        var failed = new List<string>();
+        foreach (var (name, values) in data.Values)
+        {
+            if (values.Count == 0)
+            {
+                continue;
+            }
+            bool state = FieldNodes().TryGetValue(name, out Forms.Node? node) && node.Kind() is "checkbox" or "radio";
+            try
+            {
+                SetFieldValue(name, values.Count == 1 ? values[0] : values, state ? null : font);
+            }
+            catch (ArgumentException)
+            {
+                failed.Add(name);
+            }
+        }
+        return failed;
+    }
 
     private void SetFieldValue(string name, object value, TrueTypeFont? font = null)
     {

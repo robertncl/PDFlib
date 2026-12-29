@@ -412,7 +412,7 @@ public final class Editor implements PageOwner {
 
     /**
      * Chooses the options of a list box, by its full name: none if {@code values} is empty, and more
-     * than one only if the list box takes several.
+     * than one only if the list box takes several. (An empty text chooses none of a choice's options.)
      *
      * @throws IllegalArgumentException if there is no such field or it cannot take the values
      */
@@ -428,6 +428,35 @@ public final class Editor implements PageOwner {
     /** Checks or unchecks a check box, by its full name. */
     public void setField(String name, boolean checked) {
         setFieldValue(name, checked, null);
+    }
+
+    /**
+     * Fills in the fields that form data has values for, as {@link #setField(String, String)} does;
+     * those it lists without a value stay as they are.
+     *
+     * @return the names of those that could not be set: the document has no such field, or it cannot
+     *     take the value
+     */
+    public List<String> setFields(FormData data) {
+        return setFields(data, null);
+    }
+
+    /** As {@link #setFields(FormData)}, with text drawn in {@code font}, which is embedded, unless it is null. */
+    public List<String> setFields(FormData data, TrueTypeFont font) {
+        List<String> failed = new ArrayList<>();
+        data.getValues().forEach((name, values) -> {
+            if (values.isEmpty()) {
+                return;
+            }
+            Forms.Node node = fields().get(name);
+            boolean state = node != null && (node.kind().equals("checkbox") || node.kind().equals("radio"));
+            try {
+                setFieldValue(name, values.size() == 1 ? values.get(0) : List.copyOf(values), state ? null : font);
+            } catch (IllegalArgumentException e) {
+                failed.add(name);
+            }
+        });
+        return failed;
     }
 
     private void setFieldValue(String name, Object value, TrueTypeFont font) {

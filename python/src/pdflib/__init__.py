@@ -4,6 +4,7 @@ from .annotations import Annotation
 from .barcodes import Barcode, Code128, LinearBarcode, QRCode
 from .data_matrix import DataMatrix
 from .linear_barcodes import EAN8, EAN13, ITF, UPCA, UPCE, Codabar, Code39
+from .form_data import FormData
 from .forms import FieldWidget, FormField
 from .signatures import CertificateInfo, Certification, SignatureInfo, Signer, TimestampAuthority, TimestampInfo
 from .structure import MarkedContent, StructureGroup
@@ -109,6 +110,7 @@ __all__ = [
     "ValidationData",
     "CertificateKey",
     "FieldWidget",
+    "FormData",
     "FormField",
     "SignatureInfo",
     "MarkedContent",
