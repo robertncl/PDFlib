@@ -1,5 +1,7 @@
 package io.github.robertncl.pdflib;
 
+import java.util.List;
+
 /**
  * Options for a new form field; see the {@code add} methods of {@link Page} for fields. Each
  * setter returns this, so they chain: {@code new FieldOptions().multiline(true).size(10)}.
@@ -19,6 +21,8 @@ public final class FieldOptions {
     boolean readOnly;
     boolean required;
     boolean editable;
+    boolean multiple;
+    List<String> chosen = List.of();
 
     /** One of the standard 14 fonts, for the text of a text field or a choice; Helvetica by default. */
     public FieldOptions font(String font) {
@@ -101,6 +105,18 @@ public final class FieldOptions {
     /** A combo box that also takes a value that is not one of its options. */
     public FieldOptions editable(boolean editable) {
         this.editable = editable;
+        return this;
+    }
+
+    /** A list box in which any number of options can be chosen. */
+    public FieldOptions multiple(boolean multiple) {
+        this.multiple = multiple;
+        return this;
+    }
+
+    /** The options chosen at first in a list box that takes several; its {@code value} is then null. */
+    public FieldOptions chosen(List<String> chosen) {
+        this.chosen = List.copyOf(chosen);
         return this;
     }
 }

@@ -226,4 +226,109 @@ public class FormsTests
         Assert.Empty(new PdfReader(editor.ToBytes()).GetFields());
         Assert.True(clock.Elapsed < TimeSpan.FromSeconds(20));
     }
+
+    /// <summary>List boxes that take several options, built and filled the same way in every language.</summary>
+    private static (byte[] Data, byte[] Filled) Several()
+    {
+        var doc = new Document();
+        Page page = doc.AddPage();
+        string[] colors = { "Red", "Green", "Blue", "Black" };
+        page.AddListBox("colors", 72, 700, 100, 70, colors, null,
+            new FieldOptions { Multiple = true, Chosen = new[] { "Black", "Green" } });
+        page.AddListBox("one", 72, 600, 100, 70, colors, "Blue", new FieldOptions { Multiple = true });
+        page.AddListBox("none", 72, 500, 100, 70, colors, null, new FieldOptions { Multiple = true, Size = 10 });
+        page.AddListBox("single", 72, 400, 100, 70, colors, "Red");
+        byte[] data = doc.ToBytes();
+        var editor = new Editor(new PdfReader(data));
+        editor.SetField("colors", new[] { "Blue", "Red", "Blue" });
+        editor.SetField("one", Array.Empty<string>());
+        editor.SetField("none", new List<string> { "Green" });
+        editor.SetField("single", new[] { "Black" });
+        return (data, editor.ToBytes(incremental: true));
+    }
+
+    [Fact]
+    public void SeveralOptions()
+    {
+        var (data, filled) = Several();
+        Assert.Equal("e87b454d7575edfae288251814b653565c8eb6f6684f9bdeacb52d523af6da06", Sha(data));
+        Assert.Equal("a31973ed732ff6b07fe8dbb3c6311b7d61a2adf5979deeaae30278aad4875ed3", Sha(filled));
+        static string Values(byte[] file) =>
+            string.Join("; ", new PdfReader(file).GetFields().Select(f => string.Join(",", f.Values)));
+        Assert.Equal("Green,Black; Blue; ; Red", Values(data));
+        Assert.Equal("Red,Blue; ; Green; Black", Values(filled));
+
+        var editor = new Editor(new PdfReader(data));
+        Assert.ThrowsAny<ArgumentException>(() => editor.SetField("single", new[] { "Red", "Blue" }));
+        Assert.ThrowsAny<ArgumentException>(() => editor.SetField("colors", new[] { "Red", "Pink" }));
+        Page page = new Document().AddPage();
+        string[] two = { "x", "y" };
+        Assert.ThrowsAny<ArgumentException>(() =>
+            page.AddListBox("a", 0, 0, 10, 10, two, null, new FieldOptions { Chosen = two }));
+        var multiple = new FieldOptions { Multiple = true, Chosen = new[] { "z" } };
+        Assert.ThrowsAny<ArgumentException>(() => page.AddListBox("a", 0, 0, 10, 10, two, null, multiple));
+        Assert.ThrowsAny<ArgumentException>(() => page.AddListBox("a", 0, 0, 10, 10, two, "x", multiple));
+        Assert.ThrowsAny<ArgumentException>(() =>
+            new Editor(new PdfReader(Sample().ToBytes())).SetField("name", new[] { "a" }));
+    }
+
+    [Fact]
+    public void CharactersAreCountedAsPeopleDo()
+    {
+        var doc = new Document();
+        doc.AddPage().AddTextField("a", 0, 0, 99, 20, "", new FieldOptions { MaxLength = 2 });
+        var editor = new Editor(new PdfReader(doc.ToBytes()));
+        // Two characters fit, though these are four UTF-16 units; only the font cannot show them.
+        const string two = "\U0001F600\U0001F600";
+        Assert.DoesNotContain("at most", Assert.ThrowsAny<ArgumentException>(() => editor.SetField("a", two)).Message);
+        Assert.Contains("at most 2", Assert.ThrowsAny<ArgumentException>(() => editor.SetField("a", two + "c")).Message);
+    }
+
+    /// <summary>List boxes that share their widgets and options, as a small file can.</summary>
+    private static string Many(int widgets, int options, int fields)
+    {
+        static string Refs(int first, int count) =>
+            string.Concat(Enumerable.Range(first, count).Select(i => $"{i} 0 R "));
+        var objects = new List<string>
+        {
+            $"<</Type/Catalog/Pages 2 0 R/AcroForm<</Fields[{Refs(6, fields)}]>>>>",
+            "<</Type/Pages/Kids[3 0 R]/Count 1>>",
+            "<</Type/Page/Parent 2 0 R/MediaBox[0 0 100 100]>>",
+            $"[{string.Concat(Enumerable.Range(0, options).Select(i => $"({i})"))}]",
+            $"[{Refs(6 + fields, widgets)}]",
+        };
+        objects.AddRange(Enumerable.Range(0, fields).Select(i => $"<</FT/Ch/T(f{i})/Kids 5 0 R/Opt 4 0 R>>"));
+        objects.AddRange(Enumerable.Repeat("<</Subtype/Widget/Rect[0 0 50 50]>>", widgets));
+        return "%PDF-1.4\n" + string.Concat(objects.Select((o, i) => $"{i + 1} 0 obj {o} endobj\n"))
+            + "trailer <</Root 1 0 R>>\n%%EOF";
+    }
+
+    private static Editor Edit(string file) => new(new PdfReader(System.Text.Encoding.Latin1.GetBytes(file)));
+
+    [Fact]
+    public void FillingIsBounded()
+    {
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        Editor first = Edit(Many(2000, 2000, 1));
+        Assert.Contains("too much text", Assert.ThrowsAny<ArgumentException>(() => first.SetField("f0", "7")).Message);
+        // Options are read once for all the fields that share them, also for a value that is not one.
+        Editor second = Edit(Many(1, 50_000, 2000));
+        for (int i = 0; i < 2000; i++)
+        {
+            Assert.ThrowsAny<ArgumentException>(() => second.SetField("f" + i, "x"));
+        }
+        Editor text = Edit(Many(1, 1, 1).Replace("/FT/Ch", "/FT/Tx/MaxLen 0")); // 0 is no limit
+        text.SetField("f0", new string('a', 3_000_000)); // setting a field again counts once
+        text.SetField("f0", new string('b', 3_000_000));
+        Assert.True(clock.Elapsed < TimeSpan.FromSeconds(20));
+        // A button's states are not all listed.
+        string looks = string.Concat(Enumerable.Range(0, 100).Select(i => $"/s{i} 1 0 R"));
+        Editor button = Edit(Many(1, 1, 1).Replace("/FT/Ch", "/FT/Btn").Replace("/Rect", $"/AP<</N<<{looks}>>>>/Rect"));
+        Assert.EndsWith("s18, s19, ..., Off", Assert.ThrowsAny<ArgumentException>(() => button.SetField("f0", "s100")).Message);
+        button.SetField("f0", "s99");
+        // The old value as rich text goes.
+        Editor rich = Edit(Many(1, 1, 1).Replace("/FT/Ch", "/FT/Tx/RV(<p>old</p>)"));
+        rich.SetField("f0", "new");
+        Assert.False(new PdfReader(rich.ToBytes()).GetFields()[0].Dictionary.ContainsKey("RV"));
+    }
 }

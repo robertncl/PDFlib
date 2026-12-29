@@ -169,6 +169,8 @@ public sealed class Editor : IPageOwner
     private readonly List<Image> _images = new(); // images in order of first use; Im1, Im2, ...
     private Dictionary<string, Forms.Node>? _nodes; // the form's fields by full name, read when first needed
     private readonly List<(string Name, Forms.Fill Fill)> _fills = new(); // values set, in the order first set
+    private readonly Dictionary<string, int> _fillOf = new(StringComparer.Ordinal); // the index of each in _fills
+    private readonly Forms.Filling _filling;
     private bool _flatten;
     private int? _highestReference; // found when first needed
     private HashSet<string>? _fieldNames;
@@ -178,6 +180,7 @@ public sealed class Editor : IPageOwner
     public Editor(PdfReader reader)
     {
         Reader = reader;
+        _filling = new Forms.Filling(reader);
         _refs = reader.PageReferences;
         _order = Enumerable.Range(0, _refs.Count).Select(i => ((int?)i, (EditPage?)null)).ToList();
     }
@@ -496,6 +499,15 @@ public sealed class Editor : IPageOwner
     public void SetField(string name, string value, TrueTypeFont font) => SetFieldValue(name,
         value ?? throw new ArgumentNullException(nameof(value)), font ?? throw new ArgumentNullException(nameof(font)));
 
+    /// <summary>
+    /// Chooses the options of a list box, by its full name: none if <paramref name="values"/> is
+    /// empty, and more than one only if the list box takes several. The options are drawn in
+    /// <paramref name="font"/> if it is given, which is then embedded.
+    /// </summary>
+    /// <exception cref="ArgumentException">There is no such field, or it cannot take the values.</exception>
+    public void SetField(string name, IEnumerable<string> values, TrueTypeFont? font = null) =>
+        SetFieldValue(name, values?.ToList() ?? throw new ArgumentNullException(nameof(values)), font);
+
     /// <summary>Checks or unchecks a check box, by its full name.</summary>
     public void SetField(string name, bool isChecked) => SetFieldValue(name, isChecked);
 
@@ -505,16 +517,15 @@ public sealed class Editor : IPageOwner
         {
             throw new ArgumentException($"the document has no field named '{name}'");
         }
-        Forms.Fill fill = Forms.PlanFill(Reader, node, value, font);
+        Forms.Fill fill = Forms.PlanFill(_filling, node, value, font);
         Forms.RecordText(this, fill.Font, fill.Texts, fill.Typed, fill.Lines);
-        int index = _fills.FindIndex(f => f.Name == name);
-        if (index >= 0)
+        if (_fillOf.TryAdd(name, _fills.Count))
         {
-            _fills[index] = (name, fill);
+            _fills.Add((name, fill));
         }
         else
         {
-            _fills.Add((name, fill));
+            _fills[_fillOf[name]] = (name, fill);
         }
     }
 

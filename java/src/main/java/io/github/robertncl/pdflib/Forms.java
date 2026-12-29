@@ -3,6 +3,7 @@ package io.github.robertncl.pdflib;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.Deque;
 import java.util.HashMap;
@@ -13,6 +14,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.function.BiFunction;
 import java.util.function.Function;
 import java.util.regex.Pattern;
@@ -37,6 +39,7 @@ final class Forms {
     static final int PUSHBUTTON = 1 << 16;
     static final int COMBO = 1 << 17;
     static final int EDIT = 1 << 18;
+    static final int MULTI_SELECT = 1 << 21;
 
     private static final int PRINT = 4; // annotation flags (12.5.3)
     private static final int HIDDEN = 2;
@@ -48,6 +51,12 @@ final class Forms {
     private static final int MAX_KIDS = 5 * MAX_NODES;
     private static final long MAX_NAME_BYTES = 64 * 1024 * 1024; // of all the full names together, as the file has them
     private static final int MAX_STATES = 10 * MAX_NODES; // of all the buttons of groups together
+    /**
+     * The most characters that the fields an editor fills in may draw together: a field draws its text,
+     * and a list box all of its options, in each place the field is shown. Those of text in several
+     * lines count five times.
+     */
+    static final long MAX_FILLED_TEXT = 5_000_000;
     private static final List<String> INHERITED = List.of("FT", "Ff", "V", "DA", "Q", "Opt", "MaxLen");
     // A number as content streams write them (7.3.3): no exponents, no "Infinity" or "NaN".
     private static final Pattern NUMBER = Pattern.compile("[+-]?(?:[0-9]+\\.?[0-9]*|\\.[0-9]+)");
@@ -252,15 +261,26 @@ final class Forms {
     }
 
     static List<String> onStates(PdfReader reader, List<Widget> widgets) {
+        return onStates(reader, widgets, Integer.MAX_VALUE);
+    }
+
+    /** The states of a button's widgets other than Off, or the first {@code limit} of them. */
+    private static List<String> onStates(PdfReader reader, List<Widget> widgets, int limit) {
         Set<String> states = new LinkedHashSet<>();
         Set<PdfDictionary> seen = Collections.newSetFromMap(new IdentityHashMap<>()); // widgets can share theirs
         for (Widget widget : widgets) {
             PdfDictionary looks = looks(reader, widget);
             if (looks != null && seen.add(looks)) {
-                states.addAll(looks.keySet());
+                for (String state : looks.keySet()) {
+                    if (states.size() >= limit) {
+                        return new ArrayList<>(states);
+                    }
+                    if (!state.equals("Off")) {
+                        states.add(state);
+                    }
+                }
             }
         }
-        states.remove("Off");
         return new ArrayList<>(states);
     }
 
@@ -515,7 +535,7 @@ final class Forms {
     }
 
     /** A list box: one option a line, the chosen one (-1 for none) on a colored band. */
-    static byte[] listAppearance(Look look, List<String> shown, int selected) {
+    static byte[] listAppearance(Look look, List<String> shown, List<Integer> selected) {
         ContentBuilder c = new ContentBuilder();
         look.frame(c, false);
         c.raw(TX);
@@ -525,9 +545,9 @@ final class Forms {
         double leading = size * 1.2;
         c.saveState().rectangle(inset, inset, look.width - 2 * inset, look.height - 2 * inset).raw(CLIP);
         double top = look.height - inset - 1;
-        if (selected >= 0) {
+        for (int i : selected) {
             c.setFillRgb(SELECTED[0], SELECTED[1], SELECTED[2])
-                    .rectangle(inset, top - (selected + 1) * leading, look.width - 2 * inset, leading).fill();
+                    .rectangle(inset, top - (i + 1) * leading, look.width - 2 * inset, leading).fill();
         }
         if (!shown.isEmpty()) {
             c.beginText().setFont(look.fontName, size).raw(colorOp(look.color, false));
@@ -542,6 +562,14 @@ final class Forms {
         }
         c.restoreState().raw(EMC);
         return c.getData();
+    }
+
+    private static PdfArray indexArray(List<Integer> indexes) {
+        PdfArray out = new PdfArray();
+        for (int index : indexes) {
+            out.add(new PdfInteger(index));
+        }
+        return out;
     }
 
     private static byte[] checkAppearance(Look look, boolean on) {
@@ -921,7 +949,8 @@ final class Forms {
     static final class Choice extends NewField {
         private final double[] rect;
         private final List<String> options;
-        private final String value;
+        private final List<String> values; // the chosen options, or what a combo box shows
+        private final List<Integer> indexes; // a list box's chosen options, in ascending order
         private final boolean combo;
 
         Choice(String name, double[] rect, List<String> options, String value, boolean combo, FieldOptions o) {
@@ -935,23 +964,39 @@ final class Forms {
             for (String option : options) {
                 font.encode(option);
             }
-            if (value != null) {
-                if (!options.contains(value) && !(combo && o.editable)) {
-                    throw new IllegalArgumentException("'" + value + "' is not one of the options");
+            Map<String, Integer> index = new HashMap<>();
+            options.forEach(option -> index.put(option, index.size()));
+            List<String> given = value != null ? List.of(value) : List.of();
+            if (!combo && !o.chosen.isEmpty()) {
+                if (value != null) {
+                    throw new IllegalArgumentException("give the chosen option or the chosen options, not both");
                 }
-                font.encode(value);
+                given = o.chosen;
+            }
+            TreeMap<Integer, String> byIndex = new TreeMap<>();
+            for (String v : given) {
+                if (!index.containsKey(v) && !(combo && o.editable)) {
+                    throw new IllegalArgumentException("'" + v + "' is not one of the options");
+                }
+                font.encode(v);
+                byIndex.put(index.getOrDefault(v, -1), v);
+            }
+            if (byIndex.size() > 1 && !o.multiple) {
+                throw new IllegalArgumentException("a list box takes one option, unless it is made with multiple(true)");
             }
             this.rect = rect;
             this.options = List.copyOf(options);
-            this.value = value;
+            this.values = List.copyOf(byIndex.values());
+            this.indexes = combo ? List.of() : List.copyOf(byIndex.keySet());
             this.combo = combo;
-            this.flags |= (combo ? COMBO : 0) | (combo && o.editable ? EDIT : 0);
+            this.flags |= (combo ? COMBO : 0) | (combo && o.editable ? EDIT : 0)
+                    | (!combo && o.multiple ? MULTI_SELECT : 0);
         }
 
         @Override
         List<String> texts() {
             List<String> texts = new ArrayList<>(options);
-            texts.add(value == null ? "" : value);
+            texts.addAll(values.isEmpty() ? List.of("") : values);
             return texts;
         }
 
@@ -965,13 +1010,13 @@ final class Forms {
             Object[] font = fonts.use(this.font);
             String fontName = (String) font[0];
             Look look = look(rect[2] - rect[0], rect[3] - rect[1], fontName, 0);
-            byte[] data = combo ? textAppearance(look, value == null ? "" : value, false)
-                    : listAppearance(look, options, value == null ? -1 : options.indexOf(value));
+            byte[] data = combo ? textAppearance(look, values.isEmpty() ? "" : values.get(0), false)
+                    : listAppearance(look, options, indexes);
             PdfReference normal = objects.add(form(data, look.width, look.height,
                     new PdfDictionary().put("Font", new PdfDictionary().put(fontName, font[1])), null));
             PdfDictionary d = widget("Ch");
-            if (value != null) {
-                d.put("V", PdfString.text(value));
+            if (!values.isEmpty()) {
+                d.put("V", Forms.values(values));
             }
             d.put("DA", da(fontName));
             PdfArray opt = new PdfArray();
@@ -979,8 +1024,8 @@ final class Forms {
                 opt.add(PdfString.text(option));
             }
             d.put("Opt", opt);
-            if (!combo && value != null) {
-                d.put("I", PdfArray.of(options.indexOf(value)));
+            if (!indexes.isEmpty()) {
+                d.put("I", indexArray(indexes));
             }
             widgetEntries(d, rect, page);
             d.put("AP", new PdfDictionary().put("N", normal));
@@ -1173,22 +1218,92 @@ final class Forms {
         final List<Object[]> appearances; // for text and choices: each widget's {data, look, matrix}
         final Font font;
         final String fontName;
-        final int index; // a list box's chosen option, or -1
+        final List<Integer> indexes; // a choice's chosen options, in ascending order
 
         Fill(Node node, PdfObject value, List<PdfName> widgetStates, List<Object[]> appearances, Font font,
-                String fontName, int index) {
+                String fontName, List<Integer> indexes) {
             this.node = node;
             this.value = value;
             this.widgetStates = widgetStates;
             this.appearances = appearances;
             this.font = font;
             this.fontName = fontName;
-            this.index = index;
+            this.indexes = indexes;
         }
     }
 
-    /** Checks a value (a String or a Boolean) for a field and works out what changes. */
-    static Fill planFill(PdfReader reader, Node node, Object value, TrueTypeFont embedded) {
+    /** The options of a choice field, as a fill needs them. */
+    private static final class Options {
+        final List<String> shown = new ArrayList<>();
+        final Map<String, Integer> index = new HashMap<>(); // by export value, the first of each
+        final long characters;
+
+        Options(List<String[]> options) {
+            long total = 0;
+            for (String[] option : options) {
+                index.putIfAbsent(option[0], shown.size());
+                shown.add(option[1]);
+                total += codePoints(option[1]) + 1;
+            }
+            characters = total;
+        }
+    }
+
+    /**
+     * What filling the fields of a document shares: options and default appearance strings, each
+     * read once however many fields name it, and how much text is drawn.
+     */
+    static final class Filling {
+        final PdfReader reader;
+        private final Map<PdfObject, Options> options = new IdentityHashMap<>();
+        private final Map<PdfObject, Da> styles = new IdentityHashMap<>();
+        private final Map<String, Long> drawn = new HashMap<>();
+        private long total;
+
+        Filling(PdfReader reader) {
+            this.reader = reader;
+        }
+
+        private Options options(PdfObject opt) {
+            return options.computeIfAbsent(opt, o -> new Options(choiceOptions(reader, o)));
+        }
+
+        private Da style(PdfObject da) {
+            return styles.computeIfAbsent(da, Forms::parseDa);
+        }
+
+        /** Counts what a field draws, in place of what it drew before; throws if it is too much. */
+        private void count(Node node, long characters) {
+            Long before = drawn.remove(node.name);
+            total -= before != null ? before : 0;
+            long amount = Math.max(1, node.widgets.size()) * characters;
+            if (total + amount > MAX_FILLED_TEXT) {
+                throw new IllegalArgumentException("filling field '" + node.name + "' would draw too much text");
+            }
+            drawn.put(node.name, amount);
+            total += amount;
+        }
+    }
+
+    private static int codePoints(String text) {
+        return text.codePointCount(0, text.length());
+    }
+
+    /** The value of a choice: the text of one option, or an array of several or none. */
+    private static PdfObject values(Collection<String> options) {
+        PdfArray out = new PdfArray();
+        for (String option : options) {
+            out.add(PdfString.text(option));
+        }
+        return out.size() == 1 ? out.get(0) : out;
+    }
+
+    /**
+     * Checks a value (a String, a Boolean or a List of options) for a field and works out what
+     * changes; throws IllegalArgumentException if the field cannot take it.
+     */
+    static Fill planFill(Filling filling, Node node, Object value, TrueTypeFont embedded) {
+        PdfReader reader = filling.reader;
         String kind = node.kind();
         if (embedded != null && (kind.equals("checkbox") || kind.equals("radio"))) {
             throw new IllegalArgumentException("field '" + node.name + "' shows no text, so it takes no font");
@@ -1204,95 +1319,129 @@ final class Forms {
             }
         }
         if (kind.equals("checkbox") || kind.equals("radio")) {
-            List<String> states = onStates(reader, node.widgets);
+            boolean known = true;
             String state;
             if (value instanceof Boolean b) {
                 if (kind.equals("radio")) {
                     throw new IllegalArgumentException(
                             "field '" + node.name + "' is a radio group: give the value of a button");
                 }
-                state = b ? (states.isEmpty() ? "Yes" : states.get(0)) : "Off";
+                List<String> first = b ? onStates(reader, node.widgets, 1) : List.of("Off");
+                state = first.isEmpty() ? "Yes" : first.get(0);
+            } else if (value instanceof String s) {
+                state = s;
+                known = s.equals("Off");
             } else {
-                state = (String) value;
-                if (!state.equals("Off") && !states.contains(state)) {
-                    List<String> all = new ArrayList<>(states);
-                    all.add("Off");
-                    throw new IllegalArgumentException("field '" + node.name + "' has no state '" + value
-                            + "'; it has: " + String.join(", ", all));
-                }
+                throw new IllegalArgumentException("a check box or radio button takes a boolean or the name of a state");
             }
             List<PdfName> widgetStates = new ArrayList<>();
             for (Widget w : node.widgets) {
                 PdfDictionary looks = looks(reader, w);
-                widgetStates.add(new PdfName(looks != null && looks.containsKey(state) ? state : "Off"));
+                boolean shows = looks != null && looks.containsKey(state);
+                known |= shows;
+                widgetStates.add(new PdfName(shows ? state : "Off"));
             }
-            return new Fill(node, new PdfName(state), widgetStates, null, null, null, -1);
+            if (!known) {
+                List<String> states = onStates(reader, node.widgets, 21);
+                if (states.size() > 20) {
+                    states.set(20, "...");
+                }
+                states.add("Off");
+                throw new IllegalArgumentException("field '" + node.name + "' has no state '" + value
+                        + "'; it has: " + String.join(", ", states));
+            }
+            return new Fill(node, new PdfName(state), widgetStates, null, null, null, List.of());
         }
         if (!kind.equals("text") && !kind.equals("combo") && !kind.equals("list")) {
             throw new IllegalArgumentException("field '" + node.name + "' is a "
                     + (kind.isEmpty() ? "field of unknown type" : kind) + ", which cannot be filled in");
         }
-        if (!(value instanceof String text)) {
+        int flags = flags(node.inherited.get("Ff"));
+        List<?> chosen = value instanceof String ? List.of(value) // the options given for a list box
+                : kind.equals("list") && value instanceof List<?> l ? l : List.of(false);
+        if (!chosen.stream().allMatch(v -> v instanceof String)) {
             throw new IllegalArgumentException("field '" + node.name + "' takes text");
         }
-        int flags = flags(node.inherited.get("Ff"));
         PdfDictionary acro = reader.resolve(reader.getCatalog().get("AcroForm")) instanceof PdfDictionary a
                 ? a : new PdfDictionary();
         PdfObject daObject = node.inherited.containsKey("DA") ? node.inherited.get("DA") : reader.resolve(acro.get("DA"));
-        Da da = parseDa(daObject);
+        Da da = filling.style(daObject);
         // An empty name is allowed, but some readers do not find it.
         String fontName = da.fontName() != null && !da.fontName().isEmpty() ? da.fontName() : "Helv";
         Font font = embedded != null ? embedded : standardFor(reader, acro, fontName);
         PdfObject q = node.inherited.containsKey("Q") ? node.inherited.get("Q") : reader.resolve(acro.get("Q"));
         int align = q instanceof PdfInteger i && i.getValue() >= 0 && i.getValue() <= 2 ? (int) i.getValue() : 0;
-        int index = -1;
-        String shown = text;
-        List<String[]> options = choiceOptions(reader, node.inherited.get("Opt"));
-        if (kind.equals("text")) {
-            if (node.inherited.get("MaxLen") instanceof PdfInteger maxLen && text.length() > maxLen.getValue()) {
-                throw new IllegalArgumentException(
-                        "field '" + node.name + "' takes at most " + maxLen.getValue() + " characters");
-            }
-            if ((flags & PASSWORD) != 0) {
-                shown = "*".repeat(text.length());
-            }
-        } else {
-            for (int i = 0; i < options.size(); i++) {
-                if (options.get(i)[0].equals(text)) {
-                    index = i;
-                    break;
+        boolean multiline = kind.equals("text") && (flags & MULTILINE) != 0;
+        List<Integer> indexes = List.of();
+        Options options = null;
+        String shown;
+        PdfObject newValue;
+        if (kind.equals("list")) {
+            options = filling.options(node.inherited.get("Opt"));
+            TreeMap<Integer, String> byIndex = new TreeMap<>();
+            for (Object text : chosen) {
+                Integer index = options.index.get(text);
+                if (index == null) {
+                    throw new IllegalArgumentException("'" + text + "' is not one of the options of field '" + node.name + "'");
                 }
+                byIndex.put(index, (String) text);
             }
-            if (index >= 0) {
-                shown = options.get(index)[1];
-            } else if (!(kind.equals("combo") && (flags & EDIT) != 0)) {
-                throw new IllegalArgumentException(
-                        "'" + text + "' is not one of the options of field '" + node.name + "'");
+            if (byIndex.size() > 1 && (flags & MULTI_SELECT) == 0) {
+                throw new IllegalArgumentException("field '" + node.name + "' takes one option");
+            }
+            filling.count(node, options.characters);
+            indexes = List.copyOf(byIndex.keySet());
+            StringBuilder all = new StringBuilder();
+            for (int index : indexes) {
+                all.append(options.shown.get(index));
+            }
+            shown = all.toString();
+            newValue = values(byIndex.values());
+        } else {
+            shown = (String) value;
+            newValue = PdfString.text(shown);
+            int length = codePoints(shown);
+            if (kind.equals("text")) {
+                if (node.inherited.get("MaxLen") instanceof PdfInteger maxLen // 0 is no limit
+                        && maxLen.getValue() > 0 && length > maxLen.getValue()) {
+                    throw new IllegalArgumentException(
+                            "field '" + node.name + "' takes at most " + maxLen.getValue() + " characters");
+                }
+                filling.count(node, (length + 1L) * (multiline ? 5 : 1));
+                if ((flags & PASSWORD) != 0) {
+                    shown = "*".repeat(length);
+                }
+            } else {
+                options = filling.options(node.inherited.get("Opt"));
+                Integer index = options.index.get(shown);
+                if (index != null) {
+                    indexes = List.of(index);
+                    shown = options.shown.get(index);
+                } else if ((flags & EDIT) == 0) {
+                    throw new IllegalArgumentException(
+                            "'" + value + "' is not one of the options of field '" + node.name + "'");
+                }
+                filling.count(node, codePoints(shown) + 1L);
             }
         }
-        boolean multiline = kind.equals("text") && (flags & MULTILINE) != 0;
         font.encode(multiline ? shown.replace("\n", "") : shown); // throws for characters it cannot show
         if (embedded != null && multiline) {
             font.encode(" "); // to wrap lines with
-        }
-        List<String> shownOptions = new ArrayList<>();
-        for (String[] option : options) {
-            shownOptions.add(option[1]);
         }
         List<Object[]> appearances = new ArrayList<>();
         List<TextLine> lines = multiline ? new ArrayList<>() : null;
         for (Widget w : node.widgets) {
             Object[] lm = widgetLook(reader, w.dictionary(), font, fontName, da.size(), da.color(), align);
             Look look = (Look) lm[0];
-            byte[] data = kind.equals("list") ? listAppearance(look, shownOptions, index)
+            byte[] data = kind.equals("list") ? listAppearance(look, options.shown, indexes)
                     : textAppearance(look, shown, multiline);
             if (multiline) {
                 lines.addAll(textLines(look, shown));
             }
             appearances.add(new Object[] {data, look, lm[1]});
         }
-        Fill fill = new Fill(node, PdfString.text(text), List.of(), appearances, font, fontName, index);
-        fill.texts = kind.equals("list") ? shownOptions : multiline ? List.of(shown, " ") : List.of(shown);
+        Fill fill = new Fill(node, newValue, List.of(), appearances, font, fontName, indexes);
+        fill.texts = kind.equals("list") ? options.shown : multiline ? List.of(shown, " ") : List.of(shown);
         fill.lines = lines;
         fill.typed = (flags & READ_ONLY) == 0 && (kind.equals("text") || kind.equals("combo") && (flags & EDIT) != 0);
         return fill;
@@ -1306,11 +1455,12 @@ final class Forms {
             Node node = fill.node;
             PdfDictionary field = changed.apply(node.ref, node.dictionary);
             field.put("V", fill.value);
-            if (fill.index >= 0) {
-                field.put("I", PdfArray.of(fill.index));
+            if (!fill.indexes.isEmpty()) {
+                field.put("I", indexArray(fill.indexes));
             } else {
                 field.remove("I");
             }
+            field.remove("RV"); // the old value as rich text (12.7.3.4)
             PdfString da = null; // names the embedded font, if the field is filled with one
             PdfReference embeddedRef = null;
             if (fill.font instanceof TrueTypeFont) {

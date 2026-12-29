@@ -73,6 +73,7 @@ public final class Editor implements PageOwner {
     private final List<Image> imageOrder = new ArrayList<>();
     private Map<String, Forms.Node> nodes; // the form's fields by full name, read when first needed
     private final Map<String, Forms.Fill> fills = new LinkedHashMap<>(); // values set, in the order first set
+    private final Forms.Filling filling;
     private boolean flatten;
     private Set<String> fieldNames;
     private TreeSet<String> fullNames; // of the file's fields
@@ -95,6 +96,7 @@ public final class Editor implements PageOwner {
 
     public Editor(PdfReader reader) {
         this.reader = reader;
+        this.filling = new Forms.Filling(reader);
         this.refs = reader.getPageReferences();
         for (int i = 0; i < refs.size(); i++) {
             order.add(i);
@@ -408,6 +410,21 @@ public final class Editor implements PageOwner {
                 java.util.Objects.requireNonNull(font, "font"));
     }
 
+    /**
+     * Chooses the options of a list box, by its full name: none if {@code values} is empty, and more
+     * than one only if the list box takes several.
+     *
+     * @throws IllegalArgumentException if there is no such field or it cannot take the values
+     */
+    public void setField(String name, List<String> values) {
+        setFieldValue(name, List.copyOf(values), null);
+    }
+
+    /** As {@link #setField(String, List)}, with the options drawn in {@code font}, which is embedded. */
+    public void setField(String name, List<String> values, TrueTypeFont font) {
+        setFieldValue(name, List.copyOf(values), java.util.Objects.requireNonNull(font, "font"));
+    }
+
     /** Checks or unchecks a check box, by its full name. */
     public void setField(String name, boolean checked) {
         setFieldValue(name, checked, null);
@@ -418,7 +435,7 @@ public final class Editor implements PageOwner {
         if (node == null) {
             throw new IllegalArgumentException("the document has no field named '" + name + "'");
         }
-        Forms.Fill fill = Forms.planFill(reader, node, value, font);
+        Forms.Fill fill = Forms.planFill(filling, node, value, font);
         Forms.recordText(this, fill.font, fill.texts, fill.typed, fill.lines);
         fills.put(name, fill);
     }
