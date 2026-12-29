@@ -257,6 +257,20 @@ public class EditorPagesTests
         }
     }
 
+    [Theory]
+    [InlineData("/Type/Pages/Kids[1 0 R 10 0 R]/Count 2")]
+    [InlineData("/Type/Pages/Kids[1 0 R]/Count 1")]
+    [InlineData("/Kids[[1 0 R]]")]
+    public void TheCatalogIsNoPage(string tree)
+    {
+        var editor = new Editor(new SharedObjectsTests.Pdf().Put(2, $"<<{tree}>>").Open());
+        Assert.Single(editor.Reader.Pages); // if the tree has none, the one that it does not name
+        editor.InsertPage(0, 100, 100);
+        editor.DeletePage(1);
+        PdfDictionary page = Assert.Single(new PdfReader(editor.ToBytes()).Pages);
+        Assert.Equal(PdfArray.Of(0, 0, 100, 100), page.Get("MediaBox"));
+    }
+
     private static string Refs(int first) => string.Join(" ", Enumerable.Range(first, 1200).Select(i => $"{i} 0 R"));
 
     [Fact]

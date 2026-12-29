@@ -324,6 +324,15 @@ def test_damaged_page_tree():
             assert reader.resolve(reader.catalog["Pages"])["Type"].value == "Pages"
 
 
+def test_the_catalog_is_no_page():
+    for tree in ("/Type/Pages/Kids[1 0 R 10 0 R]/Count 2", "/Type/Pages/Kids[1 0 R]/Count 1", "/Kids[[1 0 R]]"):
+        editor = Editor(PdfReader(pdf({2: f"<<{tree}>>"})))
+        assert len(editor.reader.pages) == 1  # if the tree has none, the one that it does not name
+        editor.insert_page(0, 100, 100)
+        editor.delete_page(1)
+        assert [p["MediaBox"].to_bytes() for p in PdfReader(editor.to_bytes()).pages] == [b"[0 0 100 100]"]
+
+
 def test_loops():
     # Bookmarks, fields, names and the structure tree that lead back to themselves.
     loops = {

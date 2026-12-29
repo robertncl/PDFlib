@@ -259,6 +259,19 @@ class EditorPagesTest {
         }
     }
 
+    @Test
+    void theCatalogIsNoPage() {
+        for (String tree : List.of("/Type/Pages/Kids[1 0 R 10 0 R]/Count 2", "/Type/Pages/Kids[1 0 R]/Count 1", "/Kids[[1 0 R]]")) {
+            Editor editor = new Editor(new SharedObjectsTest.Pdf().put(2, "<<" + tree + ">>").open());
+            assertEquals(1, editor.getReader().getPages().size()); // if the tree has none, the one that it does not name
+            editor.insertPage(0, 100, 100);
+            editor.deletePage(1);
+            List<PdfDictionary> pages = new PdfReader(editor.toBytes()).getPages();
+            assertEquals(1, pages.size());
+            assertEquals(PdfArray.of(0, 0, 100, 100), pages.get(0).get("MediaBox"));
+        }
+    }
+
     private static String refs(int first) {
         return IntStream.range(first, first + 1200).mapToObj(i -> i + " 0 R").collect(Collectors.joining(" "));
     }

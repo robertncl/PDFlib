@@ -478,7 +478,8 @@ class PdfReader:
 
     def _read_page_tree(self) -> list[tuple[PdfReference | None, PdfDictionary]]:
         pages: list[tuple[PdfReference | None, PdfDictionary]] = []
-        visited: set[int] = set()
+        root = self.trailer.get("Root")
+        visited = {root.number} if isinstance(root, PdfReference) else set()  # the catalog is no page
         lists: dict[int, PdfArray] = {}  # the Kids arrays read, by id: nodes can share one
         stack: list[PdfObject] = [self.catalog.get("Pages", NULL)]
         while stack:

@@ -680,6 +680,9 @@ public final class PdfReader {
     private List<PageEntry> readPageTree() {
         List<PageEntry> pages = new ArrayList<>();
         Set<Integer> visited = new HashSet<>();
+        if (trailer.get("Root") instanceof PdfReference root) {
+            visited.add(root.getNumber()); // the catalog is no page
+        }
         Set<PdfObject> lists = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>()); // nodes can share one
         Deque<PdfObject> stack = new ArrayDeque<>();
         PdfObject top = getCatalog().get("Pages");
