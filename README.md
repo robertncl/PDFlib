@@ -1213,6 +1213,7 @@ page.add_checkbox("agree", 140, 530, checked=True)              # states Yes and
 page.add_radio_group("size", [("S", 140, 500), ("M", 160, 500)], selected="M")
 page.add_combo_box("country", 140, 460, 120, 20, ["France", "Japan"], "Japan")
 page.add_list_box("color", 140, 380, 120, 60, ["Red", "Green", "Blue"])
+page.add_list_box("extras", 140, 300, 120, 60, ["Tea", "Milk", "Sugar"], ["Tea", "Sugar"], multiple=True)
 
 for f in PdfReader("form.pdf").fields():            # full names, kinds, values
     print(f.name, f.kind, f.value, f.options, f.widgets)
@@ -1221,6 +1222,7 @@ editor = Editor(PdfReader("form.pdf"))
 editor.set_field("name", "Bob")                     # text or a choice
 editor.set_field("agree", False)                    # a check box
 editor.set_field("size", "S")                       # a radio button's value
+editor.set_field("extras", ["Milk", "Sugar"])       # options of a list box that takes several
 editor.save("filled.pdf", incremental=True)
 
 editor = Editor(PdfReader("filled.pdf"))
@@ -1233,10 +1235,12 @@ full name, the parts joined by periods (`address.city`). Options for new
 fields: `font`, `size` (0 fits the text to the field), `color`, `align`,
 `border` and `background` (None for none), `multiline`, `password`,
 `max_length`, `read_only`, `required`, `tooltip` (describes the field, also to
-people who cannot see it), and `editable` for a combo box. Java:
+people who cannot see it), `editable` for a combo box and `multiple` for a list
+box in which any number of options can be chosen. Java:
 `page.addTextField`, `addCheckbox`, `addRadioGroup` (with `RadioButton`s),
 `addComboBox`, `addListBox`, each with an optional `FieldOptions` built with
-chained setters; `reader.getFields()`, `editor.setField`, `editor.flattenFields()`.
+chained setters (`new FieldOptions().multiple(true).chosen(List.of("Tea", "Sugar"))`);
+`reader.getFields()`, `editor.setField`, `editor.flattenFields()`.
 .NET: `AddTextField` and the others with a `FieldOptions` initializer
 (`new FieldOptions { Multiline = true }`), `GetFields`, `SetField`,
 `FlattenFields`. Fields can also be added to the pages of an `Editor`; they
@@ -1246,7 +1250,10 @@ Filling a field gives it a new appearance in the font, size, color and
 alignment its default appearance (DA) names, with its border and background,
 turned as its widget is (MK R). If the DA names a font that is not one of the
 standard 14 (a subset prefix such as `ABCDEF+` is ignored), Helvetica stands
-in; text the standard fonts cannot show (outside Windows-1252) is refused. Give
+in; text the standard fonts cannot show (outside Windows-1252) is refused. A field's
+old value as rich text (RV) is dropped. A list box draws all of its options in
+every place it is shown, so a small hostile file could ask for gigabytes: the
+fields that one editor fills in may draw 5 million characters together. Give
 `set_field` a `TrueTypeFont` to draw the text in, and it becomes the field's font:
 `editor.set_field("name", "Ирина", font)`.
 
@@ -1259,9 +1266,8 @@ each visible widget's appearance into its page, as a viewer places it (12.5.5),
 drops hidden widgets and removes the form; fields added in the same edit must
 be saved before they can be flattened. Reading follows the field tree with
 inherited values, at most 64 levels deep and 100,000 nodes, and stops at loops.
-Not yet: push buttons and signature fields (made or filled), multiple
-selections in list boxes, comb and rich-text fields, JavaScript actions and
-calculations, and XFA forms.
+Not yet: push buttons and signature fields (made or filled), comb and rich-text
+fields, JavaScript actions and calculations, and XFA forms.
 
 ## Editing existing documents
 

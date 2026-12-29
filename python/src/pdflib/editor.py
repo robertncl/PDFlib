@@ -47,9 +47,8 @@ from typing import TYPE_CHECKING
 
 from .annotations import _box, write_annotations
 from .forms import (
-    _FieldFonts, _Fill, _Node, _Objects, _check_name, _field_nodes, _form, _rect_of, apply_fills, flatten_page,
-    form_dictionary, plan_fill,
-    record_text, write_fields,
+    _FieldFonts, _Fill, _Filling, _Node, _Objects, _check_name, _field_nodes, _form, _rect_of, apply_fills,
+    flatten_page, form_dictionary, plan_fill, record_text, write_fields,
 )
 from .document import DocumentInfo, Page, PageSize, _destination, _use_font, _write_font
 from .filters import flate_encode
@@ -271,6 +270,7 @@ class Editor(Tagging):
         self._images: dict[int, tuple[str, Image]] = {}  # id(image) -> (resource name, image)
         self._nodes: dict[str, _Node] | None = None  # the form's fields by full name, read when first needed
         self._fills: dict[str, _Fill] = {}  # values set, by field name, in the order first set
+        self._filling = _Filling(reader)
         self._flatten = False
         self._field_names: set[str] | None = None
         self._full_names: list[str] = []  # of the file's fields, sorted
@@ -438,11 +438,12 @@ class Editor(Tagging):
                 self._nodes.setdefault(node.name, node)
         return self._nodes
 
-    def set_field(self, name: str, value: str | bool, font: TrueTypeFont | None = None) -> None:
+    def set_field(self, name: str, value: str | bool | Sequence[str], font: TrueTypeFont | None = None) -> None:
         """Fill in the field with the full name ``name`` (as :meth:`PdfReader.fields`
         gives it): text for a text field or a choice; True, False or a state name
         for a check box; the value of a button for a radio group (``"Off"`` for
-        none). The field gets a new appearance, drawn in the standard font its
+        none); a sequence of options for a list box, empty for none, with more
+        than one only if the list box takes several. The field gets a new appearance, drawn in the standard font its
         default appearance names (Helvetica if it names another font), or in
         ``font``, which is then embedded and becomes the field's font.
 
@@ -452,7 +453,7 @@ class Editor(Tagging):
             raise ValueError(f"the document has no field named {name!r}")
         if font is not None and not isinstance(font, TrueTypeFont):
             raise TypeError("font is a TrueTypeFont")
-        fill = self._fills[name] = plan_fill(self.reader, node, value, font)
+        fill = self._fills[name] = plan_fill(self._filling, node, value, font)
         record_text(self._use_font, fill.font, fill.texts, fill.typed, fill.lines)
 
     def add_layer(self, name: str, visible: bool = True, *, printable: bool | None = None, locked: bool = False,

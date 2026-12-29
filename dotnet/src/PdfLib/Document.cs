@@ -244,7 +244,11 @@ public class Page
         AddField(new Forms.Choice(name, Annotation.Box(x, y, width, height), options, value, true,
             fieldOptions ?? new FieldOptions()));
 
-    /// <summary>A list of options to choose one from (a list box, 12.7.4.4); <paramref name="value"/> is the chosen one, or null.</summary>
+    /// <summary>
+    /// A list of options to choose one from (a list box, 12.7.4.4); <paramref name="value"/> is the
+    /// chosen one, or null. With <see cref="FieldOptions.Multiple"/> any number can be chosen, at
+    /// first those of <see cref="FieldOptions.Chosen"/>.
+    /// </summary>
     public void AddListBox(string name, double x, double y, double width, double height,
         IReadOnlyList<string> options, string? value = null, FieldOptions? fieldOptions = null) =>
         AddField(new Forms.Choice(name, Annotation.Box(x, y, width, height), options, value, false,

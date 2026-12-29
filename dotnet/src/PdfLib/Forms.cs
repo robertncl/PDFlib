@@ -20,6 +20,7 @@ internal static class Forms
     internal const int Pushbutton = 1 << 16;
     internal const int Combo = 1 << 17;
     internal const int Edit = 1 << 18;
+    internal const int MultiSelect = 1 << 21;
 
     private const int Print = 4; // annotation flags (12.5.3)
     private const int Hidden = 2;
@@ -31,6 +32,13 @@ internal static class Forms
     private const int MaxKids = 5 * MaxNodes;
     private const long MaxNameBytes = 64 * 1024 * 1024; // of all the full names together, as the file has them
     private const int MaxStates = 10 * MaxNodes; // of all the buttons of groups together
+
+    /// <summary>
+    /// The most characters that the fields an editor fills in may draw together: a field draws its
+    /// text, and a list box all of its options, in each place the field is shown. Those of text in
+    /// several lines count five times.
+    /// </summary>
+    internal const long MaxFilledText = 5_000_000;
     private static readonly string[] InheritedKeys = { "FT", "Ff", "V", "DA", "Q", "Opt", "MaxLen" };
     // A number as content streams write them (7.3.3): no exponents, no "Infinity" or "NaN".
     private static readonly Regex Number = new(@"^[+-]?(?:[0-9]+\.?[0-9]*|\.[0-9]+)$", RegexOptions.CultureInvariant);
@@ -251,7 +259,7 @@ internal static class Forms
     private static PdfDictionary? Looks(PdfReader reader, Widget widget) =>
         reader.Resolve(widget.Dictionary.Get("AP")) is PdfDictionary ap ? reader.Resolve(ap.Get("N")) as PdfDictionary : null;
 
-    internal static List<string> OnStates(PdfReader reader, IEnumerable<Widget> widgets)
+    internal static List<string> OnStates(PdfReader reader, IEnumerable<Widget> widgets, int limit = int.MaxValue)
     {
         var states = new List<string>();
         var known = new HashSet<string> { "Off" };
@@ -260,7 +268,11 @@ internal static class Forms
         {
             if (Looks(reader, widget) is PdfDictionary looks && seen.Add(looks))
             {
-                states.AddRange(looks.Keys.Where(known.Add));
+                states.AddRange(looks.Keys.Where(known.Add).Take(limit - states.Count));
+                if (states.Count >= limit)
+                {
+                    break;
+                }
             }
         }
         return states;
@@ -500,7 +512,7 @@ internal static class Forms
     }
 
     /// <summary>A list box: one option a line, the chosen one (-1 for none) on a colored band.</summary>
-    internal static byte[] ListAppearance(Look look, IReadOnlyList<string> shown, int selected)
+    internal static byte[] ListAppearance(Look look, IReadOnlyList<string> shown, IReadOnlyList<int> selected)
     {
         var c = new ContentBuilder();
         look.Frame(c, false);
@@ -511,10 +523,10 @@ internal static class Forms
         double leading = size * 1.2;
         c.SaveState().Rectangle(inset, inset, look.Width - 2 * inset, look.Height - 2 * inset).Raw(Clip);
         double top = look.Height - inset - 1;
-        if (selected >= 0)
+        foreach (int i in selected)
         {
             c.SetFillRgb(Selected[0], Selected[1], Selected[2])
-                .Rectangle(inset, top - (selected + 1) * leading, look.Width - 2 * inset, leading).Fill();
+                .Rectangle(inset, top - (i + 1) * leading, look.Width - 2 * inset, leading).Fill();
         }
         if (shown.Count > 0)
         {
@@ -939,7 +951,8 @@ internal static class Forms
     {
         private readonly double[] _rect;
         private readonly List<string> _options;
-        private readonly string? _value;
+        private readonly List<string> _values; // the chosen options, or what a combo box shows
+        private readonly List<int> _indexes; // a list box's chosen options, in ascending order
         private readonly bool _combo;
 
         internal Choice(string name, double[] rect, IReadOnlyList<string> options, string? value, bool combo,
@@ -957,22 +970,40 @@ internal static class Forms
             {
                 Font!.Encode(option);
             }
-            if (value is not null)
+            var index = new Dictionary<string, int>(StringComparer.Ordinal);
+            foreach (string option in options)
             {
-                if (!options.Contains(value) && !(combo && o.Editable))
+                index.Add(option, index.Count);
+            }
+            IReadOnlyList<string> given = value is not null ? new[] { value } : Array.Empty<string>();
+            if (!combo && o.Chosen.Count > 0)
+            {
+                given = value is null ? o.Chosen
+                    : throw new ArgumentException("give the chosen option or the chosen options, not both");
+            }
+            var byIndex = new SortedDictionary<int, string>();
+            foreach (string v in given)
+            {
+                if (!index.ContainsKey(v) && !(combo && o.Editable))
                 {
-                    throw new ArgumentException($"'{value}' is not one of the options");
+                    throw new ArgumentException($"'{v}' is not one of the options");
                 }
-                Font!.Encode(value);
+                Font!.Encode(v);
+                byIndex[index.GetValueOrDefault(v, -1)] = v;
+            }
+            if (byIndex.Count > 1 && !o.Multiple)
+            {
+                throw new ArgumentException("a list box takes one option, unless it is made with Multiple");
             }
             _rect = rect;
             _options = options.ToList();
-            _value = value;
+            _values = byIndex.Values.ToList();
+            _indexes = combo ? new List<int>() : byIndex.Keys.ToList();
             _combo = combo;
-            FieldFlags |= (combo ? Combo : 0) | (combo && o.Editable ? Edit : 0);
+            FieldFlags |= (combo ? Combo : 0) | (combo && o.Editable ? Edit : 0) | (!combo && o.Multiple ? MultiSelect : 0);
         }
 
-        internal override IEnumerable<string> Texts => _options.Append(_value ?? "");
+        internal override IEnumerable<string> Texts => _options.Concat(_values.DefaultIfEmpty(""));
 
         internal override bool Typed => (FieldFlags & Edit) != 0 && (FieldFlags & ReadOnly) == 0;
 
@@ -980,20 +1011,20 @@ internal static class Forms
         {
             var (fontName, fontRef) = fonts.Use(Font!);
             Look look = MakeLook(_rect[2] - _rect[0], _rect[3] - _rect[1], fontName, 0);
-            byte[] data = _combo ? TextAppearance(look, _value ?? "", false)
-                : ListAppearance(look, _options, _value is null ? -1 : _options.IndexOf(_value));
+            byte[] data = _combo ? TextAppearance(look, _values.FirstOrDefault(""), false)
+                : ListAppearance(look, _options, _indexes);
             PdfReference normal = objects.Add(Form(data, look.Width, look.Height,
                 new PdfDictionary().Set("Font", new PdfDictionary().Set(fontName, fontRef))));
             PdfDictionary d = NewWidget("Ch");
-            if (_value is not null)
+            if (_values.Count > 0)
             {
-                d.Set("V", PdfString.Text(_value));
+                d.Set("V", Values(_values));
             }
             d.Set("DA", Da(fontName));
             d.Set("Opt", new PdfArray(_options.Select(o => (object?)PdfString.Text(o))));
-            if (!_combo && _value is not null)
+            if (_indexes.Count > 0)
             {
-                d.Set("I", PdfArray.Of(_options.IndexOf(_value)));
+                d.Set("I", new PdfArray(_indexes.Select(i => (object?)i)));
             }
             WidgetEntries(d, _rect, page);
             d.Set("AP", new PdfDictionary().Set("N", normal));
@@ -1175,7 +1206,7 @@ internal static class Forms
 
     /// <summary>A value set on an existing field, worked out when it is set.</summary>
     internal sealed record Fill(Node Node, PdfObject Value, List<PdfName> WidgetStates,
-        List<(byte[] Data, Look Look, double[]? Matrix)>? Appearances, Font? Font, string? FontName, int Index)
+        List<(byte[] Data, Look Look, double[]? Matrix)>? Appearances, Font? Font, string? FontName, IReadOnlyList<int> Indexes)
     {
         /// <summary>What it shows.</summary>
         internal IReadOnlyList<string> Texts { get; init; } = Array.Empty<string>();
@@ -1187,9 +1218,94 @@ internal static class Forms
         internal List<TextLine>? Lines { get; init; }
     }
 
-    /// <summary>Checks a value (a string or a bool) for a field and works out what changes.</summary>
-    internal static Fill PlanFill(PdfReader reader, Node node, object value, TrueTypeFont? embedded = null)
+    /// <summary>The options of a choice field, as a fill needs them.</summary>
+    internal sealed class Options
     {
+        internal readonly List<string> Shown = new();
+        internal readonly Dictionary<string, int> Index = new(StringComparer.Ordinal); // by export value, the first of each
+        internal readonly long Characters;
+
+        internal Options(List<(string Export, string Shown)> options)
+        {
+            foreach (var (export, shown) in options)
+            {
+                Index.TryAdd(export, Shown.Count);
+                Shown.Add(shown);
+                Characters += CodePoints(shown) + 1;
+            }
+        }
+    }
+
+    /// <summary>
+    /// What filling the fields of a document shares: options and default appearance strings, each
+    /// read once however many fields name it, and how much text is drawn.
+    /// </summary>
+    internal sealed class Filling
+    {
+        internal readonly PdfReader Reader;
+        private readonly Dictionary<object, Options> _options = new(ReferenceEqualityComparer.Instance);
+        private readonly Dictionary<object, (string? FontName, double Size, double[] Color)> _styles =
+            new(ReferenceEqualityComparer.Instance);
+        private readonly Dictionary<string, long> _drawn = new(StringComparer.Ordinal);
+        private long _total;
+
+        internal Filling(PdfReader reader) => Reader = reader;
+
+        internal Options OptionsOf(PdfObject? opt)
+        {
+            if (!_options.TryGetValue(opt ?? PdfNull.Instance, out Options? found))
+            {
+                found = _options[opt ?? PdfNull.Instance] = new Options(ChoiceOptions(Reader, opt));
+            }
+            return found;
+        }
+
+        internal (string? FontName, double Size, double[] Color) StyleOf(PdfObject? da)
+        {
+            if (!_styles.TryGetValue(da ?? PdfNull.Instance, out var found))
+            {
+                found = _styles[da ?? PdfNull.Instance] = ParseDa(da);
+            }
+            return found;
+        }
+
+        /// <summary>Counts what a field draws, in place of what it drew before; throws if it is too much.</summary>
+        internal void Count(Node node, long characters)
+        {
+            _drawn.Remove(node.Name, out long before);
+            _total -= before;
+            long amount = Math.Max(1, node.Widgets.Count) * characters;
+            if (_total + amount > MaxFilledText)
+            {
+                throw new ArgumentException($"filling field '{node.Name}' would draw too much text");
+            }
+            _drawn[node.Name] = amount;
+            _total += amount;
+        }
+    }
+
+    private static int CodePoints(string text)
+    {
+        int count = text.Length;
+        for (int i = 1; i < text.Length; i++)
+        {
+            if (char.IsSurrogatePair(text[i - 1], text[i]))
+            {
+                count--;
+            }
+        }
+        return count;
+    }
+
+    /// <summary>The value of a choice: the text of one option, or an array of several or none.</summary>
+    private static PdfObject Values(IReadOnlyCollection<string> options) => options.Count == 1
+        ? PdfString.Text(options.First()) : new PdfArray(options.Select(o => (object?)PdfString.Text(o)));
+
+    /// <summary>Checks a value (a string, a bool or a list of options) for a field and works out what changes.</summary>
+    /// <exception cref="ArgumentException">The field cannot take the value.</exception>
+    internal static Fill PlanFill(Filling filling, Node node, object value, TrueTypeFont? embedded = null)
+    {
+        PdfReader reader = filling.Reader;
         string kind = node.Kind();
         if (embedded is not null && kind is ("checkbox" or "radio"))
         {
@@ -1205,94 +1321,127 @@ internal static class Forms
         }
         if (kind is "checkbox" or "radio")
         {
-            List<string> states = OnStates(reader, node.Widgets);
-            string state;
-            if (value is bool b)
+            string state = value switch
             {
-                if (kind == "radio")
-                {
-                    throw new ArgumentException($"field '{node.Name}' is a radio group: give the value of a button");
-                }
-                state = b ? (states.Count > 0 ? states[0] : "Yes") : "Off";
-            }
-            else
-            {
-                state = (string)value;
-                if (state != "Off" && !states.Contains(state))
-                {
-                    throw new ArgumentException(
-                        $"field '{node.Name}' has no state '{value}'; it has: {string.Join(", ", states.Append("Off"))}");
-                }
-            }
+                bool when kind == "radio" =>
+                    throw new ArgumentException($"field '{node.Name}' is a radio group: give the value of a button"),
+                true => OnStates(reader, node.Widgets, 1).FirstOrDefault("Yes"),
+                false => "Off",
+                string text => text,
+                _ => throw new ArgumentException("a check box or radio button takes a bool or the name of a state"),
+            };
             var widgetStates = node.Widgets
                 .Select(w => new PdfName(Looks(reader, w) is PdfDictionary looks && looks.ContainsKey(state) ? state : "Off")).ToList();
-            return new Fill(node, new PdfName(state), widgetStates, null, null, null, -1);
+            if (value is string && state != "Off" && !widgetStates.Exists(s => s.Value == state))
+            {
+                List<string> states = OnStates(reader, node.Widgets, 21);
+                if (states.Count > 20)
+                {
+                    states[20] = "...";
+                }
+                throw new ArgumentException(
+                    $"field '{node.Name}' has no state '{value}'; it has: {string.Join(", ", states.Append("Off"))}");
+            }
+            return new Fill(node, new PdfName(state), widgetStates, null, null, null, Array.Empty<int>());
         }
         if (kind is not ("text" or "combo" or "list"))
         {
             throw new ArgumentException(
                 $"field '{node.Name}' is a {(kind.Length == 0 ? "field of unknown type" : kind)}, which cannot be filled in");
         }
-        if (value is not string text)
+        int flags = Flags(node.Get("Ff"));
+        // The options given for a list box.
+        IReadOnlyList<string>? chosen = value is string one ? new[] { one } : kind == "list" ? value as IReadOnlyList<string> : null;
+        if (chosen is null)
         {
             throw new ArgumentException($"field '{node.Name}' takes text");
         }
-        int flags = Flags(node.Get("Ff"));
         PdfDictionary acro = reader.Resolve(reader.Catalog.Get("AcroForm")) as PdfDictionary ?? new PdfDictionary();
-        var (daFont, daSize, daColor) = ParseDa(node.Inherited.ContainsKey("DA") ? node.Get("DA") : reader.Resolve(acro.Get("DA")));
+        var (daFont, daSize, daColor) = filling.StyleOf(
+            node.Inherited.ContainsKey("DA") ? node.Get("DA") : reader.Resolve(acro.Get("DA")));
         // An empty name is allowed, but some readers do not find it.
         string fontName = string.IsNullOrEmpty(daFont) ? "Helv" : daFont;
         Font font = embedded is not null ? embedded : StandardFor(reader, acro, fontName);
         PdfObject? q = node.Inherited.ContainsKey("Q") ? node.Get("Q") : reader.Resolve(acro.Get("Q"));
         int align = q is PdfInteger qi && qi.Value is >= 0 and <= 2 ? (int)qi.Value : 0;
-        int index = -1;
-        string shown = text;
-        var options = ChoiceOptions(reader, node.Get("Opt"));
-        if (kind == "text")
+        bool multiline = kind == "text" && (flags & Multiline) != 0;
+        IReadOnlyList<int> indexes = Array.Empty<int>();
+        Options? options = null;
+        string shown;
+        PdfObject newValue;
+        if (kind == "list")
         {
-            if (node.Get("MaxLen") is PdfInteger maxLen && text.Length > maxLen.Value)
+            options = filling.OptionsOf(node.Get("Opt"));
+            var byIndex = new SortedDictionary<int, string>();
+            foreach (string text in chosen)
             {
-                throw new ArgumentException($"field '{node.Name}' takes at most {maxLen.Value} characters");
+                if (!options.Index.TryGetValue(text, out int index))
+                {
+                    throw new ArgumentException($"'{text}' is not one of the options of field '{node.Name}'");
+                }
+                byIndex[index] = text;
             }
-            if ((flags & Password) != 0)
+            if (byIndex.Count > 1 && (flags & MultiSelect) == 0)
             {
-                shown = new string('*', text.Length);
+                throw new ArgumentException($"field '{node.Name}' takes one option");
             }
+            filling.Count(node, options.Characters);
+            indexes = byIndex.Keys.ToList();
+            shown = string.Concat(indexes.Select(i => options.Shown[i]));
+            newValue = Values(byIndex.Values);
         }
         else
         {
-            index = options.FindIndex(o => o.Export == text);
-            if (index >= 0)
+            shown = chosen[0];
+            newValue = PdfString.Text(shown);
+            int length = CodePoints(shown);
+            if (kind == "text")
             {
-                shown = options[index].Shown;
+                if (node.Get("MaxLen") is PdfInteger { Value: > 0 } maxLen && length > maxLen.Value) // 0 is no limit
+                {
+                    throw new ArgumentException($"field '{node.Name}' takes at most {maxLen.Value} characters");
+                }
+                filling.Count(node, (length + 1L) * (multiline ? 5 : 1));
+                if ((flags & Password) != 0)
+                {
+                    shown = new string('*', length);
+                }
             }
-            else if (!(kind == "combo" && (flags & Edit) != 0))
+            else
             {
-                throw new ArgumentException($"'{text}' is not one of the options of field '{node.Name}'");
+                options = filling.OptionsOf(node.Get("Opt"));
+                if (options.Index.TryGetValue(shown, out int index))
+                {
+                    indexes = new[] { index };
+                    shown = options.Shown[index];
+                }
+                else if ((flags & Edit) == 0)
+                {
+                    throw new ArgumentException($"'{value}' is not one of the options of field '{node.Name}'");
+                }
+                filling.Count(node, CodePoints(shown) + 1L);
             }
         }
-        bool multiline = kind == "text" && (flags & Multiline) != 0;
         font.Encode(multiline ? shown.Replace("\n", "") : shown); // throws for characters it cannot show
         if (embedded is not null && multiline)
         {
             font.Encode(" "); // to wrap lines with
         }
-        var shownOptions = options.Select(o => o.Shown).ToList();
         var appearances = new List<(byte[], Look, double[]?)>();
         List<TextLine>? lines = multiline ? new() : null;
         foreach (Widget w in node.Widgets)
         {
             var (look, matrix) = WidgetLook(reader, w.Dictionary, font, fontName, daSize, daColor, align);
-            byte[] data = kind == "list" ? ListAppearance(look, shownOptions, index) : TextAppearance(look, shown, multiline);
+            byte[] data = kind == "list" ? ListAppearance(look, options!.Shown, indexes) : TextAppearance(look, shown, multiline);
             if (kind != "list")
             {
                 lines?.AddRange(TextLines(look, shown));
             }
             appearances.Add((data, look, matrix));
         }
-        return new Fill(node, PdfString.Text(text), new List<PdfName>(), appearances, font, fontName, index)
+        return new Fill(node, newValue, new List<PdfName>(), appearances, font, fontName, indexes)
         {
-            Texts = kind == "list" ? shownOptions : multiline ? new List<string> { shown, " " } : new List<string> { shown },
+            Texts = kind == "list" ? options!.Shown : multiline ? new List<string> { shown, " " } : new List<string> { shown },
             Lines = lines,
             Typed = (flags & ReadOnly) == 0 && (kind == "text" || (kind == "combo" && (flags & Edit) != 0)),
         };
@@ -1308,14 +1457,15 @@ internal static class Forms
             Node node = fill.Node;
             PdfDictionary field = changed(node.Reference!, node.Dictionary);
             field.Set("V", fill.Value);
-            if (fill.Index >= 0)
+            if (fill.Indexes.Count > 0)
             {
-                field.Set("I", PdfArray.Of(fill.Index));
+                field.Set("I", new PdfArray(fill.Indexes.Select(i => (object?)i)));
             }
             else
             {
                 field.Remove("I");
             }
+            field.Remove("RV"); // the old value as rich text (12.7.3.4)
             PdfString? da = null; // names the embedded font, if the field is filled with one
             PdfReference? embeddedRef = null;
             if (fill.Font is TrueTypeFont)
