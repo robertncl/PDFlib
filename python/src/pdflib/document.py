@@ -407,13 +407,16 @@ class Page:
                                 border, background, read_only, required, tooltip))
 
     def add_list_box(self, name: str, x: float, y: float, width: float, height: float, options: Sequence[str],
-                     value: str | None = None, *, font: str | StandardFont | TrueTypeFont = "Helvetica", size: float = 12,
+                     value: str | Sequence[str] | None = None, *, multiple: bool = False,
+                     font: str | StandardFont | TrueTypeFont = "Helvetica", size: float = 12,
                      color: Color = (0, 0, 0), border: Color | None = (0, 0, 0), background: Color | None = None,
                      read_only: bool = False, required: bool = False,
-                       tooltip: str | None = None) -> None:
-        """A list of options to choose one from (a list box, 12.7.4.4)."""
+                     tooltip: str | None = None) -> None:
+        """A list of options to choose one from, or any number with ``multiple``
+        (a list box, 12.7.4.4). ``value`` is the option chosen at first, or a
+        sequence of them."""
         self._add_field(_Choice(name, _box(x, y, width, height), options, value, False, False, font, size, color,
-                                border, background, read_only, required, tooltip))
+                                border, background, read_only, required, tooltip, multiple))
 
     def draw_text(self, text: str, x: float, y: float, font: str | TrueTypeFont = "Helvetica", size: float = 12,
                   color: Paint | None = None) -> float:

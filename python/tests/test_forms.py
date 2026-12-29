@@ -121,6 +121,110 @@ def test_fill():
     assert reader.extract_text(0).startswith("Name:")
 
 
+def several():
+    """List boxes that take several options, built and filled the same way in every language."""
+    doc = Document()
+    page = doc.add_page()
+    colors = ["Red", "Green", "Blue", "Black"]
+    page.add_list_box("colors", 72, 700, 100, 70, colors, ["Black", "Green"], multiple=True)
+    page.add_list_box("one", 72, 600, 100, 70, colors, ["Blue"], multiple=True)
+    page.add_list_box("none", 72, 500, 100, 70, colors, multiple=True, size=10)
+    page.add_list_box("single", 72, 400, 100, 70, colors, "Red")
+    data = doc.to_bytes()
+    editor = Editor(PdfReader(data))
+    editor.set_field("colors", ["Blue", "Red", "Blue"])
+    editor.set_field("one", [])
+    editor.set_field("none", ("Green",))
+    editor.set_field("single", ["Black"])
+    return data, editor.to_bytes(incremental=True)
+
+
+SEVERAL_SHA256 = (
+    "e87b454d7575edfae288251814b653565c8eb6f6684f9bdeacb52d523af6da06",
+    "a31973ed732ff6b07fe8dbb3c6311b7d61a2adf5979deeaae30278aad4875ed3")
+
+
+def test_several_options():
+    data, filled = several()
+    assert (sha(data), sha(filled)) == SEVERAL_SHA256
+    first = {f.name: f for f in PdfReader(data).fields()}
+    assert {n: f.values for n, f in first.items()} == {
+        "colors": ("Green", "Black"), "one": ("Blue",), "none": (), "single": ("Red",)}
+    assert [f.flags for f in first.values()] == [1 << 21, 1 << 21, 1 << 21, 0]
+    assert [v.value for v in first["colors"].dictionary["I"]] == [1, 3] and "I" not in first["none"].dictionary
+    reader = PdfReader(filled)
+    fields = {f.name: f for f in reader.fields()}
+    assert {n: f.values for n, f in fields.items()} == {
+        "colors": ("Red", "Blue"), "one": (), "none": ("Green",), "single": ("Black",)}
+    assert [v.value for v in fields["colors"].dictionary["I"]] == [0, 2] and "I" not in fields["one"].dictionary
+    # Each chosen option has its band.
+    looks = [reader.resolve(f.dictionary["AP"]["N"]).data.count(b"0.6 0.75 0.86 rg") for f in fields.values()]
+    assert looks == [2, 0, 1, 1]
+    values = {name: f.get("/V") for name, f in pypdf.PdfReader(io.BytesIO(filled)).get_fields().items()}
+    assert values == {"colors": ["Red", "Blue"], "one": [], "none": "Green", "single": "Black"}
+
+    editor = Editor(PdfReader(data))
+    for name, value in (("single", ["Red", "Blue"]), ("colors", ["Red", "Pink"]), ("colors", ["Red", 1])):
+        with pytest.raises(ValueError):
+            editor.set_field(name, value)
+    page = Document().add_page()
+    with pytest.raises(ValueError, match="multiple"):
+        page.add_list_box("a", 0, 0, 10, 10, ["x", "y"], ["x", "y"])
+    with pytest.raises(ValueError):
+        page.add_list_box("a", 0, 0, 10, 10, ["x", "y"], ["z"], multiple=True)
+    with pytest.raises(ValueError):
+        Editor(PdfReader(sample().to_bytes())).set_field("name", ["a"])
+
+
+def test_rich_text_is_not_left_behind():
+    writer = PdfWriter()
+    field = writer.add(PdfDictionary({"FT": PdfName("Tx"), "T": PdfString(b"a"), "V": PdfString(b"old"),
+                                      "RV": PdfString(b"<p>old</p>"), "Rect": [0, 0, 100, 20],
+                                      "Subtype": PdfName("Widget")}))
+    page = PdfDictionary({"Type": PdfName("Page"), "MediaBox": [0, 0, 200, 200], "Annots": [field]})
+    pages = writer.add(PdfDictionary({"Type": PdfName("Pages"), "Kids": [writer.add(page)], "Count": 1}))
+    root = writer.add(PdfDictionary({"Type": PdfName("Catalog"), "Pages": pages, "AcroForm": {"Fields": [field]}}))
+    editor = Editor(PdfReader(writer.to_bytes(root)))
+    editor.set_field("a", "new")
+    found = PdfReader(editor.to_bytes()).fields()[0]
+    assert found.value == "new" and "RV" not in found.dictionary
+
+
+def many(widgets, options, fields=1):
+    """List boxes that share their widgets' parent and options, as a small file can."""
+    objects = ["<</Type/Catalog/Pages 2 0 R/AcroForm<</Fields[%s]>>>>" % " ".join(f"{6 + i} 0 R" for i in range(fields)),
+               "<</Type/Pages/Kids[3 0 R]/Count 1>>", "<</Type/Page/Parent 2 0 R/MediaBox[0 0 100 100]>>",
+               "[%s]" % "".join(f"({i})" for i in range(options)),
+               "[%s]" % " ".join(f"{6 + fields + i} 0 R" for i in range(widgets))]
+    objects += [f"<</FT/Ch/T(f{i})/Kids 5 0 R/Opt 4 0 R>>" for i in range(fields)]
+    objects += ["<</Subtype/Widget/Rect[0 0 50 50]>>"] * widgets
+    body = "".join(f"{i} 0 obj {o} endobj\n" for i, o in enumerate(objects, 1))
+    return f"%PDF-1.4\n{body}trailer <</Root 1 0 R>>\n%%EOF".encode()
+
+
+def test_filling_is_bounded():
+    start = time.perf_counter()
+    editor = Editor(PdfReader(many(2000, 2000)))
+    with pytest.raises(ValueError, match="too much text"):
+        editor.set_field("f0", "7")
+    # Options are read once for all the fields that share them, also for a value that is not one.
+    editor = Editor(PdfReader(many(1, 50_000, 5000)))
+    for i in range(5000):
+        with pytest.raises(ValueError, match="not one of the options"):
+            editor.set_field(f"f{i}", "x")
+    editor = Editor(PdfReader(many(1, 1).replace(b"/FT/Ch", b"/FT/Tx/MaxLen 0")))  # 0 is no limit
+    editor.set_field("f0", "a" * 3_000_000)  # setting a field again counts once
+    editor.set_field("f0", "b" * 3_000_000)
+    assert time.perf_counter() - start < 20
+    # A button's states are not all listed.
+    looks = " ".join(f"/s{i} 1 0 R" for i in range(100))
+    data = many(1, 1).replace(b"/FT/Ch", b"/FT/Btn").replace(b"/Rect", f"/AP<</N<<{looks}>>>>/Rect".encode())
+    editor = Editor(PdfReader(data))
+    with pytest.raises(ValueError, match=r"s18, s19, \.\.\., Off$"):
+        editor.set_field("f0", "s100")
+    editor.set_field("f0", "s99")
+
+
 def test_flatten():
     flat = flatten(fill(sample().to_bytes()))
     reader = PdfReader(flat)

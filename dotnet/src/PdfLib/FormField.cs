@@ -73,4 +73,10 @@ public sealed class FieldOptions
 
     /// <summary>A combo box that also takes a value that is not one of its options.</summary>
     public bool Editable { get; init; }
+
+    /// <summary>A list box in which any number of options can be chosen.</summary>
+    public bool Multiple { get; init; }
+
+    /// <summary>The options chosen at first in a list box that takes several; its value is then null.</summary>
+    public IReadOnlyList<string> Chosen { get; init; } = Array.Empty<string>();
 }

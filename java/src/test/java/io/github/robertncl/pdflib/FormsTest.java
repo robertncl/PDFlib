@@ -323,4 +323,133 @@ class FormsTest {
         assertTrue(new PdfReader(editor.toBytes()).getFields().isEmpty());
         assertTrue(System.nanoTime() - start < 20_000_000_000L);
     }
+
+    /** List boxes that take several options, built and filled the same way in every language. */
+    private static byte[][] several() {
+        Document doc = new Document();
+        Page page = doc.addPage();
+        List<String> colors = List.of("Red", "Green", "Blue", "Black");
+        FieldOptions multiple = new FieldOptions().multiple(true);
+        page.addListBox("colors", 72, 700, 100, 70, colors, null,
+                new FieldOptions().multiple(true).chosen(List.of("Black", "Green")));
+        page.addListBox("one", 72, 600, 100, 70, colors, "Blue", multiple);
+        page.addListBox("none", 72, 500, 100, 70, colors, null, new FieldOptions().multiple(true).size(10));
+        page.addListBox("single", 72, 400, 100, 70, colors, "Red");
+        byte[] data = doc.toBytes();
+        Editor editor = new Editor(new PdfReader(data));
+        editor.setField("colors", List.of("Blue", "Red", "Blue"));
+        editor.setField("one", List.of());
+        editor.setField("none", List.of("Green"));
+        editor.setField("single", List.of("Black"));
+        return new byte[][] {data, editor.toBytes(true)};
+    }
+
+    @Test
+    void severalOptions() throws Exception {
+        byte[][] files = several();
+        assertEquals("e87b454d7575edfae288251814b653565c8eb6f6684f9bdeacb52d523af6da06", sha(files[0]));
+        assertEquals("a31973ed732ff6b07fe8dbb3c6311b7d61a2adf5979deeaae30278aad4875ed3", sha(files[1]));
+        assertEquals(List.of(List.of("Green", "Black"), List.of("Blue"), List.of(), List.of("Red")),
+                new PdfReader(files[0]).getFields().stream().map(FormField::values).toList());
+        assertEquals(List.of(List.of("Red", "Blue"), List.of(), List.of("Green"), List.of("Black")),
+                new PdfReader(files[1]).getFields().stream().map(FormField::values).toList());
+        try (PDDocument pdf = Loader.loadPDF(files[1])) {
+            PDAcroForm form = pdf.getDocumentCatalog().getAcroForm();
+            assertEquals("[Red, Blue]", form.getField("colors").getValueAsString());
+            assertEquals("[]", form.getField("one").getValueAsString());
+        }
+        Editor editor = new Editor(new PdfReader(files[0]));
+        assertThrows(IllegalArgumentException.class, () -> editor.setField("single", List.of("Red", "Blue")));
+        assertThrows(IllegalArgumentException.class, () -> editor.setField("colors", List.of("Red", "Pink")));
+        Page page = new Document().addPage();
+        List<String> two = List.of("x", "y");
+        assertThrows(IllegalArgumentException.class,
+                () -> page.addListBox("a", 0, 0, 10, 10, two, null, new FieldOptions().chosen(two)));
+        FieldOptions multiple = new FieldOptions().multiple(true).chosen(List.of("z"));
+        assertThrows(IllegalArgumentException.class, () -> page.addListBox("a", 0, 0, 10, 10, two, null, multiple));
+        assertThrows(IllegalArgumentException.class, () -> page.addListBox("a", 0, 0, 10, 10, two, "x", multiple));
+        assertThrows(IllegalArgumentException.class,
+                () -> new Editor(new PdfReader(sample().toBytes())).setField("name", List.of("a")));
+    }
+
+    @Test
+    void charactersAreCountedAsPeopleDo() {
+        Document doc = new Document();
+        doc.addPage().addTextField("a", 0, 0, 99, 20, "", new FieldOptions().maxLength(2));
+        Editor editor = new Editor(new PdfReader(doc.toBytes()));
+        // Two characters fit, though these are four UTF-16 units; only the font cannot show them.
+        String two = "\uD83D\uDE00\uD83D\uDE00";
+        String message = assertThrows(IllegalArgumentException.class, () -> editor.setField("a", two)).getMessage();
+        assertFalse(message.contains("at most"), message);
+        message = assertThrows(IllegalArgumentException.class, () -> editor.setField("a", two + "c")).getMessage();
+        assertTrue(message.contains("at most 2"), message);
+    }
+
+    /** List boxes that share their widgets and options, as a small file can. */
+    private static String many(int widgets, int options, int fields) {
+        List<String> objects = new ArrayList<>();
+        objects.add("<</Type/Catalog/Pages 2 0 R/AcroForm<</Fields[" + refs(6, fields) + "]>>>>");
+        objects.add("<</Type/Pages/Kids[3 0 R]/Count 1>>");
+        objects.add("<</Type/Page/Parent 2 0 R/MediaBox[0 0 100 100]>>");
+        StringBuilder opt = new StringBuilder("[");
+        for (int i = 0; i < options; i++) {
+            opt.append('(').append(i).append(')');
+        }
+        objects.add(opt.append(']').toString());
+        objects.add("[" + refs(6 + fields, widgets) + "]");
+        for (int i = 0; i < fields; i++) {
+            objects.add("<</FT/Ch/T(f" + i + ")/Kids 5 0 R/Opt 4 0 R>>");
+        }
+        for (int i = 0; i < widgets; i++) {
+            objects.add("<</Subtype/Widget/Rect[0 0 50 50]>>");
+        }
+        StringBuilder out = new StringBuilder("%PDF-1.4\n");
+        for (int i = 0; i < objects.size(); i++) {
+            out.append(i + 1).append(" 0 obj ").append(objects.get(i)).append(" endobj\n");
+        }
+        return out.append("trailer <</Root 1 0 R>>\n%%EOF").toString();
+    }
+
+    private static String refs(int first, int count) {
+        StringBuilder out = new StringBuilder();
+        for (int i = 0; i < count; i++) {
+            out.append(first + i).append(" 0 R ");
+        }
+        return out.toString();
+    }
+
+    private static Editor editor(String file) {
+        return new Editor(new PdfReader(file.getBytes(StandardCharsets.ISO_8859_1)));
+    }
+
+    @Test
+    void fillingIsBounded() {
+        long start = System.nanoTime();
+        Editor first = editor(many(2000, 2000, 1));
+        String message = assertThrows(IllegalArgumentException.class, () -> first.setField("f0", "7")).getMessage();
+        assertTrue(message.contains("too much text"), message);
+        // Options are read once for all the fields that share them, also for a value that is not one.
+        Editor second = editor(many(1, 50_000, 5000));
+        for (int i = 0; i < 5000; i++) {
+            String name = "f" + i;
+            assertThrows(IllegalArgumentException.class, () -> second.setField(name, "x"));
+        }
+        Editor text = editor(many(1, 1, 1).replace("/FT/Ch", "/FT/Tx/MaxLen 0")); // 0 is no limit
+        text.setField("f0", "a".repeat(3_000_000)); // setting a field again counts once
+        text.setField("f0", "b".repeat(3_000_000));
+        assertTrue(System.nanoTime() - start < 20_000_000_000L);
+        // A button's states are not all listed.
+        StringBuilder looks = new StringBuilder("/AP<</N<<");
+        for (int i = 0; i < 100; i++) {
+            looks.append("/s").append(i).append(" 1 0 R");
+        }
+        Editor button = editor(many(1, 1, 1).replace("/FT/Ch", "/FT/Btn").replace("/Rect", looks + ">>>>/Rect"));
+        message = assertThrows(IllegalArgumentException.class, () -> button.setField("f0", "s100")).getMessage();
+        assertTrue(message.endsWith("s18, s19, ..., Off"), message);
+        button.setField("f0", "s99");
+        // The old value as rich text goes.
+        Editor rich = editor(many(1, 1, 1).replace("/FT/Ch", "/FT/Tx/RV(<p>old</p>)"));
+        rich.setField("f0", "new");
+        assertFalse(new PdfReader(rich.toBytes()).getFields().get(0).dictionary().containsKey("RV"));
+    }
 }

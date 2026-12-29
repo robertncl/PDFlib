@@ -283,7 +283,11 @@ public class Page {
         addListBox(name, x, y, width, height, options, value, new FieldOptions());
     }
 
-    /** A list of options to choose one from (a list box, 12.7.4.4); {@code value} is the chosen one, or null. */
+    /**
+     * A list of options to choose one from (a list box, 12.7.4.4); {@code value} is the chosen one, or
+     * null. With {@link FieldOptions#multiple} any number can be chosen, at first those of
+     * {@link FieldOptions#chosen}.
+     */
     public void addListBox(String name, double x, double y, double width, double height, List<String> options,
             String value, FieldOptions fieldOptions) {
         addField(new Forms.Choice(name, Annotation.box(x, y, width, height), options, value, false, fieldOptions));
