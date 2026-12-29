@@ -10,6 +10,7 @@ import java.time.ZoneOffset;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -189,6 +190,53 @@ public final class Editor implements PageOwner {
         return page;
     }
 
+    /** As {@link #insertPages(int, PdfReader, int[], boolean, boolean, boolean)}: all pages, with all that comes along. */
+    public void insertPages(int index, PdfReader source) {
+        insertPages(index, source, null, true, true, true);
+    }
+
+    /** As {@link #insertPages(int, PdfReader, int[], boolean, boolean, boolean)}, with all that comes along. */
+    public void insertPages(int index, PdfReader source, int... indexes) {
+        insertPages(index, source, indexes, true, true, true);
+    }
+
+    /**
+     * Adds copies of pages of another document before the page at {@code index}, or after the last page if
+     * {@code index} is {@link #getPageCount()}: the pages at {@code indexes} in {@code source}, or all of them if
+     * that is null. They can be changed with {@link #page} like the others. {@code source} can be the editor's
+     * own reader: this copies pages, as they are in the file, and the copies share its images and fonts.
+     *
+     * <p>They come with what {@link Assembler#addPages(PdfReader, int[], boolean, boolean, boolean)} keeps: links
+     * between them, the bookmarks that open them, their form fields (one that is called as another gets a new
+     * name, such as {@code name_2}) and, if this document is tagged, their structure elements.
+     * {@code bookmarks}, {@code forms} and {@code tags} say which of these. Fields that come with the pages can
+     * be filled in when the document is saved and opened again.
+     */
+    public void insertPages(int index, PdfReader source, int[] indexes, boolean bookmarks, boolean forms, boolean tags) {
+        checkIndex(index, order.size() + 1);
+        List<PdfDictionary> listed = source.pageList();
+        int[] chosen = indexes != null ? indexes : java.util.stream.IntStream.range(0, listed.size()).toArray();
+        for (int i : chosen) {
+            if (i < 0 || i >= listed.size()) {
+                throw new IndexOutOfBoundsException(
+                        "page index " + i + " is out of range for a document of " + listed.size() + " pages");
+            }
+        }
+        Inserter.Insertion insertion = new Inserter.Insertion(source, bookmarks, forms, tags);
+        List<Object> added = new ArrayList<>();
+        for (int i : chosen) {
+            double[] corners = corners(source, listed.get(i));
+            EditPage page = new EditPage(this, null, new PdfReference(1), listed.get(i),
+                    corners != null ? corners : DEFAULT_BOX.clone(), rotation(source, listed.get(i)));
+            page.inserted = insertion;
+            page.insertedIndex = i;
+            page.measured = corners != null;
+            added.add(page);
+        }
+        order.addAll(index, added);
+        positions = null;
+    }
+
     /** Moves the page at {@code index}, so that it is the page at {@code to} afterwards. */
     public void movePage(int index, int to) {
         checkIndex(index, order.size());
@@ -337,28 +385,40 @@ public final class Editor implements PageOwner {
                 throw new PdfUnsupportedException("the page is not an indirect object, so it cannot be replaced");
             }
             PdfDictionary dictionary = reader.pageList().get(source);
-            double[] corners = DEFAULT_BOX.clone();
-            if (inherited(reader, dictionary, "MediaBox") instanceof PdfArray box && box.size() == 4) {
-                Double[] values = new Double[4];
-                boolean ok = true;
-                for (int i = 0; i < 4; i++) {
-                    values[i] = number(reader.resolve(box.get(i)));
-                    ok &= values[i] != null;
-                }
-                if (ok) {
-                    corners = new double[] {Math.min(values[0], values[2]), Math.min(values[1], values[3]),
-                        Math.max(values[0], values[2]), Math.max(values[1], values[3])};
-                }
-            }
-            if (corners[2] - corners[0] <= 0 || corners[3] - corners[1] <= 0) {
+            double[] corners = corners(reader, dictionary);
+            if (corners == null) {
                 throw new PdfSyntaxException("page " + index + " has an empty media box");
             }
-            int rotation = inherited(reader, dictionary, "Rotate") instanceof PdfInteger r
-                    ? (int) (Math.floorMod(r.getValue(), 360L) / 90 * 90) : 0;
-            page = new EditPage(this, source, ref, dictionary, corners, rotation);
+            page = new EditPage(this, source, ref, dictionary, corners, rotation(reader, dictionary));
             pages.put(source, page);
+        } else if (!page.measured) {
+            throw new PdfSyntaxException("page " + index + " has an empty media box");
         }
         return page;
+    }
+
+    /** The corners of a page's media box, or null if it is empty. */
+    private static double[] corners(PdfReader reader, PdfDictionary page) {
+        double[] corners = DEFAULT_BOX.clone();
+        if (inherited(reader, page, "MediaBox") instanceof PdfArray box && box.size() == 4) {
+            Double[] values = new Double[4];
+            boolean ok = true;
+            for (int i = 0; i < 4; i++) {
+                values[i] = number(reader.resolve(box.get(i)));
+                ok &= values[i] != null;
+            }
+            if (ok) {
+                corners = new double[] {Math.min(values[0], values[2]), Math.min(values[1], values[3]),
+                    Math.max(values[0], values[2]), Math.max(values[1], values[3])};
+            }
+        }
+        return corners[2] > corners[0] && corners[3] > corners[1] ? corners : null;
+    }
+
+    /** How a page is turned. */
+    private static int rotation(PdfReader reader, PdfDictionary page) {
+        return inherited(reader, page, "Rotate") instanceof PdfInteger r
+                ? (int) (Math.floorMod(r.getValue(), 360L) / 90 * 90) : 0;
     }
 
     @Override
@@ -824,9 +884,37 @@ public final class Editor implements PageOwner {
         }
     }
 
+    /** Copies the inserted pages, with their fields. */
+    private Inserter insert(List<Inserter.Copied> copied, StructureEdit.Output out) {
+        List<Inserter.Copied> pages = copied;
+        if (flatten) { // their fields are only shown, then drawn into the pages like the others
+            Map<Inserter.Insertion, Inserter.Insertion> without = new HashMap<>();
+            pages = copied.stream().map(page -> new Inserter.Copied(page.place(), page.target(),
+                    without.computeIfAbsent(page.insertion(), old -> new Inserter.Insertion(old.reader, old.bookmarks, false, old.tags)),
+                    page.index())).toList();
+        }
+        Map<Integer, Integer> kept = new LinkedHashMap<>();
+        for (int i = 0; i < order.size(); i++) {
+            if (order.get(i) instanceof Integer source) {
+                kept.put(source, i);
+            }
+        }
+        Set<String> names = new HashSet<>();
+        edited().forEach(page -> page.getFields().forEach(field -> names.add(field.name)));
+        if (signing != null && signing.node() == null) {
+            names.add(signing.name());
+        }
+        Inserter inserter = new Inserter(reader, pages, kept, out);
+        inserter.copyPages(names, () -> StructureEdit.nextKey(reader));
+        if (flatten) {
+            edited().stream().filter(page -> page.inserted != null).forEach(page -> page.flatten = true);
+        }
+        return inserter;
+    }
+
     /**
      * The objects to write: replaced objects (by number), new objects (numbered from {@code start},
-     * in this order: fonts, images, layers, the appearances of filled fields, then for each changed page
+     * in this order: new pages, what inserted pages use, fonts, images, layers, the appearances of filled fields, then for each changed page
      * its forms, content, links, annotations and new fields, then the information dictionary), and
      * the trailer's Info entry.
      */
@@ -850,6 +938,15 @@ public final class Editor implements PageOwner {
             if (page.source() == null) {
                 page.setRef(c.reserve());
             }
+        }
+        List<Inserter.Copied> copied = new ArrayList<>();
+        for (int i = 0; i < order.size(); i++) {
+            if (order.get(i) instanceof EditPage page && page.inserted != null) {
+                copied.add(new Inserter.Copied(i, page.ref(), page.inserted, page.insertedIndex));
+            }
+        }
+        if (!copied.isEmpty() && edited().stream().anyMatch(p -> !p.redactions.isEmpty())) {
+            throw new IllegalStateException("pages cannot be inserted and redacted in one edit: save, then redact");
         }
         if (flatten && edited().stream().anyMatch(p -> !p.redactions.isEmpty())) {
             throw new IllegalStateException(
@@ -883,6 +980,33 @@ public final class Editor implements PageOwner {
                 }
             }
         }
+        StructureEdit.Output objects = new StructureEdit.Output() {
+            @Override
+            public PdfReference add(PdfObject obj) {
+                return c.add(obj);
+            }
+
+            @Override
+            public PdfReference reserve() {
+                return c.reserve();
+            }
+
+            @Override
+            public void set(PdfReference ref, PdfObject obj) {
+                c.set(ref, obj);
+            }
+
+            @Override
+            public void put(PdfReference ref, PdfObject obj) {
+                c.put(ref, obj);
+            }
+
+            @Override
+            public PdfObject current(PdfObject obj) {
+                return current.apply(obj);
+            }
+        };
+        Inserter inserter = copied.isEmpty() ? null : insert(copied, objects);
         List<EditPage> changed = new ArrayList<>();
         for (EditPage page : edited()) {
             if (page.source() == null || page.changed()) {
@@ -907,22 +1031,6 @@ public final class Editor implements PageOwner {
             }
         }
         Map<Layer, PdfReference> layerRefs = Layers.writeGroups(c::add, layers);
-        Forms.Objects objects = new Forms.Objects() {
-            @Override
-            public PdfReference add(PdfObject obj) {
-                return c.add(obj);
-            }
-
-            @Override
-            public PdfReference reserve() {
-                return c.reserve();
-            }
-
-            @Override
-            public void set(PdfReference ref, PdfObject obj) {
-                c.set(ref, obj);
-            }
-        };
         PdfObject catalogRef = reader.getTrailer().get("Root");
         PdfDictionary catalog = reader.resolve(catalogRef) instanceof PdfDictionary cd ? cd : new PdfDictionary();
         PdfObject acroEntry = catalog.get("AcroForm");
@@ -933,6 +1041,10 @@ public final class Editor implements PageOwner {
             taken.addAll(fontDict.keySet());
         }
         Forms.FieldFonts fieldFonts = new Forms.FieldFonts(c::add, fontRefs, taken);
+        PdfDictionary insertedForm = inserter != null ? inserter.form() : null;
+        if (insertedForm != null && insertedForm.get("DR") instanceof PdfDictionary dr) {
+            fieldFonts.reserve(((PdfDictionary) dr.get("Font")).keySet());
+        }
         ColorSpace.Written spaces = new ColorSpace.Written(c::add, false);
         Forms.applyFills(new ArrayList<>(fills.values()), c::add, (ref, original) -> {
             Replaced entry = c.replaced.get(ref.getNumber());
@@ -943,7 +1055,9 @@ public final class Editor implements PageOwner {
             return (PdfDictionary) entry.obj();
         }, fieldFonts);
         List<PdfReference> formFields = new ArrayList<>();
-        StructureEdit structure = tags.on ? new StructureEdit(reader, tags, fileRoles) : null;
+        TagCopier.Merged insertedTags = inserter != null ? inserter.tags() : null;
+        StructureEdit structure = !tags.on ? null
+                : new StructureEdit(tags, fileRoles, insertedTags != null ? insertedTags.nextKey() : StructureEdit.nextKey(reader));
         if (structure != null) {
             for (EditPage page : changed) {
                 for (Page layer : List.of(page.getUnder(), page)) {
@@ -958,9 +1072,10 @@ public final class Editor implements PageOwner {
         Set<Integer> removed = new HashSet<>(); // the annotations removed from them
         Copies copies = new Copies();
         for (EditPage page : changed) {
-            PdfDictionary d = new PdfDictionary(page.dictionary().entries());
+            PdfDictionary d = new PdfDictionary((page.inserted == null ? page.dictionary()
+                    : (PdfDictionary) current.apply(page.ref())).entries());
             List<PdfObject> annots = new ArrayList<>();
-            if (reader.resolve(d.get("Annots")) instanceof PdfArray existing) {
+            if ((page.inserted == null ? reader.resolve(d.get("Annots")) : current.apply(d.get("Annots"))) instanceof PdfArray existing) {
                 copies.count(existing, page.flatten ? (long) existing.size() * FLATTENED : 0);
                 existing.forEach(annots::add);
             }
@@ -982,9 +1097,9 @@ public final class Editor implements PageOwner {
                 prefixes.add("Over");
             }
             if (!layers.isEmpty() || !draws.isEmpty()) {
-                PdfDictionary resources = inherited(reader, d, "Resources") instanceof PdfDictionary r
-                        ? r : new PdfDictionary();
-                PdfDictionary xobjects = reader.resolve(resources.get("XObject")) instanceof PdfDictionary x
+                PdfDictionary resources = (page.inserted == null ? inherited(reader, d, "Resources")
+                        : current.apply(d.get("Resources"))) instanceof PdfDictionary r ? r : new PdfDictionary();
+                PdfDictionary xobjects = current.apply(resources.get("XObject")) instanceof PdfDictionary x
                         ? x : new PdfDictionary();
                 copies.count(resources);
                 copies.count(xobjects);
@@ -1150,8 +1265,16 @@ public final class Editor implements PageOwner {
             PdfDictionary root = new PdfDictionary(((PdfDictionary) current.apply(catalogRef)).entries());
             root.remove("AcroForm");
             c.replaced.put(((PdfReference) catalogRef).getNumber(), new Replaced((PdfReference) catalogRef, root));
-        } else if (!formFields.isEmpty() || !fieldFonts.used.isEmpty() || signing != null) {
+        } else if (!formFields.isEmpty() || !fieldFonts.used.isEmpty() || signing != null || insertedForm != null) {
+            if (insertedForm != null) {
+                List<PdfReference> first = new ArrayList<>();
+                ((PdfArray) insertedForm.get("Fields")).forEach(ref -> first.add((PdfReference) ref));
+                formFields.addAll(0, first);
+            }
             PdfDictionary form = Forms.formDictionary(formFields, fieldFonts, acro, current);
+            if (insertedForm != null) {
+                inserter.joinForm(form);
+            }
             if (signing != null) {
                 // SignaturesExist and AppendOnly (12.7.2, Table 219).
                 long flags = current.apply(form.get("SigFlags")) instanceof PdfInteger f ? f.getValue() : 0;
@@ -1172,35 +1295,35 @@ public final class Editor implements PageOwner {
                 slots.add(slot instanceof EditPage page ? new PageArranger.Slot(null, page.ref())
                         : new PageArranger.Slot((Integer) slot, refs.get((Integer) slot)));
             }
-            new PageArranger(reader, slots, new PageArranger.Output() {
-                @Override
-                public PdfObject current(PdfObject obj) {
-                    return current.apply(obj);
-                }
-
-                @Override
-                public void put(PdfReference ref, PdfObject obj) {
-                    c.put(ref, obj);
-                }
-
-                @Override
-                public PdfReference add(PdfObject obj) {
-                    return c.add(obj);
-                }
-            }, copies::count).write();
+            new PageArranger(reader, slots, objects, copies::count).write();
             if (signing != null && signing.node() != null && current.apply(signing.node().ref) == PdfNull.INSTANCE) {
                 throw new IllegalStateException("the signature field is on a page that was deleted");
             }
         }
 
-        if (structure != null) {
-            Map<Page, PdfReference> pageRefs = new IdentityHashMap<>();
-            Map<Page, Integer> indexes = new IdentityHashMap<>();
-            for (EditPage page : edited()) {
-                for (Page layer : List.of(page.getUnder(), page)) {
-                    pageRefs.put(layer, page.ref());
-                    indexes.put(layer, page.getIndex());
+        if (structure != null && !structure.isEmpty() || insertedTags != null) {
+            TreeEdit tree = new TreeEdit(reader, tags.on ? fileRoles : StructureEdit.fileRoles(reader), objects);
+            List<TreeEdit.Placed> top = new ArrayList<>();
+            PdfArray nums = new PdfArray();
+            int nextKey = 0;
+            if (insertedTags != null) {
+                top.addAll(inserter.writeTags(tree, nums));
+                nextKey = insertedTags.nextKey();
+            }
+            if (structure != null) {
+                Map<Page, PdfReference> pageRefs = new IdentityHashMap<>();
+                Map<Page, Integer> indexes = new IdentityHashMap<>();
+                for (EditPage page : edited()) {
+                    for (Page layer : List.of(page.getUnder(), page)) {
+                        pageRefs.put(layer, page.ref());
+                        indexes.put(layer, page.getIndex());
+                    }
                 }
+                top.addAll(structure.write(tree, objects, pageRefs, indexes, nums));
+                nextKey = structure.keys.next;
+            }
+            if (insertedTags != null) { // in the order of the pages
+                top.sort(Comparator.comparing(placed -> placed.page() == null ? order.size() : placed.page()));
             }
             Map<Integer, Integer> numbers = new HashMap<>();
             for (int i = 0; i < order.size(); i++) {
@@ -1209,32 +1332,20 @@ public final class Editor implements PageOwner {
                     numbers.putIfAbsent(ref.getNumber(), i);
                 }
             }
-            structure.write(new StructureEdit.Output() {
-                @Override
-                public PdfReference add(PdfObject obj) {
-                    return c.add(obj);
+            tree.place(top, numbers);
+            tree.addParents(nums, nextKey);
+            tree.write();
+            if (insertedTags != null) {
+                PdfDictionary root = (PdfDictionary) current.apply(catalogRef);
+                PdfDictionary marks = insertedTags.marks(
+                        current.apply(root.get("MarkInfo")) instanceof PdfDictionary old ? old : new PdfDictionary());
+                if (marks != null) {
+                    c.put((PdfReference) catalogRef, new PdfDictionary(root.entries()).put("MarkInfo", marks));
                 }
-
-                @Override
-                public PdfReference reserve() {
-                    return c.reserve();
-                }
-
-                @Override
-                public void set(PdfReference ref, PdfObject obj) {
-                    c.set(ref, obj);
-                }
-
-                @Override
-                public void replace(PdfReference ref, PdfObject obj) {
-                    c.replaced.put(ref.getNumber(), new Replaced(ref, obj));
-                }
-
-                @Override
-                public PdfObject current(PdfObject obj) {
-                    return current.apply(obj);
-                }
-            }, pageRefs, indexes, numbers);
+            }
+        }
+        if (inserter != null) {
+            inserter.writeOutline((PdfReference) catalogRef);
         }
 
         Set<Integer> gone = new HashSet<>();

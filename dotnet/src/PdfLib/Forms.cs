@@ -590,8 +590,12 @@ internal static class Forms
     // -- new fields ------------------------------------------------------------------------------
 
     /// <summary>What field writing needs from a writer: add an object, or reserve a number and set it later.</summary>
-    internal sealed record Objects(Func<PdfObject, PdfReference> Add, Func<PdfReference> Reserve,
-        Action<PdfReference, PdfObject> Set);
+    internal record Objects(Func<PdfObject, PdfReference> Add, Func<PdfReference> Reserve,
+        Action<PdfReference, PdfObject> Set)
+    {
+        /// <summary>Those of a new file.</summary>
+        internal static Objects Of(PdfWriter writer) => new(o => writer.Add(o), writer.Reserve, (r, o) => writer.Set(r, o));
+    }
 
     /// <summary>The fonts of the form's default resources (DR): resource name and font object, by font name.</summary>
     internal sealed class FieldFonts
@@ -607,6 +611,9 @@ internal static class Forms
             _embedded = embedded;
             _taken = new HashSet<string>(taken ?? Array.Empty<string>());
         }
+
+        /// <summary>Says that other fonts of the form have these names.</summary>
+        internal void Reserve(IEnumerable<string> names) => _taken.UnionWith(names);
 
         // Font -> (resource name, reference), in order of first use.
         internal List<(Font Font, string Name, PdfReference Reference)> Used { get; } = new();

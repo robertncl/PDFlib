@@ -555,22 +555,7 @@ public final class Document implements PageOwner {
         }
         Map<Layer, PdfReference> layerRefs = written != null ? written.refs() : Map.of();
         PdfArray kids = new PdfArray();
-        Forms.Objects objects = new Forms.Objects() {
-            @Override
-            public PdfReference add(PdfObject obj) {
-                return writer.add(obj);
-            }
-
-            @Override
-            public PdfReference reserve() {
-                return writer.reserve();
-            }
-
-            @Override
-            public void set(PdfReference ref, PdfObject obj) {
-                writer.set(ref, obj);
-            }
-        };
+        Forms.Objects objects = Forms.Objects.of(writer);
         Forms.FieldFonts fieldFonts = new Forms.FieldFonts(writer::add, fontRefs, java.util.Set.of());
         List<PdfReference> formFields = new ArrayList<>();
         // In a tagged document, each page with marked content has a key in the parent tree (14.7.4.4).
@@ -758,6 +743,24 @@ public final class Document implements PageOwner {
             java.util.function.Predicate<T> open, java.util.function.Function<T, List<T>> childrenOf,
             java.util.function.Function<T, PdfArray> destination) {
         PdfReference root = writer.reserve();
+        Written written = writeOutlineItems(Forms.Objects.of(writer), items, title, open, childrenOf, destination, root, null, null);
+        writer.set(root, new PdfDictionary().put("Type", new PdfName("Outlines"))
+                .put("First", written.refs().get(0)).put("Last", written.refs().get(items.size() - 1))
+                .put("Count", written.shown()));
+        return root;
+    }
+
+    /** Written bookmarks: the references of those at the top, and how many are shown. */
+    record Written(List<PdfReference> refs, int shown) {
+    }
+
+    /**
+     * Writes items at the top of an outline, whose root is {@code root}, between two that it has: {@code before}
+     * and {@code after}, each null if there is none.
+     */
+    static <T> Written writeOutlineItems(Forms.Objects writer, List<T> items, java.util.function.Function<T, String> title,
+            java.util.function.Predicate<T> open, java.util.function.Function<T, List<T>> childrenOf,
+            java.util.function.Function<T, PdfArray> destination, PdfReference root, PdfReference before, PdfReference after) {
         List<Placed<T>> order = new ArrayList<>();
         java.util.ArrayDeque<Placed<T>> stack = new java.util.ArrayDeque<>();
         for (int i = items.size() - 1; i >= 0; i--) {
@@ -802,11 +805,14 @@ public final class Document implements PageOwner {
             PdfDictionary entry = new PdfDictionary()
                     .put("Title", titles.containsKey(text) ? titles.get(text) : PdfString.text(text))
                     .put("Parent", placed.parent());
-            if (placed.index() > 0) {
-                entry.put("Prev", refs.get(siblings.get(placed.index() - 1)));
+            boolean top = siblings == items;
+            PdfReference previous = placed.index() > 0 ? refs.get(siblings.get(placed.index() - 1)) : top ? before : null;
+            PdfReference next = placed.index() + 1 < siblings.size() ? refs.get(siblings.get(placed.index() + 1)) : top ? after : null;
+            if (previous != null) {
+                entry.put("Prev", previous);
             }
-            if (placed.index() + 1 < siblings.size()) {
-                entry.put("Next", refs.get(siblings.get(placed.index() + 1)));
+            if (next != null) {
+                entry.put("Next", next);
             }
             List<T> children = childrenOf.apply(item);
             if (!children.isEmpty()) {
@@ -824,10 +830,7 @@ public final class Document implements PageOwner {
         for (T item : items) {
             total += 1 + (open.test(item) ? visible.get(item) : 0);
         }
-        writer.set(root, new PdfDictionary().put("Type", new PdfName("Outlines"))
-                .put("First", refs.get(items.get(0))).put("Last", refs.get(items.get(items.size() - 1)))
-                .put("Count", total));
-        return root;
+        return new Written(items.stream().map(refs::get).toList(), total);
     }
 
     public void save(Path path) throws IOException {

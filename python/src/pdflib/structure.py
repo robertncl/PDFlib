@@ -377,59 +377,39 @@ def write_structure(root: _Element, reserve: Callable[[], PdfReference], set_: C
     return tree_ref
 
 
-class StructureEdit:
-    """Adds the elements an :class:`~pdflib.Editor` makes to the structure tree a document has."""
+class TreeEdit:
+    """The structure tree a document has, while elements are added to it: in the document's one ``Document``
+    element, if that is how it is made, or else at the top of the tree."""
 
-    def __init__(self, reader: "PdfReader", tagging: Tagging, file_roles: dict[str, str]) -> None:
-        self.reader = reader
-        self.tagging = tagging
-        self.file_roles = file_roles
-        #: The key in the parent tree of each page's drawing over or under it, by id.
-        self.parent_keys: dict[int, int] = {}
-        #: The forms of that drawing, by id of the page.
-        self.streams: dict[int, PdfReference] = {}
-        self.keys = AnnotationKeys(self._next_key())
+    def __init__(self, reader: "PdfReader", roles: dict[str, str], reserve: Callable[[], PdfReference],
+                 set_: Callable[[PdfReference, PdfObject], None], add: Callable[[PdfObject], PdfReference],
+                 current: Callable[[PdfObject | None], PdfObject], replace: Callable[[PdfReference, PdfObject], None]) -> None:
+        self._set = set_
+        self._add = add
+        self._current = current
+        self._replace = replace
+        catalog_ref = reader.trailer["Root"]
+        self._entry = current(catalog_ref).get("StructTreeRoot")  # type: ignore[union-attr]
+        self.tree = PdfDictionary(current(self._entry))  # type: ignore[arg-type]
+        if isinstance(self._entry, PdfReference):
+            self._tree_ref = self._entry
+        else:  # a root that is no object of its own becomes one
+            self._tree_ref = reserve()
+            catalog = PdfDictionary(current(catalog_ref))  # type: ignore[arg-type]
+            catalog["StructTreeRoot"] = self._tree_ref
+            replace(catalog_ref, catalog)  # type: ignore[arg-type]
+        self._kids = self._items(self.tree.get("K"))
+        self.parent, self.parent_ref = self.tree, self._tree_ref  # what the elements are added to
+        if len(self._kids) == 1 and isinstance(self._kids[0], PdfReference):
+            top = current(self._kids[0])
+            name = current(top.get("S")) if isinstance(top, PdfDictionary) else None
+            if isinstance(name, PdfName) and (name.value == "Document" or roles.get(name.value) == "Document"):
+                self.parent, self.parent_ref = PdfDictionary(top), self._kids[0]  # type: ignore[arg-type]
+                self._kids = self._items(self.parent.get("K"))
 
-    def key(self, page: "Page") -> int:
-        """A key in the parent tree for the marked content drawn on ``page``."""
-        self.parent_keys[id(page)] = key = self.keys.take()
-        return key
-
-    def _next_key(self) -> int:
-        """The first key the parent tree does not use (14.7.4.4)."""
-        r = self.reader.resolve
-        root = r(self.reader.catalog.get("StructTreeRoot"))
-        assert isinstance(root, PdfDictionary)
-        given = r(root.get("ParentTreeNextKey"))
-        highest = given.value - 1 if isinstance(given, PdfInteger) and 0 < given.value <= _MAX_KEY else -1
-        stack: list[PdfObject | None] = [root.get("ParentTree")]
-        seen: set[int] = set()
-        nodes = 0
-        while stack:
-            entry = stack.pop()
-            if isinstance(entry, PdfReference):
-                if entry.number in seen:
-                    continue
-                seen.add(entry.number)
-            node = r(entry)
-            if not isinstance(node, PdfDictionary):
-                continue
-            kids, nums = r(node.get("Kids")), r(node.get("Nums"))
-            nodes += 1
-            if isinstance(kids, PdfArray):
-                nodes += len(kids)
-                stack.extend(kids)
-            if isinstance(nums, PdfArray):
-                nodes += len(nums)
-                for i in range(0, len(nums), 2):
-                    key = r(nums[i])
-                    if isinstance(key, PdfInteger):
-                        highest = max(highest, key.value)
-            if nodes > _MAX_NODES:
-                raise PdfSyntaxError(f"the parent tree has more than {_MAX_NODES} entries")
-        if highest >= _MAX_KEY:
-            raise PdfSyntaxError("the parent tree leaves no room for new keys")
-        return highest + 1
+    def _items(self, k: PdfObject | None) -> list[PdfObject]:
+        value = self._current(k)
+        return list(value) if isinstance(value, PdfArray) else [] if k is None or value is NULL else [k]
 
     def _first_page(self, item: PdfObject, pages: dict[int, int], budget: list[int]) -> int | None:
         """The index of the first page that ``item``, a kid in the tree, has content on."""
@@ -442,12 +422,12 @@ class StructureEdit:
                 if entry.number in seen:
                     continue
                 seen.add(entry.number)
-            d = self.reader.resolve(entry)
+            d = self._current(entry)
             if isinstance(d, PdfDictionary):
                 pg = d.get("Pg")
                 if isinstance(pg, PdfReference) and pg.number in pages:
                     return pages[pg.number]
-                kids = self.reader.resolve(d.get("K"))
+                kids = self._current(d.get("K"))
                 if isinstance(kids, PdfArray):
                     budget[0] -= len(kids)
                     stack.extend(reversed(kids))
@@ -455,94 +435,140 @@ class StructureEdit:
                     stack.append(d["K"])
         return None
 
-    def write(self, reserve: Callable[[], PdfReference], set_: Callable[[PdfReference, PdfObject], None],
-              add: Callable[[PdfObject], PdfReference], current: Callable[[PdfObject | None], PdfObject],
-              replace: Callable[[PdfReference, PdfObject], None], page_refs: dict[int, PdfReference],
-              indexes: dict[int, int], numbers: dict[int, int]) -> None:
-        """Write the new elements into the document's one ``Document`` element,
-        if that is how it is made, or else at the top of the tree: each after
-        what was there of its page. ``page_refs`` and ``indexes`` are the edited
-        pages' references and indexes by id, and ``numbers`` all pages' indexes
-        by object number."""
-        root = self.tagging._structure
-        new_roles = {name: role for name, role in self.tagging._roles.items() if name not in self.file_roles}
-        if not root.kids and not new_roles:
+    def place(self, elements: Sequence[tuple[int | None, PdfReference]], numbers: dict[int, int]) -> None:
+        """Add elements, each after what was there of its page: the index of the page that it begins on, if it is
+        on one, and the element. ``numbers`` are the indexes of all pages by object number."""
+        if not elements:
             return
-        catalog_ref = self.reader.trailer["Root"]
-        entry = current(catalog_ref).get("StructTreeRoot")  # type: ignore[union-attr]
-        tree = PdfDictionary(current(entry))  # type: ignore[arg-type]
-        if isinstance(entry, PdfReference):
-            tree_ref = entry
-        else:  # a root that is no object of its own becomes one
-            tree_ref = reserve()
-            catalog = PdfDictionary(current(catalog_ref))  # type: ignore[arg-type]
-            catalog["StructTreeRoot"] = tree_ref
-            replace(catalog_ref, catalog)  # type: ignore[arg-type]
-
-        def items(k: PdfObject | None) -> list[PdfObject]:
-            value = current(k)
-            return list(value) if isinstance(value, PdfArray) else [] if k is None or value is NULL else [k]
-
-        kids = items(tree.get("K"))
-        parent, parent_ref = tree, tree_ref
-        if len(kids) == 1 and isinstance(kids[0], PdfReference):
-            top = current(kids[0])
-            name = current(top.get("S")) if isinstance(top, PdfDictionary) else None
-            if isinstance(name, PdfName) and (name.value == "Document" or self.file_roles.get(name.value) == "Document"):
-                parent, parent_ref = PdfDictionary(top), kids[0]  # type: ignore[arg-type]
-                kids = items(parent.get("K"))
-
-        elements = list(preorder(root))[1:]
-        refs = {id(e): reserve() for e in elements}
-        refs[id(root)] = parent_ref
-        nums, _ = _write_elements(elements, refs, set_, page_refs, self.parent_keys, self.keys, streams=self.streams)
-
+        kids = self._kids
         budget = [_MAX_NODES]
-        firsts = [self._first_page(kid, numbers, budget) for kid in kids] if root.kids else []
+        firsts = [self._first_page(kid, numbers, budget) for kid in kids]
         # The place after the last kid that begins on each page or before it; new elements keep their order.
         starts = sorted((page, i) for i, page in enumerate(firsts) if page is not None)
         last: list[int] = []
         for _, i in starts:
             last.append(max(i, last[-1]) if last else i)
         placed: dict[int, list[PdfObject]] = {}
-        for element in root.kids:
-            assert isinstance(element, _Element)
-            page = next((indexes[id(kid[0] if isinstance(kid, tuple) else kid.page)] for e in preorder(element)
-                         for kid in e.kids if not isinstance(kid, _Element)), None)
+        for page, element in elements:
             at = len(kids)
             if page is not None and starts:
                 before = bisect_right(starts, (page, len(kids)))
                 at = last[before - 1] + 1 if before else starts[0][1]
-            placed.setdefault(at, []).append(refs[id(element)])
-        if placed:
-            parent["K"] = PdfArray([new for i in range(len(kids) + 1)
-                                    for new in (*placed.get(i, ()), *kids[i:i + 1])])
-        if new_roles:
-            roles = current(tree.get("RoleMap"))
-            roles = PdfDictionary(roles) if isinstance(roles, PdfDictionary) else PdfDictionary()
-            for name, role in new_roles.items():
-                roles[name] = PdfName(role)
-            tree["RoleMap"] = roles
-        if nums:
-            old_ref = tree.get("ParentTree")
-            old = current(old_ref)
-            parents = PdfDictionary(old) if isinstance(old, PdfDictionary) else PdfDictionary()
-            if isinstance(current(parents.get("Kids")), PdfArray):
-                parents["Kids"] = PdfArray([*items(parents["Kids"]), add(to_pdf({"Limits": [nums[0], nums[-2]],
-                                                                                 "Nums": nums}))])
-            else:
-                parents["Nums"] = to_pdf([*items(parents.get("Nums")), *nums])
-            if isinstance(old_ref, PdfReference) and isinstance(old, PdfDictionary):
-                replace(old_ref, parents)
-            else:
-                tree["ParentTree"] = parents
-            tree["ParentTreeNextKey"] = PdfInteger(self.keys.next)
-        if parent is not tree:
-            replace(parent_ref, parent)  # type: ignore[arg-type]
-        if tree_ref is entry:
-            replace(tree_ref, tree)
+            placed.setdefault(at, []).append(element)
+        self.parent["K"] = PdfArray([new for i in range(len(kids) + 1)
+                                     for new in (*placed.get(i, ()), *kids[i:i + 1])])
+
+    def add_entries(self, key: str, entries: "dict[str, Any]") -> None:
+        """Add to a dictionary of the tree, such as the role map."""
+        if entries:
+            old = self._current(self.tree.get(key))
+            new = PdfDictionary(old) if isinstance(old, PdfDictionary) else PdfDictionary()
+            for name, value in entries.items():
+                new[name] = value
+            self.tree[key] = new
+
+    def add_parents(self, nums: Sequence[object], next_key: int) -> None:
+        """Add to the parent tree: keys that are above those it has, each with its value."""
+        if not nums:
+            return
+        old_ref = self.tree.get("ParentTree")
+        old = self._current(old_ref)
+        parents = PdfDictionary(old) if isinstance(old, PdfDictionary) else PdfDictionary()
+        if isinstance(self._current(parents.get("Kids")), PdfArray):
+            parents["Kids"] = PdfArray([*self._items(parents["Kids"]), self._add(to_pdf({"Limits": [nums[0], nums[-2]],
+                                                                                         "Nums": nums}))])
         else:
-            set_(tree_ref, tree)
+            parents["Nums"] = to_pdf([*self._items(parents.get("Nums")), *nums])
+        if isinstance(old_ref, PdfReference) and isinstance(old, PdfDictionary):
+            self._replace(old_ref, parents)
+        else:
+            self.tree["ParentTree"] = parents
+        self.tree["ParentTreeNextKey"] = PdfInteger(next_key)
+
+    def write(self) -> None:
+        if self.parent is not self.tree:
+            self._replace(self.parent_ref, self.parent)
+        if self._tree_ref is self._entry:
+            self._replace(self._tree_ref, self.tree)
+        else:
+            self._set(self._tree_ref, self.tree)
+
+
+class StructureEdit:
+    """Adds the elements an :class:`~pdflib.Editor` makes to the structure tree a document has."""
+
+    def __init__(self, tagging: Tagging, file_roles: dict[str, str], first_key: int) -> None:
+        self.tagging = tagging
+        self.file_roles = file_roles
+        #: The key in the parent tree of each page's drawing over or under it, by id.
+        self.parent_keys: dict[int, int] = {}
+        #: The forms of that drawing, by id of the page.
+        self.streams: dict[int, PdfReference] = {}
+        self.keys = AnnotationKeys(first_key)
+
+    def key(self, page: "Page") -> int:
+        """A key in the parent tree for the marked content drawn on ``page``."""
+        self.parent_keys[id(page)] = key = self.keys.take()
+        return key
+
+    def write(self, tree: TreeEdit, reserve: Callable[[], PdfReference], set_: Callable[[PdfReference, PdfObject], None],
+              page_refs: dict[int, PdfReference], indexes: dict[int, int]) -> tuple[
+                  list[tuple[int | None, PdfReference]], list[Any]]:
+        """Write the new elements. Returns those at the top, as :meth:`TreeEdit.place` takes them, and what they
+        add to the parent tree. ``page_refs`` and ``indexes`` are the edited pages' references and indexes by id."""
+        root = self.tagging._structure
+        elements = list(preorder(root))[1:]
+        refs = {id(e): reserve() for e in elements}
+        refs[id(root)] = tree.parent_ref
+        nums, _ = _write_elements(elements, refs, set_, page_refs, self.parent_keys, self.keys, streams=self.streams)
+        top: list[tuple[int | None, PdfReference]] = []
+        for element in root.kids:
+            assert isinstance(element, _Element)
+            page = next((indexes[id(kid[0] if isinstance(kid, tuple) else kid.page)] for e in preorder(element)
+                         for kid in e.kids if not isinstance(kid, _Element)), None)
+            top.append((page, refs[id(element)]))
+        tree.add_entries("RoleMap", self.new_roles())
+        return top, nums
+
+    def new_roles(self) -> dict[str, PdfName]:
+        return {name: PdfName(role) for name, role in self.tagging._roles.items() if name not in self.file_roles}
+
+
+def next_key(reader: "PdfReader") -> int:
+    """The first key the parent tree of a document does not use (14.7.4.4)."""
+    r = reader.resolve
+    root = r(reader.catalog.get("StructTreeRoot"))
+    assert isinstance(root, PdfDictionary)
+    given = r(root.get("ParentTreeNextKey"))
+    highest = given.value - 1 if isinstance(given, PdfInteger) and 0 < given.value <= _MAX_KEY else -1
+    stack: list[PdfObject | None] = [root.get("ParentTree")]
+    seen: set[int] = set()
+    nodes = 0
+    while stack:
+        entry = stack.pop()
+        if isinstance(entry, PdfReference):
+            if entry.number in seen:
+                continue
+            seen.add(entry.number)
+        node = r(entry)
+        if not isinstance(node, PdfDictionary):
+            continue
+        kids, nums = r(node.get("Kids")), r(node.get("Nums"))
+        nodes += 1
+        if isinstance(kids, PdfArray):
+            nodes += len(kids)
+            stack.extend(kids)
+        if isinstance(nums, PdfArray):
+            nodes += len(nums)
+            for i in range(0, len(nums), 2):
+                key = r(nums[i])
+                if isinstance(key, PdfInteger):
+                    highest = max(highest, key.value)
+        if nodes > _MAX_NODES:
+            raise PdfSyntaxError(f"the parent tree has more than {_MAX_NODES} entries")
+    if highest >= _MAX_KEY:
+        raise PdfSyntaxError("the parent tree leaves no room for new keys")
+    return highest + 1
 
 
 def file_roles(reader: "PdfReader") -> dict[str, str]:

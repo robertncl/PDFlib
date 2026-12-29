@@ -591,20 +591,24 @@ internal sealed class PageArranger
     /// The entries of a name tree (<paramref name="key"/> is "Names") or a number tree ("Nums"), all of
     /// them (7.9.6).
     /// </summary>
-    private List<(PdfObject Key, PdfObject Value)> Pairs(PdfObject root, string key)
+    private List<(PdfObject Key, PdfObject Value)> Pairs(PdfObject root, string key) =>
+        Pairs(_out.Current, root, key, Counter(key == "Names" ? "name tree" : "number tree"));
+
+    /// <summary>As the other, for any edit; <paramref name="count"/> is called for each entry.</summary>
+    internal static List<(PdfObject Key, PdfObject Value)> Pairs(Func<PdfObject?, PdfObject> current, PdfObject root, string key,
+        Action count)
     {
-        Action count = Counter(key == "Names" ? "name tree" : "number tree");
         var pairs = new List<(PdfObject, PdfObject)>();
         var stack = new Stack<PdfObject>();
         stack.Push(root);
         var seen = new HashSet<int>();
         while (stack.TryPop(out PdfObject? entry))
         {
-            if ((entry is PdfReference reference && !seen.Add(reference.Number)) || _out.Current(entry) is not PdfDictionary node)
+            if ((entry is PdfReference reference && !seen.Add(reference.Number)) || current(entry) is not PdfDictionary node)
             {
                 continue;
             }
-            if (_out.Current(node.Get(key)) is PdfArray items)
+            if (current(node.Get(key)) is PdfArray items)
             {
                 for (int i = 0; i + 1 < items.Count; i += 2)
                 {
@@ -612,7 +616,7 @@ internal sealed class PageArranger
                     pairs.Add((items[i], items[i + 1]));
                 }
             }
-            if (_out.Current(node.Get("Kids")) is PdfArray kids)
+            if (current(node.Get("Kids")) is PdfArray kids)
             {
                 for (int i = kids.Count - 1; i >= 0; i--)
                 {

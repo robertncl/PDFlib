@@ -10,8 +10,8 @@ import java.util.Map;
 import java.util.Set;
 
 /**
- * Copies pages, with everything they use, from a {@link PdfReader} into a {@link PdfWriter}.
- * Internal: the public API is {@link Assembler}.
+ * Copies pages, with everything they use, from a {@link PdfReader} into a file that is written.
+ * Internal: the public API is {@link Assembler} and {@link Editor#insertPages}, which has its own writer.
  *
  * <p>The copy follows references from the page (content streams, resources, annotations) and
  * gives every object it reaches a new number in the output, copying each object once. It does
@@ -37,7 +37,7 @@ final class PageCopier {
     private static final Set<String> KEYS = Set.of("StructParent", "StructParents"); // in the source's parent tree, not copied
 
     private final PdfReader reader;
-    private final PdfWriter writer;
+    private final Forms.Objects writer;
     private final Map<Integer, PdfReference> map = new HashMap<>();
     private final ArrayDeque<int[]> queue = new ArrayDeque<>(); // {source number, new number}
     // Resources in a page tree node itself: written as one object for all the pages that inherit them.
@@ -52,7 +52,10 @@ final class PageCopier {
     final Map<Integer, Integer> objectKeys = new HashMap<>();
     final Set<Integer> keyed = new HashSet<>();
 
-    PageCopier(PdfReader reader, PdfWriter writer) {
+    /** Whether the pages go into the reader's own document: then the copies use the streams it has. */
+    boolean within;
+
+    PageCopier(PdfReader reader, Forms.Objects writer) {
         this.reader = reader;
         this.writer = writer;
     }
@@ -173,6 +176,10 @@ final class PageCopier {
         }
         if (tags != null && tags.isElement(ref.getNumber())) {
             return PdfNull.INSTANCE; // an element that is not being copied
+        }
+        if (within && target instanceof PdfStream && !formKeys.containsKey(ref.getNumber())
+                && !objectKeys.containsKey(ref.getNumber())) {
+            return ref;
         }
         PdfReference created = writer.reserve();
         map.put(ref.getNumber(), created);

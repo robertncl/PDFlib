@@ -29,6 +29,9 @@ public final class EditPage extends Page {
 
     private final Editor editor;
     private final Integer source; // its index in the file, or null for a new page
+    Inserter.Insertion inserted; // what it was inserted with, or null
+    int insertedIndex; // its index in the document it is from
+    boolean measured = true; // the file says how big it is
     private PdfReference ref;
     private final PdfDictionary dictionary;
     private final double[] box;

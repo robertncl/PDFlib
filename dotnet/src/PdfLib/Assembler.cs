@@ -140,7 +140,7 @@ public sealed class Assembler
     /// below them, with pages renumbered; done without recursion, so deep outlines cannot
     /// overflow the stack.
     /// </summary>
-    private static List<OutlineItem> Renumber(List<OutlineItem> items, Dictionary<int, int> position)
+    internal static List<OutlineItem> Renumber(List<OutlineItem> items, Dictionary<int, int> position)
     {
         var kept = new Dictionary<OutlineItem, OutlineItem>(ReferenceEqualityComparer.Instance);
         var stack = new Stack<(OutlineItem Item, bool Done)>();
@@ -198,6 +198,7 @@ public sealed class Assembler
             throw new InvalidOperationException("a document needs at least one page");
         }
         var writer = new PdfWriter(_version, Compress, ObjectStreams);
+        Forms.Objects objects = Forms.Objects.Of(writer);
         PdfReference rootPages = writer.Reserve();
         var targets = new List<PdfReference>();
         for (int i = 0; i < _pages.Count; i++)
@@ -212,14 +213,14 @@ public sealed class Assembler
             var (reader, index, forms) = _pages[i];
             if (!sources.TryGetValue(reader, out var source))
             {
-                source = (new PageCopier(reader, writer), reader.WalkPages(), new());
+                source = (new PageCopier(reader, objects), reader.WalkPages(), new());
                 sources[reader] = source;
                 readers.Add(reader);
             }
             source.Copier.RegisterPage(source.Tree[index].Reference, targets[i]);
             source.Pages.Add((source.Tree[index].Page, forms));
         }
-        var form = new MergedForm(writer);
+        var form = new MergedForm(objects);
         foreach (PdfReader reader in readers)
         {
             var source = sources[reader];
@@ -228,7 +229,7 @@ public sealed class Assembler
                 form.Add(reader, source.Copier, source.Pages);
             }
         }
-        var tags = new MergedTags(writer);
+        var tags = new MergedTags(objects);
         foreach (var (first, end) in _tagged)
         {
             PdfReader reader = _pages[first].Reader;

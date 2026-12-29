@@ -399,30 +399,7 @@ class Arranger:
                 del self.catalog["PageMode"]
 
     def _pairs(self, root: PdfObject | None, key: str) -> list[tuple[PdfObject, PdfObject]]:
-        """The keys and values of a name tree (``key`` is "Names") or a number tree ("Nums"), all of them (7.9.6)."""
-        count = self._counter("name tree" if key == "Names" else "number tree")
-        out: list[tuple[PdfObject, PdfObject]] = []
-        stack = [root]
-        seen: set[int] = set()
-        while stack:
-            entry = stack.pop()
-            if isinstance(entry, PdfReference):
-                if entry.number in seen:
-                    continue
-                seen.add(entry.number)
-            node = self.current(entry)
-            if not isinstance(node, PdfDictionary):
-                continue
-            pairs, kids = self.current(node.get(key)), self.current(node.get("Kids"))
-            if isinstance(pairs, PdfArray):
-                for i in range(0, len(pairs) - 1, 2):
-                    count()
-                    out.append((pairs[i], pairs[i + 1]))
-            if isinstance(kids, PdfArray):
-                for kid in reversed(kids):
-                    count()
-                    stack.append(kid)
-        return out
+        return tree_pairs(self.current, root, key, self._counter("name tree" if key == "Names" else "number tree"))
 
     def _filter(self, holder: PdfDictionary, name: str, key: str,
                 drop: Callable[[PdfObject, PdfObject], bool]) -> bool:
@@ -584,6 +561,33 @@ class Arranger:
                 elif isinstance(kids, PdfDictionary):
                     stack.append(d["K"])
         return None
+
+
+def tree_pairs(current: Callable[[PdfObject | None], PdfObject], root: PdfObject | None, key: str,
+               count: Callable[[], None]) -> list[tuple[PdfObject, PdfObject]]:
+    """The keys and values of a name tree (``key`` is "Names") or a number tree ("Nums"), all of them (7.9.6)."""
+    out: list[tuple[PdfObject, PdfObject]] = []
+    stack = [root]
+    seen: set[int] = set()
+    while stack:
+        entry = stack.pop()
+        if isinstance(entry, PdfReference):
+            if entry.number in seen:
+                continue
+            seen.add(entry.number)
+        node = current(entry)
+        if not isinstance(node, PdfDictionary):
+            continue
+        pairs, kids = current(node.get(key)), current(node.get("Kids"))
+        if isinstance(pairs, PdfArray):
+            for i in range(0, len(pairs) - 1, 2):
+                count()
+                out.append((pairs[i], pairs[i + 1]))
+        if isinstance(kids, PdfArray):
+            for kid in reversed(kids):
+                count()
+                stack.append(kid)
+    return out
 
 
 def _written(kids: "list[_Node | PdfObject]") -> PdfArray:

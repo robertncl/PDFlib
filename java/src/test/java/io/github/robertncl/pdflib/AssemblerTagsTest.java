@@ -12,6 +12,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
@@ -77,7 +78,7 @@ class AssemblerTagsTest {
     }
 
     /** An element as its type, =role, #ID and what is in it: a page and an MCID, or @ for an object. */
-    private static String shown(StructureKid kid) {
+    static String shown(StructureKid kid) {
         if (kid instanceof StructureContent content) {
             return content.page() + "." + content.mcid() + (content.form() != 0 ? "x" : "");
         }
@@ -89,7 +90,7 @@ class AssemblerTagsTest {
                 + e.kids().stream().map(AssemblerTagsTest::shown).collect(Collectors.joining(" ", "[", "]"));
     }
 
-    private static String tree(PdfReader reader) {
+    static String tree(PdfReader reader) {
         return reader.getStructure().stream().map(AssemblerTagsTest::shown).collect(Collectors.joining(" "));
     }
 
@@ -116,39 +117,54 @@ class AssemblerTagsTest {
         return (int) ((PdfInteger) obj).getValue();
     }
 
-    private record Kid(PdfReference element, PdfObject above) {
+    private record Kid(PdfReference element, PdfObject above, PdfObject page) {
+    }
+
+    /** The keys and values of a number tree. */
+    private static List<PdfObject> numbers(PdfReader reader, PdfObject tree) {
+        PdfDictionary node = dictionary(reader, tree);
+        List<PdfObject> all = new ArrayList<>(list(reader.resolve(node.get("Nums"))));
+        all.removeIf(item -> item == PdfNull.INSTANCE);
+        if (reader.resolve(node.get("Kids")) instanceof PdfArray kids) {
+            kids.forEach(kid -> all.addAll(numbers(reader, kid)));
+        }
+        return all;
     }
 
     /** Every content's element is the one that the parent tree has for it, and everything there is reachable. */
-    private static void check(PdfReader reader) {
+    static void check(PdfReader reader) {
         PdfDictionary root = root(reader);
-        PdfArray nums = (PdfArray) dictionary(reader, root.get("ParentTree")).get("Nums");
+        List<PdfObject> nums = numbers(reader, root.get("ParentTree"));
         TreeMap<Integer, PdfObject> parents = new TreeMap<>();
         TreeMap<Integer, PdfObject> found = new TreeMap<>();
         for (int i = 0; i < nums.size(); i += 2) {
             assertTrue(parents.isEmpty() || parents.lastKey() < number(nums.get(i)));
-            parents.put(number(nums.get(i)), nums.get(i + 1));
-            found.put(number(nums.get(i)), nums.get(i + 1) instanceof PdfArray entry
+            PdfObject value = reader.resolve(nums.get(i + 1)) instanceof PdfArray entry ? entry : nums.get(i + 1);
+            parents.put(number(nums.get(i)), value);
+            found.put(number(nums.get(i)), value instanceof PdfArray entry
                     ? new PdfArray(Collections.nCopies(entry.size(), PdfNull.INSTANCE)) : PdfNull.INSTANCE);
         }
         assertTrue(number(root.get("ParentTreeNextKey")) > parents.lastKey());
         ArrayDeque<Kid> stack = new ArrayDeque<>();
-        list(root.get("K")).forEach(kid -> stack.push(new Kid((PdfReference) kid, reader.getCatalog().get("StructTreeRoot"))));
+        list(root.get("K")).forEach(kid -> stack.push(new Kid((PdfReference) kid, reader.getCatalog().get("StructTreeRoot"), null)));
         while (!stack.isEmpty()) {
             Kid next = stack.pop();
             PdfDictionary element = dictionary(reader, next.element());
             assertEquals(next.above(), element.get("P"));
-            for (PdfObject kid : list(element.get("K"))) {
+            PdfObject page = element.containsKey("Pg") ? element.get("Pg") : next.page();
+            PdfObject kids = reader.resolve(element.get("K")) instanceof PdfArray array ? array : element.get("K");
+            for (PdfObject kid : list(kids)) {
                 if (kid instanceof PdfReference ref) {
-                    stack.push(new Kid(ref, next.element()));
+                    stack.push(new Kid(ref, next.element(), page));
                 } else if (kid instanceof PdfInteger mcid) {
-                    int key = number(dictionary(reader, element.get("Pg")).get("StructParents"));
+                    int key = number(dictionary(reader, page).get("StructParents"));
                     ((PdfArray) found.get(key)).set(number(mcid), next.element());
                 } else if (((PdfDictionary) kid).containsKey("Obj")) {
                     found.put(number(dictionary(reader, ((PdfDictionary) kid).get("Obj")).get("StructParent")), next.element());
                 } else {
                     PdfDictionary content = (PdfDictionary) kid;
-                    PdfDictionary holder = dictionary(reader, content.get(content.containsKey("Stm") ? "Stm" : "Pg"));
+                    PdfDictionary holder = dictionary(reader, content.containsKey("Stm") ? content.get("Stm")
+                            : content.containsKey("Pg") ? content.get("Pg") : page);
                     ((PdfArray) found.get(number(holder.get("StructParents")))).set(number(content.get("MCID")), next.element());
                 }
             }

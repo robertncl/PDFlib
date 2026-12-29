@@ -942,6 +942,16 @@ def _write_outline(writer: PdfWriter, items: Sequence[Any], destination: Callabl
     its children. Items have ``title``, ``open`` and ``children``;
     ``destination`` gives each one's destination, or None for none."""
     root = writer.reserve()
+    refs, total = _write_outline_items(writer, items, destination, root)
+    writer.set(root, {"Type": PdfName("Outlines"), "First": refs[0], "Last": refs[-1], "Count": total})
+    return root
+
+
+def _write_outline_items(writer: Any, items: Sequence[Any], destination: Callable[[Any], list | None], root: PdfReference,
+                         before: PdfReference | None = None, after: PdfReference | None = None) -> tuple[
+                             list[PdfReference], int]:
+    """Write items at the top of an outline, between two that it has. Returns their
+    references, and how many items they show."""
     # (item, its reference, its parent's, its siblings, its place among them), each before its children
     order: list[tuple[Any, PdfReference, PdfReference, Sequence[Any], int]] = []
     stack = [(items[i], root, items, i) for i in reversed(range(len(items)))]
@@ -967,10 +977,13 @@ def _write_outline(writer: PdfWriter, items: Sequence[Any], destination: Callabl
         if times.get(key, 0) > 1 and key not in titles:
             titles[key] = writer.add(PdfString.text(item.title))
         entry: dict = {"Title": titles.get(key) or PdfString.text(item.title), "Parent": parent}
-        if index > 0:
-            entry["Prev"] = refs[id(siblings[index - 1])]
-        if index + 1 < len(siblings):
-            entry["Next"] = refs[id(siblings[index + 1])]
+        top = siblings is items
+        prev = refs[id(siblings[index - 1])] if index > 0 else before if top else None
+        following = refs[id(siblings[index + 1])] if index + 1 < len(siblings) else after if top else None
+        if prev is not None:
+            entry["Prev"] = prev
+        if following is not None:
+            entry["Next"] = following
         if item.children:
             entry["First"] = refs[id(item.children[0])]
             entry["Last"] = refs[id(item.children[-1])]
@@ -979,10 +992,7 @@ def _write_outline(writer: PdfWriter, items: Sequence[Any], destination: Callabl
         if dest is not None:
             entry["Dest"] = dest
         writer.set(ref, entry)
-    total = sum(1 + (visible[id(b)] if b.open else 0) for b in items)
-    writer.set(root, {"Type": PdfName("Outlines"), "First": refs[id(items[0])],
-                      "Last": refs[id(items[-1])], "Count": total})
-    return root
+    return [refs[id(item)] for item in items], sum(1 + (visible[id(b)] if b.open else 0) for b in items)
 
 
 def _check_size(size: float) -> None:

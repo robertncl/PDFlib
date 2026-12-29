@@ -617,6 +617,26 @@ final class Forms {
         PdfReference reserve();
 
         void set(PdfReference ref, PdfObject obj);
+
+        /** Those of a new file. */
+        static Objects of(PdfWriter writer) {
+            return new Objects() {
+                @Override
+                public PdfReference add(PdfObject obj) {
+                    return writer.add(obj);
+                }
+
+                @Override
+                public PdfReference reserve() {
+                    return writer.reserve();
+                }
+
+                @Override
+                public void set(PdfReference ref, PdfObject obj) {
+                    writer.set(ref, obj);
+                }
+            };
+        }
     }
 
     /** The fonts of the form's default resources (DR): resource name and font object, by font name. */
@@ -630,6 +650,11 @@ final class Forms {
             this.add = add;
             this.embedded = embedded;
             this.taken = new HashSet<>(taken);
+        }
+
+        /** Says that other fonts of the form have these names. */
+        void reserve(Set<String> names) {
+            taken.addAll(names);
         }
 
         Object[] use(Font font) {

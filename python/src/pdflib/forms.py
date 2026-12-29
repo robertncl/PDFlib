@@ -642,6 +642,10 @@ class _FieldFonts:
         self._taken = set(taken or {})  # resource names: the edited file's, and those of embedded fonts
         self.used: dict[str | TrueTypeFont, tuple[str, PdfReference]] = {}
 
+    def reserve(self, names: Iterable[str]) -> None:
+        """Say that other fonts of the form have these names."""
+        self._taken.update(names)
+
     def use(self, font: StandardFont | TrueTypeFont) -> tuple[str, PdfReference]:
         key = font if isinstance(font, TrueTypeFont) else font.name
         entry = self.used.get(key)
