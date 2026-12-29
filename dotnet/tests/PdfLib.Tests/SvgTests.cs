@@ -164,6 +164,6 @@ public class SvgTests
         Assert.Contains(Svg.MaxWork.ToString(), Assert.ThrowsAny<ArgumentException>(() => new Svg(many)).Message);
         Assert.True(watch.Elapsed.TotalSeconds < 10);
         // References are still found where they end: at most 11 characters after the ampersand.
-        Assert.Equal("A<A&#00000000065;&;&x<>", Svg.Entities("&#x000041;&lt;&#0000000065;&#00000000065;&;&x<>"));
+        Assert.Equal("A<A&#00000000065;&;&x<>", Xml.Entities("&#x000041;&lt;&#0000000065;&#00000000065;&;&x<>"));
     }
 }

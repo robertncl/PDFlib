@@ -45,6 +45,8 @@ import math
 import os
 from typing import TYPE_CHECKING
 
+from . import _xml
+from ._xml import HEX as _HEX, WS as _WS, Node as _Node, lower as _lower
 from .fonts import standard_font
 from .graphics import Gradient, LinearGradient, Matrix, RadialGradient, Shape, multiply
 from .images import Image
@@ -55,7 +57,7 @@ if TYPE_CHECKING:
 __all__ = ["Svg"]
 
 #: The deepest element nesting read, and drawn (``use`` included).
-MAX_DEPTH = 128
+MAX_DEPTH = _xml.MAX_DEPTH
 #: The longest chain of ``use`` elements followed.
 MAX_USE_DEPTH = 32
 #: The most work one drawing may take: elements, characters of attributes and text, and style rules tried.
@@ -63,8 +65,6 @@ MAX_WORK = 50_000_000
 
 _IDENTITY: Matrix = (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
 _KAPPA = 4 * (math.sqrt(2) - 1) / 3
-_WS = " \t\n\r"
-_HEX = "0123456789abcdefABCDEF"
 
 # The CSS named colors (CSS Color Module Level 4, 6.1).
 _NAMED_TEXT = (
@@ -116,218 +116,6 @@ _PATH_ARGS = {"M": 2, "L": 2, "H": 1, "V": 1, "C": 6, "S": 4, "Q": 4, "T": 2, "A
 _SHAPES = ("rect", "circle", "ellipse", "line", "polyline", "polygon", "path")
 # What is drawn where it is; everything else (defs, symbol, gradients, clipPath, style...) only where it is used.
 _DRAWN = {"g", "a", "switch", "svg", "use", "text", "image", *_SHAPES}
-
-
-def _lower(text: str) -> str:
-    """ASCII lowercase, the same in every language."""
-    return "".join(chr(ord(c) + 32) if "A" <= c <= "Z" else c for c in text)
-
-
-def _error(message: str) -> ValueError:
-    return ValueError(f"the SVG is not well-formed: {message}")
-
-
-# -- XML ---------------------------------------------------------------------------
-
-
-class _Node:
-    __slots__ = ("_classes", "attrs", "children", "kids", "name", "parent")
-
-    def __init__(self, name: str, attrs: dict[str, str]) -> None:
-        self.name = name
-        self.attrs = attrs
-        self.children: list[_Node | str] = []  # elements and text, in order
-        self.kids: list[_Node] = []  # the elements alone
-        self.parent: _Node | None = None
-        self._classes: dict[str, None] | None = None
-
-    def classes(self) -> dict[str, None]:
-        """The names in its class attribute, each once."""
-        if self._classes is None:
-            self._classes = dict.fromkeys(c for c in self.attrs.get("class", "").split(" ") if c)
-        return self._classes
-
-    def elements(self) -> list[_Node]:
-        return self.kids
-
-    def text(self) -> str:
-        return "".join(c for c in self.children if isinstance(c, str))
-
-
-def _decode_bytes(data: bytes) -> str:
-    try:
-        if data.startswith(b"\xef\xbb\xbf"):
-            return data[3:].decode("utf-8")
-        if data.startswith(b"\xfe\xff"):
-            return data[2:].decode("utf-16-be")
-        if data.startswith(b"\xff\xfe"):
-            return data[2:].decode("utf-16-le")
-        if data.startswith(b"<?xml"):
-            end = data.find(b"?>")
-            declaration = _lower(data[:max(end, 0)].decode("latin-1"))
-            for quote in ('"', "'"):
-                at = declaration.find("encoding=" + quote)
-                if at >= 0:
-                    close = declaration.find(quote, at + 10)
-                    name = declaration[at + 10:close if close >= 0 else len(declaration)]
-                    if name in ("iso-8859-1", "latin1", "latin-1", "us-ascii", "ascii"):
-                        return data.decode("latin-1")
-                    if name not in ("utf-8", "utf8"):
-                        raise ValueError(f"the SVG's encoding {name!r} is not supported: use UTF-8")
-        return data.decode("utf-8")
-    except UnicodeDecodeError:
-        raise ValueError("the SVG is not valid UTF-8 or UTF-16") from None
-
-
-_PREDEFINED = {"lt": "<", "gt": ">", "amp": "&", "quot": '"', "apos": "'"}
-
-
-def _entities(text: str) -> str:
-    """Replace the predefined entities and character references (XML 1.0, 4.1
-    and 4.6); anything else is left as it is."""
-    if "&" not in text:
-        return text
-    out = []
-    pos = 0
-    while True:
-        at = text.find("&", pos)
-        if at < 0:
-            out.append(text[pos:])
-            return "".join(out)
-        out.append(text[pos:at])
-        end = text.find(";", at, at + 13)
-        name = text[at + 1:end] if end > 0 else ""
-        value = _PREDEFINED.get(name)
-        if value is None and len(name) > 1 and name[0] == "#":
-            hexadecimal = name[1] in "xX"
-            digits = name[2:] if hexadecimal else name[1:]
-            if digits and all(c in (_HEX if hexadecimal else "0123456789") for c in digits):
-                code = int(digits, 16 if hexadecimal else 10)
-                if 0 < code <= 0x10FFFF and not 0xD800 <= code <= 0xDFFF:
-                    value = chr(code)
-        if value is None:
-            out.append("&")
-            pos = at + 1
-        else:
-            out.append(value)
-            pos = end + 1
-
-
-def _parse_xml(text: str) -> _Node:
-    """The document element, read by a small XML parser: no DTD is read and no
-    entities but the predefined ones are expanded."""
-    stack: list[_Node] = []
-    root: _Node | None = None
-    pos, n = 0, len(text)
-    while pos < n:
-        lt = text.find("<", pos)
-        if lt < 0:
-            lt = n
-        if lt > pos:
-            if stack:
-                stack[-1].children.append(_entities(text[pos:lt]))
-            pos = lt
-            continue
-        if text.startswith("<?", pos):
-            end = text.find("?>", pos)
-            if end < 0:
-                raise _error("an unclosed processing instruction")
-            pos = end + 2
-        elif text.startswith("<!--", pos):
-            end = text.find("-->", pos + 4)
-            if end < 0:
-                raise _error("an unclosed comment")
-            pos = end + 3
-        elif text.startswith("<![CDATA[", pos):
-            end = text.find("]]>", pos)
-            if end < 0:
-                raise _error("an unclosed CDATA section")
-            if stack:
-                stack[-1].children.append(text[pos + 9:end])
-            pos = end + 3
-        elif text.startswith("<!", pos):  # a DOCTYPE: its internal subset is skipped, not read
-            end = text.find(">", pos)
-            bracket = text.find("[", pos, max(end, pos))
-            if bracket >= 0:
-                close = text.find("]", bracket)
-                end = text.find(">", close) if close >= 0 else -1
-            if end < 0:
-                raise _error("an unclosed declaration")
-            pos = end + 1
-        elif text.startswith("</", pos):
-            end = text.find(">", pos)
-            if end < 0:
-                raise _error("an unclosed end tag")
-            name = text[pos + 2:end].strip(_WS)
-            if not stack or stack[-1].name != name[name.rfind(":") + 1:]:
-                raise _error(f"</{name}> does not close the open element")
-            stack.pop()
-            pos = end + 1
-        else:
-            if root is not None and not stack:
-                raise _error("more than one document element")
-            node, empty, pos = _start_tag(text, pos + 1)
-            if stack:
-                stack[-1].children.append(node)
-                stack[-1].kids.append(node)
-                node.parent = stack[-1]
-            else:
-                root = node
-            if not empty:
-                if len(stack) >= MAX_DEPTH:
-                    raise ValueError(f"the SVG nests elements more than {MAX_DEPTH} deep")
-                stack.append(node)
-    if root is None:
-        raise _error("no document element")
-    if stack:
-        raise _error("the document ends inside an element")
-    if root.name != "svg":
-        raise ValueError(f"the document element is <{root.name}>, not <svg>")
-    return root
-
-
-def _start_tag(text: str, pos: int) -> tuple[_Node, bool, int]:
-    """A start tag's element, whether it is empty (``/>``), and where it ends."""
-    n = len(text)
-    start = pos
-    while pos < n and text[pos] not in _WS and text[pos] not in "/>":
-        pos += 1
-    name = text[start:pos]
-    if not name:
-        raise _error("a tag without a name")
-    attrs: dict[str, str] = {}
-    while True:
-        while pos < n and text[pos] in _WS:
-            pos += 1
-        if pos >= n:
-            raise _error(f"an unclosed <{name}> tag")
-        if text[pos] == ">":
-            return _Node(name[name.rfind(":") + 1:], attrs), False, pos + 1
-        if text.startswith("/>", pos):
-            return _Node(name[name.rfind(":") + 1:], attrs), True, pos + 2
-        start = pos
-        while pos < n and text[pos] not in _WS and text[pos] not in "=/>":
-            pos += 1
-        key = text[start:pos]
-        while pos < n and text[pos] in _WS:
-            pos += 1
-        if not key or pos >= n or text[pos] != "=":
-            raise _error(f"an attribute without a value in <{name}>")
-        pos += 1
-        while pos < n and text[pos] in _WS:
-            pos += 1
-        if pos >= n or text[pos] not in "\"'":
-            raise _error(f"an unquoted attribute in <{name}>")
-        end = text.find(text[pos], pos + 1)
-        if end < 0:
-            raise _error(f"an unclosed attribute in <{name}>")
-        value = _entities(text[pos + 1:end].replace("\t", " ").replace("\n", " ").replace("\r", " "))
-        pos = end + 1
-        colon = key.find(":")
-        if colon < 0:
-            attrs.setdefault(key, value)
-        elif key[colon + 1:] == "href" and "href" not in attrs:  # xlink:href
-            attrs["href"] = value
 
 
 # -- numbers, lengths and colors -------------------------------------------------------
@@ -1012,8 +800,10 @@ class Svg:
     point."""
 
     def __init__(self, data: str | bytes) -> None:
-        text = _decode_bytes(data) if isinstance(data, (bytes, bytearray)) else str(data)
-        self._root = _parse_xml(text)
+        text = _xml.decode(bytes(data), "the SVG") if isinstance(data, (bytes, bytearray)) else str(data)
+        self._root = _xml.parse(text, "the SVG")
+        if self._root.name != "svg":
+            raise ValueError(f"the document element is <{self._root.name}>, not <svg>")
         self._ids: dict[str, _Node] = {}
         self._rules: list[_Rule] = []
         stack = [self._root]

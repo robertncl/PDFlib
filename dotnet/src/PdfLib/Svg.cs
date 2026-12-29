@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text;
+using static PdfLib.Xml;
 
 namespace PdfLib;
 
@@ -32,7 +33,7 @@ namespace PdfLib;
 public sealed class Svg
 {
     /// <summary>The deepest element nesting read, and drawn (<c>use</c> included).</summary>
-    public const int MaxDepth = 128;
+    public const int MaxDepth = Xml.MaxDepth;
 
     /// <summary>The longest chain of <c>use</c> elements followed.</summary>
     public const int MaxUseDepth = 32;
@@ -42,8 +43,6 @@ public sealed class Svg
 
     private static readonly double[] Identity = { 1, 0, 0, 1, 0, 0 };
     private static readonly double Kappa = 4 * (Math.Sqrt(2) - 1) / 3;
-    private const string Ws = " \t\n\r";
-    private const string Hex = "0123456789abcdefABCDEF";
 
     private const string NamedText =
         "aliceblue:f0f8ff antiquewhite:faebd7 aqua:00ffff aquamarine:7fffd4 azure:f0ffff beige:f5f5dc "
@@ -123,49 +122,11 @@ public sealed class Svg
 
     // -- small helpers -------------------------------------------------------------
 
-    internal static string Lower(string text)
-    {
-        StringBuilder? sb = null;
-        for (int i = 0; i < text.Length; i++)
-        {
-            char c = text[i];
-            if (c is >= 'A' and <= 'Z')
-            {
-                sb ??= new StringBuilder(text);
-                sb[i] = (char)(c + 32);
-            }
-        }
-        return sb?.ToString() ?? text;
-    }
-
-    internal static string Strip(string text, string chars = Ws)
-    {
-        int start = 0;
-        int end = text.Length;
-        while (start < end && chars.Contains(text[start]))
-        {
-            start++;
-        }
-        while (end > start && chars.Contains(text[end - 1]))
-        {
-            end--;
-        }
-        return text[start..end];
-    }
-
-    private static List<string> Words(string text) => text.Split(' ').Where(p => p.Length > 0).ToList();
-
-    private static ArgumentException Error(string message) => new($"the SVG is not well-formed: {message}");
-
     private static bool Finite(params double[] values) => values.All(double.IsFinite);
-
-    private static bool IsWs(char c) => c is ' ' or '\t' or '\n' or '\r';
 
     private static bool Starts(string text, string prefix) => text.StartsWith(prefix, StringComparison.Ordinal);
 
     private static bool Ends(string text, string suffix) => text.EndsWith(suffix, StringComparison.Ordinal);
-
-    private static int Find(string text, string value, int from = 0) => text.IndexOf(value, from, StringComparison.Ordinal);
 
     /// <summary>The number of code points, a surrogate pair being one.</summary>
     private static long CodePoints(string text)
@@ -180,368 +141,6 @@ public sealed class Svg
             }
         }
         return count;
-    }
-
-    // -- XML -----------------------------------------------------------------------
-
-    internal sealed class Node
-    {
-        internal readonly string Name;
-        internal readonly Dictionary<string, string> Attrs = new(StringComparer.Ordinal);
-        internal readonly List<KeyValuePair<string, string>> AttrList = new(); // in document order
-        internal readonly List<object> Children = new(); // elements and text, in order
-        internal readonly List<Node> Kids = new(); // the elements alone
-        internal Node? Parent;
-        internal int Index;
-        internal bool BadUse;
-        internal bool ImageRead;
-        internal Image? Image;
-
-        internal Node(string name) => Name = name;
-
-        /// <summary>The names in its class attribute, each once, in order.</summary>
-        internal List<string> Classes => _classes ??= Words(Attr("class", "")).Distinct(StringComparer.Ordinal).ToList();
-
-        internal bool HasClasses(List<string> names) =>
-            names.TrueForAll((_classSet ??= new HashSet<string>(Classes, StringComparer.Ordinal)).Contains);
-
-        private List<string>? _classes;
-        private HashSet<string>? _classSet;
-
-        internal void Add(string key, string value)
-        {
-            Attrs[key] = value;
-            AttrList.Add(new(key, value));
-        }
-
-        internal string Text() => string.Concat(Children.OfType<string>());
-
-        internal string Attr(string key, string fallback) => Attrs.TryGetValue(key, out string? v) ? v : fallback;
-
-        internal string? Get(string key) => Attrs.TryGetValue(key, out string? v) ? v : null;
-    }
-
-    private static string Decode(byte[] data, Encoding encoding, int offset)
-    {
-        try
-        {
-            return encoding.GetString(data, offset, data.Length - offset);
-        }
-        catch (DecoderFallbackException)
-        {
-            throw new ArgumentException("the SVG is not valid UTF-8 or UTF-16");
-        }
-    }
-
-    private static bool StartsWith(byte[] data, params int[] prefix) =>
-        data.Length >= prefix.Length && prefix.Select((b, i) => data[i] == b).All(x => x);
-
-    internal static string DecodeBytes(byte[] data)
-    {
-        var utf8 = new UTF8Encoding(false, true);
-        if (StartsWith(data, 0xEF, 0xBB, 0xBF))
-        {
-            return Decode(data, utf8, 3);
-        }
-        if (StartsWith(data, 0xFE, 0xFF))
-        {
-            return Decode(data, new UnicodeEncoding(true, false, true), 2);
-        }
-        if (StartsWith(data, 0xFF, 0xFE))
-        {
-            return Decode(data, new UnicodeEncoding(false, false, true), 2);
-        }
-        if (StartsWith(data, '<', '?', 'x', 'm', 'l'))
-        {
-            int end = Parser.IndexOf(data, new[] { (byte)'?', (byte)'>' }, 0);
-            string declaration = Lower(Encoding.Latin1.GetString(data, 0, Math.Max(end, 0)));
-            foreach (string quote in new[] { "\"", "'" })
-            {
-                int at = Find(declaration, "encoding=" + quote);
-                if (at >= 0)
-                {
-                    int close = Find(declaration, quote, at + 10);
-                    string name = declaration[(at + 10)..(close >= 0 ? close : declaration.Length)];
-                    if (name is "iso-8859-1" or "latin1" or "latin-1" or "us-ascii" or "ascii")
-                    {
-                        return Encoding.Latin1.GetString(data);
-                    }
-                    if (name is not ("utf-8" or "utf8"))
-                    {
-                        throw new ArgumentException($"the SVG's encoding '{name}' is not supported: use UTF-8");
-                    }
-                }
-            }
-        }
-        return Decode(data, utf8, 0);
-    }
-
-    private static string? Predefined(string name) => name switch
-    {
-        "lt" => "<",
-        "gt" => ">",
-        "amp" => "&",
-        "quot" => "\"",
-        "apos" => "'",
-        _ => null,
-    };
-
-    /// <summary>Replaces the predefined entities and character references; anything else is left as it is.</summary>
-    internal static string Entities(string text)
-    {
-        if (!text.Contains('&'))
-        {
-            return text;
-        }
-        var sb = new StringBuilder();
-        int pos = 0;
-        while (true)
-        {
-            int at = text.IndexOf('&', pos);
-            if (at < 0)
-            {
-                sb.Append(text, pos, text.Length - pos);
-                return sb.ToString();
-            }
-            sb.Append(text, pos, at - pos);
-            int end = text.IndexOf(';', at, Math.Min(13, text.Length - at));
-            string name = end > 0 ? text[(at + 1)..end] : "";
-            string? value = Predefined(name);
-            if (value is null && name.Length > 1 && name[0] == '#')
-            {
-                bool hexadecimal = name[1] is 'x' or 'X';
-                string digits = hexadecimal ? name[2..] : name[1..];
-                if (digits.Length > 0 && digits.All(c => (hexadecimal ? Hex : "0123456789").Contains(c)))
-                {
-                    long code = hexadecimal ? Convert.ToInt64(digits, 16) : long.Parse(digits, CultureInfo.InvariantCulture);
-                    if (code > 0 && code <= 0x10FFFF && !(code >= 0xD800 && code <= 0xDFFF))
-                    {
-                        value = char.ConvertFromUtf32((int)code);
-                    }
-                }
-            }
-            if (value is null)
-            {
-                sb.Append('&');
-                pos = at + 1;
-            }
-            else
-            {
-                sb.Append(value);
-                pos = end + 1;
-            }
-        }
-    }
-
-    private static string LocalName(string name) => name[(name.LastIndexOf(':') + 1)..];
-
-    private static Node ParseXml(string text, List<Node> all)
-    {
-        var stack = new List<Node>();
-        Node? root = null;
-        int pos = 0;
-        int n = text.Length;
-        while (pos < n)
-        {
-            int lt = text.IndexOf('<', pos);
-            if (lt < 0)
-            {
-                lt = n;
-            }
-            if (lt > pos)
-            {
-                if (stack.Count > 0)
-                {
-                    stack[^1].Children.Add(Entities(text[pos..lt]));
-                }
-                pos = lt;
-                continue;
-            }
-            if (string.CompareOrdinal(text, pos, "<?", 0, 2) == 0)
-            {
-                int end = Find(text, "?>", pos);
-                if (end < 0)
-                {
-                    throw Error("an unclosed processing instruction");
-                }
-                pos = end + 2;
-            }
-            else if (string.CompareOrdinal(text, pos, "<!--", 0, 4) == 0)
-            {
-                int end = Find(text, "-->", pos + 4);
-                if (end < 0)
-                {
-                    throw Error("an unclosed comment");
-                }
-                pos = end + 3;
-            }
-            else if (string.CompareOrdinal(text, pos, "<![CDATA[", 0, 9) == 0)
-            {
-                int end = Find(text, "]]>", pos);
-                if (end < 0)
-                {
-                    throw Error("an unclosed CDATA section");
-                }
-                if (stack.Count > 0)
-                {
-                    stack[^1].Children.Add(text[(pos + 9)..end]);
-                }
-                pos = end + 3;
-            }
-            else if (string.CompareOrdinal(text, pos, "<!", 0, 2) == 0)
-            {
-                // A DOCTYPE: its internal subset is skipped, not read.
-                int end = text.IndexOf('>', pos);
-                int bracket = end < 0 ? -1 : text.IndexOf('[', pos, end - pos);
-                if (bracket >= 0)
-                {
-                    int close = text.IndexOf(']', bracket);
-                    end = close >= 0 ? text.IndexOf('>', close) : -1;
-                }
-                if (end < 0)
-                {
-                    throw Error("an unclosed declaration");
-                }
-                pos = end + 1;
-            }
-            else if (string.CompareOrdinal(text, pos, "</", 0, 2) == 0)
-            {
-                int end = text.IndexOf('>', pos);
-                if (end < 0)
-                {
-                    throw Error("an unclosed end tag");
-                }
-                string name = Strip(text[(pos + 2)..end]);
-                if (stack.Count == 0 || stack[^1].Name != LocalName(name))
-                {
-                    throw Error($"</{name}> does not close the open element");
-                }
-                stack.RemoveAt(stack.Count - 1);
-                pos = end + 1;
-            }
-            else
-            {
-                if (root is not null && stack.Count == 0)
-                {
-                    throw Error("more than one document element");
-                }
-                Node node = StartTag(text, pos + 1, out bool empty, out pos);
-                node.Index = all.Count;
-                all.Add(node);
-                if (stack.Count > 0)
-                {
-                    stack[^1].Children.Add(node);
-                    stack[^1].Kids.Add(node);
-                    node.Parent = stack[^1];
-                }
-                else
-                {
-                    root = node;
-                }
-                if (!empty)
-                {
-                    if (stack.Count >= MaxDepth)
-                    {
-                        throw new ArgumentException($"the SVG nests elements more than {MaxDepth} deep");
-                    }
-                    stack.Add(node);
-                }
-            }
-        }
-        if (root is null)
-        {
-            throw Error("no document element");
-        }
-        if (stack.Count > 0)
-        {
-            throw Error("the document ends inside an element");
-        }
-        if (root.Name != "svg")
-        {
-            throw new ArgumentException($"the document element is <{root.Name}>, not <svg>");
-        }
-        return root;
-    }
-
-    private static Node StartTag(string text, int pos, out bool empty, out int endPos)
-    {
-        int n = text.Length;
-        int start = pos;
-        while (pos < n && !IsWs(text[pos]) && text[pos] != '/' && text[pos] != '>')
-        {
-            pos++;
-        }
-        string name = text[start..pos];
-        if (name.Length == 0)
-        {
-            throw Error("a tag without a name");
-        }
-        var node = new Node(LocalName(name));
-        while (true)
-        {
-            while (pos < n && IsWs(text[pos]))
-            {
-                pos++;
-            }
-            if (pos >= n)
-            {
-                throw Error($"an unclosed <{name}> tag");
-            }
-            if (text[pos] == '>')
-            {
-                empty = false;
-                endPos = pos + 1;
-                return node;
-            }
-            if (pos + 1 < n && text[pos] == '/' && text[pos + 1] == '>')
-            {
-                empty = true;
-                endPos = pos + 2;
-                return node;
-            }
-            start = pos;
-            while (pos < n && !IsWs(text[pos]) && text[pos] is not ('=' or '/' or '>'))
-            {
-                pos++;
-            }
-            string key = text[start..pos];
-            while (pos < n && IsWs(text[pos]))
-            {
-                pos++;
-            }
-            if (key.Length == 0 || pos >= n || text[pos] != '=')
-            {
-                throw Error($"an attribute without a value in <{name}>");
-            }
-            pos++;
-            while (pos < n && IsWs(text[pos]))
-            {
-                pos++;
-            }
-            if (pos >= n || text[pos] is not ('"' or '\''))
-            {
-                throw Error($"an unquoted attribute in <{name}>");
-            }
-            int end = text.IndexOf(text[pos], pos + 1);
-            if (end < 0)
-            {
-                throw Error($"an unclosed attribute in <{name}>");
-            }
-            string value = Entities(text[(pos + 1)..end].Replace('\t', ' ').Replace('\n', ' ').Replace('\r', ' '));
-            pos = end + 1;
-            int colon = key.IndexOf(':');
-            if (colon < 0)
-            {
-                if (!node.Attrs.ContainsKey(key))
-                {
-                    node.Add(key, value);
-                }
-            }
-            else if (key[(colon + 1)..] == "href" && !node.Attrs.ContainsKey("href"))
-            {
-                node.Add("href", value); // xlink:href
-            }
-        }
     }
 
     // -- numbers, lengths and colors -------------------------------------------------
@@ -1657,17 +1256,22 @@ public sealed class Svg
     private readonly Dictionary<string, Node> _ids = new(StringComparer.Ordinal);
     private readonly List<Rule> _rules = new();
     private readonly Dictionary<string, List<Rule>> _buckets = new(StringComparer.Ordinal);
+    private readonly HashSet<int> _badUses = new(); // by index: the use elements of themselves
+    private readonly Dictionary<int, Image?> _images = new(); // by index: the images read
 
     /// <summary>Reads an SVG document from its bytes (UTF-8, UTF-16 with a byte order mark, or ISO-8859-1 if declared).</summary>
-    public Svg(byte[] data) : this(DecodeBytes(data))
+    public Svg(byte[] data) : this(Xml.Decode(data, "the SVG"))
     {
     }
 
     /// <summary>Reads an SVG document from text.</summary>
     public Svg(string text)
     {
-        var all = new List<Node>();
-        _root = ParseXml(text, all);
+        _root = Xml.Parse(text, "the SVG");
+        if (_root.Name != "svg")
+        {
+            throw new ArgumentException($"the document element is <{_root.Name}>, not <svg>");
+        }
         var stack = new Stack<Node>();
         stack.Push(_root);
         while (stack.Count > 0) // document order, for the first of each id
@@ -1800,7 +1404,7 @@ public sealed class Svg
         {
             result.Add((kid, depth));
         }
-        if (node.Name == "use" && !node.BadUse && depth < MaxUseDepth && Target(node) is { } t)
+        if (node.Name == "use" && !_badUses.Contains(node.Index) && depth < MaxUseDepth && Target(node) is { } t)
         {
             result.Add((t, depth + 1));
         }
@@ -1825,7 +1429,7 @@ public sealed class Svg
                 {
                     if (ancestor == t)
                     {
-                        node.BadUse = true;
+                        _badUses.Add(node.Index);
                         break;
                     }
                 }
@@ -2362,7 +1966,7 @@ public sealed class Svg
         private void Use(Node node, Style s, Context ctx)
         {
             Node? t = _svg.Target(node);
-            if (t is null || node.BadUse || ctx.Uses >= MaxUseDepth)
+            if (t is null || _svg._badUses.Contains(node.Index) || ctx.Uses >= MaxUseDepth)
             {
                 return;
             }
@@ -3164,12 +2768,10 @@ public sealed class Svg
             {
                 return;
             }
-            if (!node.ImageRead)
+            if (!_svg._images.TryGetValue(node.Index, out Image? image))
             {
-                node.Image = DataImage(node.Attr("href", ""));
-                node.ImageRead = true;
+                image = _svg._images[node.Index] = DataImage(node.Attr("href", ""));
             }
-            Image? image = node.Image;
             if (image is null)
             {
                 return;
