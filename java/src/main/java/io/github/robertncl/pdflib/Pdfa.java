@@ -220,6 +220,29 @@ final class Pdfa {
                 .put("DestOutputProfile", profile);
     }
 
+    /** The actions that PDF/A allows (ISO 19005-2, 6.5.1); of the commands, all but Print. */
+    private static final List<String> ACTIONS = List.of("GoTo", "GoToR", "URI", "SubmitForm", "Named");
+
+    /** Throws IllegalStateException if the document does what PDF/A does not allow; {@code actions} are its own and its bookmarks'. */
+    static void checkActions(boolean scripts, List<Page> pages, List<Action> actions) {
+        if (scripts) {
+            throw new IllegalStateException("PDF/A does not allow scripts");
+        }
+        if (pages.stream().anyMatch(page -> page.getOnOpen() != null || page.getOnClose() != null)) {
+            throw new IllegalStateException("PDF/A does not allow actions for opening and closing a page");
+        }
+        List<Action> all = new ArrayList<>(actions);
+        pages.forEach(page -> page.getLinks().stream().map(Page.Link::action).filter(java.util.Objects::nonNull).forEach(all::add));
+        for (Action first : all) {
+            for (Action action : first.all()) {
+                if (!ACTIONS.contains(action.getKind()) || "Print".equals(action.getCommand())) {
+                    throw new IllegalStateException("PDF/A does not allow "
+                            + (action.getCommand() != null ? action.getCommand() : action.getKind()) + " actions");
+                }
+            }
+        }
+    }
+
     static PdfStream profileStream() {
         return new PdfStream(srgbProfile(), new PdfDictionary().put("N", 3));
     }

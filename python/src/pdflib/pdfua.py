@@ -60,7 +60,7 @@ def check(doc: "Document") -> None:
                 raise ValueError(f"PDF/UA needs a tooltip, a description, for each form field; {f.name!r} has none")
         if any(not (a.contents or "").strip() for a in page.annotations):
             raise ValueError(f"PDF/UA needs contents, a description, for each annotation; one on page {number} has none")
-        if any(link[1] is None and not (link[4] or "").strip() for link in page.links):
+        if any((link[1] is None or link[1]._address is None) and not (link[4] or "").strip() for link in page.links):
             raise ValueError(f"PDF/UA needs contents, a description, for each link; one on page {number} has none")
     level = 0  # of the last heading
     plain = False  # whether there is an H

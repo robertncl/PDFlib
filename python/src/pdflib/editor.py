@@ -36,6 +36,7 @@ or "fill forms". Moving, deleting and adding pages needs "modify" or
 
 from __future__ import annotations
 
+import itertools
 import math
 import os
 import re
@@ -45,6 +46,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING
 
+from .actions import Acting, Context, page_events, script_names
 from .annotations import _box, write_annotations
 from .forms import (
     _FieldFonts, _Fill, _Filling, _Node, _Objects, _check_name, _field_nodes, _form, _rect_of, apply_fills,
@@ -82,6 +84,7 @@ if TYPE_CHECKING:
 __all__ = ["Editor", "EditPage"]
 
 _MAX_INHERIT_DEPTH = 64
+_MAX_SCRIPTS = 1_000_000  # nodes read of the name tree that new ones go in
 #: The most entries of the file's arrays and dictionaries that an edit may copy: each changed page gets its own
 #: annotations, resources and contents, though the file can have one list of them for all.
 MAX_COPIED = 10_000_000
@@ -235,7 +238,8 @@ class EditPage(Page):
 
     def _changed(self) -> bool:
         return bool(self._rotated or self._boxes or self.links or self.annotations or self.fields or self._flatten
-                    or self._signature or self.content.data or self.under.content.data or self._redactions)
+                    or self._signature or self.content.data or self.under.content.data or self._redactions
+                    or self._on_open or self._on_close)
 
     def redact(self, x: float, y: float, width: float, height: float,
                fill: Paint | None = (0, 0, 0)) -> None:
@@ -270,7 +274,7 @@ class _Signing:
     certify: Certification | None = None
 
 
-class Editor(Tagging):
+class Editor(Acting, Tagging):
     """Edits an existing document: see the module documentation."""
 
     def __init__(self, reader: PdfReader) -> None:
@@ -295,6 +299,7 @@ class Editor(Tagging):
         self._layers: list[Layer] = []
         self._radio_groups: list[list[Layer]] = []
         self._layer_changes: list[tuple[PdfReference, str, bool]] = []  # existing layers' new states, in order
+        self._start_actions()
         self._tagged = False
         self._structure = _Element("Document", None)  # holds what is added; not written itself
         self._groups: list[_Element] = []
@@ -740,6 +745,12 @@ class Editor(Tagging):
                 xobject.dictionary["SMask"] = add(image.smask)
             image_refs[id(image)] = add(xobject)
         layer_refs = _layers.write_groups(add, self._layers)
+
+        def page_ref(page: Page) -> PdfReference:
+            self._position(page)  # a ValueError if it was deleted
+            return page._ref  # type: ignore[attr-defined]
+
+        context = Context(page_ref, lambda layer: layer_refs[id(layer)])
         objects = _Objects(add, reserve, set_new)
         catalog_ref = reader.trailer["Root"]
         catalog = reader.resolve(catalog_ref)
@@ -847,15 +858,18 @@ class Editor(Tagging):
             if page._rotated:
                 d["Rotate"] = page.rotation
             page._put_boxes(d)
+            events = page_events(page, context)
+            if events:
+                old = current(d.get("AA"))
+                d["AA"] = PdfDictionary({**(old if isinstance(old, PdfDictionary) else {}), **events})
             if page.links or page.annotations or page.fields or page._flatten or page._signature or page._redactions:
-                for rect, uri, target, top, contents, layer, position in page.links:
+                for rect, action, target, top, contents, layer, position in page.links:
                     annot: dict = {"Type": PdfName("Annot"), "Subtype": PdfName("Link"), "Rect": list(rect),
                                    "Border": [0, 0, 0]}
-                    if uri is not None:
-                        annot["A"] = {"S": PdfName("URI"), "URI": PdfString(uri.encode("ascii"))}
+                    if action is not None:
+                        annot["A"] = action._dictionary(context)
                     else:
-                        self._position(target)  # a ValueError if it was deleted
-                        annot["Dest"] = _destination(target._ref, top)
+                        annot["Dest"] = _destination(page_ref(target), top)
                     if contents is not None:
                         annot["Contents"] = PdfString.text(contents)
                     if layer is not None:
@@ -964,6 +978,8 @@ class Editor(Tagging):
         inserted_layers = inserter.layers() if inserter is not None else None
         if self._layers or self._layer_changes or inserted_layers is not None:
             self._write_layers(layer_refs, inserted_layers, catalog_ref, current, replaced)
+        if self._open_action is not None or self._scripts:
+            self._write_actions(context, catalog_ref, current, replaced, add)
         if any(self._validation):
             from .validation import write_dss
 
@@ -1086,6 +1102,36 @@ class Editor(Tagging):
         if catalog != current(catalog_ref):
             replaced[catalog_ref.number] = (catalog_ref, catalog)
 
+    def _write_actions(self, context: Context, catalog_ref: PdfReference, current: Callable[[PdfObject | None], PdfObject],
+                       replaced: dict[int, tuple[PdfReference, PdfObject]], add: Callable[[object], PdfReference]) -> None:
+        """Write the open action into the catalog, and the scripts into the name tree that it has for them."""
+        catalog = PdfDictionary(current(catalog_ref))  # type: ignore[arg-type]
+        if self._open_action is not None:
+            catalog["OpenAction"] = self._open_action._dictionary(context)
+        if self._scripts:
+            from ._arrange import tree_pairs
+
+            entry = catalog.get("Names")
+            old = current(entry)
+            names = PdfDictionary(old) if isinstance(old, PdfDictionary) else PdfDictionary()
+            count = itertools.count(1)
+
+            def step() -> None:
+                if next(count) > _MAX_SCRIPTS:
+                    raise PdfSyntaxError(f"the document has more than {_MAX_SCRIPTS} scripts: too many to add to")
+
+            others: dict[bytes, PdfObject] = {}  # a name is in the tree once: of several, the first counts
+            for name, value in tree_pairs(current, names.get("JavaScript"), "Names", step):
+                key = current(name)
+                if isinstance(key, PdfString):
+                    others.setdefault(key.value, value)
+            names["JavaScript"] = add({"Names": script_names(self._scripts, others.items())})
+            if isinstance(entry, PdfReference) and isinstance(old, PdfDictionary):
+                replaced[entry.number] = (entry, names)
+            else:
+                catalog["Names"] = names
+        replaced[catalog_ref.number] = (catalog_ref, catalog)
+
     def _redact(self, page: EditPage, d: PdfDictionary, annots: list[PdfObject],
                 add: Callable[[object], PdfReference], current: Callable[[PdfObject | None], PdfObject],
                 copied: Callable[[PdfObject], None], redactors: "dict[int, Traces]", removed: set[int]
@@ -1143,7 +1189,9 @@ class Editor(Tagging):
         needs = []
         if (self._flatten or self.info.to_dictionary() is not None or self._layers or self._layer_changes
                 or any(p._redactions for p in pages)
-                or any(p._rotated or p._boxes or p.content.data or p.under.content.data for p in pages)):
+                or self._open_action or self._scripts
+                or any(p._rotated or p._boxes or p.content.data or p.under.content.data or p._on_open or p._on_close
+                       for p in pages)):
             needs.append((Permission.MODIFY, "change its content", Permission.MODIFY))
         if self._arranged():
             needs.append((Permission.MODIFY | Permission.ASSEMBLE, "move, delete or add pages", None))
@@ -1177,7 +1225,9 @@ class Editor(Tagging):
         pages = self._edited()
         refused = None
         if (self._flatten or self.info.to_dictionary() is not None or self._layers or self._layer_changes
-                or any(p._rotated or p._boxes or p.content.data or p.under.content.data for p in pages)):
+                or self._open_action or self._scripts
+                or any(p._rotated or p._boxes or p.content.data or p.under.content.data or p._on_open or p._on_close
+                       for p in pages)):
             refused = "change its content"
         elif self._arranged():
             refused = "move, delete or add pages"

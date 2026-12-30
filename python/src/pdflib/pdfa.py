@@ -29,6 +29,9 @@ LEVELS = ("2A", "2B", "2U", "3A", "3B", "3U")
 OUTPUT_CONDITION = "sRGB IEC61966-2.1"
 
 
+_ACTIONS = ("GoTo", "GoToR", "URI", "SubmitForm", "Named")  # allowed (ISO 19005-2, 6.5.1), and the first four commands
+
+
 def check_level(level: str) -> str:
     normalized = level.upper() if isinstance(level, str) else ""
     if normalized not in LEVELS:
@@ -198,6 +201,15 @@ def check(doc: "Document") -> None:
             raise ValueError("form fields need an embedded font for PDF/A: a TrueTypeFont")
         if page._cmyk:
             raise ValueError("PDF/A with an sRGB output intent cannot use CMYK colors")
+    if doc._scripts:
+        raise ValueError("PDF/A does not allow scripts")
+    if any(page._on_open or page._on_close for page in doc.pages):
+        raise ValueError("PDF/A does not allow actions for opening and closing a page")
+    linked = [link[1] for page in doc.pages for link in page.links if link[1] is not None]
+    for first in [*doc._actions(), *linked]:
+        for action in first._all():
+            if action.kind not in _ACTIONS or action.command == "Print":
+                raise ValueError(f"PDF/A does not allow {action.command or action.kind} actions")
     if doc._files and level.startswith("2"):
         raise ValueError("PDF/A-2 allows only PDF/A files as attachments, which this library cannot check; use PDF/A-3")
     for f in doc._files:

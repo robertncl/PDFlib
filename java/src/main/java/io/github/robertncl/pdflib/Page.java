@@ -43,13 +43,15 @@ public class Page {
     final ColorSpace.Used colorSpaces = new ColorSpace.Used(); // ColorSpace resources, besides the devices'
     boolean cmyk; // whether a CMYK color was used, which PDF/A with an sRGB intent forbids
     private int rotation;
+    private Action onOpen;
+    private Action onClose;
     final java.util.EnumMap<PageBox, double[]> boxes = new java.util.EnumMap<>(PageBox.class); // x, y, width, height
 
     /**
-     * A link annotation (12.5.6.5): a URI, or a page of the document and the top of the view; and
+     * A link annotation (12.5.6.5): an action, or a page of the document and the top of the view; and
      * the layer open when it was added, or null.
      */
-    record Link(double[] rect, String uri, Page target, Double top, String contents, Layer layer, Structure.Place place) {
+    record Link(double[] rect, Action action, Page target, Double top, String contents, Layer layer, Structure.Place place) {
     }
 
     Page(PageOwner document, double width, double height) {
@@ -504,10 +506,44 @@ public class Page {
      * }</pre>
      */
     public void addLink(double x, double y, double width, double height, String uri, String contents) {
-        if (uri == null || uri.isEmpty() || !uri.chars().allMatch(c -> c >= 0x20 && c <= 0x7E)) {
-            throw new IllegalArgumentException("a link's URI is printable ASCII; percent-encode other characters");
+        addActionLink(x, y, width, height, Action.uri(uri), contents);
+    }
+
+    public void addActionLink(double x, double y, double width, double height, Action action) {
+        addActionLink(x, y, width, height, action, null);
+    }
+
+    /**
+     * Makes the rectangle with its lower left corner at (x, y) a link that does {@code action} when it is
+     * clicked. {@code contents} describes the link, as in
+     * {@link #addLink(double, double, double, double, String, String)}.
+     */
+    public void addActionLink(double x, double y, double width, double height, Action action, String contents) {
+        if (action == null) {
+            throw new IllegalArgumentException("the link needs an action");
         }
-        link(linkRect(x, y, width, height), uri, null, null, contents, null);
+        Action.check(action, document);
+        link(linkRect(x, y, width, height), action, null, null, contents, null);
+    }
+
+    /** What happens when a viewer opens the page, or null. */
+    public Action getOnOpen() {
+        return onOpen;
+    }
+
+    /** Sets what happens when a viewer opens the page (12.6.3); null for nothing. */
+    public void setOnOpen(Action action) {
+        onOpen = Action.check(action, document);
+    }
+
+    /** What happens when a viewer goes from the page to another one, or null. */
+    public Action getOnClose() {
+        return onClose;
+    }
+
+    /** Sets what happens when a viewer goes from the page to another one; null for nothing. */
+    public void setOnClose(Action action) {
+        onClose = Action.check(action, document);
     }
 
     public void addPageLink(double x, double y, double width, double height, Page target) {
@@ -531,8 +567,8 @@ public class Page {
     }
 
     /** Adds a link, in {@code element} of the structure tree, or if that is null where {@link Structure#place} finds. */
-    void link(double[] rect, String uri, Page target, Double top, String contents, Structure.Element element) {
-        target().links.add(new Link(rect, uri, target, top, contents == null || contents.isEmpty() ? null : contents,
+    void link(double[] rect, Action action, Page target, Double top, String contents, Structure.Element element) {
+        target().links.add(new Link(rect, action, target, top, contents == null || contents.isEmpty() ? null : contents,
                 currentLayer(), Structure.place(this, "Link", element)));
     }
 

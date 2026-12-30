@@ -4878,7 +4878,7 @@ internal static class Html
                 }
                 else if (Uri(link.Href) is { } uri)
                 {
-                    link.Page.AddLink(new Page.Link(rect, uri, null, null, contents), link.Element);
+                    link.Page.AddLink(new Page.Link(rect, PdfAction.Uri(uri), null, null, contents), link.Element);
                 }
             }
         }

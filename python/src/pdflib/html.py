@@ -3014,6 +3014,7 @@ class _Layout:
         return self.link[1]
 
     def finish(self) -> None:
+        from .actions import Action
         from .document import _link_rect
 
         self.flush(self.page)
@@ -3027,7 +3028,7 @@ class _Layout:
             else:
                 uri = _uri(href)
                 if uri is not None:
-                    page._link((rect, uri, None, None, contents), element)
+                    page._link((rect, Action.uri(uri), None, None, contents), element)
 
 
 def _width(parts: list[_Part]) -> float:

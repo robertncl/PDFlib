@@ -15,8 +15,9 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from datetime import datetime
-from typing import TYPE_CHECKING, Any, Callable, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Iterator, Mapping, Sequence
 
+from .actions import Action, Acting, Context, check_action, page_events, script_names
 from .barcodes import Barcode, LinearBarcode
 from .annotations import _Ink, _Line, _Markup, _New, _Note, _Shape, _Text, _box, _color, write_annotations
 from .colors import ColorSpace, SpaceColor, Spaces, UsedSpaces
@@ -130,7 +131,9 @@ class Page:
         self.images: dict[str, Image] = {}  # resource name -> image, in order of first use
         # Link annotations (12.5.6.5): (rectangle, URI or None, target page or None, top or None, description
         # or None), then the layer open when it was added and its place in the structure tree.
-        self.links: list[tuple[tuple[float, float, float, float], str | None, Page | None, float | None,
+        self._on_open: Action | None = None
+        self._on_close: Action | None = None
+        self.links: list[tuple[tuple[float, float, float, float], Action | None, Page | None, float | None,
                                str | None, Layer | None, _Place | None]] = []
         # Other annotations, in the order they were added (12.5).
         self.annotations: list[_New] = []
@@ -241,9 +244,35 @@ class Page:
                 page.draw_text("our site", 72, 700)
                 page.add_link(72, 697, 44, 14, "https://example.com", "Our web site")
         """
-        if not uri or any(not 0x20 <= ord(c) <= 0x7E for c in uri):
-            raise ValueError("a link's URI is printable ASCII; percent-encode other characters")
-        self._link((_link_rect(x, y, width, height), uri, None, None, _contents(contents)))
+        self.add_action_link(x, y, width, height, Action.uri(uri), contents)
+
+    @property
+    def on_open(self) -> Action | None:
+        """What happens when a viewer opens the page (12.6.3): see :mod:`pdflib.actions`."""
+        return self._on_open
+
+    @on_open.setter
+    def on_open(self, action: Action | None) -> None:
+        self._on_open = check_action(action, self.document)
+
+    @property
+    def on_close(self) -> Action | None:
+        """What happens when a viewer goes from the page to another one."""
+        return self._on_close
+
+    @on_close.setter
+    def on_close(self, action: Action | None) -> None:
+        self._on_close = check_action(action, self.document)
+
+    def add_action_link(self, x: float, y: float, width: float, height: float, action: Action,
+                        contents: str | None = None) -> None:
+        """Make the rectangle with its lower left corner at (x, y) a link that
+        does ``action`` when it is clicked: see :mod:`pdflib.actions`.
+        ``contents`` describes the link, as in :meth:`add_link`."""
+        if action is None:
+            raise TypeError("the link needs an action")
+        check_action(action, self.document)
+        self._link((_link_rect(x, y, width, height), action, None, None, _contents(contents)))
 
     def add_page_link(self, x: float, y: float, width: float, height: float, target: Page,
                       top: float | None = None, contents: str | None = None) -> None:
@@ -914,17 +943,25 @@ class Bookmark:
     the pages (12.3.3). Make one with :meth:`Document.add_bookmark` and add
     entries under it with :meth:`add`."""
 
-    def __init__(self, document: "Document", title: str, page: Page, top: float | None, open: bool) -> None:
-        document._check_page(page)
+    def __init__(self, document: "Document", title: str, page: Page | Action, top: float | None, open: bool) -> None:
+        if isinstance(page, Action):
+            check_action(page, document)
+            if top is not None:
+                raise ValueError("a bookmark with an action has no top: the action says where to go")
+        else:
+            document._check_page(page)
         self.document = document
         self.title = str(title)
-        self.page = page
+        #: The page that it opens, or None if it has an action.
+        self.page = None if isinstance(page, Action) else page
+        self.action = page if isinstance(page, Action) else None
         self.top = _check_top(top)
         self.open = bool(open)
         self.children: list[Bookmark] = []
 
-    def add(self, title: str, page: Page, top: float | None = None, open: bool = True) -> "Bookmark":
-        """Add an entry under this one; ``open`` says whether its own entries show at first."""
+    def add(self, title: str, page: Page | Action, top: float | None = None, open: bool = True) -> "Bookmark":
+        """Add an entry under this one, as :meth:`Document.add_bookmark` does; ``open`` says
+        whether its own entries show at first."""
         child = Bookmark(self.document, title, page, top, open)
         self.children.append(child)
         return child
@@ -937,17 +974,19 @@ def _destination(page_ref: PdfReference, top: float | None) -> list:
     return [page_ref, PdfName("XYZ"), None, top, None]
 
 
-def _write_outline(writer: PdfWriter, items: Sequence[Any], destination: Callable[[Any], list | None]) -> PdfReference:
+def _write_outline(writer: PdfWriter, items: Sequence[Any],
+                   destination: Callable[[Any], list | PdfDictionary | None]) -> PdfReference:
     """Write an outline (12.3.3): its root, then the items in order, each before
     its children. Items have ``title``, ``open`` and ``children``;
-    ``destination`` gives each one's destination, or None for none."""
+    ``destination`` gives each one's destination, or the dictionary of its action, or None for none."""
     root = writer.reserve()
     refs, total = _write_outline_items(writer, items, destination, root)
     writer.set(root, {"Type": PdfName("Outlines"), "First": refs[0], "Last": refs[-1], "Count": total})
     return root
 
 
-def _write_outline_items(writer: Any, items: Sequence[Any], destination: Callable[[Any], list | None], root: PdfReference,
+def _write_outline_items(writer: Any, items: Sequence[Any],
+                         destination: Callable[[Any], list | PdfDictionary | None], root: PdfReference,
                          before: PdfReference | None = None, after: PdfReference | None = None) -> tuple[
                              list[PdfReference], int]:
     """Write items at the top of an outline, between two that it has. Returns their
@@ -990,7 +1029,7 @@ def _write_outline_items(writer: Any, items: Sequence[Any], destination: Callabl
             entry["Count"] = visible[id(item)] if item.open else -visible[id(item)]
         dest = destination(item)
         if dest is not None:
-            entry["Dest"] = dest
+            entry["A" if isinstance(dest, PdfDictionary) else "Dest"] = dest
         writer.set(ref, entry)
     return [refs[id(item)] for item in items], sum(1 + (visible[id(b)] if b.open else 0) for b in items)
 
@@ -1133,7 +1172,7 @@ def _write_font(add: Callable[[PdfObject], PdfReference], key: str | TrueTypeFon
     return key._write(add, glyphs.get(key, {}))
 
 
-class Document(Tagging):
+class Document(Acting, Tagging):
     """A new PDF document built from pages. ``save`` or ``to_bytes`` writes it."""
 
     def __init__(self, version: str = "1.7", compress: bool = False, object_streams: bool = False) -> None:
@@ -1163,6 +1202,7 @@ class Document(Tagging):
         self._groups: list[_Element] = []
         self._labels: dict[int, _Label] = {}  # page labels by their first page
         self._files: list[_File] = []
+        self._start_actions()
         #: How a viewer lays out the pages (PageLayout, 7.7.2): one of :data:`pdflib.navigation.PAGE_LAYOUTS`.
         self.page_layout: str | None = None
         #: What a viewer shows when it opens the document (PageMode): one of
@@ -1218,12 +1258,24 @@ class Document(Tagging):
             self._tagged = True
         self._pdfua = bool(value)
 
-    def add_bookmark(self, title: str, page: Page, top: float | None = None, open: bool = True) -> Bookmark:
+    def add_bookmark(self, title: str, page: Page | Action, top: float | None = None, open: bool = True) -> Bookmark:
         """Add a top-level bookmark that opens ``page`` of this document (with
-        ``top``, at that height). Add entries under it with :meth:`Bookmark.add`."""
+        ``top``, at that height), or does an :class:`~pdflib.Action` given instead of
+        the page. Add entries under it with :meth:`Bookmark.add`."""
         bookmark = Bookmark(self, title, page, top, open)
         self.bookmarks.append(bookmark)
         return bookmark
+
+    def _actions(self) -> Iterator[Action]:
+        """Every action of the document that is not of a page or a script."""
+        if self._open_action is not None:
+            yield self._open_action
+        stack = list(self.bookmarks)
+        while stack:
+            bookmark = stack.pop()
+            if bookmark.action is not None:
+                yield bookmark.action
+            stack.extend(bookmark.children)
 
     def add_layer(self, name: str, visible: bool = True, *, printable: bool | None = None, locked: bool = False,
                   parent: Layer | None = None) -> Layer:
@@ -1389,20 +1441,21 @@ class Document(Tagging):
         annotation_keys = AnnotationKeys(len(parent_keys))
         objects = _Objects(writer.add, writer.reserve, writer.set)
         field_fonts = _FieldFonts(writer.add, font_refs)
+        context = Context(lambda page: page_refs[id(page)], lambda layer: layer_refs[id(layer)])
         form_fields: list[PdfReference] = []
         for page in self.pages:
             content = writer.add(PdfStream(page.content.data))
             annots = []
-            for rect, uri, target, top, contents, layer, position in page.links:
+            for rect, action, target, top, contents, layer, position in page.links:
                 annot = {"Type": PdfName("Annot"), "Subtype": PdfName("Link"), "Rect": list(rect), "Border": [0, 0, 0]}
                 if self._pdfa:
                     annot["F"] = 4  # printed (ISO 19005-2 6.3.2)
-                if uri is not None:
-                    annot["A"] = {"S": PdfName("URI"), "URI": PdfString(uri.encode("ascii"))}
+                if action is not None:
+                    annot["A"] = action._dictionary(context)
                 else:
                     annot["Dest"] = _destination(page_refs[id(target)], top)
                 if contents is None and self._pdfua:
-                    contents = uri  # each link needs a description (ISO 14289-1 7.18.5)
+                    contents = action._address if action is not None else None  # each needs one (ISO 14289-1 7.18.5)
                 if contents is not None:
                     annot["Contents"] = PdfString.text(contents)
                 if layer is not None:
@@ -1437,6 +1490,9 @@ class Document(Tagging):
                 "Contents": content,
             }
             page._put_boxes(page_dict)
+            events = page_events(page, context)
+            if events:
+                page_dict["AA"] = events
             if page._rotation:
                 page_dict["Rotate"] = page._rotation
             if annots:
@@ -1470,7 +1526,8 @@ class Document(Tagging):
         catalog = {"Type": PdfName("Catalog"), "Pages": pages_ref}
         if self.bookmarks:
             catalog["Outlines"] = _write_outline(
-                writer, self.bookmarks, lambda b: _destination(page_refs[id(b.page)], b.top))
+                writer, self.bookmarks, lambda b: b.action._dictionary(context) if b.action is not None else _destination(
+                    page_refs[id(b.page)], b.top))
             catalog["PageMode"] = PdfName("UseOutlines")
         if self._labels:
             if max(self._labels) >= len(self.pages):
@@ -1487,9 +1544,13 @@ class Document(Tagging):
         if preferences is not None:
             catalog["ViewerPreferences"] = preferences
         if files is not None:
-            catalog["Names"] = {"EmbeddedFiles": files[0]}
+            catalog["Names"] = PdfDictionary({"EmbeddedFiles": files[0]})
             if self._pdfa:
                 catalog["AF"] = files[1]  # associated files (ISO 19005-3 6.8)
+        if self._scripts:
+            catalog.setdefault("Names", PdfDictionary())["JavaScript"] = {"Names": script_names(self._scripts)}
+        if self._open_action is not None:
+            catalog["OpenAction"] = self._open_action._dictionary(context)
         if form_fields:
             catalog["AcroForm"] = form_dictionary(form_fields, field_fonts)
         if oc_properties is not None:

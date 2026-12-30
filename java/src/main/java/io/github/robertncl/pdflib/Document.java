@@ -47,6 +47,7 @@ public final class Document implements PageOwner {
     private String pageMode;
     private ViewerPreferences viewerPreferences;
     private final List<Layer> layers = new ArrayList<>();
+    private final Action.Acting actions = new Action.Acting();
     private final List<List<Layer>> radioGroups = new ArrayList<>();
 
     public Document() {
@@ -85,6 +86,52 @@ public final class Document implements PageOwner {
         Bookmark bookmark = new Bookmark(this, title, page, top, open);
         bookmarks.add(bookmark);
         return bookmark;
+    }
+
+    public Bookmark addBookmark(String title, Action action) {
+        return addBookmark(title, action, true);
+    }
+
+    /** Adds a top-level bookmark that does {@code action}; {@code open} is as above. */
+    public Bookmark addBookmark(String title, Action action, boolean open) {
+        Bookmark bookmark = new Bookmark(this, title, action, open);
+        bookmarks.add(bookmark);
+        return bookmark;
+    }
+
+    /** What happens when a viewer opens the document, or null. */
+    public Action getOpenAction() {
+        return actions.open;
+    }
+
+    /** Sets what happens when a viewer opens the document, such as going to one of its pages; null for nothing. */
+    public void setOpenAction(Action action) {
+        actions.open = Action.check(action, this);
+    }
+
+    /**
+     * Adds a script that viewers which run scripts run when they open the document (12.6.4.16), before the open
+     * action: for functions that the scripts of links and pages use. They run in the order of their names.
+     */
+    public void addScript(String name, String code) {
+        actions.addScript(name, code);
+    }
+
+    /** The open action, and those of the bookmarks. */
+    private List<Action> ownActions() {
+        List<Action> out = new ArrayList<>();
+        if (actions.open != null) {
+            out.add(actions.open);
+        }
+        java.util.ArrayDeque<Bookmark> stack = new java.util.ArrayDeque<>(bookmarks);
+        while (!stack.isEmpty()) {
+            Bookmark bookmark = stack.pop();
+            if (bookmark.getAction() != null) {
+                out.add(bookmark.getAction());
+            }
+            bookmark.getChildren().forEach(stack::push);
+        }
+        return out;
     }
 
     @Override
@@ -507,6 +554,7 @@ public final class Document implements PageOwner {
                 throw new IllegalStateException("PDF/A-" + pdfa + " needs a tagged document and its language");
             }
             Pdfa.check(pdfa, version, encryption != null || !recipients.isEmpty(), fonts.keySet(), pages, imageOrder);
+            Pdfa.checkActions(actions.hasScripts(), pages, ownActions());
             if (!files.isEmpty() && pdfa.startsWith("2")) {
                 throw new IllegalStateException(
                         "PDF/A-2 allows only PDF/A files as attachments, which this library cannot check; use PDF/A-3");
@@ -569,6 +617,7 @@ public final class Document implements PageOwner {
         }
         Structure.AnnotationKeys annotationKeys = new Structure.AnnotationKeys(parentKeys.size());
         ColorSpace.Written spaces = new ColorSpace.Written(writer::add, pdfa != null);
+        Action.Context context = new Action.Context(pageRefs::get, layerRefs::get);
         for (Page page : pages) {
             PdfReference content = writer.add(new PdfStream(page.getContent().getData()));
             PdfArray annots = new PdfArray();
@@ -582,14 +631,14 @@ public final class Document implements PageOwner {
                 if (pdfa != null) {
                     annot.put("F", 4); // printed (ISO 19005-2 6.3.2)
                 }
-                if (link.uri() != null) {
-                    annot.put("A", new PdfDictionary().put("S", new PdfName("URI"))
-                            .put("URI", new PdfString(link.uri().getBytes(java.nio.charset.StandardCharsets.US_ASCII))));
+                if (link.action() != null) {
+                    annot.put("A", link.action().dictionary(context));
                 } else {
                     annot.put("Dest", destination(pageRefs.get(link.target()), link.top()));
                 }
                 // Each link needs a description (ISO 14289-1 7.18.5).
-                String contents = link.contents() == null && pdfua ? link.uri() : link.contents();
+                String contents = link.contents() == null && pdfua && link.action() != null
+                        ? link.action().address() : link.contents();
                 if (contents != null) {
                     annot.put("Contents", PdfString.text(contents));
                 }
@@ -640,6 +689,10 @@ public final class Document implements PageOwner {
                     .put("Resources", resources)
                     .put("Contents", content);
             page.putBoxes(pageDict);
+            PdfDictionary events = Action.events(page, context);
+            if (events != null) {
+                pageDict.put("AA", events);
+            }
             if (page.getRotation() != 0) {
                 pageDict.put("Rotate", page.getRotation());
             }
@@ -672,7 +725,8 @@ public final class Document implements PageOwner {
         PdfDictionary catalog = new PdfDictionary().put("Type", new PdfName("Catalog")).put("Pages", pagesRef);
         if (!bookmarks.isEmpty()) {
             catalog.put("Outlines", writeOutline(writer, bookmarks, Bookmark::getTitle, Bookmark::isOpen,
-                    Bookmark::getChildren, b -> destination(pageRefs.get(b.getPage()), b.getTop())));
+                    Bookmark::getChildren, b -> b.getAction() != null ? b.getAction().dictionary(context)
+                            : destination(pageRefs.get(b.getPage()), b.getTop())));
             catalog.put("PageMode", new PdfName("UseOutlines"));
         }
         if (!labels.isEmpty()) {
@@ -695,11 +749,18 @@ public final class Document implements PageOwner {
         if (preferences != null) {
             catalog.put("ViewerPreferences", preferences);
         }
+        PdfDictionary names = new PdfDictionary();
         if (embedded != null) {
-            catalog.put("Names", new PdfDictionary().put("EmbeddedFiles", embedded.tree()));
+            catalog.put("Names", names.put("EmbeddedFiles", embedded.tree()));
             if (pdfa != null) {
                 catalog.put("AF", new PdfArray(embedded.specs())); // associated files (ISO 19005-3 6.8)
             }
+        }
+        if (actions.hasScripts()) {
+            catalog.put("Names", names.put("JavaScript", actions.tree(Map.of())));
+        }
+        if (actions.open != null) {
+            catalog.put("OpenAction", actions.open.dictionary(context));
         }
         if (!formFields.isEmpty()) {
             catalog.put("AcroForm", Forms.formDictionary(formFields, fieldFonts, null, o -> o));
@@ -737,11 +798,11 @@ public final class Document implements PageOwner {
 
     /**
      * Writes an outline (12.3.3): its root, then the items in order, each before its children.
-     * {@code destination} gives each item's destination, or null for none.
+     * {@code destination} gives each item's destination, or the dictionary of its action, or null for none.
      */
     static <T> PdfReference writeOutline(PdfWriter writer, List<T> items, java.util.function.Function<T, String> title,
             java.util.function.Predicate<T> open, java.util.function.Function<T, List<T>> childrenOf,
-            java.util.function.Function<T, PdfArray> destination) {
+            java.util.function.Function<T, PdfObject> destination) {
         PdfReference root = writer.reserve();
         Written written = writeOutlineItems(Forms.Objects.of(writer), items, title, open, childrenOf, destination, root, null, null);
         writer.set(root, new PdfDictionary().put("Type", new PdfName("Outlines"))
@@ -760,7 +821,7 @@ public final class Document implements PageOwner {
      */
     static <T> Written writeOutlineItems(Forms.Objects writer, List<T> items, java.util.function.Function<T, String> title,
             java.util.function.Predicate<T> open, java.util.function.Function<T, List<T>> childrenOf,
-            java.util.function.Function<T, PdfArray> destination, PdfReference root, PdfReference before, PdfReference after) {
+            java.util.function.Function<T, PdfObject> destination, PdfReference root, PdfReference before, PdfReference after) {
         List<Placed<T>> order = new ArrayList<>();
         java.util.ArrayDeque<Placed<T>> stack = new java.util.ArrayDeque<>();
         for (int i = items.size() - 1; i >= 0; i--) {
@@ -820,9 +881,9 @@ public final class Document implements PageOwner {
                 entry.put("Last", refs.get(children.get(children.size() - 1)));
                 entry.put("Count", open.test(item) ? visible.get(item) : -visible.get(item));
             }
-            PdfArray dest = destination.apply(item);
+            PdfObject dest = destination.apply(item);
             if (dest != null) {
-                entry.put("Dest", dest);
+                entry.put(dest instanceof PdfDictionary ? "A" : "Dest", dest);
             }
             writer.set(placed.ref(), entry);
         }

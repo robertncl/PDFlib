@@ -482,6 +482,18 @@ public sealed class PdfReader
     /// </summary>
     public List<SignatureInfo> GetSignatures() => Signatures.Read(this);
 
+    /// <summary>
+    /// What the document does when it is opened, clicked and used: its actions, those of the document first, then
+    /// those of its scripts, pages, fields and bookmarks. Use it to see what an untrusted file would do before it is
+    /// opened in a viewer; this library runs none of them.
+    /// </summary>
+    /// <remarks>
+    /// Destinations that links and bookmarks have without an action are not listed, nor are the scripts inside an XFA
+    /// form, which are not PDF actions. A document with more than 500,000 actions is refused, so that none can hide
+    /// behind others.
+    /// </remarks>
+    public List<PdfActionInfo> GetActions() => new ActionReader(this).Read();
+
     /// <summary>The annotations on a page (zero-based index), in the order the page lists them.</summary>
     public List<Annotation> GetAnnotations(int page) => Annotation.Read(this, page);
 
