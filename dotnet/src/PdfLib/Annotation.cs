@@ -84,7 +84,7 @@ public sealed record Annotation(string Subtype, double[]? Rect, string? Contents
         {
             return null;
         }
-        return reader.Resolve(action.Get("URI")) is PdfString s ? Encoding.Latin1.GetString(s.Value.Span) : null;
+        return reader.Resolve(action.Get("URI")) is PdfString s ? s.Characters() : null;
     }
 
     // -- writing ---------------------------------------------------------------------------------

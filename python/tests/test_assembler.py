@@ -25,7 +25,7 @@ from pdflib import (
     merge,
     split,
 )
-from test_shared_objects import pdf
+from test_shared_objects import pdf, refs
 
 
 TESTDATA = Path(__file__).resolve().parents[2] / "testdata"
@@ -385,4 +385,34 @@ def test_splitting_with_many_names_is_quick():
                            page="/Annots[<</Subtype/Link/Dest(n00001)>>]"))
     start = time.perf_counter()
     assert len(split(source)) == 1500
+    assert time.perf_counter() - start < 10
+
+
+#: What `merge` makes of `sharing(3)`: the same in the Java and .NET suites.
+SHARING_SHA256 = "88035d0a0a0588ad7b52df3b56ae626903b5a7fd2fd80e19043b9b45803487c9"
+
+
+def sharing(count):
+    """Pages, bookmarks and links that share long values, each one in the file only once."""
+    ones, name = " 1" * count, "n" * 60 * count
+    items = {5000 + i: f"<</Title 7 0 R/Parent 6 0 R/Dest[{10 + i % 3} 0 R/Fit]"
+             + (f"/Next {5001 + i} 0 R" if i + 1 < count else "") + ">>" for i in range(count)}
+    return pdf({3: f"<</Type/Page/Parent 2 0 R/Annots[{'<</Subtype/Link/Dest(b)/Rect[0 0 1 1]>>' * count}]>>",
+                6: f"<</First 5000 0 R/Last {4999 + count} 0 R/Count {count}>>", 7: f"({name})",
+                8: f"<</Names[(b)[10 0 R/{name}{ones}]]>>",
+                2: f"<</Type/Pages/Kids[{'3 0 R ' + refs(10, 10 + count)}]/Count {count + 1}/MediaBox[0 0 9 9{ones}]"
+                   f"/CropBox[0 0 [{ones}] 9]/Rotate({name})/Resources<</Font<</F 1>>>>>>",
+                **{10 + i: "<</Type/Page/Parent 2 0 R>>" for i in range(count)}, **items},
+               "/Outlines 6 0 R/Names<</Dests 8 0 R>>", pages=0)
+
+
+def test_long_values_are_shared_and_quick():
+    assert hashlib.sha256(merge([PdfReader(sharing(3))])).hexdigest() == SHARING_SHA256
+    data = sharing(3000)
+    start = time.perf_counter()
+    reader = PdfReader(data)
+    for out in (merge([reader]), b"".join(split(reader, 1000))):
+        assert len(out) < 5 * len(data)
+    items = PdfReader(merge([reader])).outline()
+    assert len(items) == 3000 and items[2999].title == "n" * 180_000
     assert time.perf_counter() - start < 10

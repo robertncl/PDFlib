@@ -167,7 +167,7 @@ internal sealed class OutlineReader
         for (int i = 1; i < Math.Min(6, array.Count); i++) // at most FitR and its four numbers
         {
             PdfObject item = _reader.Resolve(array[i]);
-            output.Add(item is PdfName or PdfInteger or PdfReal ? item : PdfNull.Instance);
+            output.Add(item is PdfName { Value.Length: <= 100 } or PdfInteger or PdfReal ? item : PdfNull.Instance);
         }
         return output;
     }

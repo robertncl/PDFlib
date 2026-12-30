@@ -103,7 +103,7 @@ public class SharedObjectsTests
         }
     }
 
-    private static string Refs(int first, int end) =>
+    internal static string Refs(int first, int end) =>
         string.Join(" ", Enumerable.Range(first, end - first).Select(i => $"{i} 0 R"));
 
     private static string Times(string text, int count) => string.Concat(Enumerable.Repeat(text, count));

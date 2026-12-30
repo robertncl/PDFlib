@@ -956,8 +956,17 @@ def _write_outline(writer: PdfWriter, items: Sequence[Any], destination: Callabl
     visible: dict[int, int] = {}
     for item, *_ in reversed(order):
         visible[id(item)] = sum(1 + (visible[id(c)] if c.open else 0) for c in item.children)
+    # A long title that several items have, as a small file can make very many do, is written once.
+    times: dict[int, int] = {}
+    for item, *_ in order:
+        if len(item.title) > 100:
+            times[id(item.title)] = times.get(id(item.title), 0) + 1
+    titles: dict[int, PdfReference] = {}
     for item, ref, parent, siblings, index in order:
-        entry: dict = {"Title": PdfString.text(item.title), "Parent": parent}
+        key = id(item.title)
+        if times.get(key, 0) > 1 and key not in titles:
+            titles[key] = writer.add(PdfString.text(item.title))
+        entry: dict = {"Title": titles.get(key) or PdfString.text(item.title), "Parent": parent}
         if index > 0:
             entry["Prev"] = refs[id(siblings[index - 1])]
         if index + 1 < len(siblings):

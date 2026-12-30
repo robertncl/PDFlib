@@ -470,4 +470,4 @@ def _uri(reader: "PdfReader", d: PdfDictionary) -> str | None:
     if not isinstance(action, PdfDictionary) or reader.resolve(action.get("S")) != PdfName("URI"):
         return None
     uri = reader.resolve(action.get("URI"))
-    return uri.value.decode("latin-1") if isinstance(uri, PdfString) else None
+    return uri._characters() if isinstance(uri, PdfString) else None

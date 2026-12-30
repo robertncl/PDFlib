@@ -198,7 +198,7 @@ class PdfString(PdfObject):
     which case it is written as a hexadecimal string ``<...>``.
     """
 
-    __slots__ = ("value", "hex", "_text")
+    __slots__ = ("value", "hex", "_text", "_latin1")
 
     def __init__(self, value: bytes | bytearray, hex: bool = False) -> None:
         if not isinstance(value, (bytes, bytearray)):
@@ -206,6 +206,7 @@ class PdfString(PdfObject):
         self.value = bytes(value)
         self.hex = hex
         self._text: tuple[bytes, str] | None = None
+        self._latin1: tuple[bytes, str] | None = None
 
     @classmethod
     def text(cls, text: str) -> "PdfString":
@@ -237,6 +238,12 @@ class PdfString(PdfObject):
             text = value.decode("latin-1").translate(_PDF_DOC_TABLE)
         self._text = (value, text)
         return text
+
+    def _characters(self) -> str:
+        """The bytes as characters, as in a URI; kept like :meth:`to_text`."""
+        if self._latin1 is None or self._latin1[0] is not self.value:
+            self._latin1 = (self.value, self.value.decode("latin-1"))
+        return self._latin1[1]
 
     def write_to(self, out: bytearray) -> None:
         if self.hex:

@@ -4,10 +4,12 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTimeout;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.nio.file.Path;
 import java.security.MessageDigest;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HexFormat;
 import java.util.List;
@@ -297,5 +299,40 @@ class AssemblerTest {
         assertEquals("[null, /Fit]", ((PdfDictionary) ((PdfDictionary) links.get(1)).get("A")).get("D").toString());
         assertEquals("[" + second + " 0 R, /FitR, 1, 2, 3, 4]", ((PdfDictionary) links.get(2)).get("Dest").toString());
         assertTrue(((PdfDictionary) links.get(3)).get("Dest") instanceof PdfString); // there is no such name
+    }
+
+    /** Pages, bookmarks and links that share long values, each one in the file only once. */
+    private static byte[] sharing(int count) {
+        String ones = " 1".repeat(count);
+        String name = "n".repeat(60 * count);
+        SharedObjectsTest.Pdf pdf = new SharedObjectsTest.Pdf()
+                .put(3, "<</Type/Page/Parent 2 0 R/Annots[" + "<</Subtype/Link/Dest(b)/Rect[0 0 1 1]>>".repeat(count) + "]>>")
+                .put(6, "<</First 5000 0 R/Last " + (4999 + count) + " 0 R/Count " + count + ">>").put(7, "(" + name + ")")
+                .put(8, "<</Names[(b)[10 0 R/" + name + ones + "]]>>")
+                .put(2, "<</Type/Pages/Kids[3 0 R " + SharedObjectsTest.refs(10, 10 + count) + "]/Count " + (count + 1)
+                        + "/MediaBox[0 0 9 9" + ones + "]/CropBox[0 0 [" + ones + "] 9]/Rotate(" + name
+                        + ")/Resources<</Font<</F 1>>>>>>")
+                .put(10, count, i -> "<</Type/Page/Parent 2 0 R>>")
+                .put(5000, count, i -> "<</Title 7 0 R/Parent 6 0 R/Dest[" + (10 + i % 3) + " 0 R/Fit]"
+                        + (i + 1 < count ? "/Next " + (5001 + i) + " 0 R" : "") + ">>");
+        pdf.catalog = "/Outlines 6 0 R/Names<</Dests 8 0 R>>";
+        pdf.pages = 0;
+        return pdf.bytes();
+    }
+
+    @Test
+    void longValuesAreSharedAndQuick() throws Exception {
+        assertEquals("88035d0a0a0588ad7b52df3b56ae626903b5a7fd2fd80e19043b9b45803487c9", // as in the Python and .NET suites
+                SignatureTest.sha256(Assembler.merge(List.of(new PdfReader(sharing(3))), null)));
+        byte[] data = sharing(3000);
+        assertTimeout(Duration.ofSeconds(10), () -> {
+            PdfReader reader = new PdfReader(data);
+            byte[] merged = Assembler.merge(List.of(reader), null);
+            assertTrue(merged.length < 5 * data.length);
+            assertTrue(Assembler.split(reader, 1000).stream().mapToInt(part -> part.length).sum() < 5 * data.length);
+            List<OutlineItem> items = new PdfReader(merged).getOutline();
+            assertEquals(3000, items.size());
+            assertEquals("n".repeat(180_000), items.get(2999).title());
+        });
     }
 }

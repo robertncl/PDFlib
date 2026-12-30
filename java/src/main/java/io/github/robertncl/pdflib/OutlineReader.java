@@ -163,7 +163,8 @@ final class OutlineReader {
         PdfArray out = PdfArray.of(array.items().get(0));
         for (int i = 1; i < Math.min(6, array.items().size()); i++) { // at most FitR and its four numbers
             PdfObject item = reader.resolve(array.items().get(i));
-            out.add(item instanceof PdfName || item instanceof PdfInteger || item instanceof PdfReal ? item : PdfNull.INSTANCE);
+            out.add(item instanceof PdfName n && n.getValue().length() <= 100 || item instanceof PdfInteger
+                    || item instanceof PdfReal ? item : PdfNull.INSTANCE);
         }
         return out;
     }

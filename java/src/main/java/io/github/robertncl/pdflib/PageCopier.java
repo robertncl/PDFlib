@@ -4,6 +4,7 @@ import java.util.ArrayDeque;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -40,7 +41,7 @@ final class PageCopier {
     private final Map<Integer, PdfReference> map = new HashMap<>();
     private final ArrayDeque<int[]> queue = new ArrayDeque<>(); // {source number, new number}
     // Resources in a page tree node itself: written as one object for all the pages that inherit them.
-    private final Map<PdfDictionary, PdfReference> shared = new IdentityHashMap<>();
+    private final Map<PdfObject, PdfReference> shared = new IdentityHashMap<>();
 
     private FormCopier fields; // the form fields to copy, or null
     private TagCopier tags; // the structure elements to copy, or null
@@ -100,37 +101,44 @@ final class PageCopier {
                 merged.put(entry.getKey(), entry.getValue());
             }
         }
-        PdfDictionary resources = null;
+        Map<String, PdfObject> together = new LinkedHashMap<>();
         for (String key : INHERITABLE) {
             if (!merged.containsKey(key)) {
                 PdfObject inherited = inherited(page, key);
-                if (key.equals("Resources") && inherited instanceof PdfDictionary direct) {
-                    resources = direct;
-                } else if (inherited != null) {
+                if (inherited != null && isShort(inherited)) {
                     merged.put(key, inherited);
+                } else if (inherited != null) {
+                    together.put(key, inherited);
                 }
             }
         }
-        if (!merged.containsKey("MediaBox")) {
+        if (!merged.containsKey("MediaBox") && !together.containsKey("MediaBox")) {
             merged.put("MediaBox", PdfArray.of(0, 0, 612, 792)); // required; US Letter if missing
         }
         merged.put("Type", new PdfName("Page"));
         PdfDictionary copy = (PdfDictionary) copyDirect(merged);
-        if (resources != null) {
-            PdfReference ref = shared.get(resources);
+        together.forEach((key, value) -> {
+            PdfReference ref = shared.get(value);
             if (ref == null) {
                 ref = writer.reserve();
-                shared.put(resources, ref);
-                writer.set(ref, copyDirect(resources));
+                shared.put(value, ref);
+                writer.set(ref, copyDirect(value));
             }
-            copy.put("Resources", ref);
-        }
+            copy.put(key, ref);
+        });
         copy.put("Parent", parent);
         if (parentKey != null) {
             copy.put("StructParents", parentKey);
         }
         writer.set(target, copy);
         drain();
+    }
+
+    /** Whether every page can have its own copy of a value: it is a number, a reference or a box. */
+    private static boolean isShort(PdfObject value) {
+        List<PdfObject> items = value instanceof PdfArray array ? array.items() : List.of(value);
+        return items.size() <= 4 && items.stream().allMatch(
+                item -> item instanceof PdfNull || item instanceof PdfInteger || item instanceof PdfReal || item instanceof PdfReference);
     }
 
     private PdfObject inherited(PdfDictionary page, String key) {

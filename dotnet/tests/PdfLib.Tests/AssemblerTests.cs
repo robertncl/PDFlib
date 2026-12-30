@@ -278,4 +278,38 @@ public class AssemblerTests
         Assert.Equal(PdfArray.Of(reader.PageReferences[1], new PdfName("FitR"), 1, 2, 3, 4), Dest(2));
         Assert.IsType<PdfString>(Dest(3)); // there is no such name
     }
+
+    /// <summary>Pages, bookmarks and links that share long values, each one in the file only once.</summary>
+    private static byte[] Sharing(int count)
+    {
+        string ones = string.Concat(Enumerable.Repeat(" 1", count));
+        var name = new string('n', 60 * count);
+        return new SharedObjectsTests.Pdf { Catalog = "/Outlines 6 0 R/Names<</Dests 8 0 R>>", Pages = 0 }
+            .Put(3, "<</Type/Page/Parent 2 0 R/Annots["
+                + string.Concat(Enumerable.Repeat("<</Subtype/Link/Dest(b)/Rect[0 0 1 1]>>", count)) + "]>>")
+            .Put(6, $"<</First 5000 0 R/Last {4999 + count} 0 R/Count {count}>>").Put(7, $"({name})")
+            .Put(8, $"<</Names[(b)[10 0 R/{name}{ones}]]>>")
+            .Put(2, $"<</Type/Pages/Kids[3 0 R {SharedObjectsTests.Refs(10, 10 + count)}]/Count {count + 1}"
+                + $"/MediaBox[0 0 9 9{ones}]/CropBox[0 0 [{ones}] 9]/Rotate({name})/Resources<</Font<</F 1>>>>>>")
+            .Put(10, count, i => "<</Type/Page/Parent 2 0 R>>")
+            .Put(5000, count, i => $"<</Title 7 0 R/Parent 6 0 R/Dest[{10 + (i % 3)} 0 R/Fit]"
+                + (i + 1 < count ? $"/Next {5001 + i} 0 R" : "") + ">>").Bytes();
+    }
+
+    [Fact]
+    public void LongValuesAreSharedAndQuick()
+    {
+        Assert.Equal("88035d0a0a0588ad7b52df3b56ae626903b5a7fd2fd80e19043b9b45803487c9", // as in the Python and Java suites
+            Convert.ToHexString(SHA256.HashData(Assembler.Merge(new[] { new PdfReader(Sharing(3)) }))).ToLowerInvariant());
+        byte[] data = Sharing(3000);
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        var reader = new PdfReader(data);
+        byte[] merged = Assembler.Merge(new[] { reader });
+        Assert.True(merged.Length < 5 * data.Length);
+        Assert.True(Assembler.Split(reader, 1000).Sum(part => part.Length) < 5 * data.Length);
+        var items = new PdfReader(merged).GetOutline();
+        Assert.Equal(3000, items.Count);
+        Assert.Equal(new string('n', 180_000), items[2999].Title);
+        Assert.True(clock.Elapsed < TimeSpan.FromSeconds(10));
+    }
 }
