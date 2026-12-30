@@ -709,21 +709,23 @@ public final class Editor implements PageOwner {
     private record Replaced(PdfReference ref, PdfObject obj) {
     }
 
-    /** The objects to write; see {@link #changes}. */
-    /** Adds the new layers to the catalog's OCProperties, keeping the file's own. */
-    private void writeLayers(Changes c, Map<Layer, PdfReference> refs, PdfReference catalogRef,
+    /** Adds the new layers and those of inserted pages (or null) to the catalog's OCProperties, keeping the file's own. */
+    private void writeLayers(Changes c, Map<Layer, PdfReference> refs, Layers.Settings inserted, PdfReference catalogRef,
             Function<PdfObject, PdfObject> current) {
         PdfDictionary original = (PdfDictionary) current.apply(catalogRef);
         PdfDictionary catalog = new PdfDictionary(original.entries());
         PdfObject entry = catalog.get("OCProperties");
         PdfObject existing = current.apply(entry);
         PdfDictionary properties = existing instanceof PdfDictionary d ? new PdfDictionary(d.entries()) : new PdfDictionary();
-        if (!layers.isEmpty()) {
+        if (!layers.isEmpty() || inserted != null) {
             List<PdfObject> groups = new ArrayList<>();
             if (current.apply(properties.get("OCGs")) instanceof PdfArray old) {
                 groups.addAll(old.items());
             }
             layers.forEach(layer -> groups.add(refs.get(layer)));
+            if (inserted != null) {
+                groups.addAll(inserted.groups);
+            }
             properties.put("OCGs", new PdfArray(groups));
         }
         PdfObject configEntry = properties.get("D");
@@ -733,6 +735,9 @@ public final class Editor implements PageOwner {
             base = Layers.changeStates(base != null ? base : new PdfDictionary(), layerChanges, current::apply);
         }
         PdfDictionary config = Layers.configuration(layers, radioGroups, refs, false, base, current::apply);
+        if (inserted != null) {
+            inserted.addTo(config, current::apply);
+        }
         if (configEntry instanceof PdfReference configRef && existingConfig instanceof PdfDictionary) {
             c.replaced.put(configRef.getNumber(), new Replaced(configRef, config));
         } else {
@@ -845,6 +850,7 @@ public final class Editor implements PageOwner {
         return out;
     }
 
+    /** The objects to write; see {@link #changes}. */
     private static final class Changes {
         final int start;
         final TreeMap<Integer, Replaced> replaced = new TreeMap<>();
@@ -1361,8 +1367,9 @@ public final class Editor implements PageOwner {
             }, c::add).drop();
         }
 
-        if (!layers.isEmpty() || !layerChanges.isEmpty()) {
-            writeLayers(c, layerRefs, (PdfReference) catalogRef, current);
+        Layers.Settings insertedLayers = inserter == null ? null : inserter.layers();
+        if (!layers.isEmpty() || !layerChanges.isEmpty() || insertedLayers != null) {
+            writeLayers(c, layerRefs, insertedLayers, (PdfReference) catalogRef, current);
         }
         if (validation.stream().anyMatch(items -> !items.isEmpty())) {
             writeDss(c, (PdfReference) catalogRef, current);

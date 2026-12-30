@@ -1374,14 +1374,13 @@ come with what the [`Assembler`](#merging-and-splitting) keeps, which joins what
   They can be filled in when the document is saved and opened again. Flattening draws them into the pages too.
 - If the document is tagged, so are the pages: their elements go where the pages are, and types, classes and IDs that
   the document has for something else get new names. A document without tags does not get any.
-- Copies of the document's own pages use the images and fonts that it has. They are copies of the pages as they are
-  in the file, without what the same edit draws on them.
+- Layers that the pages use keep their settings, and join the document's list of layers.
+- Copies of the document's own pages use the images, fonts and layers that it has. They are copies of the pages as
+  they are in the file, without what the same edit draws on them.
 
 `bookmarks=False`, `forms=False` and `tags=False` leave these out (Java:
 `insertPages(5, reader, new int[] {0, 1}, false, false, false)`; .NET: `bookmarks: false` and so on). Pages cannot
 be inserted and redacted in one edit: save, then redact.
-
-Not yet: the settings of the inserted pages' layers. A layer that is hidden in the other file shows.
 
 ### Redaction
 
@@ -1729,6 +1728,10 @@ added in another order than the source's have their elements in that order.
 
 Pass `tags=False` (Java: `addPages(reader, indexes, true, true, false)`; .NET: `tags: false`) to leave them out.
 Named destinations are not copied.
+
+Layers that the pages use keep their settings: whether each is hidden or locked, its place in the viewer's list with
+the layers and labels above it, its radio groups, and whether it is printed. Layers that nothing on the pages uses are
+left out. Layers of two sources stay two layers, also if they have one name.
 
 ## Encryption
 

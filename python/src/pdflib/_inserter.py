@@ -1,8 +1,8 @@
 """Pages of other documents that an :class:`~pdflib.Editor` puts into its own.
 
 Internal. The pages are copied as :class:`~pdflib.Assembler` copies them, and what comes with them joins what
-the document has: form fields its form (ISO 32000-1:2008, 12.7), structure elements its structure tree (14.7)
-and bookmarks its outline (12.3.3). Names that the document uses for something else are changed in the copies.
+the document has: form fields its form (ISO 32000-1:2008, 12.7), structure elements its structure tree (14.7),
+bookmarks its outline (12.3.3) and the settings of layers its configuration for them (8.11.4.3). Names that the document uses for something else are changed in the copies.
 """
 
 from __future__ import annotations
@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any
 from ._arrange import tree_pairs
 from ._copier import PageCopier
 from ._form_copier import MergedForm
+from ._layer_copier import copied_settings
 from ._tag_copier import MergedTags, _Content
 from .assembler import _renumber
 from .document import _destination, _write_outline_items
@@ -22,6 +23,7 @@ from .objects import NULL, PdfArray, PdfBoolean, PdfDictionary, PdfInteger, PdfN
 from .outline import MAX_ITEMS, OutlineItem, _OutlineReader
 
 if TYPE_CHECKING:
+    from .layers import Settings
     from .reader import PdfReader
     from .structure import TreeEdit
 
@@ -63,11 +65,12 @@ class Inserter:
         #: What the inserted fields add to the form dictionary, or None if there are none.
         self.form: PdfDictionary | None = None
         self.tags: MergedTags | None = None
+        self.copiers: dict[int, PageCopier] = {}  # by the id of the reader
 
     def copy_pages(self, names: Iterable[str], first_key: Callable[[], int]) -> None:
         """Copy the pages and their fields, and say which elements go with them. ``names`` are those of the
         fields that the edit adds, and ``first_key`` the first one its parent tree does not use."""
-        copiers: dict[int, PageCopier] = {}
+        copiers = self.copiers
         sources: dict[int, list[tuple[PdfDictionary, bool]]] = {}
         calls: dict[int, tuple[Insertion, list[tuple[int, int, PdfReference]]]] = {}
         for _, target, insertion, index in self.pages:
@@ -199,6 +202,10 @@ class Inserter:
             if any(source.tree.flag(key) for source in self.tags.sources.values()):
                 new[key] = PdfBoolean(True)
         return new if new != (old if isinstance(old, PdfDictionary) else PdfDictionary()) else None
+
+    def layers(self) -> Settings | None:
+        """What the layers that were copied need in the document's configuration, when all else is copied."""
+        return copied_settings(self.copiers.values(), self.reader._layer_tree().config_intents)
 
     # -- the outline ------------------------------------------------------------
 

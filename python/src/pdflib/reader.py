@@ -38,6 +38,7 @@ if TYPE_CHECKING:
     from ._form_copier import FormTree
     from .structure_reader import PageTexts, StructureElement
     from .recipients import CertificateKey
+    from ._layer_copier import LayerTree
     from .validation import ValidationData
     from .page_images import PageImage
     from .navigation import Attachment
@@ -138,6 +139,7 @@ class PdfReader:
         self._destinations: _OutlineReader | None = None  # for the named destinations, read once
         self._form: "FormTree | None" = None  # for copying fields, read once
         self._tags: "TagTree | None" = None  # for copying the structure tree, read once
+        self._layers: "LayerTree | None" = None  # for copying the layers' settings, read once
         self.trailer = PdfDictionary()
         #: True when the cross-reference information had to be rebuilt.
         self.repaired = False
@@ -328,6 +330,13 @@ class PdfReader:
         if self._form is None:
             self._form = FormTree(self)
         return self._form
+
+    def _layer_tree(self) -> "LayerTree":
+        from ._layer_copier import LayerTree
+
+        if self._layers is None:
+            self._layers = LayerTree(self)
+        return self._layers
 
     def _tag_tree(self) -> "TagTree":
         from ._tag_copier import TagTree

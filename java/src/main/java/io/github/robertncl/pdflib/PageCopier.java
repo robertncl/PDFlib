@@ -52,7 +52,7 @@ final class PageCopier {
     final Map<Integer, Integer> objectKeys = new HashMap<>();
     final Set<Integer> keyed = new HashSet<>();
 
-    /** Whether the pages go into the reader's own document: then the copies use the streams it has. */
+    /** Whether the pages go into the reader's own document: then the copies use the streams and layers it has. */
     boolean within;
 
     PageCopier(PdfReader reader, Forms.Objects writer) {
@@ -91,6 +91,29 @@ final class PageCopier {
 
     PdfReference copyOf(Integer number) {
         return number == null ? null : map.get(number);
+    }
+
+    PdfReader reader() {
+        return reader;
+    }
+
+    /** Those of these objects of the source that have a copy. */
+    Set<Integer> copied(Set<Integer> numbers) {
+        Set<Integer> shorter = new HashSet<>(numbers.size() < map.size() ? numbers : map.keySet());
+        shorter.retainAll(numbers.size() < map.size() ? map.keySet() : numbers);
+        return shorter;
+    }
+
+    /** Copies an object that is no part of a page, with what it uses. */
+    PdfObject copyObject(PdfObject obj) {
+        PdfObject copy = copyDirect(obj);
+        drain();
+        return copy;
+    }
+
+    /** Writes a copy that the caller changed. */
+    void write(PdfReference target, PdfObject copy) {
+        writer.set(target, copy);
     }
 
     /**
@@ -177,8 +200,8 @@ final class PageCopier {
         if (tags != null && tags.isElement(ref.getNumber())) {
             return PdfNull.INSTANCE; // an element that is not being copied
         }
-        if (within && target instanceof PdfStream && !formKeys.containsKey(ref.getNumber())
-                && !objectKeys.containsKey(ref.getNumber())) {
+        if (within && (target instanceof PdfStream && !formKeys.containsKey(ref.getNumber())
+                && !objectKeys.containsKey(ref.getNumber()) || reader.layerTree().isGroup(ref.getNumber()))) {
             return ref;
         }
         PdfReference created = writer.reserve();

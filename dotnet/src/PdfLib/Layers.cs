@@ -57,6 +57,54 @@ public sealed class Layer
 /// </param>
 public sealed record LayerInfo(string Name, bool Visible, bool Locked = false, bool? Printable = null, int? Parent = null);
 
+/// <summary>What a configuration dictionary (ISO 32000-1, Table 101) says about <see cref="Groups"/>.</summary>
+internal sealed class LayerSettings
+{
+    internal List<PdfObject> Groups { get; } = new();
+
+    internal List<PdfObject> Order { get; } = new();
+
+    internal List<PdfObject> Shown { get; } = new();
+
+    internal List<PdfObject> Hidden { get; } = new();
+
+    internal List<PdfObject> Locked { get; } = new();
+
+    internal List<PdfObject> RadioGroups { get; } = new();
+
+    /// <summary>Usage application dictionaries.</summary>
+    internal List<PdfObject> Uses { get; } = new();
+
+    /// <summary>Adds them to those of <paramref name="d"/>, whose values are read with <paramref name="resolve"/>.</summary>
+    internal void AddTo(PdfDictionary d, Func<PdfObject?, PdfObject?> resolve)
+    {
+        void Extend(string key, List<PdfObject> items)
+        {
+            if (items.Count > 0)
+            {
+                d.Set(key, new PdfArray(resolve(d.Get(key)) is PdfArray old ? old.Concat(items) : items));
+            }
+        }
+        if (new PdfName("OFF").Equals(resolve(d.Get("BaseState")))) // an existing file's layers start hidden
+        {
+            Extend("ON", Shown);
+        }
+        Extend("Order", Order);
+        Extend("OFF", Hidden);
+        Extend("Locked", Locked);
+        Extend("RBGroups", RadioGroups);
+        Extend("AS", Uses);
+    }
+
+    /// <summary>The catalog's OCProperties for a document that has no other groups.</summary>
+    internal PdfDictionary Properties()
+    {
+        var d = new PdfDictionary().Set("Name", PdfString.Text("Layers"));
+        AddTo(d, o => o);
+        return new PdfDictionary().Set("OCGs", new PdfArray(Groups)).Set("D", d);
+    }
+}
+
 /// <summary>
 /// Layers: optional content (ISO 32000-1, 8.11) that a viewer can show or hide, and print or not;
 /// writing them for <see cref="Document"/> and <see cref="Editor"/>, reading them for
@@ -273,37 +321,19 @@ internal static class OptionalContent
         {
             d.Set("Name", PdfString.Text("Layers"));
         }
-        void Extend(string key, IEnumerable<PdfObject> items)
-        {
-            var list = items.ToList();
-            if (list.Count > 0)
-            {
-                var all = new List<PdfObject>();
-                if (resolve(d.Get(key)) is PdfArray old)
-                {
-                    all.AddRange(old);
-                }
-                all.AddRange(list);
-                d.Set(key, new PdfArray(all));
-            }
-        }
-        if (new PdfName("OFF").Equals(resolve(d.Get("BaseState")))) // an existing file's layers start hidden
-        {
-            Extend("ON", layers.Where(l => l.Visible).Select(l => (PdfObject)refs[l]));
-        }
-        Extend("Order", Order(layers, refs));
-        Extend("OFF", layers.Where(l => !l.Visible).Select(l => (PdfObject)refs[l]));
-        Extend("Locked", layers.Where(l => l.Locked).Select(l => (PdfObject)refs[l]));
-        Extend("RBGroups", radioGroups.Select(g => (PdfObject)new PdfArray(g.Select(l => (object?)refs[l]))));
-        var printed = layers.Where(l => l.Printable is not null).Select(l => (object?)refs[l]).ToList();
+        var settings = new LayerSettings();
+        settings.Order.AddRange(Order(layers, refs));
+        settings.Shown.AddRange(layers.Where(l => l.Visible).Select(l => refs[l]));
+        settings.Hidden.AddRange(layers.Where(l => !l.Visible).Select(l => refs[l]));
+        settings.Locked.AddRange(layers.Where(l => l.Locked).Select(l => refs[l]));
+        settings.RadioGroups.AddRange(radioGroups.Select(g => new PdfArray(g.Select(l => refs[l]))));
+        var printed = layers.Where(l => l.Printable is not null).Select(l => refs[l]).ToList();
         if (printed.Count > 0)
         {
-            Extend("AS", new PdfObject[]
-            {
-                new PdfDictionary().Set("Event", new PdfName("Print")).Set("OCGs", new PdfArray(printed))
-                    .Set("Category", PdfArray.Of(new PdfName("Print"))),
-            });
+            settings.Uses.Add(new PdfDictionary().Set("Event", new PdfName("Print")).Set("OCGs", new PdfArray(printed))
+                .Set("Category", PdfArray.Of(new PdfName("Print"))));
         }
+        settings.AddTo(d, resolve);
         return d;
     }
 

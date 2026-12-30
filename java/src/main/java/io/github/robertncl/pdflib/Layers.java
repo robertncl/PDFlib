@@ -109,27 +109,58 @@ final class Layers {
         }
         PdfDictionary d = base != null ? new PdfDictionary(base.entries())
                 : new PdfDictionary().put("Name", PdfString.text("Layers"));
-        if (new PdfName("OFF").equals(resolve.apply(d.get("BaseState")))) { // an existing file's layers start hidden
-            extend(d, "ON", layers.stream().filter(Layer::isVisible).map(refs::get).map(PdfObject.class::cast).toList(),
-                    resolve);
+        Settings settings = new Settings();
+        settings.order.addAll(order(layers, refs));
+        List<PdfObject> printed = new ArrayList<>();
+        for (Layer layer : layers) {
+            PdfReference ref = refs.get(layer);
+            (layer.isVisible() ? settings.shown : settings.hidden).add(ref);
+            if (layer.isLocked()) {
+                settings.locked.add(ref);
+            }
+            if (layer.getPrintable() != null) {
+                printed.add(ref);
+            }
         }
-        extend(d, "Order", order(layers, refs), resolve);
-        extend(d, "OFF", layers.stream().filter(l -> !l.isVisible()).map(refs::get).map(PdfObject.class::cast).toList(),
-                resolve);
-        extend(d, "Locked", layers.stream().filter(Layer::isLocked).map(refs::get).map(PdfObject.class::cast).toList(),
-                resolve);
-        List<PdfObject> groups = new ArrayList<>();
         for (List<Layer> group : radioGroups) {
-            groups.add(new PdfArray(group.stream().map(refs::get).toList()));
+            settings.radioGroups.add(new PdfArray(group.stream().map(refs::get).toList()));
         }
-        extend(d, "RBGroups", groups, resolve);
-        List<PdfObject> printed = layers.stream().filter(l -> l.getPrintable() != null).map(refs::get)
-                .map(PdfObject.class::cast).toList();
         if (!printed.isEmpty()) {
-            extend(d, "AS", List.of(new PdfDictionary().put("Event", new PdfName("Print"))
-                    .put("OCGs", new PdfArray(printed)).put("Category", PdfArray.of(new PdfName("Print")))), resolve);
+            settings.uses.add(new PdfDictionary().put("Event", new PdfName("Print"))
+                    .put("OCGs", new PdfArray(printed)).put("Category", PdfArray.of(new PdfName("Print"))));
         }
+        settings.addTo(d, resolve);
         return d;
+    }
+
+    /** What a configuration dictionary (Table 101) says about {@code groups}. */
+    static final class Settings {
+        final List<PdfObject> groups = new ArrayList<>();
+        final List<PdfObject> order = new ArrayList<>();
+        final List<PdfObject> shown = new ArrayList<>();
+        final List<PdfObject> hidden = new ArrayList<>();
+        final List<PdfObject> locked = new ArrayList<>();
+        final List<PdfObject> radioGroups = new ArrayList<>();
+        final List<PdfObject> uses = new ArrayList<>(); // usage application dictionaries
+
+        /** Adds them to those of {@code d}, whose values are read with {@code resolve}. */
+        void addTo(PdfDictionary d, UnaryOperator<PdfObject> resolve) {
+            if (new PdfName("OFF").equals(resolve.apply(d.get("BaseState")))) { // an existing file's layers start hidden
+                extend(d, "ON", shown, resolve);
+            }
+            extend(d, "Order", order, resolve);
+            extend(d, "OFF", hidden, resolve);
+            extend(d, "Locked", locked, resolve);
+            extend(d, "RBGroups", radioGroups, resolve);
+            extend(d, "AS", uses, resolve);
+        }
+
+        /** The catalog's OCProperties for a document that has no other groups. */
+        PdfDictionary properties() {
+            PdfDictionary d = new PdfDictionary().put("Name", PdfString.text("Layers"));
+            addTo(d, o -> o);
+            return new PdfDictionary().put("OCGs", new PdfArray(groups)).put("D", d);
+        }
     }
 
     /** A change to an existing layer: its group, whether locking (or else showing), and the value. */

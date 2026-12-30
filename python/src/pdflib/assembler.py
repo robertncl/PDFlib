@@ -9,7 +9,8 @@ to pages left out become null.
 Bookmarks (the outline) are kept: each source's entries that open a copied
 page, and the entries above them, point to the copies. Form fields are kept
 with the pages they are on, and so is the structure tree of a tagged source:
-the elements with content on them. Links by name get the page itself, since
+the elements with content on them. The layers that the pages use keep their
+settings: whether each is hidden, say. Links by name get the page itself, since
 named destinations are not copied; nor are other document-level features, such
 as attachments. Pages of an encrypted source are copied decrypted; call
 :meth:`Assembler.encrypt` to encrypt the result.
@@ -22,6 +23,7 @@ from typing import Iterable
 
 from ._copier import PageCopier
 from ._form_copier import MergedForm
+from ._layer_copier import copied_settings
 from ._tag_copier import MergedTags
 from .document import DocumentInfo, _destination, _write_outline
 from .objects import PdfDictionary, PdfName
@@ -111,7 +113,8 @@ class Assembler:
         Objects are numbered in a fixed order: the page tree root, the pages,
         then the form fields that have kids, then each page's objects in the
         order the copy reaches them, then the rest of the form, the structure
-        tree, the catalog and the info dictionary.
+        tree, the layers above those of the pages, the catalog and the info
+        dictionary.
         """
         if not self._pages:
             raise ValueError("a document needs at least one page")
@@ -152,6 +155,9 @@ class Assembler:
         if form_ref is not None:
             catalog_dict["AcroForm"] = form_ref
         catalog_dict.update(tags.write(len(targets)))
+        layers = copied_settings(copiers.values())
+        if layers is not None:
+            catalog_dict["OCProperties"] = layers.properties()
         catalog = writer.add(catalog_dict)
         info_dict = info.to_dictionary() if info is not None else None
         info_ref = writer.add(info_dict) if info_dict is not None else None

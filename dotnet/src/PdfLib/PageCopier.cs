@@ -47,7 +47,24 @@ internal sealed class PageCopier
         }
     }
 
-    /// <summary>Whether the pages go into the reader's own document: then the copies use the streams it has.</summary>
+    internal PdfReader Reader => _reader;
+
+    /// <summary>Those of these objects of the source that have a copy.</summary>
+    internal HashSet<int> Copied(IReadOnlyCollection<int> numbers) => numbers.Count < _map.Count
+        ? numbers.Where(_map.ContainsKey).ToHashSet() : _map.Keys.Where(numbers.Contains).ToHashSet();
+
+    /// <summary>Copies an object that is no part of a page, with what it uses.</summary>
+    internal PdfObject CopyObject(PdfObject obj)
+    {
+        PdfObject copy = CopyDirect(obj);
+        Drain();
+        return copy;
+    }
+
+    /// <summary>Writes a copy that the caller changed.</summary>
+    internal void Write(PdfReference target, PdfObject copy) => _writer.Set(target, copy);
+
+    /// <summary>Whether the pages go into the reader's own document: then the copies use the streams and layers it has.</summary>
     internal bool Within { get; set; }
 
     /// <summary>The form fields to copy, if any.</summary>
@@ -179,7 +196,8 @@ internal sealed class PageCopier
         {
             return PdfNull.Instance; // an element that is not being copied
         }
-        if (Within && target is PdfStream && !FormKeys.ContainsKey(reference.Number) && !ObjectKeys.ContainsKey(reference.Number))
+        if (Within && ((target is PdfStream && !FormKeys.ContainsKey(reference.Number) && !ObjectKeys.ContainsKey(reference.Number))
+            || _reader.LayerTree.Groups.ContainsKey(reference.Number)))
         {
             return reference;
         }
