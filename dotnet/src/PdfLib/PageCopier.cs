@@ -1,8 +1,8 @@
 namespace PdfLib;
 
 /// <summary>
-/// Copies pages, with everything they use, from a <see cref="PdfReader"/> into a
-/// <see cref="PdfWriter"/>. Internal: the public API is <see cref="Assembler"/>.
+/// Copies pages, with everything they use, from a <see cref="PdfReader"/> into a file that is written.
+/// Internal: the public API is <see cref="Assembler"/> and <see cref="Editor.InsertPages"/>, which has its own writer.
 /// </summary>
 /// <remarks>
 /// The copy follows references from the page (content streams, resources, annotations) and
@@ -26,13 +26,13 @@ internal sealed class PageCopier
     };
 
     private readonly PdfReader _reader;
-    private readonly PdfWriter _writer;
+    private readonly Forms.Objects _writer;
     private readonly Dictionary<int, PdfReference> _map = new();
     private readonly Queue<(int Source, PdfReference Target)> _queue = new();
     // Resources in a page tree node itself: written as one object for all the pages that inherit them.
     private readonly Dictionary<PdfObject, PdfReference> _shared = new(ReferenceEqualityComparer.Instance);
 
-    internal PageCopier(PdfReader reader, PdfWriter writer)
+    internal PageCopier(PdfReader reader, Forms.Objects writer)
     {
         _reader = reader;
         _writer = writer;
@@ -46,6 +46,9 @@ internal sealed class PageCopier
             _map.TryAdd(source.Number, target); // a page copied twice: links go to the first copy
         }
     }
+
+    /// <summary>Whether the pages go into the reader's own document: then the copies use the streams it has.</summary>
+    internal bool Within { get; set; }
 
     /// <summary>The form fields to copy, if any.</summary>
     internal FormCopier? Fields { get; set; }
@@ -80,7 +83,7 @@ internal sealed class PageCopier
 
     /// <summary>Copies <paramref name="page"/> into the object <paramref name="target"/> (reserved in the writer), under <paramref name="parent"/>.</summary>
     /// <remarks><paramref name="parentKey"/> is its key in the parent tree, if it has tags.</remarks>
-    internal void CopyPage(PdfDictionary page, PdfReference target, PdfReference parent, int? parentKey)
+    internal void CopyPage(PdfDictionary page, PdfReference target, PdfReference? parent, int? parentKey)
     {
         var merged = new PdfDictionary();
         foreach (var (key, value) in page)
@@ -175,6 +178,10 @@ internal sealed class PageCopier
         if (Tags?.IsElement(reference.Number) == true)
         {
             return PdfNull.Instance; // an element that is not being copied
+        }
+        if (Within && target is PdfStream && !FormKeys.ContainsKey(reference.Number) && !ObjectKeys.ContainsKey(reference.Number))
+        {
+            return reference;
         }
         PdfReference created = _writer.Reserve();
         _map[reference.Number] = created;

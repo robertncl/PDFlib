@@ -302,7 +302,7 @@ class AssemblerTest {
     }
 
     /** Pages, bookmarks and links that share long values, each one in the file only once. */
-    private static byte[] sharing(int count) {
+    static byte[] sharing(int count) {
         String ones = " 1".repeat(count);
         String name = "n".repeat(60 * count);
         SharedObjectsTest.Pdf pdf = new SharedObjectsTest.Pdf()

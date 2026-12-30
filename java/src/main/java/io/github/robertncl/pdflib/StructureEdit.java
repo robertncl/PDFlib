@@ -3,36 +3,25 @@ package io.github.robertncl.pdflib;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
-import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.TreeMap;
 
 /** Adds the elements an {@link Editor} makes to the structure tree a document has. */
 final class StructureEdit {
 
-    private static final int MAX_NODES = 1_000_000; // of an existing tree
+    static final int MAX_NODES = 1_000_000; // of an existing tree
     private static final int MAX_KEY = 2_000_000_000; // in its parent tree
 
-    /** Where the changed objects go. */
-    interface Output {
+    /** The document as the edit leaves it, and where the changed objects go. */
+    interface Output extends Forms.Objects, PageArranger.Output {
+        @Override
         PdfReference add(PdfObject obj);
-
-        PdfReference reserve();
-
-        void set(PdfReference ref, PdfObject obj);
-
-        void replace(PdfReference ref, PdfObject obj);
-
-        /** An object as this edit leaves it. */
-        PdfObject current(PdfObject obj);
     }
 
-    private final PdfReader reader;
     private final Structure.Tags tags;
     private final Map<String, String> fileRoles;
     /** The key in the parent tree of each page's drawing over or under it. */
@@ -40,13 +29,12 @@ final class StructureEdit {
     /** The forms of that drawing. */
     final Map<Page, PdfReference> streams = new IdentityHashMap<>();
     final Structure.AnnotationKeys keys;
-    private int budget = MAX_NODES;
 
-    StructureEdit(PdfReader reader, Structure.Tags tags, Map<String, String> fileRoles) {
-        this.reader = reader;
+    /** {@code firstKey} is the first key that the parent tree does not use: see {@link #nextKey}. */
+    StructureEdit(Structure.Tags tags, Map<String, String> fileRoles, int firstKey) {
         this.tags = tags;
         this.fileRoles = fileRoles;
-        this.keys = new Structure.AnnotationKeys(nextKey());
+        this.keys = new Structure.AnnotationKeys(firstKey);
     }
 
     /** Takes a key in the parent tree for the marked content drawn on {@code page}. */
@@ -54,8 +42,8 @@ final class StructureEdit {
         parentKeys.put(page, keys.next++);
     }
 
-    /** The first key the parent tree does not use (14.7.4.4). */
-    private int nextKey() {
+    /** The first key the parent tree of a document does not use (14.7.4.4). */
+    static int nextKey(PdfReader reader) {
         PdfDictionary root = (PdfDictionary) reader.resolve(reader.getCatalog().get("StructTreeRoot"));
         long highest = reader.resolve(root.get("ParentTreeNextKey")) instanceof PdfInteger given && given.getValue() > 0
                 && given.getValue() <= MAX_KEY ? given.getValue() - 1 : -1;
@@ -96,179 +84,59 @@ final class StructureEdit {
         return (int) highest + 1;
     }
 
-    /** The index of the first page that {@code item}, a kid in the tree, has content on, or null. */
-    private Integer firstPage(PdfObject item, Map<Integer, Integer> pages) {
-        Deque<PdfObject> stack = new ArrayDeque<>(List.of(item));
-        Set<Integer> seen = new HashSet<>();
-        while (!stack.isEmpty() && budget > 0) {
-            budget--;
-            PdfObject entry = stack.pop();
-            if (entry instanceof PdfReference ref && !seen.add(ref.getNumber())) {
-                continue;
-            }
-            if (reader.resolve(entry) instanceof PdfDictionary d) {
-                if (d.get("Pg") instanceof PdfReference pg && pages.containsKey(pg.getNumber())) {
-                    return pages.get(pg.getNumber());
-                }
-                PdfObject kids = reader.resolve(d.get("K"));
-                if (kids instanceof PdfArray array) {
-                    budget -= array.size();
-                    for (int i = array.size() - 1; i >= 0; i--) {
-                        stack.push(array.get(i));
-                    }
-                } else if (kids instanceof PdfDictionary) {
-                    stack.push(d.get("K"));
-                }
-            }
-        }
-        return null;
+    /** Whether nothing is to be written. */
+    boolean isEmpty() {
+        return tags.root.kids.isEmpty() && newRoles().size() == 0;
     }
 
-    private static List<PdfObject> items(Output out, PdfObject k) {
-        PdfObject value = out.current(k);
-        if (value instanceof PdfArray array) {
-            return new ArrayList<>(array.items());
-        }
-        return new ArrayList<>(k == null || value == PdfNull.INSTANCE ? List.of() : List.of(k));
+    private PdfDictionary newRoles() {
+        PdfDictionary roles = new PdfDictionary();
+        tags.roles.forEach((name, role) -> {
+            if (!fileRoles.containsKey(name)) {
+                roles.put(name, new PdfName(role));
+            }
+        });
+        return roles;
     }
 
     /**
-     * Writes the new elements into the document's one {@code Document} element, if that is how it is
-     * made, or else at the top of the tree: each after what was there of its page. {@code pageRefs}
-     * and {@code indexes} are the edited pages' references and indexes, and {@code numbers} all pages'
-     * indexes by object number.
+     * Writes the new elements. Returns those at the top, as {@link TreeEdit#place} takes them, and adds to
+     * {@code nums} what they add to the parent tree. {@code pageRefs} and {@code indexes} are the edited pages'
+     * references and indexes.
      */
-    void write(Output out, Map<Page, PdfReference> pageRefs, Map<Page, Integer> indexes, Map<Integer, Integer> numbers) {
+    List<TreeEdit.Placed> write(TreeEdit tree, Output out, Map<Page, PdfReference> pageRefs, Map<Page, Integer> indexes,
+            PdfArray nums) {
         Structure.Element root = tags.root;
-        Map<String, String> newRoles = new LinkedHashMap<>(tags.roles);
-        newRoles.keySet().removeAll(fileRoles.keySet());
-        if (root.kids.isEmpty() && newRoles.isEmpty()) {
-            return;
-        }
-        PdfReference catalogRef = (PdfReference) reader.getTrailer().get("Root");
-        PdfObject entry = ((PdfDictionary) out.current(catalogRef)).get("StructTreeRoot");
-        PdfDictionary tree = new PdfDictionary(((PdfDictionary) out.current(entry)).entries());
-        PdfReference treeRef;
-        if (entry instanceof PdfReference ref) {
-            treeRef = ref;
-        } else { // a root that is no object of its own becomes one
-            treeRef = out.reserve();
-            out.replace(catalogRef, new PdfDictionary(((PdfDictionary) out.current(catalogRef)).entries())
-                    .put("StructTreeRoot", treeRef));
-        }
-
-        List<PdfObject> kids = items(out, tree.get("K"));
-        PdfDictionary parent = tree;
-        PdfReference parentRef = treeRef;
-        if (kids.size() == 1 && kids.get(0) instanceof PdfReference topRef
-                && out.current(topRef) instanceof PdfDictionary top && out.current(top.get("S")) instanceof PdfName name
-                && (name.getValue().equals("Document") || "Document".equals(fileRoles.get(name.getValue())))) {
-            parent = new PdfDictionary(top.entries());
-            parentRef = topRef;
-            kids = items(out, parent.get("K"));
-        }
-
         List<Structure.Element> elements = Structure.preorder(root);
         elements.remove(0);
         Map<Structure.Element, PdfReference> refs = new IdentityHashMap<>();
         for (Structure.Element element : elements) {
             refs.put(element, out.reserve());
         }
-        refs.put(root, parentRef);
-        PdfArray nums = new PdfArray();
+        refs.put(root, tree.parentRef());
         Structure.writeElements(elements, refs, out::set, pageRefs, parentKeys, keys, false, streams, nums, new PdfArray());
-
-        // The last kid that begins on each page or before it: new elements go after it, in their order.
-        TreeMap<Integer, Integer> last = new TreeMap<>();
-        int first = kids.size(); // the first kid of the first page
-        if (!root.kids.isEmpty()) {
-            for (int i = 0; i < kids.size(); i++) {
-                Integer page = firstPage(kids.get(i), numbers);
-                if (page != null) {
-                    if (last.isEmpty() || page < last.firstKey()) {
-                        first = i;
-                    }
-                    last.merge(page, i, Math::max);
-                }
-            }
-            int highest = -1;
-            for (Map.Entry<Integer, Integer> e : last.entrySet()) {
-                highest = Math.max(highest, e.getValue());
-                e.setValue(highest);
-            }
-        }
-        Map<Integer, List<PdfObject>> placed = new HashMap<>();
+        List<TreeEdit.Placed> top = new ArrayList<>();
         for (Object kid : root.kids) {
             Structure.Element element = (Structure.Element) kid;
-            Integer page = null;
-            search:
-            for (Structure.Element e : Structure.preorder(element)) {
-                for (Object inner : e.kids) {
-                    if (inner instanceof Structure.Content c) {
-                        page = indexes.get(c.page());
-                        break search;
-                    }
-                    if (inner instanceof Structure.Place p) {
-                        page = indexes.get(p.page);
-                        break search;
-                    }
+            top.add(new TreeEdit.Placed(firstPage(element, indexes), refs.get(element)));
+        }
+        tree.addEntries("RoleMap", newRoles());
+        return top;
+    }
+
+    /** The index of the page that an element begins on, or null. */
+    private static Integer firstPage(Structure.Element element, Map<Page, Integer> indexes) {
+        for (Structure.Element e : Structure.preorder(element)) {
+            for (Object inner : e.kids) {
+                if (inner instanceof Structure.Content c) {
+                    return indexes.get(c.page());
+                }
+                if (inner instanceof Structure.Place p) {
+                    return indexes.get(p.page);
                 }
             }
-            int at = kids.size();
-            if (page != null && !last.isEmpty()) {
-                Map.Entry<Integer, Integer> before = last.floorEntry(page);
-                at = before != null ? before.getValue() + 1 : first;
-            }
-            placed.computeIfAbsent(at, i -> new ArrayList<>()).add(refs.get(element));
         }
-        if (!placed.isEmpty()) {
-            PdfArray all = new PdfArray();
-            for (int i = 0; i <= kids.size(); i++) {
-                placed.getOrDefault(i, List.of()).forEach(all::add);
-                if (i < kids.size()) {
-                    all.add(kids.get(i));
-                }
-            }
-            parent.put("K", all);
-        }
-        if (!newRoles.isEmpty()) {
-            PdfDictionary roles = out.current(tree.get("RoleMap")) instanceof PdfDictionary map
-                    ? new PdfDictionary(map.entries()) : new PdfDictionary();
-            newRoles.forEach((name, role) -> roles.put(name, new PdfName(role)));
-            tree.put("RoleMap", roles);
-        }
-        if (nums.size() > 0) {
-            PdfObject oldRef = tree.get("ParentTree");
-            PdfDictionary old = out.current(oldRef) instanceof PdfDictionary d ? d : null;
-            PdfDictionary parents = old != null ? new PdfDictionary(old.entries()) : new PdfDictionary();
-            PdfArray list = new PdfArray();
-            if (out.current(parents.get("Kids")) instanceof PdfArray) {
-                items(out, parents.get("Kids")).forEach(list::add);
-                PdfArray limits = new PdfArray();
-                limits.add(nums.get(0));
-                limits.add(nums.get(nums.size() - 2));
-                list.add(out.add(new PdfDictionary().put("Limits", limits).put("Nums", nums)));
-                parents.put("Kids", list);
-            } else {
-                items(out, parents.get("Nums")).forEach(list::add);
-                nums.forEach(list::add);
-                parents.put("Nums", list);
-            }
-            if (oldRef instanceof PdfReference ref && old != null) {
-                out.replace(ref, parents);
-            } else {
-                tree.put("ParentTree", parents);
-            }
-            tree.put("ParentTreeNextKey", keys.next);
-        }
-        if (parent != tree) {
-            out.replace(parentRef, parent);
-        }
-        if (treeRef == entry) {
-            out.replace(treeRef, tree);
-        } else {
-            out.set(treeRef, tree);
-        }
+        return null;
     }
 
     /** The document's role map: its own structure types, with the standard types they stand for. */

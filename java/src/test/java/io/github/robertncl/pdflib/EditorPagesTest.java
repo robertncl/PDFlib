@@ -80,16 +80,16 @@ class EditorPagesTest {
         }
     }
 
-    private static List<String> texts(PdfReader reader) {
+    static List<String> texts(PdfReader reader) {
         return IntStream.range(0, reader.getPages().size()).mapToObj(reader::extractText).toList();
     }
 
-    private static Map<String, List<Integer>> fields(PdfReader reader) {
+    static Map<String, List<Integer>> fields(PdfReader reader) {
         return reader.getFields().stream().collect(Collectors.toMap(FormField::name,
                 f -> f.widgets().stream().map(FieldWidget::page).toList(), (a, b) -> a, TreeMap::new));
     }
 
-    private static String outline(List<OutlineItem> items) {
+    static String outline(List<OutlineItem> items) {
         return items.stream().map(i -> i.title() + " " + i.page() + (i.children().isEmpty() ? "" : " (" + outline(i.children()) + ")"))
                 .collect(Collectors.joining(", "));
     }

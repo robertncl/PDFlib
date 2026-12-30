@@ -1,6 +1,7 @@
 """Copies pages, with everything they use, from a PdfReader into a PdfWriter.
 
-Internal: the public API is :class:`pdflib.Assembler`.
+Internal: the public API is :class:`pdflib.Assembler` and :meth:`pdflib.Editor.insert_pages`,
+which has its own writer.
 
 The copy follows references from the page (content streams, resources,
 annotations) and gives every object it reaches a new number in the output,
@@ -84,6 +85,8 @@ class PageCopier:
         self.form_keys: dict[int, int] = {}
         self.object_keys: dict[int, int] = {}
         self.keyed: set[int] = set()  # those of them that are copied
+        #: Whether the pages go into the reader's own document: then the copies use the streams it has.
+        self.within = False
 
     def register_page(self, source: PdfReference | None, target: PdfReference) -> None:
         """Say that the source page will be copied to ``target``, so references
@@ -163,6 +166,9 @@ class PageCopier:
             return NULL  # a page that is not being copied, the source page tree or catalog, or the structure tree
         if self.tags is not None and ref.number in self.tags.tree.numbers:
             return NULL  # an element that is not being copied
+        if self.within and isinstance(target, PdfStream) and ref.number not in self.form_keys and (
+                ref.number not in self.object_keys):
+            return ref
         new = self.writer.reserve()
         self._map[ref.number] = new
         self._queue.append((ref.number, new))

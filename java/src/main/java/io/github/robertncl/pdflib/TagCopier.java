@@ -13,6 +13,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.TreeSet;
 
 /**
  * The structure tree that goes into a new document with the pages it describes: the elements of one source.
@@ -96,6 +97,16 @@ final class TagCopier {
                 nodes.clear();
                 numbers.clear();
             }
+        }
+
+        PdfString language() {
+            return language;
+        }
+
+        /** Whether the tree has something in it, but nothing that could be read. */
+        boolean isUnreadable() {
+            return nodes.isEmpty() && root.containsKey("K")
+                    && !(reader.resolve(root.get("K")) instanceof PdfArray kids && kids.size() == 0);
         }
 
         private PdfDictionary dictionary(PdfObject obj) {
@@ -647,10 +658,13 @@ final class TagCopier {
     /** The structure tree of the result, made of those of the documents that its pages are from. */
     static final class Merged {
 
-        private record AttributeClass(TagCopier source, String name) {
+        private record AttributeClass(Tree tree, String name) {
         }
 
-        private final PdfWriter writer;
+        private record NewClass(TagCopier source, String name) {
+        }
+
+        private final Forms.Objects writer;
         private final Map<PdfReader, TagCopier> sources = new IdentityHashMap<>();
         private final List<TagCopier> tagged = new ArrayList<>(); // the sources with elements
         private final List<Part> parts = new ArrayList<>(); // in the order of the pages
@@ -661,18 +675,54 @@ final class TagCopier {
         private final Map<Integer, Integer> pageKeys = new HashMap<>(); // by the object number of the page
         private boolean languagesDiffer;
         private PdfReference root;
+        private int firstKey; // that of the elements
         private int nextKey;
         // What the types that are not standard stand for: themselves if nothing.
         private final Map<String, String> types = new LinkedHashMap<>();
         private final Map<List<String>, String> newTypes = new HashMap<>(); // by the old name and what it stands for
         private final Map<String, Integer> lastTypes = new HashMap<>(); // the number last given to a name
-        private final Map<String, AttributeClass> classes = new LinkedHashMap<>(); // each one's document and its name there
+        private Set<String> knownTypes = Set.of(); // those the document has that the elements join
+        private final Map<String, AttributeClass> classes = new HashMap<>(); // each one's document and its name there
+        private final Map<String, NewClass> newClasses = new LinkedHashMap<>(); // those of them that are copied
         private final Map<String, Integer> lastClasses = new HashMap<>();
-        private final TreeMap<String, PdfReference> ids = new TreeMap<>(); // a character for each byte
+        private final TreeMap<String, PdfReference> ids = new TreeMap<>(); // a character for each byte; null: known before
         private final Map<String, Integer> lastIds = new HashMap<>();
 
-        Merged(PdfWriter writer) {
+        Merged(Forms.Objects writer) {
             this.writer = writer;
+        }
+
+        /** Says that the elements join those of a document, whose parent tree has no keys from {@code key} on. */
+        void join(Tree tree, int key) {
+            firstKey = key;
+            nextKey = key;
+            for (String name : tree.roleMap.keySet()) {
+                types.put(name, tree.role(name));
+            }
+            for (Node node : tree.nodes) {
+                if (node.dictionary == null) {
+                    continue;
+                }
+                if (tree.reader.resolve(node.dictionary.get("S")) instanceof PdfName kind
+                        && !Structure.STANDARD_TYPES.contains(kind.getValue())) {
+                    types.putIfAbsent(kind.getValue(), kind.getValue());
+                }
+                if (tree.reader.resolve(node.dictionary.get("ID")) instanceof PdfString id && id.getValue().length <= MAX_TEXT) {
+                    ids.put(key(id), null);
+                }
+            }
+            knownTypes = new HashSet<>(types.keySet());
+            tree.classMap.keySet().forEach(name -> classes.put(name, new AttributeClass(tree, name)));
+        }
+
+        /** The first key that the parent tree does not use with the elements in it. */
+        int nextKey() {
+            return nextKey;
+        }
+
+        /** Whether there are no elements. */
+        boolean isEmpty() {
+            return parts.isEmpty();
         }
 
         /** The elements for pages that are added together, before these are copied. */
@@ -728,12 +778,14 @@ final class TagCopier {
             String to = name;
             if (other != null) {
                 PdfString look = source.tree.look(name);
-                if (look != null && look.equals(other.source().tree.look(other.name()))) {
+                if (other.tree() == source.tree && other.name().equals(name)
+                        || look != null && look.equals(other.tree().look(other.name()))) {
                     return name;
                 }
                 to = FormCopier.free(name, lastClasses, classes::containsKey, source.tree.classMap::containsKey);
             }
-            classes.put(to, new AttributeClass(source, name));
+            classes.put(to, new AttributeClass(source.tree, name));
+            newClasses.put(to, new NewClass(source, name));
             return to;
         }
 
@@ -776,29 +828,14 @@ final class TagCopier {
                 ids.forEach((name, ref) -> names.add(id(name)).add(ref));
                 tree.put("IDTree", writer.add(new PdfDictionary().put("Names", names)));
             }
-            PdfDictionary roles = new PdfDictionary();
-            types.forEach((name, role) -> {
-                if (!role.equals(name)) {
-                    roles.put(name, new PdfName(role));
-                }
-            });
+            PdfDictionary roles = newRoles();
             if (roles.size() > 0) {
                 tree.put("RoleMap", roles);
             }
-            if (!classes.isEmpty()) {
-                PdfDictionary map = new PdfDictionary();
-                classes.forEach((name, c) -> map.put(name, c.source().copier.copyDirect(c.source().tree.classMap.get(c.name()))));
-                tree.put("ClassMap", map);
+            if (!newClasses.isEmpty()) {
+                tree.put("ClassMap", newClasses());
             }
-            PdfArray spaces = new PdfArray(); // those that elements are in
-            for (TagCopier source : tagged) {
-                source.copier.drain();
-                for (int number : source.tree.spaces) {
-                    if (source.copier.copyOf(number) != null) {
-                        spaces.add(source.copier.copyOf(number));
-                    }
-                }
-            }
+            PdfArray spaces = newSpaces();
             if (spaces.size() > 0) {
                 tree.put("Namespaces", spaces);
             }
@@ -821,10 +858,138 @@ final class TagCopier {
             }
         }
 
+        /**
+         * Writes the elements into the tree of the document they join, when all else is copied. {@code language} is
+         * that document's, and {@code places} are the places of the copied pages, by object number. Returns the
+         * elements at the top, each with the place of the page it begins on, and adds to {@code nums} what they add
+         * to the parent tree.
+         */
+        List<TreeEdit.Placed> writeInto(TreeEdit edit, StructureEdit.Output out, PdfString language, Map<Integer, Integer> places,
+                PdfArray nums) {
+            languagesDiffer = edit.parent().containsKey("Lang") || sources.values().stream().anyMatch(
+                    s -> s.tree.language != null && !s.tree.language.equals(language));
+            root = edit.parentRef();
+            for (Part part : parts) {
+                part.source.arrange(part);
+            }
+            List<TreeEdit.Placed> top = new ArrayList<>();
+            for (Part part : parts) {
+                List<PdfReference> refs = part.source.write(part);
+                List<Integer> highest = part.kids.getOrDefault(NONE, List.of());
+                TreeSet<Integer> starts = new TreeSet<>(highest);
+                Map<Integer, Integer> first = new HashMap<>(); // the place of the first page that each of them has content on
+                for (int i : part.content) {
+                    Integer at = starts.floor(i);
+                    if (at == null && !starts.isEmpty()) {
+                        at = starts.first();
+                    }
+                    first.merge(at == null ? NONE : at, places.get(part.pages.get(part.source.tree.nodes.get(i).page).getNumber()),
+                            Math::min);
+                }
+                for (int i = 0; i < refs.size(); i++) {
+                    top.add(new TreeEdit.Placed(first.get(highest.get(i)), refs.get(i)));
+                }
+            }
+            parentTree().forEach(nums::add);
+            Map<String, PdfReference> newIds = new LinkedHashMap<>();
+            ids.forEach((name, ref) -> {
+                if (ref != null) {
+                    newIds.put(name, ref);
+                }
+            });
+            if (!newIds.isEmpty()) {
+                addIds(edit, out, newIds);
+            }
+            edit.addEntries("RoleMap", newRoles());
+            edit.addEntries("ClassMap", newClasses());
+            PdfArray spaces = newSpaces();
+            if (spaces.size() > 0) {
+                PdfArray all = new PdfArray();
+                if (out.current(edit.tree().get("Namespaces")) instanceof PdfArray old) {
+                    old.forEach(all::add);
+                }
+                spaces.forEach(all::add);
+                edit.tree().put("Namespaces", all);
+            }
+            return top;
+        }
+
+        /** Adds to the tree of the elements' IDs, which becomes one node. */
+        private static void addIds(TreeEdit edit, StructureEdit.Output out, Map<String, PdfReference> ids) {
+            int[] count = {0};
+            PdfObject entry = edit.tree().get("IDTree");
+            List<PageArranger.Pair> pairs = new ArrayList<>();
+            if (entry != null) {
+                for (PageArranger.Pair pair : PageArranger.pairs(out, entry, "Names", () -> {
+                    if (++count[0] > MAX_NODES) {
+                        throw new PdfSyntaxException("the name tree has more than " + MAX_NODES + " nodes: too many to add to");
+                    }
+                })) {
+                    if (out.current(pair.key()) instanceof PdfString name) {
+                        pairs.add(new PageArranger.Pair(name, pair.value()));
+                    }
+                }
+            }
+            ids.forEach((name, ref) -> pairs.add(new PageArranger.Pair(id(name), ref)));
+            pairs.sort((a, b) -> java.util.Arrays.compareUnsigned(((PdfString) a.key()).getValue(), ((PdfString) b.key()).getValue()));
+            PdfArray names = new PdfArray();
+            for (PageArranger.Pair pair : pairs) {
+                names.add(new PdfString(((PdfString) pair.key()).getValue())).add(pair.value());
+            }
+            edit.tree().put("IDTree", out.add(new PdfDictionary().put("Names", names)));
+        }
+
+        /**
+         * The mark information dictionary (14.7.1) of the document with what is true of the elements that join
+         * it too, or null if that is not new.
+         */
+        PdfDictionary marks(PdfDictionary old) {
+            PdfDictionary marks = new PdfDictionary(old.entries());
+            boolean changed = false;
+            for (String key : List.of("Suspects", "UserProperties")) {
+                if (sources.values().stream().anyMatch(s -> s.tree.flag(key))) {
+                    changed |= !PdfBoolean.TRUE.equals(old.get(key));
+                    marks.put(key, true);
+                }
+            }
+            return changed ? marks : null;
+        }
+
+        private PdfDictionary newRoles() {
+            PdfDictionary roles = new PdfDictionary();
+            types.forEach((name, role) -> {
+                if (!role.equals(name) && !knownTypes.contains(name)) {
+                    roles.put(name, new PdfName(role));
+                }
+            });
+            return roles;
+        }
+
+        private PdfDictionary newClasses() {
+            PdfDictionary map = new PdfDictionary();
+            newClasses.forEach((name, c) -> map.put(name, c.source().copier.copyDirect(c.source().tree.classMap.get(c.name()))));
+            return map;
+        }
+
+        /** The namespaces that elements are in. The last to be asked for: it ends the copying. */
+        private PdfArray newSpaces() {
+            PdfArray spaces = new PdfArray();
+            for (TagCopier source : tagged) {
+                source.copier.drain();
+                for (int number : source.tree.spaces) {
+                    if (source.copier.copyOf(number) != null) {
+                        spaces.add(source.copier.copyOf(number));
+                    }
+                }
+            }
+            return spaces;
+        }
+
+        /** The keys and values of the parent tree, when the elements are written. */
         private PdfArray parentTree() {
             PdfArray nums = new PdfArray();
             long spare = (long) MAX_HOLES * parts.size();
-            for (int key = 0; key < nextKey; key++) {
+            for (int key = firstKey; key < nextKey; key++) {
                 TreeMap<Integer, PdfReference> content = parents.get(key);
                 if (content != null) {
                     long length = content.lastKey() + 1L;

@@ -62,13 +62,13 @@ public class EditorPagesTests
         Assert.Equal(incremental, Convert.ToHexString(SHA256.HashData(Edited(name, true))).ToLowerInvariant());
     }
 
-    private static List<string> Texts(PdfReader reader) =>
+    internal static List<string> Texts(PdfReader reader) =>
         Enumerable.Range(0, reader.Pages.Count).Select(i => reader.ExtractText(i)).ToList();
 
-    private static string Fields(PdfReader reader) =>
+    internal static string Fields(PdfReader reader) =>
         string.Join(", ", reader.GetFields().Select(f => $"{f.Name} {string.Join("+", f.Widgets.Select(w => w.Page))}"));
 
-    private static string Outline(IEnumerable<OutlineItem> items) => string.Join(", ",
+    internal static string Outline(IEnumerable<OutlineItem> items) => string.Join(", ",
         items.Select(i => $"{i.Title} {i.Page}" + (i.Children.Count > 0 ? $" ({Outline(i.Children)})" : "")));
 
     private static List<string> Parts(PdfReader reader) =>
@@ -184,7 +184,7 @@ public class EditorPagesTests
         Assert.Throws<InvalidOperationException>(() => tagged.SelectPages(new[] { 0 }));
     }
 
-    private static Signer MakeSigner() => Signer.FromPem(SignatureTests.Text("signer-key.pem"),
+    internal static Signer MakeSigner() => Signer.FromPem(SignatureTests.Text("signer-key.pem"),
         SignatureTests.Text("signer.pem") + SignatureTests.Text("ca.pem"));
 
     [Fact]

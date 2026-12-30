@@ -280,7 +280,7 @@ public class AssemblerTests
     }
 
     /// <summary>Pages, bookmarks and links that share long values, each one in the file only once.</summary>
-    private static byte[] Sharing(int count)
+    internal static byte[] Sharing(int count)
     {
         string ones = string.Concat(Enumerable.Repeat(" 1", count));
         var name = new string('n', 60 * count);
