@@ -593,6 +593,10 @@ public sealed class PdfReader
     {
         var pages = new List<PageEntry>();
         var visited = new HashSet<int>();
+        if (Trailer.Get("Root") is PdfReference root)
+        {
+            visited.Add(root.Number); // the catalog is no page
+        }
         var lists = new HashSet<PdfArray>(ReferenceEqualityComparer.Instance); // the Kids arrays read: nodes can share one
         var stack = new Stack<PdfObject>();
         stack.Push(Catalog.Get("Pages") ?? PdfNull.Instance);
