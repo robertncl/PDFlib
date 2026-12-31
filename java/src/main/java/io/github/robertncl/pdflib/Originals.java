@@ -348,7 +348,7 @@ final class Originals {
                     raw.add((byte) value);
                 }
             }
-            String name = Parser.decodeName(raw.toArray());
+            String name = PdfName.decode(raw.toArray());
             if (names.contains(name)) {
                 found.add(name);
             }

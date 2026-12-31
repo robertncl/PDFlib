@@ -39,6 +39,7 @@ if TYPE_CHECKING:
     from .form_data import FormData
     from .structure_reader import PageTexts, StructureElement
     from .recipients import CertificateKey
+    from ._layer_copier import LayerTree
     from .validation import ValidationData
     from .page_images import PageImage
     from .navigation import Attachment
@@ -139,6 +140,7 @@ class PdfReader:
         self._destinations: _OutlineReader | None = None  # for the named destinations, read once
         self._form: "FormTree | None" = None  # for copying fields, read once
         self._tags: "TagTree | None" = None  # for copying the structure tree, read once
+        self._layers: "LayerTree | None" = None  # for copying the layers' settings, read once
         self.trailer = PdfDictionary()
         #: True when the cross-reference information had to be rebuilt.
         self.repaired = False
@@ -344,6 +346,13 @@ class PdfReader:
             self._form = FormTree(self)
         return self._form
 
+    def _layer_tree(self) -> "LayerTree":
+        from ._layer_copier import LayerTree
+
+        if self._layers is None:
+            self._layers = LayerTree(self)
+        return self._layers
+
     def _tag_tree(self) -> "TagTree":
         from ._tag_copier import TagTree
 
@@ -493,7 +502,8 @@ class PdfReader:
 
     def _read_page_tree(self) -> list[tuple[PdfReference | None, PdfDictionary]]:
         pages: list[tuple[PdfReference | None, PdfDictionary]] = []
-        visited: set[int] = set()
+        root = self.trailer.get("Root")
+        visited = {root.number} if isinstance(root, PdfReference) else set()  # the catalog is no page
         lists: dict[int, PdfArray] = {}  # the Kids arrays read, by id: nodes can share one
         stack: list[PdfObject] = [self.catalog.get("Pages", NULL)]
         while stack:

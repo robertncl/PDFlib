@@ -183,6 +183,34 @@ def _order(layers: list[Layer], refs: dict[int, PdfReference]) -> list[PdfObject
     return items(None)
 
 
+class Settings:
+    """What a configuration dictionary (Table 101) says about ``groups``."""
+
+    def __init__(self) -> None:
+        self.groups: list[PdfReference] = []
+        self.order: list[Any] = []
+        self.shown: list[PdfReference] = []
+        self.hidden: list[PdfReference] = []
+        self.locked: list[PdfReference] = []
+        self.radio_groups: list[list[PdfReference]] = []
+        self.uses: list[dict[str, Any]] = []  # usage application dictionaries
+
+    def add_to(self, d: PdfDictionary, resolve: Callable[[PdfObject | None], PdfObject | None]) -> None:
+        """Add them to those of ``d``, whose values are read with ``resolve``."""
+        off = resolve(d.get("BaseState")) == PdfName("OFF")  # an existing file's layers start hidden
+        for key, items in (("ON", self.shown if off else []), ("Order", self.order), ("OFF", self.hidden),
+                           ("Locked", self.locked), ("RBGroups", self.radio_groups), ("AS", self.uses)):
+            if items:
+                old = resolve(d.get(key))
+                d[key] = PdfArray([*(old if isinstance(old, PdfArray) else ()), *items])  # type: ignore[misc]
+
+    def properties(self) -> PdfDictionary:
+        """The catalog's OCProperties for a document that has no other groups."""
+        d = PdfDictionary({"Name": PdfString.text("Layers")})
+        self.add_to(d, lambda obj: obj)
+        return PdfDictionary({"OCGs": self.groups, "D": d})
+
+
 def configuration(layers: list[Layer], radio_groups: list[list[Layer]], refs: dict[int, PdfReference],
                   pdfa: bool, base: PdfDictionary | None = None,
                   resolve: Callable[[PdfObject | None], PdfObject | None] = lambda obj: obj) -> PdfDictionary:
@@ -191,23 +219,16 @@ def configuration(layers: list[Layer], radio_groups: list[list[Layer]], refs: di
     if pdfa and any(layer.printable is not None for layer in layers):
         raise ValueError("PDF/A does not allow a layer's printing to differ from its showing (no AS entry)")
     d = PdfDictionary(base) if base is not None else PdfDictionary({"Name": PdfString.text("Layers")})
-
-    def extend(key: str, items: list[PdfObject]) -> None:
-        if items:
-            old = resolve(d.get(key))
-            d[key] = PdfArray((list(old) if isinstance(old, PdfArray) else []) + items)
-
-    if resolve(d.get("BaseState")) == PdfName("OFF"):  # an existing file's layers start hidden
-        extend("ON", [refs[id(layer)] for layer in layers if layer.visible])
-
-    extend("Order", _order(layers, refs))
-    extend("OFF", [refs[id(layer)] for layer in layers if not layer.visible])
-    extend("Locked", [refs[id(layer)] for layer in layers if layer.locked])
-    extend("RBGroups", [PdfArray([refs[id(layer)] for layer in group]) for group in radio_groups])
+    settings = Settings()
+    settings.order = _order(layers, refs)
+    settings.shown = [refs[id(layer)] for layer in layers if layer.visible]
+    settings.hidden = [refs[id(layer)] for layer in layers if not layer.visible]
+    settings.locked = [refs[id(layer)] for layer in layers if layer.locked]
+    settings.radio_groups = [[refs[id(layer)] for layer in group] for group in radio_groups]
     printed = [refs[id(layer)] for layer in layers if layer.printable is not None]
     if printed:
-        extend("AS", [PdfDictionary({"Event": PdfName("Print"), "OCGs": PdfArray(printed),
-                                     "Category": PdfArray([PdfName("Print")])})])
+        settings.uses = [{"Event": PdfName("Print"), "OCGs": printed, "Category": [PdfName("Print")]}]
+    settings.add_to(d, resolve)
     return d
 
 

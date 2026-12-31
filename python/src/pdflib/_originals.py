@@ -16,8 +16,7 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 from .errors import PdfError, PdfSyntaxError
-from .objects import PdfArray, PdfDictionary, PdfInteger, PdfName, PdfObject, PdfReference, PdfStream
-from .parser import _decode_name
+from .objects import PdfArray, PdfDictionary, PdfInteger, PdfName, PdfObject, PdfReference, PdfStream, decode_name
 
 if TYPE_CHECKING:
     from .reader import PdfReader
@@ -236,7 +235,7 @@ class Originals:
             try:
                 for match in _NAME.finditer(self.reader.decode_stream(stream)):
                     raw = _ESCAPE.sub(lambda m: bytes([int(m[1], 16)]), match[1]).replace(b"\0", b"")
-                    name = _decode_name(raw)
+                    name = decode_name(raw)
                     if name in self.names:
                         names.add(name)  # type: ignore[union-attr]
             except PdfError:

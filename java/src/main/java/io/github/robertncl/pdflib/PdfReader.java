@@ -137,6 +137,7 @@ public final class PdfReader {
     private OutlineReader destinations; // for the named destinations, read once
     private FormCopier.Tree form; // for copying fields, read once
     private TagCopier.Tree tags; // for copying the structure tree, read once
+    private LayerCopier.Tree layers; // for copying the layers' settings, read once
     private long xrefStreamBytes;
     private SecurityHandler security;
     private int encryptNumber;
@@ -554,6 +555,13 @@ public final class PdfReader {
         return Annotation.read(this, page);
     }
 
+    LayerCopier.Tree layerTree() {
+        if (layers == null) {
+            layers = new LayerCopier.Tree(this);
+        }
+        return layers;
+    }
+
     TagCopier.Tree tagTree() {
         if (tags == null) {
             tags = new TagCopier.Tree(this);
@@ -696,6 +704,9 @@ public final class PdfReader {
     private List<PageEntry> readPageTree() {
         List<PageEntry> pages = new ArrayList<>();
         Set<Integer> visited = new HashSet<>();
+        if (trailer.get("Root") instanceof PdfReference root) {
+            visited.add(root.getNumber()); // the catalog is no page
+        }
         Set<PdfObject> lists = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>()); // nodes can share one
         Deque<PdfObject> stack = new ArrayDeque<>();
         PdfObject top = getCatalog().get("Pages");

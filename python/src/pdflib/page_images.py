@@ -37,7 +37,7 @@ from typing import TYPE_CHECKING
 from . import _jbig2, _jpeg, _jpx, filters
 from .errors import PdfError, PdfSyntaxError
 from .objects import PdfArray, PdfBoolean, PdfDictionary, PdfInteger, PdfName, PdfNull, PdfObject, PdfReal, PdfReference, \
-    PdfStream, PdfString
+    PdfStream, PdfString, encode_name, name_text
 
 if TYPE_CHECKING:
     from .reader import PdfReader
@@ -130,15 +130,15 @@ def _walk(reader: "PdfReader", resources: PdfObject | None, prefix: str, prefix_
         subtype = stream.dictionary.get("Subtype")
         if subtype != PdfName("Image") and subtype != PdfName("Form"):
             continue
-        size = prefix_bytes + len(name.encode("utf-8"))
+        size = prefix_bytes + len(encode_name(name))
         lookups.names += size
         if lookups.names > _MAX_NAME_BYTES:
             return
         if subtype == PdfName("Image"):
-            out.append(_image(reader, prefix + name, stream, lookups, decode))
+            out.append(_image(reader, prefix + name_text(name), stream, lookups, decode))
             lookups.check()
         else:
-            _walk(reader, stream.dictionary.get("Resources"), f"{prefix}{name}/", size, seen, depth + 1, out, lookups,
+            _walk(reader, stream.dictionary.get("Resources"), f"{prefix}{name_text(name)}/", size, seen, depth + 1, out, lookups,
                   decode)
 
 

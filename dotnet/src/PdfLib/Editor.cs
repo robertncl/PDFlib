@@ -82,6 +82,15 @@ public sealed class EditPage : Page
 
     internal PdfDictionary Dictionary { get; }
 
+    /// <summary>What it was inserted with, if it is a copy.</summary>
+    internal Inserter.Insertion? Inserted { get; init; }
+
+    /// <summary>Its index in the document it is a copy from.</summary>
+    internal int InsertedIndex { get; init; }
+
+    /// <summary>Whether the file says how big it is.</summary>
+    internal bool Measured { get; init; } = true;
+
     internal bool RotationChanged { get; private set; }
 
     /// <summary>Turns the page clockwise by a multiple of 90 degrees (negative turns it back).</summary>
@@ -255,6 +264,46 @@ public sealed class Editor : IPageOwner
         return page;
     }
 
+    /// <summary>
+    /// Adds copies of pages of another document before the page at <paramref name="index"/>, or after the last page if
+    /// <paramref name="index"/> is <see cref="PageCount"/>: the <paramref name="pages"/> of <paramref name="reader"/>, by
+    /// zero-based index, or all of them. They can be changed with <see cref="Page"/> like the others.
+    /// <paramref name="reader"/> can be the editor's own: this copies pages, as they are in the file, and the copies share its
+    /// images and fonts.
+    /// </summary>
+    /// <remarks>
+    /// They come with what <see cref="Assembler"/> keeps: links between them, the bookmarks that open them, their form
+    /// fields (one that is called as another gets a new name, such as <c>name_2</c>) and, if this document is tagged, their
+    /// structure elements. <paramref name="bookmarks"/>, <paramref name="forms"/> and <paramref name="tags"/> say which of
+    /// these. Fields that come with the pages can be filled in when the document is saved and opened again.
+    /// </remarks>
+    public void InsertPages(int index, PdfReader reader, IEnumerable<int>? pages = null, bool bookmarks = true, bool forms = true,
+        bool tags = true)
+    {
+        CheckIndex(index, _order.Count + 1, nameof(index));
+        IReadOnlyList<PdfDictionary> listed = reader.Pages;
+        List<int> indexes = (pages ?? Enumerable.Range(0, listed.Count)).ToList();
+        foreach (int i in indexes)
+        {
+            if (i < 0 || i >= listed.Count)
+            {
+                throw new ArgumentOutOfRangeException(nameof(pages),
+                    $"page index {i} is out of range for a document of {listed.Count} pages");
+            }
+        }
+        var insertion = new Inserter.Insertion(reader, bookmarks, forms, tags);
+        _order.InsertRange(index, indexes.Select(i =>
+        {
+            var (corners, rotation) = Measure(reader, listed[i]);
+            return ((int?)null, (EditPage?)new EditPage(this, null, new PdfReference(1), listed[i],
+                corners ?? (double[])DefaultBox.Clone(), rotation)
+            {
+                Inserted = insertion, InsertedIndex = i, Measured = corners is not null,
+            });
+        }).ToList());
+        _positions = null;
+    }
+
     /// <summary>Moves the page at <paramref name="index"/>, so that it is the page at <paramref name="to"/> afterwards.</summary>
     public void MovePage(int index, int to)
     {
@@ -415,7 +464,7 @@ public sealed class Editor : IPageOwner
         CheckIndex(index, _order.Count, nameof(index));
         if (_order[index].New is { } added)
         {
-            return added;
+            return added.Measured ? added : throw new PdfSyntaxException($"page {index} has an empty media box");
         }
         int source = _order[index].Source!.Value;
         if (!_pages.TryGetValue(source, out EditPage? page))
@@ -423,28 +472,32 @@ public sealed class Editor : IPageOwner
             PdfReference reference = _refs[source]
                 ?? throw new PdfUnsupportedException("the page is not an indirect object, so it cannot be replaced");
             PdfDictionary dictionary = Reader.Pages[source];
-            double[] corners = (double[])DefaultBox.Clone();
-            if (Inherited(Reader, dictionary, "MediaBox") is PdfArray box && box.Count == 4)
-            {
-                double?[] values = Enumerable.Range(0, 4).Select(i => Number(Reader.Resolve(box[i]))).ToArray();
-                if (values.All(v => v is not null))
-                {
-                    corners = new[]
-                    {
-                        Math.Min(values[0]!.Value, values[2]!.Value), Math.Min(values[1]!.Value, values[3]!.Value),
-                        Math.Max(values[0]!.Value, values[2]!.Value), Math.Max(values[1]!.Value, values[3]!.Value),
-                    };
-                }
-            }
-            if (corners[2] - corners[0] <= 0 || corners[3] - corners[1] <= 0)
-            {
-                throw new PdfSyntaxException($"page {index} has an empty media box");
-            }
-            int rotation = Inherited(Reader, dictionary, "Rotate") is PdfInteger r ? (int)(((r.Value % 360) + 360) % 360 / 90 * 90) : 0;
-            page = new EditPage(this, source, reference, dictionary, corners, rotation);
+            var (corners, rotation) = Measure(Reader, dictionary);
+            page = new EditPage(this, source, reference, dictionary,
+                corners ?? throw new PdfSyntaxException($"page {index} has an empty media box"), rotation);
             _pages[source] = page;
         }
         return page;
+    }
+
+    /// <summary>The corners of a page's media box, or null if it is empty, and how the page is turned.</summary>
+    private static (double[]? Corners, int Rotation) Measure(PdfReader reader, PdfDictionary page)
+    {
+        double[] corners = (double[])DefaultBox.Clone();
+        if (Inherited(reader, page, "MediaBox") is PdfArray box && box.Count == 4)
+        {
+            double?[] values = Enumerable.Range(0, 4).Select(i => Number(reader.Resolve(box[i]))).ToArray();
+            if (values.All(v => v is not null))
+            {
+                corners = new[]
+                {
+                    Math.Min(values[0]!.Value, values[2]!.Value), Math.Min(values[1]!.Value, values[3]!.Value),
+                    Math.Max(values[0]!.Value, values[2]!.Value), Math.Max(values[1]!.Value, values[3]!.Value),
+                };
+            }
+        }
+        int rotation = Inherited(reader, page, "Rotate") is PdfInteger r ? (int)(((r.Value % 360) + 360) % 360 / 90 * 90) : 0;
+        return (corners[2] > corners[0] && corners[3] > corners[1] ? corners : null, rotation);
     }
 
     string IPageOwner.FontResource(Font font, string text, IEnumerable<TextLine>? lines) =>
@@ -757,8 +810,8 @@ public sealed class Editor : IPageOwner
 
     // -- the changes ------------------------------------------------------------
 
-    /// <summary>Adds the new layers to the catalog's OCProperties, keeping the file's own.</summary>
-    private void WriteLayers(Changes c, Dictionary<Layer, PdfReference> refs, PdfReference catalogRef,
+    /// <summary>Adds the new layers and those of inserted pages to the catalog's OCProperties, keeping the file's own.</summary>
+    private void WriteLayers(Changes c, Dictionary<Layer, PdfReference> refs, LayerSettings? inserted, PdfReference catalogRef,
         Func<PdfObject?, PdfObject> current)
     {
         var original = (PdfDictionary)current(catalogRef);
@@ -766,7 +819,7 @@ public sealed class Editor : IPageOwner
         PdfObject? entry = catalog.Get("OCProperties");
         PdfObject existing = current(entry);
         PdfDictionary properties = existing is PdfDictionary d ? Copy(d) : new PdfDictionary();
-        if (_layers.Count > 0)
+        if (_layers.Count > 0 || inserted is not null)
         {
             var groups = new List<object?>();
             if (current(properties.Get("OCGs")) is PdfArray old)
@@ -774,6 +827,7 @@ public sealed class Editor : IPageOwner
                 groups.AddRange(old);
             }
             groups.AddRange(_layers.Select(layer => refs[layer]));
+            groups.AddRange(inserted?.Groups ?? new List<PdfObject>());
             properties.Set("OCGs", new PdfArray(groups));
         }
         PdfObject? configEntry = properties.Get("D");
@@ -785,6 +839,7 @@ public sealed class Editor : IPageOwner
         }
         PdfDictionary config = OptionalContent.Configuration(_layers, _radioGroups, refs, false, changed,
             o => current(o));
+        inserted?.AddTo(config, o => current(o));
         if (configEntry is PdfReference configRef && baseConfig is PdfDictionary)
         {
             c.Replaced[configRef.Number] = (configRef, config);
@@ -987,9 +1042,40 @@ public sealed class Editor : IPageOwner
         }
     }
 
+    /// <summary>Copies the inserted pages, with their fields.</summary>
+    private Inserter Insert(List<Inserter.Copied> copied, StructureEdit.Output output)
+    {
+        if (_flatten) // their fields are only shown, then drawn into the pages like the others
+        {
+            Dictionary<Inserter.Insertion, Inserter.Insertion> without = copied.Select(page => page.Insertion).Distinct()
+                .ToDictionary(insertion => insertion, insertion => insertion.WithoutForms());
+            copied = copied.Select(page => page with { Insertion = without[page.Insertion] }).ToList();
+        }
+        var kept = new Dictionary<int, int>();
+        for (int i = 0; i < _order.Count; i++)
+        {
+            if (_order[i].Source is int source)
+            {
+                kept[source] = i;
+            }
+        }
+        List<string> names = Edited().SelectMany(page => page.Fields).Select(field => field.Name).ToList();
+        if (_signing is { Node: null })
+        {
+            names.Add(_signing.Name);
+        }
+        var inserter = new Inserter(Reader, copied, kept, output);
+        inserter.CopyPages(names, () => StructureEdit.NextKey(Reader));
+        if (_flatten)
+        {
+            Edited().Where(page => page.Inserted is not null).ToList().ForEach(page => page.Flatten = true);
+        }
+        return inserter;
+    }
+
     /// <summary>
     /// The objects to write: replaced pages (by number), new objects (numbered from
-    /// <paramref name="start"/>, in this order: fonts, images, layers, then for each changed page its forms,
+    /// <paramref name="start"/>, in this order: new pages, what inserted pages use, fonts, images, layers, then for each changed page its forms,
     /// content and links, then the information dictionary), and the trailer's Info entry.
     /// </summary>
     private Changes GetChanges(int start)
@@ -1015,6 +1101,13 @@ public sealed class Editor : IPageOwner
         foreach (EditPage page in Edited().Where(p => p.Source is null))
         {
             page.Reference = c.Reserve();
+        }
+        List<Inserter.Copied> copied = _order.Select((slot, i) => (Page: slot.New, Place: i))
+            .Where(slot => slot.Page?.Inserted is not null)
+            .Select(slot => new Inserter.Copied(slot.Place, slot.Page!.Reference, slot.Page.Inserted!, slot.Page.InsertedIndex)).ToList();
+        if (copied.Count > 0 && Edited().Exists(p => p.Redactions.Count > 0))
+        {
+            throw new InvalidOperationException("pages cannot be inserted and redacted in one edit: save, then redact");
         }
         if (_flatten && Edited().Exists(p => p.Redactions.Count > 0))
         {
@@ -1052,6 +1145,8 @@ public sealed class Editor : IPageOwner
                 }
             }
         }
+        var objects = new StructureEdit.Output(c.Add, c.Reserve, c.Set, c.Put, Current);
+        Inserter? inserter = copied.Count > 0 ? Insert(copied, objects) : null;
         List<EditPage> changed = Edited().Where(p => p.Source is null || p.Changed).ToList();
         var fontRefs = new Dictionary<Font, PdfReference>(ReferenceEqualityComparer.Instance);
         var imageRefs = new Dictionary<Image, PdfReference>(ReferenceEqualityComparer.Instance);
@@ -1077,7 +1172,6 @@ public sealed class Editor : IPageOwner
             }
         }
         var layerRefs = OptionalContent.WriteGroups(c.Add, _layers);
-        var objects = new Forms.Objects(c.Add, c.Reserve, c.Set);
         PdfObject catalogRef = Reader.Trailer.Get("Root")!;
         PdfDictionary catalog = Reader.Resolve(catalogRef) as PdfDictionary ?? new PdfDictionary();
         PdfObject? acroEntry = catalog.Get("AcroForm");
@@ -1089,6 +1183,10 @@ public sealed class Editor : IPageOwner
             taken.AddRange(drFonts.Keys);
         }
         var fieldFonts = new Forms.FieldFonts(c.Add, fontRefs, taken);
+        if (inserter?.Form?.Get("DR") is PdfDictionary insertedResources)
+        {
+            fieldFonts.Reserve(((PdfDictionary)insertedResources.Get("Font")!).Keys);
+        }
         var spaces = new WrittenSpaces(c.Add, false);
         Forms.ApplyFills(_fills.Select(f => f.Fill), c.Add, (reference, original) =>
         {
@@ -1100,7 +1198,9 @@ public sealed class Editor : IPageOwner
             return (PdfDictionary)entry.Object;
         }, fieldFonts);
         var formFields = new List<PdfReference>();
-        StructureEdit? structure = _tags.On ? new StructureEdit(Reader, _tags, _fileRoles) : null;
+        MergedTags? insertedTags = inserter?.Tags;
+        StructureEdit? structure = _tags.On
+            ? new StructureEdit(_tags, _fileRoles, insertedTags?.NextKey ?? StructureEdit.NextKey(Reader)) : null;
         if (structure is not null)
         {
             foreach (Page layer in changed.SelectMany(p => new[] { p.Under, p }).Where(p => p.NextMcid > 0))
@@ -1114,9 +1214,10 @@ public sealed class Editor : IPageOwner
         var copies = new Copies();
         foreach (EditPage page in changed)
         {
-            PdfDictionary d = Copy(page.Dictionary);
+            bool isCopy = page.Inserted is not null;
+            PdfDictionary d = Copy(isCopy ? (PdfDictionary)Current(page.Reference) : page.Dictionary);
             var annots = new List<PdfObject>();
-            if (Reader.Resolve(d.Get("Annots")) is PdfArray existingAnnots)
+            if ((isCopy ? Current(d.Get("Annots")) : Reader.Resolve(d.Get("Annots"))) is PdfArray existingAnnots)
             {
                 copies.Count(existingAnnots, page.Flatten ? (long)existingAnnots.Count * Flattened : 0);
                 annots.AddRange(existingAnnots);
@@ -1141,8 +1242,9 @@ public sealed class Editor : IPageOwner
             }
             if (layers.Count > 0 || draws.Count > 0)
             {
-                PdfDictionary resources = Inherited(Reader, d, "Resources") as PdfDictionary ?? new PdfDictionary();
-                PdfDictionary xobjects = Reader.Resolve(resources.Get("XObject")) as PdfDictionary ?? new PdfDictionary();
+                PdfDictionary resources = (isCopy ? Current(d.Get("Resources")) : Inherited(Reader, d, "Resources"))
+                    as PdfDictionary ?? new PdfDictionary();
+                PdfDictionary xobjects = Current(resources.Get("XObject")) as PdfDictionary ?? new PdfDictionary();
                 copies.Count(resources);
                 copies.Count(xobjects);
                 resources = Copy(resources);
@@ -1348,9 +1450,17 @@ public sealed class Editor : IPageOwner
             root.Remove("AcroForm");
             c.Replaced[rootRef.Number] = (rootRef, root);
         }
-        else if (formFields.Count > 0 || fieldFonts.Used.Count > 0 || _signing is not null)
+        else if (formFields.Count > 0 || fieldFonts.Used.Count > 0 || _signing is not null || inserter?.Form is not null)
         {
+            if (inserter?.Form is { } inserted)
+            {
+                formFields.InsertRange(0, ((PdfArray)inserted.Get("Fields")!).Cast<PdfReference>());
+            }
             PdfDictionary form = Forms.FormDictionary(formFields, fieldFonts, acro, Current);
+            if (inserter?.Form is not null)
+            {
+                inserter.JoinForm(form);
+            }
             if (_signing is not null)
             {
                 // SignaturesExist and AppendOnly (12.7.2, Table 219).
@@ -1379,14 +1489,32 @@ public sealed class Editor : IPageOwner
             }
         }
 
-        if (structure is not null)
+        if (structure is { IsEmpty: false } || insertedTags is not null)
         {
-            var pageRefs = new Dictionary<Page, PdfReference>(ReferenceEqualityComparer.Instance);
-            var indexes = new Dictionary<Page, int>(ReferenceEqualityComparer.Instance);
-            foreach (EditPage page in Edited())
+            var tree = new TreeEdit(Reader, _tags.On ? _fileRoles : StructureEdit.FileRoles(Reader), objects);
+            var top = new List<(int? Page, PdfReference Element)>();
+            var nums = new PdfArray();
+            int nextKey = 0;
+            if (insertedTags is not null)
             {
-                pageRefs[page] = pageRefs[page.Under] = page.Reference;
-                indexes[page] = indexes[page.Under] = page.Index;
+                top.AddRange(inserter!.WriteTags(tree, nums));
+                nextKey = insertedTags.NextKey;
+            }
+            if (structure is not null)
+            {
+                var pageRefs = new Dictionary<Page, PdfReference>(ReferenceEqualityComparer.Instance);
+                var indexes = new Dictionary<Page, int>(ReferenceEqualityComparer.Instance);
+                foreach (EditPage page in Edited())
+                {
+                    pageRefs[page] = pageRefs[page.Under] = page.Reference;
+                    indexes[page] = indexes[page.Under] = page.Index;
+                }
+                top.AddRange(structure.Write(tree, objects, pageRefs, indexes, nums));
+                nextKey = structure.Keys.Next;
+            }
+            if (insertedTags is not null) // in the order of the pages
+            {
+                top = top.OrderBy(element => element.Page ?? _order.Count).ToList();
             }
             var numbers = new Dictionary<int, int>();
             for (int i = 0; i < _order.Count; i++)
@@ -1396,9 +1524,16 @@ public sealed class Editor : IPageOwner
                     numbers.TryAdd(reference.Number, i);
                 }
             }
-            structure.Write(new StructureEdit.Output(o => c.Add(o), c.Reserve, c.Set,
-                (reference, obj) => c.Replaced[reference.Number] = (reference, obj), Current), pageRefs, indexes, numbers);
+            tree.Place(top, numbers);
+            tree.AddParents(nums, nextKey);
+            tree.Write();
+            var root = (PdfDictionary)Current(rootRef);
+            if (insertedTags?.Marks(Current(root.Get("MarkInfo")) as PdfDictionary ?? new PdfDictionary()) is { } marks)
+            {
+                c.Put(rootRef, Copy(root).Set("MarkInfo", marks));
+            }
         }
+        inserter?.WriteOutline(rootRef);
 
         HashSet<int> gone = redactors.Values.SelectMany(traces => traces.Gone).ToHashSet();
         if (gone.Count > 0)
@@ -1416,9 +1551,10 @@ public sealed class Editor : IPageOwner
             }, c.Add).Drop();
         }
 
-        if (_layers.Count > 0 || _layerChanges.Count > 0)
+        LayerSettings? insertedLayers = inserter?.Layers();
+        if (_layers.Count > 0 || _layerChanges.Count > 0 || insertedLayers is not null)
         {
-            WriteLayers(c, layerRefs, rootRef, Current);
+            WriteLayers(c, layerRefs, insertedLayers, rootRef, Current);
         }
         if (_validation.Any(items => items.Count > 0))
         {

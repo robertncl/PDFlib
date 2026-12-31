@@ -48,7 +48,7 @@ public class AssemblerTagsTests
         Assert.Equal(expected, Convert.ToHexString(SHA256.HashData(Built(name))).ToLowerInvariant());
 
     /// <summary>An element as its type, =role, #ID and what is in it: a page and an MCID, or @ for an object.</summary>
-    private static string Shown(StructureKid kid) => kid switch
+    internal static string Shown(StructureKid kid) => kid switch
     {
         StructureContent content => $"{content.Page}.{content.Mcid}{(content.Form != 0 ? "x" : "")}",
         StructureObject obj => $"{obj.Page}@",
@@ -57,7 +57,7 @@ public class AssemblerTagsTests
         _ => throw new ArgumentException("what is it?", nameof(kid)),
     };
 
-    private static string Tree(PdfReader reader) => string.Join(" ", reader.GetStructure().Select(Shown));
+    internal static string Tree(PdfReader reader) => string.Join(" ", reader.GetStructure().Select(Shown));
 
     private static string Tree(byte[] data)
     {
@@ -76,39 +76,49 @@ public class AssemblerTagsTests
 
     private static int Number(PdfObject? obj) => (int)((PdfInteger)obj!).Value;
 
+    /// <summary>The keys and values of a number tree.</summary>
+    private static List<PdfObject> Numbers(PdfReader reader, PdfObject? tree)
+    {
+        PdfDictionary node = DictionaryOf(reader, tree);
+        var all = (reader.Resolve(node.Get("Nums")) as PdfArray ?? new PdfArray()).ToList();
+        all.AddRange((reader.Resolve(node.Get("Kids")) as PdfArray ?? new PdfArray()).SelectMany(kid => Numbers(reader, kid)));
+        return all;
+    }
+
     /// <summary>Every content's element is the one that the parent tree has for it, and everything there is reachable.</summary>
-    private static void Check(PdfReader reader)
+    internal static void Check(PdfReader reader)
     {
         PdfDictionary root = Root(reader);
-        var nums = (PdfArray)DictionaryOf(reader, root.Get("ParentTree")).Get("Nums")!;
+        List<PdfObject> nums = Numbers(reader, root.Get("ParentTree"));
         var parents = new List<(int Key, int Mcid, PdfObject Element)>(); // -1 for an object
         for (int i = 0; i < nums.Count; i += 2)
         {
             int key = Number(nums[i]);
             Assert.True(parents.Count == 0 || parents[^1].Key < key);
-            parents.AddRange(nums[i + 1] is PdfArray entry ? entry.Select((e, mcid) => (key, mcid, e)) : new[] { (key, -1, nums[i + 1]) });
+            parents.AddRange(reader.Resolve(nums[i + 1]) is PdfArray entry ? entry.Select((e, mcid) => (key, mcid, e)) : new[] { (key, -1, nums[i + 1]) });
         }
         Assert.True(Number(root.Get("ParentTreeNextKey")) > parents[^1].Key);
         var found = new HashSet<(int, int, PdfObject)>();
-        var stack = new Stack<(PdfObject Element, PdfObject Above)>();
+        var stack = new Stack<(PdfObject Element, PdfObject Above, PdfObject? Page)>();
         foreach (PdfObject kid in ListOf(root.Get("K")))
         {
-            stack.Push((kid, reader.Catalog.Get("StructTreeRoot")!));
+            stack.Push((kid, reader.Catalog.Get("StructTreeRoot")!, null));
         }
         while (stack.Count > 0)
         {
-            var (reference, above) = stack.Pop();
+            var (reference, above, page) = stack.Pop();
             PdfDictionary element = DictionaryOf(reader, reference);
             Assert.Equal(above, element.Get("P"));
-            foreach (PdfObject kid in ListOf(element.Get("K")))
+            page = element.Get("Pg") ?? page;
+            foreach (PdfObject kid in ListOf(reader.Resolve(element.Get("K")) as PdfArray ?? element.Get("K")))
             {
                 if (kid is PdfReference)
                 {
-                    stack.Push((kid, reference));
+                    stack.Push((kid, reference, page));
                 }
                 else if (kid is PdfInteger mcid)
                 {
-                    found.Add((Number(DictionaryOf(reader, element.Get("Pg")).Get("StructParents")), Number(mcid), reference));
+                    found.Add((Number(DictionaryOf(reader, page).Get("StructParents")), Number(mcid), reference));
                 }
                 else if (((PdfDictionary)kid).Get("Obj") is { } obj)
                 {
@@ -117,7 +127,7 @@ public class AssemblerTagsTests
                 else
                 {
                     var content = (PdfDictionary)kid;
-                    PdfDictionary holder = DictionaryOf(reader, content.Get("Stm") ?? content.Get("Pg"));
+                    PdfDictionary holder = DictionaryOf(reader, content.Get("Stm") ?? content.Get("Pg") ?? page);
                     found.Add((Number(holder.Get("StructParents")), Number(content.Get("MCID")), reference));
                 }
             }

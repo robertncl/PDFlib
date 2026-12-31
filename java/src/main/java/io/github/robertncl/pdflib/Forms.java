@@ -295,7 +295,7 @@ final class Forms {
                 return encoding == null ? s.toText() : decoded(s);
             }
             if (obj instanceof PdfName n) {
-                return n.getValue();
+                return PdfName.text(n.getValue());
             }
             if (!(obj instanceof PdfStream stream)) {
                 return null;
@@ -354,7 +354,7 @@ final class Forms {
         return onStates(reader, widgets, Integer.MAX_VALUE);
     }
 
-    /** The states of a button's widgets other than Off, or the first {@code limit} of them. */
+    /** The names of the states of a button's widgets other than Off, or the first {@code limit} of them. */
     private static List<String> onStates(PdfReader reader, List<Widget> widgets, int limit) {
         Set<String> states = new LinkedHashSet<>();
         Set<PdfDictionary> seen = Collections.newSetFromMap(new IdentityHashMap<>()); // widgets can share theirs
@@ -372,6 +372,17 @@ final class Forms {
             }
         }
         return new ArrayList<>(states);
+    }
+
+    /** The names that {@code text} may stand for: itself, or the one whose bytes are not UTF-8 and is shown so. */
+    private static List<String> stateNames(String text) {
+        for (int i = 0; i < text.length(); i++) {
+            if (text.charAt(i) > 0xFF) {
+                return List.of(text);
+            }
+        }
+        String name = PdfName.decode(text.getBytes(StandardCharsets.ISO_8859_1));
+        return PdfName.text(name).equals(text) && !name.equals(text) ? List.of(text, name) : List.of(text);
     }
 
     /** A choice field's options as {export value, shown text}. */
@@ -415,11 +426,11 @@ final class Forms {
                 if (looks != null) {
                     options = statesOf.get(looks);
                     if (options == null) {
-                        options = List.copyOf(onStates(reader, node.widgets));
+                        options = onStates(reader, node.widgets).stream().map(PdfName::text).toList();
                         statesOf.put(looks, options);
                     }
                 } else if (states < MAX_STATES) {
-                    options = onStates(reader, node.widgets);
+                    options = onStates(reader, node.widgets).stream().map(PdfName::text).toList();
                     states += options.size();
                 }
             } else if (node.inherited.get("Opt") instanceof PdfArray opt) {
@@ -688,6 +699,26 @@ final class Forms {
         PdfReference reserve();
 
         void set(PdfReference ref, PdfObject obj);
+
+        /** Those of a new file. */
+        static Objects of(PdfWriter writer) {
+            return new Objects() {
+                @Override
+                public PdfReference add(PdfObject obj) {
+                    return writer.add(obj);
+                }
+
+                @Override
+                public PdfReference reserve() {
+                    return writer.reserve();
+                }
+
+                @Override
+                public void set(PdfReference ref, PdfObject obj) {
+                    writer.set(ref, obj);
+                }
+            };
+        }
     }
 
     /** The fonts of the form's default resources (DR): resource name and font object, by font name. */
@@ -701,6 +732,11 @@ final class Forms {
             this.add = add;
             this.embedded = embedded;
             this.taken = new HashSet<>(taken);
+        }
+
+        /** Says that other fonts of the form have these names. */
+        void reserve(Set<String> names) {
+            taken.addAll(names);
         }
 
         Object[] use(Font font) {
@@ -1182,7 +1218,7 @@ final class Forms {
             String token = tokens.get(i);
             if (token.equals("Tf") && i >= 2 && tokens.get(i - 2).startsWith("/")
                     && NUMBER.matcher(tokens.get(i - 1)).matches()) {
-                fontName = tokens.get(i - 2).substring(1);
+                fontName = FormCopier.name(tokens.get(i - 2));
                 size = Math.abs(Double.parseDouble(tokens.get(i - 1)));
             } else if (token.equals("g") || token.equals("rg") || token.equals("k")) {
                 int count = token.equals("g") ? 1 : token.equals("rg") ? 3 : 4;
@@ -1406,15 +1442,18 @@ final class Forms {
             } else {
                 throw new IllegalArgumentException("a check box or radio button takes a boolean or the name of a state");
             }
+            String shownState = null;
+            List<String> names = stateNames(state);
             List<PdfName> widgetStates = new ArrayList<>();
             for (Widget w : node.widgets) {
                 PdfDictionary looks = looks(reader, w);
-                boolean shows = bare || looks != null && looks.containsKey(state);
-                known |= shows;
-                widgetStates.add(new PdfName(shows ? state : "Off"));
+                String own = bare ? state : looks == null ? null : names.stream().filter(looks::containsKey).findFirst().orElse(null);
+                shownState = shownState == null ? own : shownState;
+                widgetStates.add(new PdfName(own == null ? "Off" : own));
             }
-            if (!known) {
+            if (!known && shownState == null) {
                 List<String> states = onStates(reader, node.widgets, 21);
+                states.replaceAll(PdfName::text);
                 if (states.size() > 20) {
                     states.set(20, "...");
                 }
@@ -1422,7 +1461,7 @@ final class Forms {
                 throw new IllegalArgumentException("field '" + node.name + "' has no state '" + value
                         + "'; it has: " + String.join(", ", states));
             }
-            return new Fill(node, new PdfName(state), widgetStates, null, null, null, List.of());
+            return new Fill(node, new PdfName(shownState == null ? state : shownState), widgetStates, null, null, null, List.of());
         }
         if (!kind.equals("text") && !kind.equals("combo") && !kind.equals("list")) {
             throw new IllegalArgumentException("field '" + node.name + "' is a "

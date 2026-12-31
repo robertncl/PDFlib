@@ -64,10 +64,10 @@ from . import layers as _layers
 from .layers import Layer
 from .objects import (
     NULL, PdfArray, PdfBoolean, PdfDictionary, PdfInteger, PdfName, PdfNull, PdfObject, PdfReal, PdfReference,
-    PdfStream, PdfString, to_pdf,
+    PdfStream, PdfString, encode_name, to_pdf,
 )
 from .content import _num
-from .structure import StructureEdit, Tagging, _Element, _Place, check_open, file_roles, place
+from .structure import StructureEdit, Tagging, TreeEdit, _Element, _Place, check_open, file_roles, next_key, place
 from .reader import _MAX_OBJECT_NUMBER, PdfReader
 from .security import Permission
 from .text import page_content
@@ -77,6 +77,7 @@ from .signatures import (
 )
 
 if TYPE_CHECKING:
+    from ._inserter import Inserter, Insertion
     from .redaction import Traces
 
 __all__ = ["Editor", "EditPage"]
@@ -131,7 +132,7 @@ _PLAIN = frozenset((PdfInteger, PdfReal, PdfReference, PdfBoolean, PdfNull))  # 
 
 
 def _hundreds(name: str) -> int:
-    return len(name.encode("utf-8")) // 100 if len(name) >= 25 else 0
+    return len(encode_name(name)) // 100 if len(name) >= 25 else 0
 
 
 def _inherited(reader: PdfReader, page: PdfDictionary, key: str) -> PdfObject:
@@ -149,6 +150,19 @@ def _inherited(reader: PdfReader, page: PdfDictionary, key: str) -> PdfObject:
         seen.add(parent.number)
         node = reader.resolve(parent)
     return NULL
+
+
+def _measure(reader: PdfReader, page: PdfDictionary) -> tuple[tuple[float, float, float, float] | None, int]:
+    """The corners of a page's media box, or None if it is empty, and how the page is turned."""
+    box = _inherited(reader, page, "MediaBox")
+    values = [_number(reader.resolve(v)) for v in box] if isinstance(box, PdfArray) and len(box) == 4 else []
+    corners = _DEFAULT_BOX
+    if values and all(v is not None for v in values):
+        x1, y1, x2, y2 = values  # type: ignore[misc]
+        corners = (min(x1, x2), min(y1, y2), max(x1, x2), max(y1, y2))
+    rotate = _inherited(reader, page, "Rotate")
+    return (corners if corners[2] > corners[0] and corners[3] > corners[1] else None,
+            rotate.value % 360 // 90 * 90 if isinstance(rotate, PdfInteger) else 0)
 
 
 def _number(obj: PdfObject) -> float | None:
@@ -179,6 +193,8 @@ class EditPage(Page):
                  box: tuple[float, float, float, float], rotation: int) -> None:
         super().__init__(editor, box[2] - box[0], box[3] - box[1])
         self._source = source  # its index in the file, or None for a new page
+        self._copied: tuple[Insertion, int] | None = None  # what it was inserted with, and its index in its document
+        self._measured = True  # the file says how big it is
         self.box = box
         self._ref = ref
         self._dictionary = dictionary
@@ -332,6 +348,39 @@ class Editor(Tagging):
         self._positions = None
         return page
 
+    def insert_pages(self, index: int, reader: PdfReader, pages: Iterable[int] | None = None, *,
+                     bookmarks: bool = True, forms: bool = True, tags: bool = True) -> None:
+        """Add copies of pages of another document before the page at ``index``, or
+        after the last page if ``index`` is :attr:`page_count`: the ``pages`` of
+        ``reader``, by zero-based index, or all of them. They can be changed with
+        :meth:`page` like the others. ``reader`` can be the editor's own: this
+        copies pages, as they are in the file, and the copies share its images and fonts.
+
+        They come with what :meth:`Assembler.add_pages` keeps: links between them,
+        the bookmarks that open them, their form fields (one that is called as another
+        gets a new name, such as ``name_2``) and, if this document is tagged, their
+        structure elements. ``bookmarks``, ``forms`` and ``tags`` say which of these.
+        Fields that come with the pages can be filled in when the document is saved
+        and opened again."""
+        from ._inserter import Insertion
+
+        self._slot(index, len(self._order) + 1)
+        listed = reader._walk_pages()
+        indexes = list(range(len(listed))) if pages is None else list(pages)
+        for i in indexes:
+            if not isinstance(i, int) or not 0 <= i < len(listed):
+                raise IndexError(f"page index {i!r} is out of range for a document of {len(listed)} pages")
+        insertion = Insertion(reader, bookmarks, forms, tags)
+        new: list[EditPage | int] = []
+        for i in indexes:
+            corners, rotation = _measure(reader, listed[i][1])
+            page = EditPage(self, None, PdfReference(1), listed[i][1], corners or _DEFAULT_BOX, rotation)
+            page._copied = (insertion, i)
+            page._measured = corners is not None
+            new.append(page)
+        self._order[index:index] = new
+        self._positions = None
+
     def move_page(self, index: int, to: int) -> None:
         """Move the page at ``index``, so that it is the page at ``to`` afterwards."""
         self._slot(index)
@@ -378,6 +427,8 @@ class Editor(Tagging):
         """The page at ``index`` (from zero), to draw on, rotate or add links to."""
         slot = self._order[self._slot(index)]
         if isinstance(slot, EditPage):
+            if not slot._measured:
+                raise PdfSyntaxError(f"page {index} has an empty media box")
             return slot
         page = self._pages.get(slot)
         if page is None:
@@ -385,18 +436,9 @@ class Editor(Tagging):
             if ref is None:
                 raise PdfUnsupportedError("the page is not an indirect object, so it cannot be replaced")
             dictionary = self.reader._page_dicts()[slot]
-            box = _inherited(self.reader, dictionary, "MediaBox")
-            box = box if isinstance(box, PdfArray) and len(box) == 4 else ()
-            values = [_number(self.reader.resolve(v)) for v in box]
-            if values and all(v is not None for v in values):
-                x1, y1, x2, y2 = values  # type: ignore[misc]
-                corners = (min(x1, x2), min(y1, y2), max(x1, x2), max(y1, y2))
-            else:
-                corners = _DEFAULT_BOX
-            if corners[2] - corners[0] <= 0 or corners[3] - corners[1] <= 0:
+            corners, rotation = _measure(self.reader, dictionary)
+            if corners is None:
                 raise PdfSyntaxError(f"page {index} has an empty media box")
-            rotate = _inherited(self.reader, dictionary, "Rotate")
-            rotation = rotate.value % 360 // 90 * 90 if isinstance(rotate, PdfInteger) else 0
             page = self._pages[slot] = EditPage(self, slot, ref, dictionary, corners, rotation)
         return page
 
@@ -638,7 +680,7 @@ class Editor(Tagging):
 
     def _changes(self, start: int) -> tuple[dict[int, tuple[PdfReference, PdfObject]], list[PdfObject], PdfObject | None]:
         """The objects to write: replaced objects (by number), new objects (numbered
-        from ``start``, in this order: fonts, images, layers, the appearances of
+        from ``start``, in this order: new pages, what inserted pages use, fonts, images, layers, the appearances of
         filled fields, then for each changed page its forms, content, links,
         annotations and new fields, then the information dictionary), and the
         trailer's Info entry."""
@@ -678,6 +720,10 @@ class Editor(Tagging):
             return reader.resolve(obj)
 
         signing = self._signing
+        copied = [(i, page._ref, *page._copied) for i, page in enumerate(self._order)
+                  if isinstance(page, EditPage) and page._copied is not None]
+        if copied and any(p._redactions for p in edited):
+            raise ValueError("pages cannot be inserted and redacted in one edit: save, then redact")
         if self._flatten and any(p._redactions for p in edited):
             raise ValueError("a document cannot be flattened and redacted in one edit: flatten, save, then redact")
         if self._flatten and signing is not None:
@@ -702,6 +748,7 @@ class Editor(Tagging):
                 if found[id(annots)][1]:
                     self.page(index)._flatten = True
             edited = self._edited()
+        inserter = self._insert(copied, reserve, set_new, add, current) if copied else None
         pages = [page for page in edited if page._source is None or page._changed()]
         font_refs = {key: _write_font(add, key, self._glyphs) for key in self._fonts
                      if pages or any(f.font is key for f in self._fills.values())}
@@ -726,8 +773,15 @@ class Editor(Tagging):
         taken = reader.resolve(dr.get("Font")) if isinstance(dr, PdfDictionary) else None
         spaces = Spaces(add)
         field_fonts = _FieldFonts(add, font_refs, dict(taken) if isinstance(taken, PdfDictionary) else None)
+        inserted_form = inserter.form if inserter is not None else None
+        if inserted_form is not None and "DR" in inserted_form:
+            field_fonts.reserve(inserted_form["DR"]["Font"])  # type: ignore[index]
         apply_fills(reader, list(self._fills.values()), add, replaced, field_fonts)
-        structure = StructureEdit(reader, self, self._file_roles) if self._tagged else None
+        structure = None
+        if self._tagged:
+            inserted = inserter.tags if inserter is not None else None
+            structure = StructureEdit(self, self._file_roles,
+                                      inserted.next_key if inserted is not None else next_key(reader))
         if structure is not None:
             for page in pages:
                 for layer in (page.under, page):
@@ -739,8 +793,8 @@ class Editor(Tagging):
         removed: set[int] = set()  # the annotations removed from them
         copies = _Copies()
         for page in pages:
-            d = PdfDictionary(page._dictionary)
-            existing = reader.resolve(d.get("Annots"))
+            d = PdfDictionary(page._dictionary if page._copied is None else current(page._ref))  # type: ignore[arg-type]
+            existing = current(d.get("Annots")) if page._copied is not None else reader.resolve(d.get("Annots"))
             if isinstance(existing, PdfArray):
                 copies.count(existing, len(existing) * _FLATTENED if page._flatten else 0)
             annots = list(existing) if isinstance(existing, PdfArray) else []
@@ -752,9 +806,9 @@ class Editor(Tagging):
             layers = [(layer, prefix) for layer, prefix in ((page.under, "Under"), (page, "Over"))
                       if layer.content.data]
             if layers or draws:
-                resources = _inherited(reader, d, "Resources")
+                resources = _inherited(reader, d, "Resources") if page._copied is None else current(d["Resources"])
                 resources = resources if isinstance(resources, PdfDictionary) else PdfDictionary()
-                xobjects = reader.resolve(resources.get("XObject"))
+                xobjects = current(resources.get("XObject"))
                 xobjects = xobjects if isinstance(xobjects, PdfDictionary) else PdfDictionary()
                 copies.count(resources)
                 copies.count(xobjects)
@@ -861,8 +915,12 @@ class Editor(Tagging):
             changed = PdfDictionary(current(catalog_ref))  # type: ignore[arg-type]
             del changed["AcroForm"]
             replaced[catalog_ref.number] = (catalog_ref, changed)
-        elif form_fields or field_fonts.used or signing is not None:
+        elif form_fields or field_fonts.used or signing is not None or inserted_form is not None:
+            if inserted_form is not None:
+                form_fields = [*inserted_form["Fields"], *form_fields]  # type: ignore[misc]
             form = form_dictionary(form_fields, field_fonts, acro, current)
+            if inserter is not None and inserted_form is not None:
+                inserter.join_form(form)
             if signing is not None:
                 # SignaturesExist and AppendOnly (12.7.2, Table 219).
                 flags = current(form.get("SigFlags"))
@@ -883,14 +941,35 @@ class Editor(Tagging):
             if signing is not None and signing.node is not None and current(signing.node.ref) is NULL:
                 raise ValueError("the signature field is on a page that was deleted")
 
-        if structure is not None:
-            both = [(layer, page) for page in edited for layer in (page.under, page)]
-            structure.write(reserve, set_new, add, current,
-                            lambda ref, obj: replaced.__setitem__(ref.number, (ref, obj)),
-                            {id(layer): page._ref for layer, page in both},
-                            {id(layer): page.index for layer, page in both},
-                            {ref.number: i for i, slot in reversed(list(enumerate(self._order)))
+        inserted_tags = inserter is not None and inserter.tags is not None and bool(inserter.tags.parts)
+        if structure is not None and (self._structure.kids or structure.new_roles()) or inserted_tags:
+            edit = TreeEdit(reader, self._file_roles if self._tagged else file_roles(reader), reserve, set_new, add, current,
+                            lambda ref, obj: replaced.__setitem__(ref.number, (ref, obj)))
+            top: list[tuple[int | None, PdfReference]] = []
+            nums: list[object] = []
+            key = 0
+            if inserter is not None and inserter.tags is not None and inserted_tags:
+                top, nums = inserter.write_tags(edit)
+                key = inserter.tags.next_key
+            if structure is not None:
+                both = [(layer, page) for page in edited for layer in (page.under, page)]
+                more, parents = structure.write(edit, reserve, set_new, {id(layer): page._ref for layer, page in both},
+                                                {id(layer): page.index for layer, page in both})
+                top, nums, key = top + more, nums + parents, structure.keys.next
+            if inserted_tags:  # in the order of the pages
+                top.sort(key=lambda item: len(self._order) if item[0] is None else item[0])
+            edit.place(top, {ref.number: i for i, slot in reversed(list(enumerate(self._order)))
                              if (ref := slot._ref if isinstance(slot, EditPage) else self._refs[slot]) is not None})
+            edit.add_parents(nums, key)
+            edit.write()
+            if inserter is not None and inserted_tags:
+                changed = PdfDictionary(current(catalog_ref))  # type: ignore[arg-type]
+                marks = inserter.marks(changed)
+                if marks is not None:
+                    changed["MarkInfo"] = marks
+                    replaced[catalog_ref.number] = (catalog_ref, changed)
+        if inserter is not None:
+            inserter.write_outline(catalog_ref, put)
 
         gone = {number for traces in redactors.values() for number in traces.gone}
         if gone:
@@ -904,8 +983,9 @@ class Editor(Tagging):
 
             Originals(reader, gone, current, set_object, add).drop()
 
-        if self._layers or self._layer_changes:
-            self._write_layers(layer_refs, catalog_ref, current, replaced)
+        inserted_layers = inserter.layers() if inserter is not None else None
+        if self._layers or self._layer_changes or inserted_layers is not None:
+            self._write_layers(layer_refs, inserted_layers, catalog_ref, current, replaced)
         if any(self._validation):
             from .validation import write_dss
 
@@ -970,19 +1050,42 @@ class Editor(Tagging):
                     replaced[widget_ref.number] = (widget_ref, target)
         return replaced, new, info, signature
 
-    def _write_layers(self, refs: dict[int, PdfReference], catalog_ref: PdfReference,
+    def _insert(self, copied: list[tuple[int, PdfReference, "Insertion", int]], reserve: Callable[[], PdfReference],
+                set_new: Callable[[PdfReference, object], None], add: Callable[[object], PdfReference],
+                current: Callable[[PdfObject | None], PdfObject]) -> "Inserter":
+        """Copies the pages of other documents, with their fields."""
+        from ._inserter import Inserter, Insertion, Writer
+
+        if self._flatten:  # their fields are only shown, then drawn into the pages like the others
+            without: dict[int, Insertion] = {}
+            for _, _, old, _ in copied:
+                without.setdefault(id(old), Insertion(old.reader, old.bookmarks, False, old.tags))
+            copied = [(place, ref, without[id(old)], index) for place, ref, old, index in copied]
+        kept = {i: slot for i, slot in enumerate(self._order) if isinstance(slot, int)}
+        inserter = Inserter(self.reader, copied, kept, Writer(reserve, set_new, add), current)
+        names = [field.name for page in self._edited() for field in page.fields]
+        if self._signing is not None and self._signing.node is None:
+            names.append(self._signing.name)
+        inserter.copy_pages(names, lambda: next_key(self.reader))
+        if self._flatten:
+            for slot in self._order:
+                if isinstance(slot, EditPage) and slot._copied is not None:
+                    slot._flatten = True
+        return inserter
+
+    def _write_layers(self, refs: dict[int, PdfReference], inserted: "_layers.Settings | None", catalog_ref: PdfReference,
                       current: Callable[[PdfObject | None], PdfObject],
                       replaced: dict[int, tuple[PdfReference, PdfObject]]) -> None:
-        """Add the new layers to the catalog's OCProperties, keeping the file's own, and
-        change the states of its own as asked."""
+        """Add the new layers and those of inserted pages to the catalog's OCProperties, keeping
+        the file's own, and change the states of its own as asked."""
         catalog = PdfDictionary(current(catalog_ref))  # type: ignore[arg-type]
         entry = catalog.get("OCProperties")
         existing = current(entry)
         properties = PdfDictionary(existing) if isinstance(existing, PdfDictionary) else PdfDictionary()
-        if self._layers:
+        added = [refs[id(layer)] for layer in self._layers] + (inserted.groups if inserted is not None else [])
+        if added:
             groups = current(properties.get("OCGs"))
-            properties["OCGs"] = PdfArray((list(groups) if isinstance(groups, PdfArray) else [])
-                                          + [refs[id(layer)] for layer in self._layers])
+            properties["OCGs"] = PdfArray([*(groups if isinstance(groups, PdfArray) else ()), *added])
         config_entry = properties.get("D")
         config = current(config_entry)
         base = config if isinstance(config, PdfDictionary) else None
@@ -990,6 +1093,8 @@ class Editor(Tagging):
             base = _layers.change_states(base if base is not None else PdfDictionary(), self._layer_changes,
                                          current)
         config = _layers.configuration(self._layers, self._radio_groups, refs, False, base, current)
+        if inserted is not None:
+            inserted.add_to(config, current)
         if isinstance(config_entry, PdfReference) and isinstance(current(config_entry), PdfDictionary):
             replaced[config_entry.number] = (config_entry, config)
         else:

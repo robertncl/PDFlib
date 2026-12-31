@@ -1,8 +1,8 @@
 namespace PdfLib;
 
 /// <summary>
-/// Copies pages, with everything they use, from a <see cref="PdfReader"/> into a
-/// <see cref="PdfWriter"/>. Internal: the public API is <see cref="Assembler"/>.
+/// Copies pages, with everything they use, from a <see cref="PdfReader"/> into a file that is written.
+/// Internal: the public API is <see cref="Assembler"/> and <see cref="Editor.InsertPages"/>, which has its own writer.
 /// </summary>
 /// <remarks>
 /// The copy follows references from the page (content streams, resources, annotations) and
@@ -26,13 +26,13 @@ internal sealed class PageCopier
     };
 
     private readonly PdfReader _reader;
-    private readonly PdfWriter _writer;
+    private readonly Forms.Objects _writer;
     private readonly Dictionary<int, PdfReference> _map = new();
     private readonly Queue<(int Source, PdfReference Target)> _queue = new();
     // Resources in a page tree node itself: written as one object for all the pages that inherit them.
-    private readonly Dictionary<PdfDictionary, PdfReference> _shared = new(ReferenceEqualityComparer.Instance);
+    private readonly Dictionary<PdfObject, PdfReference> _shared = new(ReferenceEqualityComparer.Instance);
 
-    internal PageCopier(PdfReader reader, PdfWriter writer)
+    internal PageCopier(PdfReader reader, Forms.Objects writer)
     {
         _reader = reader;
         _writer = writer;
@@ -46,6 +46,26 @@ internal sealed class PageCopier
             _map.TryAdd(source.Number, target); // a page copied twice: links go to the first copy
         }
     }
+
+    internal PdfReader Reader => _reader;
+
+    /// <summary>Those of these objects of the source that have a copy.</summary>
+    internal HashSet<int> Copied(IReadOnlyCollection<int> numbers) => numbers.Count < _map.Count
+        ? numbers.Where(_map.ContainsKey).ToHashSet() : _map.Keys.Where(numbers.Contains).ToHashSet();
+
+    /// <summary>Copies an object that is no part of a page, with what it uses.</summary>
+    internal PdfObject CopyObject(PdfObject obj)
+    {
+        PdfObject copy = CopyDirect(obj);
+        Drain();
+        return copy;
+    }
+
+    /// <summary>Writes a copy that the caller changed.</summary>
+    internal void Write(PdfReference target, PdfObject copy) => _writer.Set(target, copy);
+
+    /// <summary>Whether the pages go into the reader's own document: then the copies use the streams and layers it has.</summary>
+    internal bool Within { get; set; }
 
     /// <summary>The form fields to copy, if any.</summary>
     internal FormCopier? Fields { get; set; }
@@ -80,7 +100,7 @@ internal sealed class PageCopier
 
     /// <summary>Copies <paramref name="page"/> into the object <paramref name="target"/> (reserved in the writer), under <paramref name="parent"/>.</summary>
     /// <remarks><paramref name="parentKey"/> is its key in the parent tree, if it has tags.</remarks>
-    internal void CopyPage(PdfDictionary page, PdfReference target, PdfReference parent, int? parentKey)
+    internal void CopyPage(PdfDictionary page, PdfReference target, PdfReference? parent, int? parentKey)
     {
         var merged = new PdfDictionary();
         foreach (var (key, value) in page)
@@ -90,35 +110,35 @@ internal sealed class PageCopier
                 merged.Set(key, value);
             }
         }
-        PdfDictionary? resources = null;
+        var together = new List<(string Key, PdfObject Value)>();
         foreach (string key in Inheritable)
         {
             if (!merged.ContainsKey(key) && Inherited(page, key) is PdfObject inherited)
             {
-                if (key == "Resources" && inherited is PdfDictionary direct)
-                {
-                    resources = direct;
-                }
-                else
+                if (IsShort(inherited))
                 {
                     merged.Set(key, inherited);
                 }
+                else
+                {
+                    together.Add((key, inherited));
+                }
             }
         }
-        if (!merged.ContainsKey("MediaBox"))
+        if (!merged.ContainsKey("MediaBox") && !together.Exists(e => e.Key == "MediaBox"))
         {
             merged.Set("MediaBox", PdfArray.Of(0, 0, 612, 792)); // required; US Letter if missing
         }
         merged.Set("Type", new PdfName("Page"));
         var copy = (PdfDictionary)CopyDirect(merged);
-        if (resources is not null)
+        foreach (var (key, value) in together)
         {
-            if (!_shared.TryGetValue(resources, out PdfReference? shared))
+            if (!_shared.TryGetValue(value, out PdfReference? shared))
             {
-                _shared[resources] = shared = _writer.Reserve();
-                _writer.Set(shared, CopyDirect(resources));
+                _shared[value] = shared = _writer.Reserve();
+                _writer.Set(shared, CopyDirect(value));
             }
-            copy.Set("Resources", shared);
+            copy.Set(key, shared);
         }
         copy.Set("Parent", parent);
         if (parentKey is int own)
@@ -128,6 +148,11 @@ internal sealed class PageCopier
         _writer.Set(target, copy);
         Drain();
     }
+
+    /// <summary>Whether every page can have its own copy of a value: it is a number, a reference or a box.</summary>
+    private static bool IsShort(PdfObject value) =>
+        value is PdfNull or PdfInteger or PdfReal or PdfReference
+        || (value is PdfArray { Count: <= 4 } box && box.All(item => item is PdfNull or PdfInteger or PdfReal or PdfReference));
 
     private PdfObject? Inherited(PdfDictionary page, string key)
     {
@@ -170,6 +195,11 @@ internal sealed class PageCopier
         if (Tags?.IsElement(reference.Number) == true)
         {
             return PdfNull.Instance; // an element that is not being copied
+        }
+        if (Within && ((target is PdfStream && !FormKeys.ContainsKey(reference.Number) && !ObjectKeys.ContainsKey(reference.Number))
+            || _reader.LayerTree.Groups.ContainsKey(reference.Number)))
+        {
+            return reference;
         }
         PdfReference created = _writer.Reserve();
         _map[reference.Number] = created;

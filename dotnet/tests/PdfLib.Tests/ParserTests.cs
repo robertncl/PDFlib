@@ -95,7 +95,7 @@ public class ParserTests
         Assert.Equal(new PdfName("AB"), Parse("/A#42"));
         Assert.Equal(new PdfName(""), Parse("/"));
         Assert.Equal(new PdfName("Café"), Parse("/Caf#C3#A9"));
-        Assert.Equal(new PdfName("Café"), Parse("/Caf#E9")); // not UTF-8: bytes kept as Latin-1
+        Assert.Equal(new PdfName("Caf\udce9"), Parse("/Caf#E9")); // not UTF-8: the byte is kept
         Assert.Equal(new PdfName("A#4"), Parse("/A#4"));
     }
 

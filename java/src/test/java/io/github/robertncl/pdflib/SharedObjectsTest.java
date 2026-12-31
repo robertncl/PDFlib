@@ -102,11 +102,11 @@ class SharedObjectsTest {
         return text.getBytes(StandardCharsets.ISO_8859_1);
     }
 
-    private static String refs(int first, int end) {
+    static String refs(int first, int end) {
         return IntStream.range(first, end).mapToObj(i -> i + " 0 R").collect(Collectors.joining(" "));
     }
 
-    private static String stream(String entries, String data) {
+    static String stream(String entries, String data) {
         return "<<" + entries + "/Length " + data.length() + ">>stream\n" + data + "\nendstream";
     }
 

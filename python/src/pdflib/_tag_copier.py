@@ -1,6 +1,6 @@
 """The structure tree that goes into a new document with the pages it describes.
 
-Internal: used by :class:`pdflib.Assembler`. An element of a structure tree (ISO 32000-1:2008, 14.7)
+Internal: used by :class:`pdflib.Assembler` and :class:`pdflib.Editor`. An element of a structure tree (ISO 32000-1:2008, 14.7)
 is copied if some of its content is on a copied page, with the elements above it, and with only that
 content. An element without any content, such as an empty table cell, goes with the content before it
 in the element it is in, or else after it. An element that has content on other pages too is cut: it
@@ -485,10 +485,27 @@ class MergedTags:
         self._types: dict[str, str] = {}  # what those that are not standard stand for: themselves if nothing
         self._new_types: dict[tuple[str, str], str] = {}  # by the old name and what it stands for
         self._last_types: dict[str, int] = {}  # the number last given to a name
-        self._classes: dict[str, tuple[TagCopier, str]] = {}  # each one's document and its name there
+        self._classes: dict[str, tuple[TagTree, str]] = {}  # each one's document and its name there
+        self._new_classes: dict[str, tuple[TagCopier, str]] = {}  # those of them that are copied
         self._last_classes: dict[str, int] = {}
-        self._ids: dict[str, PdfReference] = {}  # a character for each byte
+        self._ids: dict[str, PdfReference | None] = {}  # a character for each byte
         self._last_ids: dict[str, int] = {}
+        self._known_types: set[str] = set()  # those the document has that the elements join
+
+    def join(self, tree: TagTree, first_key: int) -> None:
+        """Say that the elements join those of a document, whose parent tree has no keys from ``first_key`` on."""
+        self._next_key = first_key
+        for name in tree.role_map:
+            self._types[name] = tree.role(name)
+        for node in tree.nodes:
+            if isinstance(node, _Element):
+                kind, name = tree.reader.resolve(node.dictionary.get("S")), tree.reader.resolve(node.dictionary.get("ID"))
+                if isinstance(kind, PdfName) and kind.value not in STANDARD_TYPES:
+                    self._types.setdefault(kind.value, kind.value)
+                if isinstance(name, PdfString) and len(name.value) <= _MAX_TEXT:
+                    self._ids[name.value.decode("latin-1")] = None
+        self._known_types = set(self._types)
+        self._classes = {name: (tree, name) for name in tree.class_map}
 
     def add(self, copier: "PageCopier", pages: list[tuple[int, int, PdfReference]]) -> None:
         """The elements for pages that are added together, before these are copied."""
@@ -523,10 +540,11 @@ class MergedTags:
         new, other = name, self._classes.get(name)
         if other is not None:
             look = _look(source.tree, name)
-            if look is not None and look == _look(other[0].tree, other[1]):
+            if other[0] is source.tree and other[1] == name or look is not None and look == _look(*other):
                 return name
             new = _free(name, self._last_classes, self._classes, source.tree.class_map)
-        self._classes[new] = (source, name)
+        self._classes[new] = (source.tree, name)
+        self._new_classes[new] = (source, name)
         return new
 
     def take_ids(self, ids: dict[str, PdfReference], part: _Part) -> None:
@@ -550,36 +568,19 @@ class MergedTags:
         for part in self.parts:
             part.source.arrange(part)
         top = [ref for part in self.parts for ref in part.source.write(part)]
-        nums: list[object] = []
-        spare = _MAX_HOLES * len(self.parts)
-        for key in sorted(self.parents):
-            entry = self.parents[key]
-            if isinstance(entry, dict):
-                length, plenty = max(entry) + 1, 16 * len(entry) + 256
-                if length > plenty:  # a small file can use large numbers on each page
-                    length = min(length, plenty + spare)
-                    spare -= length - plenty
-                nums += [key, [entry.get(mcid, NULL) for mcid in range(length)]]
-            else:
-                nums += [key, entry]
         tree: dict[str, object] = {"Type": PdfName("StructTreeRoot"), "K": top[0] if len(top) == 1 else top,
-                                   "ParentTree": self.writer.add({"Nums": nums}), "ParentTreeNextKey": self._next_key}
-        if self._ids:
+                                   "ParentTree": self.writer.add({"Nums": self.parent_entries()}),
+                                   "ParentTreeNextKey": self._next_key}
+        ids = self.new_ids()
+        if ids:
             tree["IDTree"] = self.writer.add({"Names": [
-                item for name in sorted(self._ids) for item in (_id(name), self._ids[name])]})
-        roles = {name: PdfName(role) for name, role in self._types.items() if role != name}
+                item for name in sorted(ids) for item in (_id(name), ids[name])]})
+        roles = self.new_roles()
         if roles:
             tree["RoleMap"] = roles
-        if self._classes:
-            tree["ClassMap"] = {name: source.copier._copy_direct(source.tree.class_map[own])
-                                for name, (source, own) in self._classes.items()}
-        spaces: list[PdfReference] = []  # those that elements are in
-        for source in sources:
-            source.copier._drain()
-            for number in source.tree.spaces:
-                ref = source.copier.copy_of(number)
-                if ref is not None:
-                    spaces.append(ref)
+        if self._new_classes:
+            tree["ClassMap"] = self.new_classes()
+        spaces = self.new_spaces()
         if spaces:
             tree["Namespaces"] = spaces
         self.writer.set(self.root, tree)
@@ -593,6 +594,50 @@ class MergedTags:
         if not self.languages_differ and sources[0].tree.language is not None:
             entries["Lang"] = sources[0].tree.language
         return entries
+
+    @property
+    def next_key(self) -> int:
+        return self._next_key
+
+    def parent_entries(self) -> list[object]:
+        """The keys and values of the parent tree, when the elements are written."""
+        nums: list[object] = []
+        spare = _MAX_HOLES * len(self.parts)
+        for key in sorted(self.parents):
+            entry = self.parents[key]
+            if isinstance(entry, dict):
+                length, plenty = max(entry) + 1, 16 * len(entry) + 256
+                if length > plenty:  # a small file can use large numbers on each page
+                    length = min(length, plenty + spare)
+                    spare -= length - plenty
+                nums += [key, [entry.get(mcid, NULL) for mcid in range(length)]]
+            else:
+                nums += [key, entry]
+        return nums
+
+    def new_ids(self) -> dict[str, PdfReference]:
+        return {name: ref for name, ref in self._ids.items() if ref is not None}
+
+    def new_roles(self) -> dict[str, PdfName]:
+        return {name: PdfName(role) for name, role in self._types.items()
+                if role != name and name not in self._known_types}
+
+    def new_classes(self) -> dict[str, PdfObject]:
+        return {name: source.copier._copy_direct(source.tree.class_map[own])
+                for name, (source, own) in self._new_classes.items()}
+
+    def new_spaces(self) -> list[PdfReference]:
+        """The namespaces that elements are in. The last to be asked for: it ends the copying."""
+        spaces: list[PdfReference] = []
+        for source in self.sources.values():
+            if not source.tree.nodes:
+                continue
+            source.copier._drain()
+            for number in source.tree.spaces:
+                ref = source.copier.copy_of(number)
+                if ref is not None:
+                    spaces.append(ref)
+        return spaces
 
 
 def _id(name: str) -> PdfString:

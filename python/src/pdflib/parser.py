@@ -28,6 +28,7 @@ from .objects import (
     PdfReference,
     PdfStream,
     PdfString,
+    decode_name,
 )
 
 __all__ = ["Parser", "WHITESPACE", "DELIMITERS", "MAX_DEPTH"]
@@ -282,7 +283,7 @@ class Parser:
             raw = raw.replace(b"\x00", b"")
         if 0 in raw:
             raise self.error("a name cannot contain a null byte (#00)", start)
-        return PdfName(_decode_name(bytes(raw)))
+        return PdfName(decode_name(bytes(raw)))
 
     def _parse_literal_string(self) -> PdfString:
         data, n = self.data, self.end
@@ -544,11 +545,3 @@ def _parse_number(token: bytes):  # -> PdfInteger | PdfReal | None | _OUT_OF_RAN
     if not math.isfinite(value):
         return _OUT_OF_RANGE
     return PdfReal(value)
-
-
-def _decode_name(raw: bytes) -> str:
-    """Names are byte sequences, normally UTF-8. Other bytes are kept as Latin-1."""
-    try:
-        return raw.decode("utf-8")
-    except UnicodeDecodeError:
-        return raw.decode("latin-1")

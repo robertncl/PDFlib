@@ -81,6 +81,11 @@ internal sealed class TagTree
 
     private PdfDictionary Root { get; }
 
+    internal PdfReader Reader => _reader;
+
+    /// <summary>Whether the tree has something in it, but nothing that could be read.</summary>
+    internal bool IsUnreadable => Nodes.Count == 0 && Root.ContainsKey("K") && _reader.Resolve(Root.Get("K")) is not PdfArray { Count: 0 };
+
     /// <summary>Each element before what is in it, in reading order.</summary>
     internal List<TagNode> Nodes { get; } = new();
 
@@ -812,7 +817,7 @@ internal sealed class TagCopier
     }
 
     /// <summary>An ID as text: a character for each byte.</summary>
-    private static string Key(PdfString id) => Encoding.Latin1.GetString(id.Value.Span);
+    internal static string Key(PdfString id) => Encoding.Latin1.GetString(id.Value.Span);
 
     internal static PdfString Id(string key) => new(Encoding.Latin1.GetBytes(key));
 }
@@ -825,21 +830,55 @@ internal sealed class MergedTags
     private readonly Dictionary<PdfReader, TagCopier> _sources = new(ReferenceEqualityComparer.Instance);
     private readonly List<TagCopier> _tagged = new(); // the sources with elements
     private int _pages; // how many are of tagged documents
+    private int _firstKey; // that of the elements
     private int _nextKey;
+    private HashSet<string> _knownTypes = new(); // those the document has that the elements join
     // What the types that are not standard stand for: themselves if nothing.
     private readonly Dictionary<string, string> _types = new();
     private readonly List<string> _typeOrder = new();
     private readonly Dictionary<(string Name, string Role), string> _newTypes = new();
     private readonly Dictionary<string, int> _lastTypes = new(); // the number last given to a name
-    private readonly Dictionary<string, (TagCopier Source, string Name)> _classes = new(); // each one's document and its name there
-    private readonly List<string> _classOrder = new();
+    private readonly Dictionary<string, (TagTree Tree, string Name)> _classes = new(); // each one's document and its name there
+    private readonly List<(string Name, TagCopier Source, string Own)> _newClasses = new(); // those of them that are copied
     private readonly Dictionary<string, int> _lastClasses = new();
-    private readonly Dictionary<string, PdfReference> _ids = new(StringComparer.Ordinal); // a character for each byte
+    // A character for each byte; null: one that the document has that the elements join.
+    private readonly Dictionary<string, PdfReference?> _ids = new(StringComparer.Ordinal);
     private readonly Dictionary<string, int> _lastIds = new(StringComparer.Ordinal);
 
-    internal MergedTags(PdfWriter writer) => Writer = writer;
+    internal MergedTags(Forms.Objects writer) => Writer = writer;
 
-    internal PdfWriter Writer { get; }
+    internal Forms.Objects Writer { get; }
+
+    /// <summary>The first key that the parent tree does not use with the elements in it.</summary>
+    internal int NextKey => _nextKey;
+
+    /// <summary>
+    /// Says that the elements join those of a document, whose parent tree has no keys from <paramref name="firstKey"/> on.
+    /// </summary>
+    internal void Join(TagTree tree, int firstKey)
+    {
+        _firstKey = _nextKey = firstKey;
+        foreach (string name in tree.RoleMap.Keys)
+        {
+            _types[name] = tree.Role(name);
+        }
+        foreach (PdfDictionary element in tree.Nodes.Select(n => n.Dictionary).OfType<PdfDictionary>())
+        {
+            if (tree.Reader.Resolve(element.Get("S")) is PdfName kind && !Structure.StandardTypes.Contains(kind.Value))
+            {
+                _types.TryAdd(kind.Value, kind.Value);
+            }
+            if (tree.Reader.Resolve(element.Get("ID")) is PdfString id && id.Value.Length <= TagTree.MaxText)
+            {
+                _ids[TagCopier.Key(id)] = null;
+            }
+        }
+        _knownTypes = _types.Keys.ToHashSet();
+        foreach (string name in tree.ClassMap.Keys)
+        {
+            _classes[name] = (tree, name);
+        }
+    }
 
     /// <summary>In the order of the pages.</summary>
     internal List<TagCopier.Part> Parts { get; } = new();
@@ -920,14 +959,15 @@ internal sealed class MergedTags
         string to = name;
         if (_classes.TryGetValue(name, out var other))
         {
-            if (source.Tree.Look(name) is { } look && other.Source.Tree.Look(other.Name) is { } first && look.AsSpan().SequenceEqual(first))
+            if ((ReferenceEquals(other.Tree, source.Tree) && other.Name == name)
+                || (source.Tree.Look(name) is { } look && other.Tree.Look(other.Name) is { } first && look.AsSpan().SequenceEqual(first)))
             {
                 return name;
             }
             to = MergedForm.Free(name, _lastClasses, _classes.ContainsKey, source.Tree.ClassMap.ContainsKey);
         }
-        _classes[to] = (source, name);
-        _classOrder.Add(to);
+        _classes[to] = (source.Tree, name);
+        _newClasses.Add((to, source, name));
         return to;
     }
 
@@ -983,37 +1023,16 @@ internal sealed class MergedTags
             }
             tree.Set("IDTree", Writer.Add(new PdfDictionary().Set("Names", names)));
         }
-        var roles = new PdfDictionary();
-        foreach (string name in _typeOrder.Where(n => _types[n] != n))
-        {
-            roles.Set(name, new PdfName(_types[name]));
-        }
+        PdfDictionary roles = NewRoles();
         if (roles.Count > 0)
         {
             tree.Set("RoleMap", roles);
         }
-        if (_classOrder.Count > 0)
+        if (_newClasses.Count > 0)
         {
-            var map = new PdfDictionary();
-            foreach (string name in _classOrder)
-            {
-                var (source, own) = _classes[name];
-                map.Set(name, source.Copier.CopyDirect(source.Tree.ClassMap.Get(own)!));
-            }
-            tree.Set("ClassMap", map);
+            tree.Set("ClassMap", NewClasses());
         }
-        var spaces = new PdfArray(); // those that elements are in
-        foreach (TagCopier source in _tagged)
-        {
-            source.Copier.Drain();
-            foreach (int number in source.Tree.Spaces)
-            {
-                if (source.Copier.CopyOf(number) is { } space)
-                {
-                    spaces.Add(space);
-                }
-            }
-        }
+        PdfArray spaces = NewSpaces();
         if (spaces.Count > 0)
         {
             tree.Set("Namespaces", spaces);
@@ -1042,11 +1061,148 @@ internal sealed class MergedTags
         }
     }
 
+    /// <summary>
+    /// Writes the elements into the tree of the document they join, when all else is copied. <paramref name="language"/>
+    /// is that document's, and <paramref name="places"/> are the places of the copied pages, by object number. Returns the
+    /// elements at the top, each with the place of the page it begins on, and adds to <paramref name="nums"/> what they add
+    /// to the parent tree.
+    /// </summary>
+    internal List<(int? Page, PdfReference Element)> WriteInto(TreeEdit edit, PdfString? language, Dictionary<int, int> places,
+        PdfArray nums)
+    {
+        LanguagesDiffer = edit.Parent.ContainsKey("Lang")
+            || _sources.Values.Any(s => s.Tree.Language is { } own && !own.Equals(language));
+        Root = edit.ParentReference;
+        foreach (TagCopier.Part part in Parts)
+        {
+            part.Source.Arrange(part);
+        }
+        var top = new List<(int? Page, PdfReference Element)>();
+        foreach (TagCopier.Part part in Parts)
+        {
+            List<PdfReference> refs = part.Source.Write(part).ToList();
+            List<int> highest = part.Kids.GetValueOrDefault(TagNode.None) ?? new List<int>();
+            List<int> starts = highest.OrderBy(i => i).ToList();
+            var first = new Dictionary<int, int>(); // the place of the first page that each of them has content on
+            foreach (int i in part.Content)
+            {
+                int before = starts.BinarySearch(i);
+                before = before < 0 ? ~before - 1 : before;
+                int at = starts.Count > 0 ? starts[Math.Max(0, before)] : TagNode.None;
+                int place = places[part.Pages[part.Source.Tree.Nodes[i].Page].Number];
+                first[at] = first.TryGetValue(at, out int earlier) ? Math.Min(earlier, place) : place;
+            }
+            top.AddRange(highest.Zip(refs, (i, element) => (first.TryGetValue(i, out int place) ? place : (int?)null, element)));
+        }
+        foreach (PdfObject item in ParentTree())
+        {
+            nums.Add(item);
+        }
+        if (_ids.Values.Any(id => id is not null))
+        {
+            AddIds(edit);
+        }
+        edit.AddEntries("RoleMap", NewRoles());
+        edit.AddEntries("ClassMap", NewClasses());
+        PdfArray spaces = NewSpaces();
+        if (spaces.Count > 0)
+        {
+            IEnumerable<PdfObject> old = edit.Current(edit.Tree.Get("Namespaces")) as PdfArray ?? new PdfArray();
+            edit.Tree.Set("Namespaces", new PdfArray(old.Concat(spaces)));
+        }
+        return top;
+    }
+
+    /// <summary>Adds to the tree of the elements' IDs, which becomes one node.</summary>
+    private void AddIds(TreeEdit edit)
+    {
+        int count = 0;
+        var names = new List<(string Name, PdfObject Value)>();
+        if (edit.Tree.Get("IDTree") is { } entry)
+        {
+            foreach (var (key, value) in PageArranger.Pairs(edit.Current, entry, "Names", () =>
+            {
+                if (++count > StructureEdit.MaxNodes)
+                {
+                    throw new PdfSyntaxException($"the name tree has more than {StructureEdit.MaxNodes} nodes: too many to add to");
+                }
+            }))
+            {
+                if (edit.Current(key) is PdfString name)
+                {
+                    names.Add((TagCopier.Key(name), value));
+                }
+            }
+        }
+        names.AddRange(_ids.Where(id => id.Value is not null).Select(id => (id.Key, (PdfObject)id.Value!)));
+        var all = new PdfArray();
+        foreach (var (name, value) in names.OrderBy(n => n.Name, StringComparer.Ordinal)) // keeps the order of the same ones
+        {
+            all.Add(TagCopier.Id(name)).Add(value);
+        }
+        edit.Tree.Set("IDTree", Writer.Add(new PdfDictionary().Set("Names", all)));
+    }
+
+    /// <summary>
+    /// The mark information dictionary (14.7.1) of the document with what is true of the elements that join it too, or null
+    /// if that is not new.
+    /// </summary>
+    internal PdfDictionary? Marks(PdfDictionary old)
+    {
+        PdfDictionary marks = Forms.Copy(old);
+        bool changed = false;
+        foreach (string key in new[] { "Suspects", "UserProperties" }.Where(key => _sources.Values.Any(s => s.Tree.Flag(key))))
+        {
+            changed |= old.Get(key) is not PdfBoolean { Value: true };
+            marks.Set(key, true);
+        }
+        return changed ? marks : null;
+    }
+
+    private PdfDictionary NewRoles()
+    {
+        var roles = new PdfDictionary();
+        foreach (string name in _typeOrder.Where(n => _types[n] != n && !_knownTypes.Contains(n)))
+        {
+            roles.Set(name, new PdfName(_types[name]));
+        }
+        return roles;
+    }
+
+    private PdfDictionary NewClasses()
+    {
+        var map = new PdfDictionary();
+        foreach (var (name, source, own) in _newClasses)
+        {
+            map.Set(name, source.Copier.CopyDirect(source.Tree.ClassMap.Get(own)!));
+        }
+        return map;
+    }
+
+    /// <summary>The namespaces that elements are in. The last to be asked for: it ends the copying.</summary>
+    private PdfArray NewSpaces()
+    {
+        var spaces = new PdfArray();
+        foreach (TagCopier source in _tagged)
+        {
+            source.Copier.Drain();
+            foreach (int number in source.Tree.Spaces)
+            {
+                if (source.Copier.CopyOf(number) is { } space)
+                {
+                    spaces.Add(space);
+                }
+            }
+        }
+        return spaces;
+    }
+
+    /// <summary>The keys and values of the parent tree, when the elements are written.</summary>
     private PdfArray ParentTree()
     {
         var nums = new PdfArray();
         long spare = (long)MaxHoles * Parts.Count;
-        for (int key = 0; key < _nextKey; key++)
+        for (int key = _firstKey; key < _nextKey; key++)
         {
             if (Parents.TryGetValue(key, out Dictionary<int, PdfReference>? content))
             {

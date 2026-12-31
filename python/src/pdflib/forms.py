@@ -30,7 +30,9 @@ from .fonts import STANDARD_FONTS, StandardFont, standard_font
 from ._shaping import TextLine
 from .objects import (
     PdfArray, PdfDictionary, PdfInteger, PdfName, PdfObject, PdfReal, PdfReference, PdfStream, PdfString,
+    decode_name, name_text,
 )
+from .parser import Parser
 
 from .truetype import TrueTypeFont
 
@@ -276,7 +278,7 @@ class _Values:
         if isinstance(obj, PdfString):
             return obj.to_text() if self.encoding is None else self._decoded(obj)
         if isinstance(obj, PdfName):
-            return obj.value
+            return name_text(obj.value)
         if not isinstance(obj, PdfStream):
             return None
         found = self._streams.get(id(obj))
@@ -314,7 +316,7 @@ def _looks(reader: "PdfReader", widget: PdfDictionary) -> PdfDictionary | None:
 
 def _on_states(reader: "PdfReader", widgets: list[tuple[PdfReference | None, PdfDictionary]],
                limit: int | None = None) -> list[str]:
-    """The states of a button's widgets other than Off, or the first ``limit`` of them."""
+    """The names of the states of a button's widgets other than Off, or the first ``limit`` of them."""
     states: dict[str, None] = {}
     seen: set[int] = set()  # by id: widgets can share their appearances
     for _, widget in widgets:
@@ -327,6 +329,15 @@ def _on_states(reader: "PdfReader", widgets: list[tuple[PdfReference | None, Pdf
                 if key != "Off":
                     states.setdefault(key)
     return list(states)
+
+
+def _state_names(text: str) -> tuple[str, ...]:
+    """The names that ``text`` may stand for: itself, or the one whose bytes are not UTF-8 and is shown so."""
+    try:
+        name = decode_name(text.encode("latin-1"))
+    except UnicodeEncodeError:
+        return (text,)
+    return (text, name) if name_text(name) == text != name else (text,)
 
 
 def _choice_options(reader: "PdfReader", opt: PdfObject | None) -> list[tuple[str, str]]:
@@ -368,9 +379,9 @@ def read_fields(reader: "PdfReader") -> list[FormField]:
         if kind in ("checkbox", "radio"):
             looks = _looks(reader, node.widgets[0][1]) if len(node.widgets) == 1 else None
             if looks is not None:
-                options = once("N", looks, lambda: _on_states(reader, node.widgets))
+                options = once("N", looks, lambda: map(name_text, _on_states(reader, node.widgets)))
             elif states < _MAX_STATES:
-                options = tuple(_on_states(reader, node.widgets))
+                options = tuple(map(name_text, _on_states(reader, node.widgets)))
                 states += len(options)
         elif isinstance(opt, PdfArray):
             options = once("Opt", opt, lambda: (export for export, _ in _choice_options(reader, opt)))
@@ -692,6 +703,10 @@ class _FieldFonts:
         self._taken = set(taken or {})  # resource names: the edited file's, and those of embedded fonts
         self.used: dict[str | TrueTypeFont, tuple[str, PdfReference]] = {}
 
+    def reserve(self, names: Iterable[str]) -> None:
+        """Say that other fonts of the form have these names."""
+        self._taken.update(names)
+
     def use(self, font: StandardFont | TrueTypeFont) -> tuple[str, PdfReference]:
         key = font if isinstance(font, TrueTypeFont) else font.name
         entry = self.used.get(key)
@@ -950,7 +965,7 @@ def _parse_da(da: PdfObject | None) -> tuple[str | None, float, tuple[float, ...
     tokens = [t for t in _WHITESPACE.split(da.value.decode("latin-1")) if t][:1000]
     for i, token in enumerate(tokens):
         if token == "Tf" and i >= 2 and tokens[i - 2].startswith("/") and _NUMBER.match(tokens[i - 1]):
-            font_name = tokens[i - 2][1:]
+            font_name = _name_of(tokens[i - 2])
             size = abs(float(tokens[i - 1]))
         elif token in ("g", "rg", "k"):
             count = {"g": 1, "rg": 3, "k": 4}[token]
@@ -959,6 +974,15 @@ def _parse_da(da: PdfObject | None) -> tuple[str | None, float, tuple[float, ...
     if size > 10_000:
         size = 0.0
     return font_name, size, color
+
+
+def _name_of(token: str) -> str | None:
+    """The name a word of a default appearance string is."""
+    try:
+        name = Parser(token.encode("latin-1")).parse_object()
+    except PdfError:
+        return None
+    return name.value if isinstance(name, PdfName) else None
 
 
 # A number as content streams write them (7.3.3): no exponents, no "inf" or "nan".
@@ -1097,19 +1121,21 @@ def plan_fill(filling: _Filling, node: _Node, value: str | bool | Sequence[str],
             state = value
         else:
             raise ValueError("a check box or radio button takes True, False or the name of a state")
+        names = _state_names(state)
+        shown_state: str | None = None
         widget_states = []
         bare = kind == "checkbox" and not first  # it has no appearances, so any state may be the one that is on
         known = isinstance(value, bool) or state == "Off"
         for _, widget in node.widgets:
             looks = _looks(reader, widget)
-            shows = bare or looks is not None and state in looks
-            known = known or shows
-            widget_states.append(PdfName(state if shows else "Off"))
-        if not known:
+            own = state if bare else None if looks is None else next((name for name in names if name in looks), None)
+            shown_state = shown_state or own
+            widget_states.append(PdfName("Off" if own is None else own))
+        if not known and shown_state is None:
             states = _on_states(reader, node.widgets, 21)
-            listed = ", ".join(states[:20] + (["..."] if len(states) > 20 else []) + ["Off"])
+            listed = ", ".join([name_text(name) for name in states[:20]] + (["..."] if len(states) > 20 else []) + ["Off"])
             raise ValueError(f"field {node.name!r} has no state {value!r}; it has: {listed}")
-        return _Fill(node, PdfName(state), widget_states, None, None, None)
+        return _Fill(node, PdfName(state if shown_state is None else shown_state), widget_states, None, None, None)
     if kind not in ("text", "combo", "list"):
         raise ValueError(f"field {node.name!r} is a {kind or 'field of unknown type'}, which cannot be filled in")
     flags = _flags(node.inherited.get("Ff"))

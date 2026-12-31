@@ -1,6 +1,6 @@
 """Form fields that go into a new document with the pages they are on.
 
-Internal: used by :class:`pdflib.Assembler`. A field (ISO 32000-1:2008, 12.7.3)
+Internal: used by :class:`pdflib.Assembler` and :class:`pdflib.Editor`. A field (ISO 32000-1:2008, 12.7.3)
 is copied if one of its widgets is on a copied page, with the fields above it
 and with only those of its widgets. Fields at the top of two documents may have
 the same name; the later one gets a new name, or the two would be one field
@@ -214,8 +214,8 @@ class FormCopier:
                 if appearance is NULL and isinstance(tree.appearance, PdfString) and len(tree.appearance.value) <= _MAX_TEXT:
                     appearance = tree.appearance
                     self._change(i, "DA", appearance)
-                if isinstance(tree.align, PdfInteger) and "Q" not in node.dictionary:
-                    self._change(i, "Q", tree.align)
+                if "Q" not in node.dictionary and (isinstance(tree.align, PdfInteger) or form.aligned):
+                    self._change(i, "Q", tree.align if isinstance(tree.align, PdfInteger) else PdfInteger(0))
             name = tree.font_name(appearance)
             if name is None or name not in tree.fonts:
                 continue
@@ -320,7 +320,20 @@ class MergedForm:
         self.names: set[str] = set()  # of the fields at the top
         self.last_names: dict[str, int] = {}  # the number last given to a name
         self._last_fonts: dict[str, int] = {}
-        self._fonts: dict[str, tuple[FormCopier, str]] = {}  # each one's document and its name there
+        # Each one's document, with the fonts of its form, and its name there.
+        self._fonts: dict[str, tuple[FormTree, str]] = {}
+        self.new_fonts: dict[str, tuple[FormCopier, str]] = {}  # those of them that are copied
+        self.aligned = False  # the form has an alignment for all fields that have none
+
+    def join(self, tree: "FormTree", names: Iterable[str]) -> None:
+        """Say that the fields join those of a document, and new ones with these ``names``."""
+        self.names.update(names)
+        for node in tree.nodes:
+            name = tree.reader.resolve(node.dictionary.get("T")) if node.parent is None else None
+            if isinstance(name, PdfString) and len(name.value) <= _MAX_TEXT:
+                self.names.add(name.to_text())
+        self._fonts.update((name, (tree, name)) for name in tree.fonts)
+        self.aligned = isinstance(tree.align, PdfInteger)
 
     def add(self, copier: "PageCopier", pages: Iterable[tuple[PdfDictionary, bool]]) -> FormCopier:
         """The fields on ``pages``, before these are copied: each page with whether its fields are kept."""
@@ -331,17 +344,24 @@ class MergedForm:
         """The name in the result for a font of a document. Documents share a standard font."""
         other = self._fonts.get(name)
         if other is not None:
-            look = _font_look(source.copier.reader, source.tree.fonts[name])
-            if look is not None and look == _font_look(other[0].copier.reader, other[0].tree.fonts[other[1]]):
+            look = _font_look(source.tree.reader, source.tree.fonts[name])
+            if other[0] is source.tree and other[1] == name or look is not None and look == _font_look(
+                    other[0].reader, other[0].fonts[other[1]]):
                 return name
             new = _free(name, self._last_fonts, self._fonts, source.tree.fonts)
-            self._fonts[new] = (source, name)
-            return new
-        self._fonts[name] = (source, name)
-        return name
+        else:
+            new = name
+        self._fonts[new] = (source.tree, name)
+        self.new_fonts[new] = (source, name)
+        return new
 
     def write(self) -> PdfReference | None:
         """Write the fields when the pages are copied. Returns the form dictionary, or None if there are no fields."""
+        form = self.write_fields()
+        return self.writer.add(form) if form is not None else None
+
+    def write_fields(self) -> PdfDictionary | None:
+        """As :meth:`write`, for a form dictionary that the caller writes."""
         fields: list[PdfReference] = []
         order: list[PdfReference] = []
         signatures = need_appearances = False
@@ -360,9 +380,9 @@ class MergedForm:
         if not fields:
             return None
         form = PdfDictionary({"Fields": fields})
-        if self._fonts:
+        if self.new_fonts:
             form["DR"] = {"Font": {name: source.copier._copy_direct(source.tree.fonts[own])
-                                   for name, (source, own) in self._fonts.items()}}
+                                   for name, (source, own) in self.new_fonts.items()}}
         for source in self.sources:
             source.copier._drain()
         if order:
@@ -371,7 +391,7 @@ class MergedForm:
             form["NeedAppearances"] = True
         if signatures:
             form["SigFlags"] = 1  # SignaturesExist (Table 219)
-        return self.writer.add(form)
+        return form
 
 
 def _free(name: str, last: dict[str, int], taken: Container[str], own: Container[str]) -> str:

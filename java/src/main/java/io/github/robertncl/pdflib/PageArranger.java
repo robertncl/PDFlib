@@ -71,7 +71,7 @@ final class PageArranger {
     private record PageLabel(PageLabelStyle style, String prefix, long number) {
     }
 
-    private record Pair(PdfObject key, PdfObject value) {
+    record Pair(PdfObject key, PdfObject value) {
     }
 
     private record Bookmarks(Node node, int depth) {
@@ -562,7 +562,11 @@ final class PageArranger {
 
     /** The entries of a name tree ({@code key} is "Names") or a number tree ("Nums"), all of them (7.9.6). */
     private List<Pair> pairs(PdfObject root, String key) {
-        Runnable count = counter(key.equals("Names") ? "name tree" : "number tree");
+        return pairs(out, root, key, counter(key.equals("Names") ? "name tree" : "number tree"));
+    }
+
+    /** As {@link #pairs(PdfObject, String)}. {@code count} is called for each entry. */
+    static List<Pair> pairs(Output out, PdfObject root, String key, Runnable count) {
         List<Pair> pairs = new ArrayList<>();
         Deque<PdfObject> stack = new ArrayDeque<>(List.of(root));
         Set<Integer> seen = new HashSet<>();

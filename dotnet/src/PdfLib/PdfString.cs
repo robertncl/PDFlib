@@ -10,6 +10,7 @@ public sealed class PdfString : PdfObject, IEquatable<PdfString>
 {
     private readonly byte[] _value;
     private string? _text; // ToText(), once worked out; the value never changes
+    private string? _characters; // the same for Characters()
 
     /// <summary>Makes a string object from bytes.</summary>
     public PdfString(byte[] value, bool hex = false)
@@ -69,6 +70,9 @@ public sealed class PdfString : PdfObject, IEquatable<PdfString>
     /// and each would otherwise get its own copy.
     /// </remarks>
     public string ToText() => _text ??= DecodeText();
+
+    /// <summary>The bytes as characters, as in a URI; kept like <see cref="ToText"/>.</summary>
+    internal string Characters() => _characters ??= System.Text.Encoding.Latin1.GetString(_value);
 
     private string DecodeText()
     {
@@ -163,7 +167,8 @@ public sealed class PdfString : PdfObject, IEquatable<PdfString>
 /// <summary>
 /// A name object (7.3.5), such as <c>/Type</c>. The name is given without the leading slash.
 /// Its UTF-8 bytes are written, with any byte that is not a regular printable character
-/// escaped as <c>#XX</c>.
+/// escaped as <c>#XX</c>. A name in a file can hold bytes that are not UTF-8: each of those is one
+/// character from U+DC80 to U+DCFF in the value, a surrogate on its own, and is written as the byte it was.
 /// </summary>
 public sealed class PdfName : PdfObject, IEquatable<PdfName>
 {
@@ -183,6 +188,73 @@ public sealed class PdfName : PdfObject, IEquatable<PdfName>
     /// <summary>The name, without the leading slash.</summary>
     public string Value { get; }
 
+    /// <summary>
+    /// The value of the name with these bytes. Names are byte sequences, normally UTF-8 (7.3.5). A byte that is
+    /// not part of UTF-8 text becomes a surrogate, U+DC80 to U+DCFF, so that two names never become one and the
+    /// bytes can be written again.
+    /// </summary>
+    internal static string Decode(ReadOnlySpan<byte> raw)
+    {
+        if (raw.IndexOfAnyInRange((byte)0x80, (byte)0xFF) < 0)
+        {
+            return Encoding.Latin1.GetString(raw);
+        }
+        var output = new StringBuilder(raw.Length);
+        while (raw.Length > 0)
+        {
+            if (Rune.DecodeFromUtf8(raw, out Rune rune, out int length) == System.Buffers.OperationStatus.Done)
+            {
+                output.Append(rune.ToString());
+            }
+            else
+            {
+                output.Append((char)(0xDC00 | raw[0]));
+                length = 1;
+            }
+            raw = raw[length..];
+        }
+        return output.ToString();
+    }
+
+    /// <summary>The bytes of the name with this value.</summary>
+    internal static byte[] Encode(string value)
+    {
+        int at = Kept(value, 0);
+        if (at < 0)
+        {
+            return Encoding.UTF8.GetBytes(value);
+        }
+        var output = new List<byte>(value.Length);
+        int from = 0;
+        for (; at >= 0; from = at + 1, at = Kept(value, from))
+        {
+            output.AddRange(Encoding.UTF8.GetBytes(value[from..at]));
+            output.Add((byte)value[at]);
+        }
+        output.AddRange(Encoding.UTF8.GetBytes(value[from..]));
+        return output.ToArray();
+    }
+
+    /// <summary>Where the first character from <paramref name="i"/> on is that stands for a byte; -1 if there is none.</summary>
+    private static int Kept(string value, int i)
+    {
+        for (; i < value.Length; i++)
+        {
+            if (char.IsSurrogatePair(value, i))
+            {
+                i++;
+            }
+            else if (value[i] is >= '\uDC80' and <= '\uDCFF')
+            {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    /// <summary>A name's value as text to show: as Latin-1 if its bytes are not UTF-8.</summary>
+    internal static string Text(string value) => Kept(value, 0) < 0 ? value : Encoding.Latin1.GetString(Encode(value));
+
     private static bool IsPlain(byte b) =>
         b is >= 0x21 and <= 0x7E && b != (byte)'#' && !Delimiters.Contains((char)b);
 
@@ -190,7 +262,7 @@ public sealed class PdfName : PdfObject, IEquatable<PdfName>
     public override void WriteTo(Stream output)
     {
         output.WriteByte((byte)'/');
-        foreach (byte b in Encoding.UTF8.GetBytes(Value))
+        foreach (byte b in Encode(Value))
         {
             if (IsPlain(b))
             {

@@ -1,6 +1,7 @@
 """Copies pages, with everything they use, from a PdfReader into a PdfWriter.
 
-Internal: the public API is :class:`pdflib.Assembler`.
+Internal: the public API is :class:`pdflib.Assembler` and :meth:`pdflib.Editor.insert_pages`,
+which has its own writer.
 
 The copy follows references from the page (content streams, resources,
 annotations) and gives every object it reaches a new number in the output,
@@ -19,6 +20,7 @@ references cannot exhaust the stack.
 from __future__ import annotations
 
 from collections import deque
+from collections.abc import KeysView
 from typing import TYPE_CHECKING
 
 from .objects import (
@@ -28,6 +30,7 @@ from .objects import (
     PdfInteger,
     PdfName,
     PdfObject,
+    PdfReal,
     PdfReference,
     PdfStream,
 )
@@ -57,6 +60,12 @@ _MAX_INHERIT_DEPTH = 64
 _DEFAULT_MEDIA_BOX = (0, 0, 612, 792)
 
 
+def _is_short(value: PdfObject) -> bool:
+    """Whether every page can have its own copy of a value: it is a number, a reference or a box."""
+    items = value if isinstance(value, PdfArray) else [value]
+    return len(items) <= 4 and all(item is NULL or isinstance(item, (PdfInteger, PdfReal, PdfReference)) for item in items)
+
+
 class PageCopier:
     """Copies pages of one reader into one writer, sharing objects between them."""
 
@@ -64,8 +73,9 @@ class PageCopier:
         self.reader = reader
         self.writer = writer
         self._map: dict[int, PdfReference] = {}
-        # Resources in a page tree node itself, by id: written as one object for all the pages that inherit them.
-        self._shared: dict[int, tuple[PdfDictionary, PdfReference]] = {}
+        # Resources and long values in a page tree node itself, by id: written as one object for all the
+        # pages that inherit them.
+        self._shared: dict[int, tuple[PdfObject, PdfReference]] = {}
         self._queue: deque[tuple[int, PdfReference]] = deque()
         #: The form fields to copy, if any.
         self.fields: "FormCopier | None" = None
@@ -76,6 +86,8 @@ class PageCopier:
         self.form_keys: dict[int, int] = {}
         self.object_keys: dict[int, int] = {}
         self.keyed: set[int] = set()  # those of them that are copied
+        #: Whether the pages go into the reader's own document: then the copies use the streams and layers it has.
+        self.within = False
 
     def register_page(self, source: PdfReference | None, target: PdfReference) -> None:
         """Say that the source page will be copied to ``target``, so references
@@ -98,32 +110,40 @@ class PageCopier:
     def copy_of(self, number: int | None) -> PdfReference | None:
         return self._map.get(number) if number is not None else None
 
+    def copied(self) -> KeysView[int]:
+        """The numbers of the source's objects that have a copy."""
+        return self._map.keys()
+
+    def copy_object(self, obj: PdfObject) -> PdfObject:
+        """Copy an object that is no part of a page, with what it uses."""
+        copy = self._copy_direct(obj)
+        self._drain()
+        return copy
+
     def copy_page(self, page: PdfDictionary, target: PdfReference, parent: PdfReference,
                   parent_key: int | None = None) -> None:
         """Copy ``page`` into the object ``target`` (reserved in the writer), under ``parent``. ``parent_key``
         is its key in the parent tree, if it has tags."""
         merged = PdfDictionary()
-        shared: PdfDictionary | None = None
+        shared: dict[str, PdfObject] = {}
         for key, value in page.items():
             if key != "Parent":
                 merged[key] = value
         for key in INHERITABLE:
             if key not in merged:
                 inherited = self._inherited(page, key)
-                if key == "Resources" and isinstance(inherited, PdfDictionary):
-                    shared = inherited
-                elif inherited is not None:
-                    merged[key] = inherited
-        if "MediaBox" not in merged:
+                if inherited is not None:
+                    (merged if _is_short(inherited) else shared)[key] = inherited
+        if "MediaBox" not in merged and "MediaBox" not in shared:
             merged["MediaBox"] = list(_DEFAULT_MEDIA_BOX)
         merged["Type"] = PdfName("Page")
         copy = self._copy_direct(merged)
         assert isinstance(copy, PdfDictionary)
-        if shared is not None:
-            if id(shared) not in self._shared:
-                self._shared[id(shared)] = (shared, self.writer.reserve())
-                self.writer.set(self._shared[id(shared)][1], self._copy_direct(shared))
-            copy["Resources"] = self._shared[id(shared)][1]
+        for key, value in shared.items():
+            if id(value) not in self._shared:
+                self._shared[id(value)] = (value, self.writer.reserve())
+                self.writer.set(self._shared[id(value)][1], self._copy_direct(value))
+            copy[key] = self._shared[id(value)][1]
         copy["Parent"] = parent
         if parent_key is not None:
             copy["StructParents"] = parent_key
@@ -157,6 +177,9 @@ class PageCopier:
             return NULL  # a page that is not being copied, the source page tree or catalog, or the structure tree
         if self.tags is not None and ref.number in self.tags.tree.numbers:
             return NULL  # an element that is not being copied
+        if self.within and (isinstance(target, PdfStream) and ref.number not in self.form_keys and (
+                ref.number not in self.object_keys) or ref.number in self.reader._layer_tree().groups):
+            return ref
         new = self.writer.reserve()
         self._map[ref.number] = new
         self._queue.append((ref.number, new))

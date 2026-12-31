@@ -1759,7 +1759,7 @@ public sealed class Document : IPageOwner
             (layerRefs, ocProperties) = OptionalContent.WriteProperties(o => writer.Add(o), _layers, _radioGroups, _pdfa is not null);
         }
         var kids = new PdfArray();
-        var objects = new Forms.Objects(o => writer.Add(o), writer.Reserve, (r, o) => writer.Set(r, o));
+        Forms.Objects objects = Forms.Objects.Of(writer);
         var fieldFonts = new Forms.FieldFonts(o => writer.Add(o), fontRefs);
         var formFields = new List<PdfReference>();
         // In a tagged document, each page with marked content has a key in the parent tree (14.7.4.4).
@@ -1998,6 +1998,20 @@ public sealed class Document : IPageOwner
         Func<T, bool> open, Func<T, IReadOnlyList<T>> childrenOf, Func<T, PdfArray?> destination) where T : class
     {
         PdfReference root = writer.Reserve();
+        var (refs, shown) = WriteOutlineItems(Forms.Objects.Of(writer), items, title, open, childrenOf, destination, root);
+        writer.Set(root, new PdfDictionary().Set("Type", new PdfName("Outlines"))
+            .Set("First", refs[0]).Set("Last", refs[^1]).Set("Count", shown));
+        return root;
+    }
+
+    /// <summary>
+    /// Writes items at the top of an outline, whose root is <paramref name="root"/>, between two that it has, if they are
+    /// given. Returns their references, and how many items they show.
+    /// </summary>
+    internal static (List<PdfReference> References, int Shown) WriteOutlineItems<T>(Forms.Objects writer, IReadOnlyList<T> items,
+        Func<T, string> title, Func<T, bool> open, Func<T, IReadOnlyList<T>> childrenOf, Func<T, PdfArray?> destination,
+        PdfReference root, PdfReference? before = null, PdfReference? after = null) where T : class
+    {
         var order = new List<Placed<T>>();
         var stack = new Stack<Placed<T>>();
         for (int i = items.Count - 1; i >= 0; i--)
@@ -2024,17 +2038,31 @@ public sealed class Document : IPageOwner
             T item = order[i].Item;
             visible[item] = childrenOf(item).Sum(c => 1 + (open(c) ? visible[c] : 0));
         }
+        // A long title that several items have, as a small file can make very many do, is written once.
+        var times = new Dictionary<string, int>(ReferenceEqualityComparer.Instance);
+        foreach (string text in order.Select(placed => title(placed.Item)).Where(text => text.Length > 100))
+        {
+            times[text] = times.GetValueOrDefault(text) + 1;
+        }
+        var titles = new Dictionary<string, PdfReference>(ReferenceEqualityComparer.Instance);
         foreach (Placed<T> placed in order)
         {
             T item = placed.Item;
-            var entry = new PdfDictionary().Set("Title", PdfString.Text(title(item))).Set("Parent", placed.Parent);
-            if (placed.Index > 0)
+            string text = title(item);
+            if (times.GetValueOrDefault(text) > 1 && !titles.ContainsKey(text))
             {
-                entry.Set("Prev", refs[placed.Siblings[placed.Index - 1]]);
+                titles[text] = writer.Add(PdfString.Text(text));
             }
-            if (placed.Index + 1 < placed.Siblings.Count)
+            PdfObject shown = titles.TryGetValue(text, out PdfReference? shared) ? shared : PdfString.Text(text);
+            var entry = new PdfDictionary().Set("Title", shown).Set("Parent", placed.Parent);
+            bool top = ReferenceEquals(placed.Siblings, items);
+            if ((placed.Index > 0 ? refs[placed.Siblings[placed.Index - 1]] : top ? before : null) is { } previous)
             {
-                entry.Set("Next", refs[placed.Siblings[placed.Index + 1]]);
+                entry.Set("Prev", previous);
+            }
+            if ((placed.Index + 1 < placed.Siblings.Count ? refs[placed.Siblings[placed.Index + 1]] : top ? after : null) is { } next)
+            {
+                entry.Set("Next", next);
             }
             IReadOnlyList<T> children = childrenOf(item);
             if (children.Count > 0)
@@ -2049,10 +2077,7 @@ public sealed class Document : IPageOwner
             }
             writer.Set(placed.Ref!, entry);
         }
-        int total = items.Sum(b => 1 + (open(b) ? visible[b] : 0));
-        writer.Set(root, new PdfDictionary().Set("Type", new PdfName("Outlines"))
-            .Set("First", refs[items[0]]).Set("Last", refs[items[^1]]).Set("Count", total));
-        return root;
+        return (items.Select(item => refs[item]).ToList(), items.Sum(b => 1 + (open(b) ? visible[b] : 0)));
     }
 
     /// <summary>Writes the document to <paramref name="path"/>.</summary>

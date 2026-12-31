@@ -62,13 +62,13 @@ public class EditorPagesTests
         Assert.Equal(incremental, Convert.ToHexString(SHA256.HashData(Edited(name, true))).ToLowerInvariant());
     }
 
-    private static List<string> Texts(PdfReader reader) =>
+    internal static List<string> Texts(PdfReader reader) =>
         Enumerable.Range(0, reader.Pages.Count).Select(i => reader.ExtractText(i)).ToList();
 
-    private static string Fields(PdfReader reader) =>
+    internal static string Fields(PdfReader reader) =>
         string.Join(", ", reader.GetFields().Select(f => $"{f.Name} {string.Join("+", f.Widgets.Select(w => w.Page))}"));
 
-    private static string Outline(IEnumerable<OutlineItem> items) => string.Join(", ",
+    internal static string Outline(IEnumerable<OutlineItem> items) => string.Join(", ",
         items.Select(i => $"{i.Title} {i.Page}" + (i.Children.Count > 0 ? $" ({Outline(i.Children)})" : "")));
 
     private static List<string> Parts(PdfReader reader) =>
@@ -184,7 +184,7 @@ public class EditorPagesTests
         Assert.Throws<InvalidOperationException>(() => tagged.SelectPages(new[] { 0 }));
     }
 
-    private static Signer MakeSigner() => Signer.FromPem(SignatureTests.Text("signer-key.pem"),
+    internal static Signer MakeSigner() => Signer.FromPem(SignatureTests.Text("signer-key.pem"),
         SignatureTests.Text("signer.pem") + SignatureTests.Text("ca.pem"));
 
     [Fact]
@@ -255,6 +255,20 @@ public class EditorPagesTests
             Assert.Equal(2, reader.Pages.Count);
             Assert.Equal(new PdfName("Page"), reader.Pages[0].Get("Type"));
         }
+    }
+
+    [Theory]
+    [InlineData("/Type/Pages/Kids[1 0 R 10 0 R]/Count 2")]
+    [InlineData("/Type/Pages/Kids[1 0 R]/Count 1")]
+    [InlineData("/Kids[[1 0 R]]")]
+    public void TheCatalogIsNoPage(string tree)
+    {
+        var editor = new Editor(new SharedObjectsTests.Pdf().Put(2, $"<<{tree}>>").Open());
+        Assert.Single(editor.Reader.Pages); // if the tree has none, the one that it does not name
+        editor.InsertPage(0, 100, 100);
+        editor.DeletePage(1);
+        PdfDictionary page = Assert.Single(new PdfReader(editor.ToBytes()).Pages);
+        Assert.Equal(PdfArray.Of(0, 0, 100, 100), page.Get("MediaBox"));
     }
 
     private static string Refs(int first) => string.Join(" ", Enumerable.Range(first, 1200).Select(i => $"{i} 0 R"));

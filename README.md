@@ -28,7 +28,7 @@ same calls produce byte-identical files in every language.
 | Form data as FDF and XFDF: read, write, export from a form, fill a form in | ✅ | ✅ | ✅ |
 | Compressed output (FlateDecode), LZWDecode reading | ✅ | ✅ | ✅ |
 | Editing: stamps, watermarks, rotation, links, info; incremental update | ✅ | ✅ | ✅ |
-| Moving, deleting and adding pages of an existing document | ✅ | ✅ | ✅ |
+| Moving, deleting, adding and copying pages of an existing document; inserting pages of others | ✅ | ✅ | ✅ |
 | Editing encrypted files (same passwords, permissions enforced) | ✅ | ✅ | ✅ |
 | Redaction: text, images, paths, forms, patterns, soft masks, gradients and annotations removed from areas of a page | ✅ | ✅ | ✅ |
 | Digital signatures: sign (PAdES B-B; RSA PKCS #1 v1.5, RSA-PSS, or ECDSA on P-256/P-384/P-521) and verify; RFC 3161 time stamps on signatures (B-T) and documents; validation data in a DSS (B-LT, B-LTA); certification (DocMDP) | ✅ | ✅ | ✅ |
@@ -1363,7 +1363,7 @@ editor.save("secret-filled.pdf", incremental=True)  # opens with the same passwo
 
 Not yet: changing a document's passwords or encryption while editing it.
 
-### Moving, deleting and adding pages
+### Moving, deleting, adding and copying pages
 
 ```python
 editor = Editor(PdfReader.open("report.pdf"))
@@ -1371,13 +1371,16 @@ editor.delete_page(3)                    # indexes are from zero
 editor.move_page(0, 4)                   # the first page is now the fifth
 cover = editor.insert_page(0)            # an empty A4 page, or insert_page(0, width, height)
 cover.draw_text("Report", 72, 700, size=30)
+editor.insert_pages(5, PdfReader.open("annex.pdf"), [0, 1])   # copies of another file's pages, or of all
+editor.insert_pages(0, editor.reader, [2])                    # a copy of a page of this file
 editor.select_pages([0, 2, 1])           # keep only these, in this order
 editor.save("report-2.pdf")
 ```
 
 Java: `editor.deletePage(3)`, `movePage(0, 4)`, `insertPage(0)`, `insertPage(0, PageSize.LETTER)`,
-`selectPages(List.of(0, 2, 1))`. .NET: `editor.DeletePage(3)`, `MovePage(0, 4)`, `InsertPage(0)`,
-`InsertPage(0, PageSize.Letter)`, `SelectPages(new[] { 0, 2, 1 })`.
+`insertPages(5, reader, 0, 1)`, `selectPages(List.of(0, 2, 1))`. .NET: `editor.DeletePage(3)`, `MovePage(0, 4)`,
+`InsertPage(0)`, `InsertPage(0, PageSize.Letter)`, `InsertPages(5, reader, new[] { 0, 1 })`,
+`SelectPages(new[] { 0, 2, 1 })`.
 
 Unlike the `Assembler`, which makes a new document out of pages, this keeps the document: its form, bookmarks,
 named destinations, tags, attachments and information. Indexes are of the pages as they are at that
@@ -1400,7 +1403,22 @@ incremental save is refused if a certification signature does not allow it. At m
 of each of the form, the name trees and the structure tree are read; a document with more raises
 `PdfSyntaxError` when pages are deleted.
 
-Not yet: inserting pages of another document, and copies of a page.
+`insert_pages` puts copies of pages before a page. They can be drawn on, moved and deleted like the others, and they
+come with what the [`Assembler`](#merging-and-splitting) keeps, which joins what the document has:
+
+- Links between the pages keep working. The bookmarks that open the pages go after the last bookmark at the top of
+  the outline that opens a page before them.
+- Form fields join the form. A field at the top that is called as one of the document gets a new name (`name_2`).
+  They can be filled in when the document is saved and opened again. Flattening draws them into the pages too.
+- If the document is tagged, so are the pages: their elements go where the pages are, and types, classes and IDs that
+  the document has for something else get new names. A document without tags does not get any.
+- Layers that the pages use keep their settings, and join the document's list of layers.
+- Copies of the document's own pages use the images, fonts and layers that it has. They are copies of the pages as
+  they are in the file, without what the same edit draws on them.
+
+`bookmarks=False`, `forms=False` and `tags=False` leave these out (Java:
+`insertPages(5, reader, new int[] {0, 1}, false, false, false)`; .NET: `bookmarks: false` and so on). Pages cannot
+be inserted and redacted in one edit: save, then redact.
 
 ### Redaction
 
@@ -1748,6 +1766,10 @@ added in another order than the source's have their elements in that order.
 
 Pass `tags=False` (Java: `addPages(reader, indexes, true, true, false)`; .NET: `tags: false`) to leave them out.
 Named destinations are not copied.
+
+Layers that the pages use keep their settings: whether each is hidden or locked, its place in the viewer's list with
+the layers and labels above it, its radio groups, and whether it is printed. Layers that nothing on the pages uses are
+left out. Layers of two sources stay two layers, also if they have one name.
 
 ## Encryption
 

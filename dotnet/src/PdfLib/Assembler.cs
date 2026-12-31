@@ -10,6 +10,7 @@ namespace PdfLib;
 /// copied page are kept; links to pages left out become null. Bookmarks are kept: the entries
 /// that open a copied page, and those above them, point to the copies. Form fields are kept with the
 /// pages they are on, and so is the structure tree of a tagged source: the elements with content on them.
+/// The layers that the pages use keep their settings: whether each is hidden, say.
 /// Links by name get the page itself, since named destinations are not copied; nor are other
 /// document-level features, such as attachments. Pages of an encrypted source are copied decrypted; call <see cref="Encrypt"/> to encrypt the result.
 /// <code>
@@ -140,7 +141,7 @@ public sealed class Assembler
     /// below them, with pages renumbered; done without recursion, so deep outlines cannot
     /// overflow the stack.
     /// </summary>
-    private static List<OutlineItem> Renumber(List<OutlineItem> items, Dictionary<int, int> position)
+    internal static List<OutlineItem> Renumber(List<OutlineItem> items, Dictionary<int, int> position)
     {
         var kept = new Dictionary<OutlineItem, OutlineItem>(ReferenceEqualityComparer.Instance);
         var stack = new Stack<(OutlineItem Item, bool Done)>();
@@ -189,7 +190,7 @@ public sealed class Assembler
     /// <summary>
     /// Writes the document. Objects are numbered in a fixed order: the page tree root, the pages,
     /// then the form fields that have kids, then each page's objects in the order the copy reaches them,
-    /// then the rest of the form, the structure tree, the catalog and info.
+    /// then the rest of the form, the structure tree, the layers above those of the pages, the catalog and info.
     /// </summary>
     public byte[] ToBytes(DocumentInfo? info = null)
     {
@@ -198,6 +199,7 @@ public sealed class Assembler
             throw new InvalidOperationException("a document needs at least one page");
         }
         var writer = new PdfWriter(_version, Compress, ObjectStreams);
+        Forms.Objects objects = Forms.Objects.Of(writer);
         PdfReference rootPages = writer.Reserve();
         var targets = new List<PdfReference>();
         for (int i = 0; i < _pages.Count; i++)
@@ -212,14 +214,14 @@ public sealed class Assembler
             var (reader, index, forms) = _pages[i];
             if (!sources.TryGetValue(reader, out var source))
             {
-                source = (new PageCopier(reader, writer), reader.WalkPages(), new());
+                source = (new PageCopier(reader, objects), reader.WalkPages(), new());
                 sources[reader] = source;
                 readers.Add(reader);
             }
             source.Copier.RegisterPage(source.Tree[index].Reference, targets[i]);
             source.Pages.Add((source.Tree[index].Page, forms));
         }
-        var form = new MergedForm(writer);
+        var form = new MergedForm(objects);
         foreach (PdfReader reader in readers)
         {
             var source = sources[reader];
@@ -228,7 +230,7 @@ public sealed class Assembler
                 form.Add(reader, source.Copier, source.Pages);
             }
         }
-        var tags = new MergedTags(writer);
+        var tags = new MergedTags(objects);
         foreach (var (first, end) in _tagged)
         {
             PdfReader reader = _pages[first].Reader;
@@ -267,6 +269,10 @@ public sealed class Assembler
             catalogDict.Set("AcroForm", formReference);
         }
         tags.Write(targets.Count, catalogDict);
+        if (LayerCopier.Copied(readers.Select(reader => sources[reader].Copier), LayerTree.View) is { } layers)
+        {
+            catalogDict.Set("OCProperties", layers.Properties());
+        }
         PdfReference catalog = writer.Add(catalogDict);
         PdfDictionary? infoDict = info?.ToDictionary();
         PdfReference? infoRef = infoDict is null ? null : writer.Add(infoDict);

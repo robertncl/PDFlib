@@ -1,6 +1,5 @@
 package io.github.robertncl.pdflib;
 
-import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
 import java.util.Deque;
 import java.util.Map;
@@ -59,6 +58,6 @@ final class Copies {
     }
 
     private static int hundreds(String name) {
-        return name.length() >= 25 ? name.getBytes(StandardCharsets.UTF_8).length / 100 : 0;
+        return name.length() >= 25 ? PdfName.encode(name).length / 100 : 0;
     }
 }

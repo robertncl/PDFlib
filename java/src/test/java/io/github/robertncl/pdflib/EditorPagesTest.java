@@ -80,16 +80,16 @@ class EditorPagesTest {
         }
     }
 
-    private static List<String> texts(PdfReader reader) {
+    static List<String> texts(PdfReader reader) {
         return IntStream.range(0, reader.getPages().size()).mapToObj(reader::extractText).toList();
     }
 
-    private static Map<String, List<Integer>> fields(PdfReader reader) {
+    static Map<String, List<Integer>> fields(PdfReader reader) {
         return reader.getFields().stream().collect(Collectors.toMap(FormField::name,
                 f -> f.widgets().stream().map(FieldWidget::page).toList(), (a, b) -> a, TreeMap::new));
     }
 
-    private static String outline(List<OutlineItem> items) {
+    static String outline(List<OutlineItem> items) {
         return items.stream().map(i -> i.title() + " " + i.page() + (i.children().isEmpty() ? "" : " (" + outline(i.children()) + ")"))
                 .collect(Collectors.joining(", "));
     }
@@ -256,6 +256,19 @@ class EditorPagesTest {
                 assertEquals(2, reader.getPages().size());
                 assertEquals(new PdfName("Page"), reader.getPages().get(0).get("Type"));
             }
+        }
+    }
+
+    @Test
+    void theCatalogIsNoPage() {
+        for (String tree : List.of("/Type/Pages/Kids[1 0 R 10 0 R]/Count 2", "/Type/Pages/Kids[1 0 R]/Count 1", "/Kids[[1 0 R]]")) {
+            Editor editor = new Editor(new SharedObjectsTest.Pdf().put(2, "<<" + tree + ">>").open());
+            assertEquals(1, editor.getReader().getPages().size()); // if the tree has none, the one that it does not name
+            editor.insertPage(0, 100, 100);
+            editor.deletePage(1);
+            List<PdfDictionary> pages = new PdfReader(editor.toBytes()).getPages();
+            assertEquals(1, pages.size());
+            assertEquals(PdfArray.of(0, 0, 100, 100), pages.get(0).get("MediaBox"));
         }
     }
 

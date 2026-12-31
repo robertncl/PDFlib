@@ -198,7 +198,7 @@ class PdfString(PdfObject):
     which case it is written as a hexadecimal string ``<...>``.
     """
 
-    __slots__ = ("value", "hex", "_text")
+    __slots__ = ("value", "hex", "_text", "_latin1")
 
     def __init__(self, value: bytes | bytearray, hex: bool = False) -> None:
         if not isinstance(value, (bytes, bytearray)):
@@ -206,6 +206,7 @@ class PdfString(PdfObject):
         self.value = bytes(value)
         self.hex = hex
         self._text: tuple[bytes, str] | None = None
+        self._latin1: tuple[bytes, str] | None = None
 
     @classmethod
     def text(cls, text: str) -> "PdfString":
@@ -237,6 +238,12 @@ class PdfString(PdfObject):
             text = value.decode("latin-1").translate(_PDF_DOC_TABLE)
         self._text = (value, text)
         return text
+
+    def _characters(self) -> str:
+        """The bytes as characters, as in a URI; kept like :meth:`to_text`."""
+        if self._latin1 is None or self._latin1[0] is not self.value:
+            self._latin1 = (self.value, self.value.decode("latin-1"))
+        return self._latin1[1]
 
     def write_to(self, out: bytearray) -> None:
         if self.hex:
@@ -270,11 +277,33 @@ _NAME_PLAIN = frozenset(
 )
 
 
+def decode_name(raw: bytes) -> str:
+    """The value of the name with these bytes. Names are byte sequences, normally UTF-8 (7.3.5). A byte that
+    is not part of UTF-8 text becomes a surrogate, U+DC80 to U+DCFF, so that two names never become one and
+    the bytes can be written again."""
+    return raw.decode("utf-8", "surrogateescape")
+
+
+def encode_name(value: str) -> bytes:
+    """The bytes of the name with this value."""
+    return value.encode("utf-8", "surrogateescape")
+
+
+def name_text(value: str) -> str:
+    """A name's value as text to show: as Latin-1 if its bytes are not UTF-8."""
+    if value.isascii() or not any("\udc80" <= c <= "\udcff" for c in value):
+        return value
+    return encode_name(value).decode("latin-1")
+
+
 class PdfName(PdfObject):
     """A name object (7.3.5), such as ``/Type``.
 
     The name is given without the leading slash. Its UTF-8 bytes are written,
     with any byte that is not a regular printable character escaped as ``#XX``.
+    A name in a file can hold bytes that are not UTF-8: each of those is one
+    character from U+DC80 to U+DCFF in ``value``, as Python's ``surrogateescape``
+    has it, and is written as the byte it was.
     """
 
     __slots__ = ("value",)
@@ -288,7 +317,7 @@ class PdfName(PdfObject):
 
     def write_to(self, out: bytearray) -> None:
         out += b"/"
-        for byte in self.value.encode("utf-8"):
+        for byte in encode_name(self.value):
             if byte in _NAME_PLAIN:
                 out.append(byte)
             else:

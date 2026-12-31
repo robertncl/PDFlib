@@ -21,12 +21,11 @@ internal sealed class FormTree
         internal bool Signed { get; } = Filled && FormCopier.Signature.Equals(Type);
     }
 
-    private readonly PdfReader _reader;
     private readonly Dictionary<PdfString, string?> _names = new(ReferenceEqualityComparer.Instance); // fonts by default appearance
 
     internal FormTree(PdfReader reader)
     {
-        _reader = reader;
+        Reader = reader;
         PdfDictionary form = reader.Resolve(reader.Catalog.Get("AcroForm")) as PdfDictionary ?? new PdfDictionary();
         Fonts = (reader.Resolve(form.Get("DR")) is PdfDictionary resources ? reader.Resolve(resources.Get("Font")) : null)
             as PdfDictionary ?? new PdfDictionary();
@@ -45,6 +44,8 @@ internal sealed class FormTree
             }
         }
     }
+
+    internal PdfReader Reader { get; }
 
     /// <summary>The fields and widgets, each before its kids, in the order of the form.</summary>
     internal List<Node> Nodes { get; } = new();
@@ -65,7 +66,7 @@ internal sealed class FormTree
 
     private void Read(PdfDictionary form)
     {
-        if (_reader.Resolve(form.Get("Fields")) is not PdfArray fields)
+        if (Reader.Resolve(form.Get("Fields")) is not PdfArray fields)
         {
             return;
         }
@@ -79,15 +80,15 @@ internal sealed class FormTree
         {
             var (item, parent, place, depth) = stack.Pop();
             int? number = (item as PdfReference)?.Number;
-            if ((number is int known && Index.ContainsKey(known)) || _reader.Resolve(item) is not PdfDictionary d
+            if ((number is int known && Index.ContainsKey(known)) || Reader.Resolve(item) is not PdfDictionary d
                 || (d.Get("Type") is PdfName kind && NotFields.Contains(kind)))
             {
                 continue;
             }
             Node? above = parent is int p ? Nodes[p] : null;
-            PdfObject? type = d.ContainsKey("FT") ? _reader.Resolve(d.Get("FT")) : above?.Type;
-            bool filled = d.ContainsKey("V") ? _reader.Resolve(d.Get("V")) is not PdfNull : above?.Filled ?? false;
-            PdfArray kids = _reader.Resolve(d.Get("Kids")) as PdfArray ?? new PdfArray();
+            PdfObject? type = d.ContainsKey("FT") ? Reader.Resolve(d.Get("FT")) : above?.Type;
+            bool filled = d.ContainsKey("V") ? Reader.Resolve(d.Get("V")) is not PdfNull : above?.Filled ?? false;
+            PdfArray kids = Reader.Resolve(d.Get("Kids")) as PdfArray ?? new PdfArray();
             kidsRead += kids.Count;
             if (kidsRead > MaxKids)
             {
@@ -124,7 +125,8 @@ internal sealed class FormTree
         return name;
     }
 
-    private static string? NameOf(string token)
+    /// <summary>The name a word of a default appearance string is.</summary>
+    internal static string? NameOf(string token)
     {
         try
         {
@@ -233,7 +235,7 @@ internal sealed class FormCopier
 
     internal PdfReader Reader => _reader;
 
-    internal PdfDictionary Fonts => _tree.Fonts;
+    internal FormTree Tree => _tree;
 
     internal PageCopier Copier => _copier;
 
@@ -310,9 +312,9 @@ internal sealed class FormCopier
                     appearance = text;
                     Change(i, "DA", text);
                 }
-                if (_tree.Align is PdfInteger && !node.Dictionary.ContainsKey("Q"))
+                if (!node.Dictionary.ContainsKey("Q") && (_tree.Align is PdfInteger || form.Aligned))
                 {
-                    Change(i, "Q", _tree.Align);
+                    Change(i, "Q", _tree.Align as PdfInteger ?? new PdfInteger(0));
                 }
             }
             string? name = _tree.FontName(appearance);
@@ -472,7 +474,7 @@ internal sealed class FormCopier
         .OfType<PdfReference>();
 
     /// <summary>Writes the fields that have kids, and returns the fields at the top.</summary>
-    internal IEnumerable<PdfReference> Write(PdfWriter writer)
+    internal IEnumerable<PdfReference> Write(Forms.Objects writer)
     {
         foreach (var (i, reference) in _above)
         {
@@ -497,19 +499,42 @@ internal sealed class MergedForm
 {
     private static readonly string[] OwnLook = { "FontDescriptor", "DescendantFonts", "CharProcs", "Widths", "ToUnicode" };
 
-    private readonly PdfWriter _writer;
+    private readonly Forms.Objects _writer;
     private readonly List<FormCopier> _sources = new();
     private readonly Dictionary<string, int> _lastFonts = new();
-    private readonly Dictionary<string, (FormCopier Source, string Name)> _fonts = new(); // each one's document and its name there
-    private readonly List<string> _fontOrder = new();
+    private readonly Dictionary<string, (FormTree Tree, string Name)> _fonts = new(); // each one's document and its name there
+    private readonly List<(string Name, FormCopier Source, string Own)> _newFonts = new(); // those of them that are copied
 
-    internal MergedForm(PdfWriter writer) => _writer = writer;
+    internal MergedForm(Forms.Objects writer) => _writer = writer;
+
+    /// <summary>Whether the form has an alignment for all fields that have none.</summary>
+    internal bool Aligned { get; private set; }
+
+    internal bool IsEmpty => _sources.Count == 0;
 
     /// <summary>The names of the fields at the top.</summary>
     internal HashSet<string> Names { get; } = new();
 
     /// <summary>The number last given to a name.</summary>
     internal Dictionary<string, int> LastNames { get; } = new();
+
+    /// <summary>Says that the fields join those of a document, and new ones with these <paramref name="names"/>.</summary>
+    internal void Join(FormTree tree, IEnumerable<string> names)
+    {
+        Names.UnionWith(names);
+        foreach (FormTree.Node node in tree.Nodes.Where(n => n.Parent is null))
+        {
+            if (tree.Reader.Resolve(node.Dictionary.Get("T")) is PdfString name && name.Value.Length <= FormCopier.MaxText)
+            {
+                Names.Add(name.ToText());
+            }
+        }
+        foreach (string name in tree.Fonts.Keys)
+        {
+            _fonts[name] = (tree, name);
+        }
+        Aligned = tree.Align is PdfInteger;
+    }
 
     /// <summary>The fields on <paramref name="pages"/>, before these are copied: each page with whether its fields are kept.</summary>
     internal void Add(PdfReader reader, PageCopier copier, List<(PdfDictionary Page, bool Forms)> pages)
@@ -537,15 +562,16 @@ internal sealed class MergedForm
         string to = name;
         if (_fonts.TryGetValue(name, out var other))
         {
-            if (Look(source.Reader, source.Fonts.Get(name)) is { } look
-                && Look(other.Source.Reader, other.Source.Fonts.Get(other.Name)) is { } first && look.SequenceEqual(first))
+            if ((ReferenceEquals(other.Tree, source.Tree) && other.Name == name)
+                || (Look(source.Reader, source.Tree.Fonts.Get(name)) is { } look
+                    && Look(other.Tree.Reader, other.Tree.Fonts.Get(other.Name)) is { } first && look.SequenceEqual(first)))
             {
                 return name;
             }
-            to = Free(name, _lastFonts, _fonts.ContainsKey, source.Fonts.ContainsKey);
+            to = Free(name, _lastFonts, _fonts.ContainsKey, source.Tree.Fonts.ContainsKey);
         }
-        _fonts[to] = (source, name);
-        _fontOrder.Add(to);
+        _fonts[to] = (source.Tree, name);
+        _newFonts.Add((to, source, name));
         return to;
     }
 
@@ -579,7 +605,10 @@ internal sealed class MergedForm
     }
 
     /// <summary>Writes the fields when the pages are copied. Returns the form dictionary, or null if there are no fields.</summary>
-    internal PdfReference? Write()
+    internal PdfReference? Write() => WriteFields() is { } form ? _writer.Add(form) : null;
+
+    /// <summary>As <see cref="Write"/>, for a form dictionary that the caller writes.</summary>
+    internal PdfDictionary? WriteFields()
     {
         var fields = new PdfArray();
         var order = new PdfArray();
@@ -602,13 +631,12 @@ internal sealed class MergedForm
             return null;
         }
         PdfDictionary form = new PdfDictionary().Set("Fields", fields);
-        if (_fontOrder.Count > 0)
+        if (_newFonts.Count > 0)
         {
             var d = new PdfDictionary();
-            foreach (string name in _fontOrder)
+            foreach (var (name, source, own) in _newFonts)
             {
-                var (source, own) = _fonts[name];
-                d.Set(name, source.Copier.CopyDirect(source.Fonts.Get(own)!));
+                d.Set(name, source.Copier.CopyDirect(source.Tree.Fonts.Get(own)!));
             }
             form.Set("DR", new PdfDictionary().Set("Font", d));
         }
@@ -628,6 +656,6 @@ internal sealed class MergedForm
         {
             form.Set("SigFlags", 1); // SignaturesExist (Table 219)
         }
-        return _writer.Add(form);
+        return form;
     }
 }

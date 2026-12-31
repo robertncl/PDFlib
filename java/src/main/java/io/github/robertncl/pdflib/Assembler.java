@@ -17,7 +17,7 @@ import java.util.Map;
  * to another copied page are kept; links to pages left out become null. Bookmarks are kept: the
  * entries that open a copied page, and those above them, point to the copies. Form fields are kept with
  * the pages they are on, and so is the structure tree of a tagged source: the elements with content on
- * them. Links by name get the page itself, since named destinations are not copied; nor are other
+ * them. The layers that the pages use keep their settings: whether each is hidden, say. Links by name get the page itself, since named destinations are not copied; nor are other
  * document-level features, such as attachments. Pages of an encrypted source are copied decrypted; call
  * {@link #encrypt} to encrypt the result.
  *
@@ -176,7 +176,7 @@ public final class Assembler {
      * Copies of the items that open a page in {@code position}, or have such an item below them,
      * with pages renumbered; done without recursion, so deep outlines cannot overflow the stack.
      */
-    private static List<OutlineItem> renumber(List<OutlineItem> items, Map<Integer, Integer> position) {
+    static List<OutlineItem> renumber(List<OutlineItem> items, Map<Integer, Integer> position) {
         Map<OutlineItem, OutlineItem> kept = new IdentityHashMap<>();
         java.util.ArrayDeque<Object[]> stack = new java.util.ArrayDeque<>();
         for (int i = items.size() - 1; i >= 0; i--) {
@@ -234,7 +234,8 @@ public final class Assembler {
     /**
      * Writes the document. Objects are numbered in a fixed order: the page tree root, the pages,
      * then the form fields that have kids, then each page's objects in the order the copy reaches
-     * them, then the rest of the form, the structure tree, the catalog and info.
+     * them, then the rest of the form, the structure tree, the layers above those of the pages, the
+     * catalog and info.
      */
     public byte[] toBytes(DocumentInfo info) {
         if (pages.isEmpty()) {
@@ -242,6 +243,7 @@ public final class Assembler {
         }
         PdfWriter writer = new PdfWriter(version, compress);
         writer.setObjectStreams(objectStreams);
+        Forms.Objects objects = Forms.Objects.of(writer);
         PdfReference rootPages = writer.reserve();
         List<PdfReference> targets = new ArrayList<>();
         for (int i = 0; i < pages.size(); i++) {
@@ -253,7 +255,7 @@ public final class Assembler {
         List<PdfReader> readers = new ArrayList<>(); // in the order of their first pages
         for (int i = 0; i < pages.size(); i++) {
             Selected selected = pages.get(i);
-            PageCopier copier = copiers.computeIfAbsent(selected.reader(), r -> new PageCopier(r, writer));
+            PageCopier copier = copiers.computeIfAbsent(selected.reader(), r -> new PageCopier(r, objects));
             List<PdfReader.PageEntry> tree = trees.computeIfAbsent(selected.reader(), PdfReader::walkPages);
             copier.registerPage(tree.get(selected.index()).reference(), targets.get(i));
             sources.computeIfAbsent(selected.reader(), r -> {
@@ -261,13 +263,13 @@ public final class Assembler {
                 return new ArrayList<>();
             }).add(new FormCopier.FormPage(tree.get(selected.index()).page(), selected.forms()));
         }
-        FormCopier.Merged form = new FormCopier.Merged(writer);
+        FormCopier.Merged form = new FormCopier.Merged(objects);
         for (PdfReader reader : readers) {
             if (sources.get(reader).stream().anyMatch(FormCopier.FormPage::forms)) {
                 form.add(reader, copiers.get(reader), sources.get(reader));
             }
         }
-        TagCopier.Merged tags = new TagCopier.Merged(writer);
+        TagCopier.Merged tags = new TagCopier.Merged(objects);
         for (Tagged call : tagged) {
             PdfReader reader = pages.get(call.first()).reader();
             List<TagCopier.TagPage> added = new ArrayList<>();
@@ -303,6 +305,10 @@ public final class Assembler {
             catalogDict.put("AcroForm", formRef);
         }
         tags.write(targets.size(), catalogDict);
+        Layers.Settings layers = LayerCopier.copied(readers.stream().map(copiers::get).toList(), LayerCopier.VIEW);
+        if (layers != null) {
+            catalogDict.put("OCProperties", layers.properties());
+        }
         PdfReference catalog = writer.add(catalogDict);
         PdfDictionary infoDict = info == null ? null : info.toDictionary();
         PdfReference infoRef = infoDict == null ? null : writer.add(infoDict);

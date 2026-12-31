@@ -158,7 +158,8 @@ final class FormCopier {
         return -1;
     }
 
-    private static String name(String token) {
+    /** The name a word of a default appearance string is, or null. */
+    static String name(String token) {
         try {
             return new Parser(token.getBytes(StandardCharsets.ISO_8859_1)).parseObject() instanceof PdfName name
                     ? name.getValue() : null;
@@ -259,8 +260,8 @@ final class FormCopier {
                     appearance = text;
                     change(i, "DA", text);
                 }
-                if (tree.align instanceof PdfInteger && !node.dictionary().containsKey("Q")) {
-                    change(i, "Q", tree.align);
+                if (!node.dictionary().containsKey("Q") && (tree.align instanceof PdfInteger || form.aligned)) {
+                    change(i, "Q", tree.align instanceof PdfInteger ? tree.align : new PdfInteger(0));
                 }
             }
             String name = tree.fontName(appearance);
@@ -431,18 +432,40 @@ final class FormCopier {
     /** The form of the result, made of those of the documents that its pages are from. */
     static final class Merged {
 
-        private record Font(FormCopier source, String name) {
+        private record Font(Tree tree, String name) {
         }
 
-        private final PdfWriter writer;
+        private record NewFont(FormCopier source, String name) {
+        }
+
+        private final Forms.Objects writer;
         private final List<FormCopier> sources = new ArrayList<>();
         private final Set<String> names = new HashSet<>(); // of the fields at the top
         private final Map<String, Integer> lastNames = new HashMap<>(); // the number last given to a name
         private final Map<String, Integer> lastFonts = new HashMap<>();
-        private final Map<String, Font> fonts = new LinkedHashMap<>(); // each one's document and its name there
+        private final Map<String, Font> fonts = new HashMap<>(); // each one's document and its name there
+        private final Map<String, NewFont> newFonts = new LinkedHashMap<>(); // those of them that are copied
+        private boolean aligned; // the form has an alignment for all fields that have none
 
-        Merged(PdfWriter writer) {
+        Merged(Forms.Objects writer) {
             this.writer = writer;
+        }
+
+        /** Says that the fields join those of a document, and new ones with the names {@code others}. */
+        void join(Tree tree, Set<String> others) {
+            names.addAll(others);
+            for (Node node : tree.nodes) {
+                if (node.parent() == null && tree.reader.resolve(node.dictionary().get("T")) instanceof PdfString name
+                        && name.getValue().length <= MAX_TEXT) {
+                    names.add(name.toText());
+                }
+            }
+            tree.fonts.keySet().forEach(name -> fonts.put(name, new Font(tree, name)));
+            aligned = tree.align instanceof PdfInteger;
+        }
+
+        boolean isEmpty() {
+            return sources.isEmpty();
         }
 
         /** The fields on {@code pages}, before these are copied. */
@@ -458,17 +481,25 @@ final class FormCopier {
             String to = name;
             if (other != null) {
                 List<PdfObject> look = look(source.reader, source.tree.fonts.get(name));
-                if (look != null && look.equals(look(other.source().reader, other.source().tree.fonts.get(other.name())))) {
+                if (other.tree() == source.tree && other.name().equals(name)
+                        || look != null && look.equals(look(other.tree().reader, other.tree().fonts.get(other.name())))) {
                     return name;
                 }
                 to = free(name, lastFonts, fonts::containsKey, source.tree.fonts::containsKey);
             }
-            fonts.put(to, new Font(source, name));
+            fonts.put(to, new Font(source.tree, name));
+            newFonts.put(to, new NewFont(source, name));
             return to;
         }
 
         /** Writes the fields when the pages are copied. Returns the form dictionary, or null if there are no fields. */
         PdfReference write() {
+            PdfDictionary form = writeFields();
+            return form == null ? null : writer.add(form);
+        }
+
+        /** As {@link #write}, for a form dictionary that the caller writes. */
+        PdfDictionary writeFields() {
             PdfArray fields = new PdfArray();
             PdfArray order = new PdfArray();
             boolean signatures = false;
@@ -491,9 +522,9 @@ final class FormCopier {
                 return null;
             }
             PdfDictionary form = new PdfDictionary().put("Fields", fields);
-            if (!fonts.isEmpty()) {
+            if (!newFonts.isEmpty()) {
                 PdfDictionary d = new PdfDictionary();
-                fonts.forEach((name, font) ->
+                newFonts.forEach((name, font) ->
                         d.put(name, font.source().copier.copyDirect(font.source().tree.fonts.get(font.name()))));
                 form.put("DR", new PdfDictionary().put("Font", d));
             }
@@ -507,7 +538,7 @@ final class FormCopier {
             if (signatures) {
                 form.put("SigFlags", 1); // SignaturesExist (Table 219)
             }
-            return writer.add(form);
+            return form;
         }
     }
 }

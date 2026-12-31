@@ -169,8 +169,9 @@ def explicit_destination(reader: "PdfReader", dest: PdfObject) -> PdfObject:
         found = reader.resolve(found.get("D"))
     if not isinstance(found, PdfArray) or len(found) < 2 or not isinstance(found[0], PdfReference):
         return dest
-    view = [reader.resolve(item) for item in list(found)[1:6]]  # at most FitR and its four numbers
-    return PdfArray([found[0], *(v if isinstance(v, (PdfName, PdfInteger, PdfReal)) else NULL for v in view)])
+    view = [reader.resolve(found[i]) for i in range(1, min(6, len(found)))]  # at most FitR and its four numbers
+    return PdfArray([found[0], *(v if isinstance(v, (PdfInteger, PdfReal)) or isinstance(v, PdfName) and len(v.value) <= 100
+                                 else NULL for v in view)])
 
 
 def read_outline(reader: "PdfReader") -> list[OutlineItem]:
