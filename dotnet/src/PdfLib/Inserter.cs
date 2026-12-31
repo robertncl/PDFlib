@@ -27,7 +27,9 @@ internal sealed class Inserter
 
         internal bool Tags { get; }
 
-        internal Insertion WithoutForms() => new(Reader, Bookmarks, false, Tags);
+        internal Insertion Flattened() => new(Reader, Bookmarks, false, Tags) { IsFlattened = true };
+
+        internal bool IsFlattened { get; private init; }
     }
 
     /// <summary>A page to copy: its place in the document, its reference there, and its index in its own document.</summary>
@@ -69,7 +71,10 @@ internal sealed class Inserter
         {
             if (!copiers.TryGetValue(insertion.Reader, out PageCopier? copier))
             {
-                copiers[insertion.Reader] = copier = new PageCopier(insertion.Reader, _output);
+                copiers[insertion.Reader] = copier = new PageCopier(insertion.Reader, _output)
+                {
+                    Looks = insertion.IsFlattened ? new FieldLooks(insertion.Reader, _output.Add) : null,
+                };
             }
             copier.RegisterPage(insertion.Reader.WalkPages()[index].Reference, target);
         }

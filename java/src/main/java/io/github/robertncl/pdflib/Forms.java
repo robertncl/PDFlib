@@ -45,7 +45,7 @@ final class Forms {
     private static final int HIDDEN = 2;
     private static final double[] SELECTED = {0.6, 0.75, 0.86}; // the background of a chosen item in a list box
     private static final double KAPPA = 0.5522847498;
-    private static final int MAX_DEPTH = 64;
+    static final int MAX_DEPTH = 64;
     private static final int MAX_NODES = 100_000;
     // Fields can share what they name: an array of kids, or a parent with a long name. So these count every use.
     private static final int MAX_KIDS = 5 * MAX_NODES;
@@ -57,7 +57,7 @@ final class Forms {
      * lines count five times.
      */
     static final long MAX_FILLED_TEXT = 5_000_000;
-    private static final List<String> INHERITED = List.of("FT", "Ff", "V", "DA", "Q", "Opt", "MaxLen");
+    static final List<String> INHERITED = List.of("FT", "Ff", "V", "DA", "Q", "Opt", "MaxLen");
     // A number as content streams write them (7.3.3): no exponents, no "Infinity" or "NaN".
     private static final Pattern NUMBER = Pattern.compile("[+-]?(?:[0-9]+\\.?[0-9]*|\\.[0-9]+)");
     private static final Pattern WHITESPACE = Pattern.compile("[\\x00\\t\\n\\x0c\\r ]+"); // 7.2.2
@@ -247,7 +247,7 @@ final class Forms {
         return new double[] {Math.min(v[0], v[2]), Math.min(v[1], v[3]), Math.max(v[0], v[2]), Math.max(v[1], v[3])};
     }
 
-    private static String valueText(PdfObject obj) {
+    static String valueText(PdfObject obj) {
         if (obj instanceof PdfString s) {
             return s.toText();
         }
@@ -572,7 +572,7 @@ final class Forms {
         return out;
     }
 
-    private static byte[] checkAppearance(Look look, boolean on) {
+    static byte[] checkAppearance(Look look, boolean on) {
         ContentBuilder c = new ContentBuilder();
         look.frame(c, false);
         if (on) {
@@ -585,7 +585,7 @@ final class Forms {
         return c.getData();
     }
 
-    private static byte[] radioAppearance(Look look, boolean on) {
+    static byte[] radioAppearance(Look look, boolean on) {
         ContentBuilder c = new ContentBuilder();
         look.frame(c, true);
         if (on) {
@@ -1189,7 +1189,23 @@ final class Forms {
     }
 
     /** The look of an existing widget, and the appearance's Matrix for a rotated one (or null). */
-    private static Object[] widgetLook(PdfReader reader, PdfDictionary widget, Font font, String fontName,
+    /** How a field's text is drawn: the font's resource name, the size, the color, a standard font and the alignment. */
+    record Style(String fontName, double size, double[] color, StandardFont font, int align) {
+    }
+
+    static Style style(Filling filling, Map<String, PdfObject> inherited) {
+        PdfReader reader = filling.reader;
+        PdfDictionary acro = reader.resolve(reader.getCatalog().get("AcroForm")) instanceof PdfDictionary a
+                ? a : new PdfDictionary();
+        Da da = filling.style(inherited.containsKey("DA") ? inherited.get("DA") : reader.resolve(acro.get("DA")));
+        // An empty name is allowed, but some readers do not find it.
+        String fontName = da.fontName() != null && !da.fontName().isEmpty() ? da.fontName() : "Helv";
+        PdfObject q = inherited.containsKey("Q") ? inherited.get("Q") : reader.resolve(acro.get("Q"));
+        int align = q instanceof PdfInteger i && i.getValue() >= 0 && i.getValue() <= 2 ? (int) i.getValue() : 0;
+        return new Style(fontName, da.size(), da.color(), standardFor(reader, acro, fontName), align);
+    }
+
+    static Object[] widgetLook(PdfReader reader, PdfDictionary widget, Font font, String fontName,
             double size, double[] color, int align) {
         double[] rect = rectOf(reader, widget);
         if (rect == null) {
@@ -1258,7 +1274,8 @@ final class Forms {
     }
 
     /** The options of a choice field, as a fill needs them. */
-    private static final class Options {
+    static final class Options {
+        final List<String> export = new ArrayList<>();
         final List<String> shown = new ArrayList<>();
         final Map<String, Integer> index = new HashMap<>(); // by export value, the first of each
         final long characters;
@@ -1267,6 +1284,7 @@ final class Forms {
             long total = 0;
             for (String[] option : options) {
                 index.putIfAbsent(option[0], shown.size());
+                export.add(option[0]);
                 shown.add(option[1]);
                 total += codePoints(option[1]) + 1;
             }
@@ -1289,11 +1307,11 @@ final class Forms {
             this.reader = reader;
         }
 
-        private Options options(PdfObject opt) {
+        Options options(PdfObject opt) {
             return options.computeIfAbsent(opt, o -> new Options(choiceOptions(reader, o)));
         }
 
-        private Da style(PdfObject da) {
+        Da style(PdfObject da) {
             return styles.computeIfAbsent(da, Forms::parseDa);
         }
 
@@ -1310,7 +1328,7 @@ final class Forms {
         }
     }
 
-    private static int codePoints(String text) {
+    static int codePoints(String text) {
         return text.codePointCount(0, text.length());
     }
 
@@ -1387,15 +1405,9 @@ final class Forms {
         if (!chosen.stream().allMatch(v -> v instanceof String)) {
             throw new IllegalArgumentException("field '" + node.name + "' takes text");
         }
-        PdfDictionary acro = reader.resolve(reader.getCatalog().get("AcroForm")) instanceof PdfDictionary a
-                ? a : new PdfDictionary();
-        PdfObject daObject = node.inherited.containsKey("DA") ? node.inherited.get("DA") : reader.resolve(acro.get("DA"));
-        Da da = filling.style(daObject);
-        // An empty name is allowed, but some readers do not find it.
-        String fontName = da.fontName() != null && !da.fontName().isEmpty() ? da.fontName() : "Helv";
-        Font font = embedded != null ? embedded : standardFor(reader, acro, fontName);
-        PdfObject q = node.inherited.containsKey("Q") ? node.inherited.get("Q") : reader.resolve(acro.get("Q"));
-        int align = q instanceof PdfInteger i && i.getValue() >= 0 && i.getValue() <= 2 ? (int) i.getValue() : 0;
+        Style style = style(filling, node.inherited);
+        String fontName = style.fontName();
+        Font font = embedded != null ? embedded : style.font();
         boolean multiline = kind.equals("text") && (flags & MULTILINE) != 0;
         List<Integer> indexes = List.of();
         Options options = null;
@@ -1456,7 +1468,7 @@ final class Forms {
         List<Object[]> appearances = new ArrayList<>();
         List<TextLine> lines = multiline ? new ArrayList<>() : null;
         for (Widget w : node.widgets) {
-            Object[] lm = widgetLook(reader, w.dictionary(), font, fontName, da.size(), da.color(), align);
+            Object[] lm = widgetLook(reader, w.dictionary(), font, fontName, style.size(), style.color(), style.align());
             Look look = (Look) lm[0];
             byte[] data = kind.equals("list") ? listAppearance(look, options.shown, indexes)
                     : textAppearance(look, shown, multiline);
@@ -1529,11 +1541,11 @@ final class Forms {
     /**
      * Splits a page's annotations: returns those that stay, and adds to {@code draws} the widgets to
      * draw in the page instead, in the order of the page's annotations. {@code resolve} sees the
-     * edit's new and changed objects. The matrix maps the appearance's box, after its own Matrix,
+     * edit's new and changed objects, and {@code looks} draws the widgets that have no appearance. The matrix maps the appearance's box, after its own Matrix,
      * onto the widget's rectangle, as a viewer does (12.5.5).
      */
     static List<PdfObject> flattenPage(Function<PdfObject, PdfObject> resolve, List<PdfObject> annots,
-            Function<PdfObject, PdfReference> add, List<Draw> draws) {
+            Function<PdfObject, PdfReference> add, FieldLooks looks, List<Draw> draws) {
         List<PdfObject> keep = new ArrayList<>();
         for (PdfObject item : annots) {
             if (!(resolve.apply(item) instanceof PdfDictionary d)
@@ -1546,6 +1558,10 @@ final class Forms {
             }
             PdfObject normalRef = resolve.apply(d.get("AP")) instanceof PdfDictionary ap ? ap.get("N") : null;
             PdfObject normal = resolve.apply(normalRef);
+            if (!(normal instanceof PdfDictionary) && !(normal instanceof PdfStream)) {
+                normalRef = looks.draw(d);
+                normal = resolve.apply(normalRef);
+            }
             if (normal instanceof PdfDictionary states) {
                 normalRef = resolve.apply(d.get("AS")) instanceof PdfName state ? states.get(state.getValue()) : null;
                 normal = resolve.apply(normalRef);

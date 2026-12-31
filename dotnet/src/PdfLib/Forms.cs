@@ -26,7 +26,7 @@ internal static class Forms
     private const int Hidden = 2;
     private static readonly double[] Selected = { 0.6, 0.75, 0.86 }; // the background of a chosen item in a list box
     private const double Kappa = 0.5522847498;
-    private const int MaxDepth = 64;
+    internal const int MaxDepth = 64;
     private const int MaxNodes = 100_000;
     // Fields can share what they name: an array of kids, or a parent with a long name. So these count every use.
     private const int MaxKids = 5 * MaxNodes;
@@ -39,7 +39,7 @@ internal static class Forms
     /// several lines count five times.
     /// </summary>
     internal const long MaxFilledText = 5_000_000;
-    private static readonly string[] InheritedKeys = { "FT", "Ff", "V", "DA", "Q", "Opt", "MaxLen" };
+    internal static readonly string[] InheritedKeys = { "FT", "Ff", "V", "DA", "Q", "Opt", "MaxLen" };
     // A number as content streams write them (7.3.3): no exponents, no "Infinity" or "NaN".
     private static readonly Regex Number = new(@"^[+-]?(?:[0-9]+\.?[0-9]*|\.[0-9]+)$", RegexOptions.CultureInvariant);
     private static readonly Regex Whitespace = new(@"[\x00\t\n\x0c\r ]+", RegexOptions.CultureInvariant); // 7.2.2
@@ -248,7 +248,7 @@ internal static class Forms
         return new[] { Math.Min(v[0], v[2]), Math.Min(v[1], v[3]), Math.Max(v[0], v[2]), Math.Max(v[1], v[3]) };
     }
 
-    private static string? ValueText(PdfObject? obj) => obj switch
+    internal static string? ValueText(PdfObject? obj) => obj switch
     {
         PdfString s => s.ToText(),
         PdfName n => n.Value,
@@ -545,7 +545,7 @@ internal static class Forms
         return c.Data;
     }
 
-    private static byte[] CheckAppearance(Look look, bool on)
+    internal static byte[] CheckAppearance(Look look, bool on)
     {
         var c = new ContentBuilder();
         look.Frame(c, false);
@@ -558,7 +558,7 @@ internal static class Forms
         return c.Data;
     }
 
-    private static byte[] RadioAppearance(Look look, bool on)
+    internal static byte[] RadioAppearance(Look look, bool on)
     {
         var c = new ContentBuilder();
         look.Frame(c, true);
@@ -1165,7 +1165,21 @@ internal static class Forms
         values is { Length: 1 or 3 or 4 } ? values.Select(v => Math.Min(1.0, Math.Max(0.0, v))).ToArray() : null;
 
     /// <summary>The look of an existing widget, and the appearance's Matrix for a rotated one (or null).</summary>
-    private static (Look Look, double[]? Matrix) WidgetLook(PdfReader reader, PdfDictionary widget, Font font,
+    /// <summary>How a field's text is drawn: the font's resource name, the size, the color, a standard font and the alignment.</summary>
+    internal static (string FontName, double Size, double[] Color, StandardFont Font, int Align) StyleOf(Filling filling, Node node)
+    {
+        PdfReader reader = filling.Reader;
+        PdfDictionary acro = reader.Resolve(reader.Catalog.Get("AcroForm")) as PdfDictionary ?? new PdfDictionary();
+        var (daFont, size, color) = filling.StyleOf(
+            node.Inherited.ContainsKey("DA") ? node.Get("DA") : reader.Resolve(acro.Get("DA")));
+        // An empty name is allowed, but some readers do not find it.
+        string fontName = string.IsNullOrEmpty(daFont) ? "Helv" : daFont;
+        PdfObject? q = node.Inherited.ContainsKey("Q") ? node.Get("Q") : reader.Resolve(acro.Get("Q"));
+        int align = q is PdfInteger qi && qi.Value is >= 0 and <= 2 ? (int)qi.Value : 0;
+        return (fontName, size, color, StandardFor(reader, acro, fontName), align);
+    }
+
+    internal static (Look Look, double[]? Matrix) WidgetLook(PdfReader reader, PdfDictionary widget, Font font,
         string fontName, double size, double[] color, int align)
     {
         double[] rect = RectOf(reader, widget) ?? new double[4];
@@ -1228,6 +1242,7 @@ internal static class Forms
     /// <summary>The options of a choice field, as a fill needs them.</summary>
     internal sealed class Options
     {
+        internal readonly List<string> Export = new();
         internal readonly List<string> Shown = new();
         internal readonly Dictionary<string, int> Index = new(StringComparer.Ordinal); // by export value, the first of each
         internal readonly long Characters;
@@ -1237,6 +1252,7 @@ internal static class Forms
             foreach (var (export, shown) in options)
             {
                 Index.TryAdd(export, Shown.Count);
+                Export.Add(export);
                 Shown.Add(shown);
                 Characters += CodePoints(shown) + 1;
             }
@@ -1291,7 +1307,7 @@ internal static class Forms
         }
     }
 
-    private static int CodePoints(string text)
+    internal static int CodePoints(string text)
     {
         int count = text.Length;
         for (int i = 1; i < text.Length; i++)
@@ -1363,14 +1379,8 @@ internal static class Forms
         {
             throw new ArgumentException($"field '{node.Name}' takes text");
         }
-        PdfDictionary acro = reader.Resolve(reader.Catalog.Get("AcroForm")) as PdfDictionary ?? new PdfDictionary();
-        var (daFont, daSize, daColor) = filling.StyleOf(
-            node.Inherited.ContainsKey("DA") ? node.Get("DA") : reader.Resolve(acro.Get("DA")));
-        // An empty name is allowed, but some readers do not find it.
-        string fontName = string.IsNullOrEmpty(daFont) ? "Helv" : daFont;
-        Font font = embedded is not null ? embedded : StandardFor(reader, acro, fontName);
-        PdfObject? q = node.Inherited.ContainsKey("Q") ? node.Get("Q") : reader.Resolve(acro.Get("Q"));
-        int align = q is PdfInteger qi && qi.Value is >= 0 and <= 2 ? (int)qi.Value : 0;
+        var (fontName, daSize, daColor, standard, align) = StyleOf(filling, node);
+        Font font = embedded is not null ? embedded : standard;
         bool multiline = kind == "text" && (flags & Multiline) != 0;
         IReadOnlyList<int> indexes = Array.Empty<int>();
         Options? options = null;
@@ -1516,11 +1526,12 @@ internal static class Forms
     /// <summary>
     /// Splits a page's annotations: returns those that stay, and adds to <paramref name="draws"/>
     /// the widgets to draw in the page instead, in the order of the page's annotations.
-    /// <paramref name="resolve"/> sees the edit's new and changed objects. The matrix maps the
+    /// <paramref name="resolve"/> sees the edit's new and changed objects, and
+    /// <paramref name="looks"/> draws the widgets that have no appearance. The matrix maps the
     /// appearance's box, after its own Matrix, onto the widget's rectangle, as a viewer does (12.5.5).
     /// </summary>
     internal static List<PdfObject> FlattenPage(Func<PdfObject?, PdfObject> resolve, IEnumerable<PdfObject> annots,
-        Func<PdfObject, PdfReference> add, List<Draw> draws)
+        Func<PdfObject, PdfReference> add, FieldLooks looks, List<Draw> draws)
     {
         var keep = new List<PdfObject>();
         foreach (PdfObject item in annots)
@@ -1536,6 +1547,11 @@ internal static class Forms
             }
             PdfObject? normalRef = resolve(d.Get("AP")) is PdfDictionary ap ? ap.Get("N") : null;
             PdfObject normal = resolve(normalRef);
+            if (normal is not (PdfDictionary or PdfStream))
+            {
+                normalRef = looks.Draw(d);
+                normal = resolve(normalRef);
+            }
             if (normal is PdfDictionary states)
             {
                 normalRef = resolve(d.Get("AS")) is PdfName state ? states.Get(state.Value) : null;

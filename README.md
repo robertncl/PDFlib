@@ -1264,7 +1264,12 @@ characters typed there in a font of its own.
 Flattening draws
 each visible widget's appearance into its page, as a viewer places it (12.5.5),
 drops hidden widgets and removes the form; fields added in the same edit must
-be saved before they can be flattened. Reading follows the field tree with
+be saved before they can be flattened. A widget without an appearance in the file
+is drawn from the field's value, since that is what a viewer shows: text, the
+chosen options of a choice, a check mark or dot, and the caption of a push
+button, with their border and background. If the standard fonts cannot show such
+a value, saving is refused with the field's name: give it a value in a font of
+your own with `set_field` first. Reading follows the field tree with
 inherited values, at most 64 levels deep and 100,000 nodes, and stops at loops.
 Not yet: push buttons and signature fields (made or filled), comb and rich-text
 fields, JavaScript actions and calculations, and XFA forms.

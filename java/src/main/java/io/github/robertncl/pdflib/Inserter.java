@@ -26,12 +26,20 @@ final class Inserter {
         final boolean bookmarks;
         final boolean forms;
         final boolean tags;
+        private boolean flattened; // the widgets are drawn into the pages afterwards
 
         Insertion(PdfReader reader, boolean bookmarks, boolean forms, boolean tags) {
             this.reader = reader;
             this.bookmarks = bookmarks;
             this.forms = forms;
             this.tags = tags;
+        }
+
+        /** The same, for fields that are only shown and then drawn into the pages. */
+        Insertion flattened() {
+            Insertion insertion = new Insertion(reader, bookmarks, false, tags);
+            insertion.flattened = true;
+            return insertion;
         }
     }
 
@@ -81,7 +89,11 @@ final class Inserter {
         for (Copied page : pages) {
             PdfReader source = page.insertion().reader;
             PdfReader.PageEntry entry = source.walkPages().get(page.index());
-            copiers.computeIfAbsent(source, r -> new PageCopier(r, out)).registerPage(entry.reference(), page.target());
+            PageCopier copier = copiers.computeIfAbsent(source, r -> new PageCopier(r, out));
+            if (page.insertion().flattened && copier.looks == null) {
+                copier.looks = new FieldLooks(source, out::add);
+            }
+            copier.registerPage(entry.reference(), page.target());
             sources.computeIfAbsent(source, r -> new ArrayList<>())
                     .add(new FormCopier.FormPage(entry.page(), page.insertion().forms));
             if (page.insertion().tags && entry.reference() != null) {

@@ -41,6 +41,7 @@ from .writer import PdfWriter
 if TYPE_CHECKING:
     from ._form_copier import FormCopier
     from ._tag_copier import TagCopier
+    from .forms import FieldLooks
 
 __all__ = ["PageCopier", "INHERITABLE"]
 
@@ -79,6 +80,8 @@ class PageCopier:
         self._queue: deque[tuple[int, PdfReference]] = deque()
         #: The form fields to copy, if any.
         self.fields: "FormCopier | None" = None
+        #: Draws the widgets that have no appearance, if they are to be flattened.
+        self.looks: "FieldLooks | None" = None
         #: The structure elements to copy, if any.
         self.tags: "TagCopier | None" = None
         #: The keys in the parent tree (14.7.4.4) of forms with marked content and of annotations and
@@ -204,6 +207,9 @@ class PageCopier:
                 if widget and key == "Parent" or key in _KEYS:
                     continue  # see the module docstring
                 copy[key] = self._copy_direct(explicit_destination(self.reader, value) if key == named else value)
+            look = self.looks.draw(obj) if widget and self.looks is not None else None
+            if look is not None:
+                copy["AP"] = PdfDictionary({"N": look})
             return copy
         if isinstance(obj, PdfArray):
             return PdfArray([self._copy_direct(item) for item in obj])

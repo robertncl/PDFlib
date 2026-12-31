@@ -70,6 +70,9 @@ internal sealed class PageCopier
     /// <summary>The form fields to copy, if any.</summary>
     internal FormCopier? Fields { get; set; }
 
+    /// <summary>Draws the widgets that have no appearance, if they are to be flattened.</summary>
+    internal FieldLooks? Looks { get; init; }
+
     /// <summary>The structure elements to copy, if any.</summary>
     internal TagCopier? Tags { get; set; }
 
@@ -242,6 +245,10 @@ internal sealed class PageCopier
                         continue; // the parent tree is not copied
                     }
                     copy.Set(key, CopyDirect(key == named ? _reader.ExplicitDestination(value) : value));
+                }
+                if (widget && Looks?.Draw(dict) is { } look)
+                {
+                    copy.Set("AP", new PdfDictionary().Set("N", look));
                 }
                 return copy;
             }
