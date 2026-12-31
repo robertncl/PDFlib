@@ -36,6 +36,7 @@ from .security import Permission, SecurityHandler
 
 if TYPE_CHECKING:
     from ._form_copier import FormTree
+    from .form_data import FormData
     from .structure_reader import PageTexts, StructureElement
     from .recipients import CertificateKey
     from ._layer_copier import LayerTree
@@ -309,6 +310,20 @@ class PdfReader:
         from .forms import read_fields
 
         return read_fields(self)
+
+    def form_data(self) -> "FormData":
+        """The values of the document's form, to write as an FDF or XFDF file: see
+        :class:`~pdflib.form_data.FormData`. Left out are push buttons, signatures
+        and the fields that say they are not to be exported."""
+        from .form_data import FormData
+        from .forms import NO_EXPORT
+
+        data = FormData()
+        for f in self.fields():
+            if f.name and f.kind not in ("", "button", "signature") and not f.flags & NO_EXPORT \
+                    and f.name not in data.values:
+                data._add(f.name, f.values, f.kind in ("checkbox", "radio"))
+        return data
 
     def signatures(self) -> list["SignatureInfo"]:
         """The document's signatures, each checked: see

@@ -8,6 +8,7 @@ internal sealed class FieldLooks
 {
     private readonly PdfReader _reader;
     private readonly Forms.Filling _filling;
+    private readonly Forms.ValueReader _values;
     private readonly Func<PdfObject, PdfReference> _add;
     private readonly Dictionary<string, PdfReference> _fonts = new(StringComparer.Ordinal);
     private long _total;
@@ -16,6 +17,7 @@ internal sealed class FieldLooks
     {
         _reader = reader;
         _filling = new Forms.Filling(reader);
+        _values = new Forms.ValueReader(reader);
         _add = add;
     }
 
@@ -103,7 +105,7 @@ internal sealed class FieldLooks
     {
         int flags = Forms.Flags(node.Get("Ff"));
         bool multiline = kind == "text" && (flags & Forms.Multiline) != 0;
-        string text = (kind == "button" ? Caption(node.Dictionary) : Forms.ValueText(node.Get("V"))) ?? "";
+        string text = (kind == "button" ? Caption(node.Dictionary) : _values.Text(node.Get("V"))) ?? "";
         if (kind == "combo")
         {
             var (options, chosen) = Choice(node);
@@ -133,7 +135,7 @@ internal sealed class FieldLooks
         var several = node.Get("V") as PdfArray;
         Count((several?.Count ?? 0L) + (listed?.Count ?? 0L));
         IEnumerable<PdfObject> value = several is not null ? several.Select(v => _reader.Resolve(v)) : new[] { node.Get("V") ?? PdfNull.Instance };
-        HashSet<string> values = value.Select(Forms.ValueText).OfType<string>().ToHashSet(StringComparer.Ordinal);
+        HashSet<string> values = value.Select(_values.Text).OfType<string>().ToHashSet(StringComparer.Ordinal);
         if (listed is not null && values.Count > 0)
         {
             List<long> places = listed.Select(i => _reader.Resolve(i) is PdfInteger place ? place.Value : -1).ToList();

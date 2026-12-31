@@ -25,7 +25,7 @@ from typing import TYPE_CHECKING, Callable, Iterable, Sequence
 
 from .annotations import _box, _finite
 from .content import ContentBuilder, _num
-from .errors import PdfError
+from .errors import PdfError, PdfUnsupportedError
 from .fonts import STANDARD_FONTS, StandardFont, standard_font
 from ._shaping import TextLine
 from .objects import (
@@ -47,6 +47,7 @@ Color = Sequence[float]
 # Field flags (12.7.3.1, tables 221, 226, 228, 230), as bit values.
 READ_ONLY = 1 << 0
 REQUIRED = 1 << 1
+NO_EXPORT = 1 << 2
 MULTILINE = 1 << 12
 PASSWORD = 1 << 13
 NO_TOGGLE_TO_OFF = 1 << 14
@@ -121,6 +122,7 @@ _MAX_NODES = 100_000
 _MAX_KIDS = 5 * _MAX_NODES
 _MAX_NAME_BYTES = 64 * 1024 * 1024  # of all the full names together, as the file has them
 _MAX_STATES = 10 * _MAX_NODES  # of all the buttons of groups together
+_MAX_STREAM_BYTES = 64 * 1024 * 1024  # of all the values that are streams together
 #: The most characters that the fields an editor fills in may draw together: a field draws its text, and a list
 #: box all of its options, in each place the field is shown. Those of text in several lines count five times.
 MAX_FILLED_TEXT = 5_000_000
@@ -160,14 +162,17 @@ def _flags(obj: PdfObject | None) -> int:
 
 
 def _field_nodes(reader: "PdfReader") -> list[_Node]:
-    """The terminal fields of the form, in the order of the field tree. Loops,
-    depth and size are bounded, so a damaged or hostile tree cannot hang the reader."""
+    """The terminal fields of the form, in the order of the field tree."""
     acro = reader.resolve(reader.catalog.get("AcroForm"))
     if not isinstance(acro, PdfDictionary):
         return []
     fields = reader.resolve(acro.get("Fields"))
-    if not isinstance(fields, PdfArray):
-        return []
+    return _tree_nodes(reader, fields) if isinstance(fields, PdfArray) else []
+
+
+def _tree_nodes(reader: "PdfReader", fields: PdfArray) -> list[_Node]:
+    """The terminal fields of a tree, that of a form or of an FDF file. Loops,
+    depth and size are bounded, so a damaged or hostile tree cannot hang the reader."""
     out: list[_Node] = []
     seen: set[int] = set()
     count = kid_count = name_bytes = 0
@@ -249,9 +254,61 @@ def _numbers(reader: "PdfReader", obj: PdfObject | None) -> list[float] | None:
 def _value_text(obj: PdfObject | None) -> str | None:
     if isinstance(obj, PdfString):
         return obj.to_text()
-    if isinstance(obj, PdfName):
-        return name_text(obj.value)
-    return None
+    return name_text(obj.value) if isinstance(obj, PdfName) else None
+
+
+class _Values:
+    """Reads the values of fields as text: strings, names, and text streams (7.9.3).
+    A string without a byte order mark can be in an ``encoding`` that an FDF file names."""
+
+    def __init__(self, reader: "PdfReader", encoding: str | None = None) -> None:
+        self.reader = reader
+        self.encoding = encoding
+        # A stream or an array is read once, however many fields share it; by id, with the object.
+        self._streams: dict[int, tuple[PdfStream, str | None]] = {}
+        self._arrays: dict[int, tuple[PdfArray, tuple[str, ...]]] = {}
+        self._left = _MAX_STREAM_BYTES
+
+    def all(self, obj: PdfObject | None) -> tuple[str, ...]:
+        """The texts of a value, which can be an array of them."""
+        if not isinstance(obj, PdfArray):
+            text = self.text(obj)
+            return () if text is None else (text,)
+        found = self._arrays.get(id(obj))
+        if found is None:
+            texts = (self.text(self.reader.resolve(item)) for item in obj)
+            found = self._arrays[id(obj)] = (obj, tuple(t for t in texts if t is not None))
+        return found[1]
+
+    def text(self, obj: PdfObject | None) -> str | None:
+        if isinstance(obj, PdfString) and self.encoding is not None:
+            return self._decoded(obj)
+        if not isinstance(obj, PdfStream):
+            return _value_text(obj)
+        found = self._streams.get(id(obj))
+        if found is None:
+            found = self._streams[id(obj)] = (obj, self._stream(obj))
+        return found[1]
+
+    def _decoded(self, string: PdfString) -> str:
+        data = string.value
+        encoding = self.encoding.lower().replace("-", "_")  # type: ignore[union-attr]
+        if data.isascii() and encoding != "utf_16" or data[:2] == b"\xfe\xff" or data[:3] == b"\xef\xbb\xbf":
+            return string.to_text()
+        if encoding not in ("utf_8", "utf_16"):
+            raise PdfUnsupportedError(f"values in the encoding {self.encoding} are not supported")
+        return PdfString((b"\xef\xbb\xbf" if encoding == "utf_8" else b"\xfe\xff") + data).to_text()
+
+    def _stream(self, stream: PdfStream) -> str | None:
+        """The text of a stream, or None if it is damaged or the streams are too long."""
+        if self._left < 0:
+            return None
+        try:
+            data = self.reader.decode_stream(stream)
+        except PdfError:
+            return None
+        self._left -= len(data)
+        return PdfString(data).to_text() if self._left >= 0 else None
 
 
 def _looks(reader: "PdfReader", widget: PdfDictionary) -> PdfDictionary | None:
@@ -306,6 +363,7 @@ def _choice_options(reader: "PdfReader", opt: PdfObject | None) -> list[tuple[st
 def read_fields(reader: "PdfReader") -> list[FormField]:
     pages = _widget_pages(reader)
     out = []
+    texts = _Values(reader)
     kept: dict[tuple[str, int], tuple[PdfObject, tuple[str, ...]]] = {}
 
     def once(key: str, obj: PdfObject, read: Callable[[], Iterable[str]]) -> tuple[str, ...]:
@@ -318,13 +376,8 @@ def read_fields(reader: "PdfReader") -> list[FormField]:
     states = 0
     for node in _field_nodes(reader):
         kind = node.kind(reader)
-        v = node.inherited.get("V")
-        if isinstance(v, PdfArray):
-            values = once("V", v, lambda: (t for t in (_value_text(reader.resolve(i)) for i in v) if t is not None))
-            value = values[0] if values else None
-        else:
-            value = _value_text(v)
-            values = (value,) if value is not None else ()
+        values = texts.all(node.inherited.get("V"))
+        value = values[0] if values else None
         opt = node.inherited.get("Opt")
         options: tuple[str, ...] = ()
         if kind in ("checkbox", "radio"):
@@ -1077,10 +1130,11 @@ def plan_fill(filling: _Filling, node: _Node, value: str | bool | Sequence[str],
     if any(ref is None for ref, _ in node.widgets):
         raise ValueError(f"a widget of field {node.name!r} is not an indirect object, so it cannot be changed")
     if kind in ("checkbox", "radio"):
+        first = _on_states(reader, node.widgets, 1)
         if isinstance(value, bool):
             if kind == "radio":
                 raise ValueError(f"field {node.name!r} is a radio group: give the value of a button")
-            state = (_on_states(reader, node.widgets, 1) or ["Yes"])[0] if value else "Off"
+            state = (first or ["Yes"])[0] if value else "Off"
         elif isinstance(value, str):
             state = value
         else:
@@ -1088,10 +1142,11 @@ def plan_fill(filling: _Filling, node: _Node, value: str | bool | Sequence[str],
         names = _state_names(state)
         shown_state: str | None = None
         widget_states = []
+        bare = kind == "checkbox" and not first  # it has no appearances, so any state may be the one that is on
         known = isinstance(value, bool) or state == "Off"
         for _, widget in node.widgets:
             looks = _looks(reader, widget)
-            own = next((name for name in names if name in looks), None) if looks is not None else None
+            own = state if bare else None if looks is None else next((name for name in names if name in looks), None)
             shown_state = shown_state or own
             widget_states.append(PdfName("Off" if own is None else own))
         if not known and shown_state is None:
@@ -1105,6 +1160,8 @@ def plan_fill(filling: _Filling, node: _Node, value: str | bool | Sequence[str],
     chosen: list[str] | None = None  # what a list box is given as a sequence
     if kind == "list" and isinstance(value, Sequence) and not isinstance(value, str):
         chosen = list(value)
+    elif kind == "list" and value == "" and "" not in filling.options(node.inherited.get("Opt")).index:
+        chosen = []
     if not (isinstance(value, str) if chosen is None else all(isinstance(v, str) for v in chosen)):
         raise ValueError(f"field {node.name!r} takes text")
     font_name, size, color, standard, align = _style(filling, node.inherited)
@@ -1136,13 +1193,15 @@ def plan_fill(filling: _Filling, node: _Node, value: str | bool | Sequence[str],
             filling.count(node, (len(shown) + 1) * (5 if multiline else 1))
             if flags & PASSWORD:
                 shown = "*" * len(shown)
+            if multiline:  # a carriage return is a line break too, and how many programs write one
+                shown = shown.replace("\r\n", "\n").replace("\r", "\n")
         else:
             options = filling.options(node.inherited.get("Opt"))
             index = options.index.get(shown)
             if index is not None:
                 indexes = [index]
                 shown = options.shown[index]
-            elif not flags & EDIT:
+            elif shown and not flags & EDIT:
                 raise ValueError(f"{value!r} is not one of the options of field {node.name!r}")
             filling.count(node, len(shown) + 1)
     font.encode(shown.replace("\n", "") if multiline else shown)  # raises ValueError for characters it cannot show
@@ -1217,6 +1276,7 @@ class FieldLooks:
 
     def __init__(self, reader: "PdfReader", add: Callable[[object], PdfReference]) -> None:
         self._filling = _Filling(reader)
+        self._values = _Values(reader)
         self._add = add
         self._fonts: dict[str, PdfReference] = {}
         self._total = 0
@@ -1252,7 +1312,7 @@ class FieldLooks:
             data = _check_appearance(look, on) if kind == "checkbox" else _radio_appearance(look, on)
             return self._add(_form(data, look.width, look.height, None, matrix))
         flags = _flags(inherited.get("Ff"))
-        text = _value_text(inherited.get("V")) or ""
+        text = self._values.text(inherited.get("V")) or ""
         multiline = kind == "text" and bool(flags & MULTILINE)
         shown: Sequence[str] = ()  # of a list box
         try:
@@ -1294,7 +1354,7 @@ class FieldLooks:
         options = self._filling.options(inherited.get("Opt"))
         value, listed = inherited.get("V"), inherited.get("I")
         self._count(sum(len(a) for a in (value, listed) if isinstance(a, PdfArray)))
-        texts = [_value_text(reader.resolve(v)) for v in (value if isinstance(value, PdfArray) else [value])]
+        texts = [self._values.text(reader.resolve(v)) for v in (value if isinstance(value, PdfArray) else [value])]
         values = {text for text in texts if text is not None}
         if isinstance(listed, PdfArray) and values:
             places = [i.value if isinstance(i, PdfInteger) else -1 for i in map(reader.resolve, listed)]

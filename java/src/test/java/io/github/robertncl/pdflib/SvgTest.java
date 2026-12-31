@@ -175,6 +175,6 @@ class SvgTest {
                     String.valueOf(Svg.MAX_WORK));
         });
         // References are still found where they end: at most 11 characters after the ampersand.
-        assertEquals("A<A&#00000000065;&;&x<>", Svg.entities("&#x000041;&lt;&#0000000065;&#00000000065;&;&x<>"));
+        assertEquals("A<A&#00000000065;&;&x<>", Xml.entities("&#x000041;&lt;&#0000000065;&#00000000065;&;&x<>"));
     }
 }

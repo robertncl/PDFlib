@@ -1,0 +1,11 @@
+%FDF-1.2
+1 0 obj
+<< /FDF << /Encoding /utf_8 /F (form.pdf) /Fields [
+<< /T (person.name) /V (Zoë 日本) >>
+<< /T (person.city) /V (Oslo) >>
+<< /T (agree) /V /Yes >>
+] >> >>
+endobj
+trailer
+<< /Root 1 0 R >>
+%%EOF

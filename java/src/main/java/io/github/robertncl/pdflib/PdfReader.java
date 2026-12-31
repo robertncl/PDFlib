@@ -527,6 +527,22 @@ public final class PdfReader {
     }
 
     /**
+     * The values of the document's form, to write as an FDF or XFDF file. Left out are push buttons,
+     * signatures and the fields that say they are not to be exported.
+     */
+    public FormData getFormData() {
+        FormData data = new FormData();
+        for (FormField f : getFields()) {
+            boolean state = f.kind().equals("checkbox") || f.kind().equals("radio");
+            boolean text = f.kind().equals("text") || f.kind().equals("combo") || f.kind().equals("list");
+            if ((state || text) && (f.flags() & Forms.NO_EXPORT) == 0 && !data.getValues().containsKey(f.name())) {
+                data.add(f.name(), f.values(), state);
+            }
+        }
+        return data;
+    }
+
+    /**
      * The document's signatures, each checked: see {@link SignatureInfo}. Empty signature fields
      * are left out.
      */

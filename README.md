@@ -25,6 +25,7 @@ same calls produce byte-identical files in every language.
 | Links and bookmarks (write and read) | ✅ | ✅ | ✅ |
 | Annotations: notes, markup, shapes, ink, free text, stamps (write and read) | ✅ | ✅ | ✅ |
 | Forms (AcroForm): create, read, fill, flatten | ✅ | ✅ | ✅ |
+| Form data as FDF and XFDF: read, write, export from a form, fill a form in | ✅ | ✅ | ✅ |
 | Compressed output (FlateDecode), LZWDecode reading | ✅ | ✅ | ✅ |
 | Editing: stamps, watermarks, rotation, links, info; incremental update | ✅ | ✅ | ✅ |
 | Moving, deleting, adding and copying pages of an existing document; inserting pages of others | ✅ | ✅ | ✅ |
@@ -1274,6 +1275,43 @@ your own with `set_field` first. Reading follows the field tree with
 inherited values, at most 64 levels deep and 100,000 nodes, and stops at loops.
 Not yet: push buttons and signature fields (made or filled), comb and rich-text
 fields, JavaScript actions and calculations, and XFA forms.
+
+### Form data: FDF and XFDF
+
+The values of a form can be kept apart from it, in an FDF file (ISO 32000-1,
+12.7.7) or an XFDF file, the same in XML (ISO 19444-1):
+
+```python
+data = PdfReader("filled.pdf").form_data()          # the values of its fields
+data.file = "form.pdf"                              # optional: the form they are for
+Path("data.xfdf").write_bytes(data.to_xfdf())       # or to_fdf()
+
+data = FormData.open("data.xfdf")                   # FDF or XFDF; FormData.read for bytes
+print(data.values)                                  # {"name": ("Bob",), "extras": ("Milk", "Sugar"), ...}
+data.values["address.city"] = "Oslo"                # by full name: a text, or several
+
+editor = Editor(PdfReader("form.pdf"))
+missing = editor.set_fields(data)                   # the names of those that could not be set
+editor.save("filled.pdf")
+```
+
+`set_fields` does what `set_field` does for each value. Fields that the data
+lists without a value stay as they are, and those that the form does not have,
+or that cannot take the value, are named in the result. `form_data` leaves out
+push buttons, signatures and the fields marked as not to be exported (NoExport).
+`states` names the check boxes and radio buttons, whose values FDF writes as
+names and not as text; forms are filled in the same without it.
+
+Names are split at their periods into the tree of fields that both formats have.
+Text can have any character in FDF, but XML has no way to write most control
+characters, so `to_xfdf` refuses them. No DTD or entity of an XFDF file is
+followed. Values that are text streams are read too, and values in an encoding
+that the FDF names if it is UTF-8 or UTF-16. Only fields and their values are
+read and written: not annotations, rich text, scripts, pages or the differences
+of an incremental update. Java: `reader.getFormData()`, `FormData.read` and
+`open`, `getValues()` or `set(name, values...)`, `toFdf()`, `toXfdf()`,
+`editor.setFields(data)`. .NET: `GetFormData()`, `FormData.Read` and `Open`,
+`Values`, `ToFdf()`, `ToXfdf()`, `SetFields(data)`.
 
 ## Editing existing documents
 

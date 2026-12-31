@@ -1,5 +1,6 @@
 package io.github.robertncl.pdflib;
 
+import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -40,17 +41,19 @@ final class Forms {
     static final int COMBO = 1 << 17;
     static final int EDIT = 1 << 18;
     static final int MULTI_SELECT = 1 << 21;
+    static final int NO_EXPORT = 1 << 2;
 
     private static final int PRINT = 4; // annotation flags (12.5.3)
     private static final int NOT_SEEN = 2 | 32; // the annotation flags Hidden and NoView (12.5.3)
     private static final double[] SELECTED = {0.6, 0.75, 0.86}; // the background of a chosen item in a list box
     private static final double KAPPA = 0.5522847498;
     static final int MAX_DEPTH = 64;
-    private static final int MAX_NODES = 100_000;
+    static final int MAX_NODES = 100_000;
     // Fields can share what they name: an array of kids, or a parent with a long name. So these count every use.
     private static final int MAX_KIDS = 5 * MAX_NODES;
-    private static final long MAX_NAME_BYTES = 64 * 1024 * 1024; // of all the full names together, as the file has them
+    static final long MAX_NAME_BYTES = 64 * 1024 * 1024; // of all the full names together, as the file has them
     private static final int MAX_STATES = 10 * MAX_NODES; // of all the buttons of groups together
+    private static final long MAX_STREAM_BYTES = 64 * 1024 * 1024; // of all the values that are streams together
     /**
      * The most characters that the fields an editor fills in may draw together: a field draws its text,
      * and a list box all of its options, in each place the field is shown. Those of text in several
@@ -117,16 +120,18 @@ final class Forms {
             int depth) {
     }
 
+    /** The terminal fields of the form, in the order of the field tree. */
+    static List<Node> fieldNodes(PdfReader reader) {
+        return reader.resolve(reader.getCatalog().get("AcroForm")) instanceof PdfDictionary acro
+                && reader.resolve(acro.get("Fields")) instanceof PdfArray fields ? treeNodes(reader, fields) : List.of();
+    }
+
     /**
-     * The terminal fields of the form, in the order of the field tree. Loops, depth and size are
+     * The terminal fields of a tree, that of a form or of an FDF file. Loops, depth and size are
      * bounded, so a damaged or hostile tree cannot hang the reader.
      */
-    static List<Node> fieldNodes(PdfReader reader) {
+    static List<Node> treeNodes(PdfReader reader, PdfArray fields) {
         List<Node> out = new ArrayList<>();
-        if (!(reader.resolve(reader.getCatalog().get("AcroForm")) instanceof PdfDictionary acro)
-                || !(reader.resolve(acro.get("Fields")) instanceof PdfArray fields)) {
-            return out;
-        }
         Set<Integer> seen = new HashSet<>();
         Deque<Pending> stack = new ArrayDeque<>();
         for (int i = fields.size() - 1; i >= 0; i--) {
@@ -247,11 +252,101 @@ final class Forms {
         return new double[] {Math.min(v[0], v[2]), Math.min(v[1], v[3]), Math.max(v[0], v[2]), Math.max(v[1], v[3])};
     }
 
+    /** A string or a name as text, or null. */
     static String valueText(PdfObject obj) {
         if (obj instanceof PdfString s) {
             return s.toText();
         }
         return obj instanceof PdfName n ? PdfName.text(n.getValue()) : null;
+    }
+
+    /**
+     * Reads the values of fields as text: strings, names, and text streams (7.9.3). A string without
+     * a byte order mark can be in an {@code encoding} that an FDF file names.
+     */
+    static final class Values {
+        private final PdfReader reader;
+        private final String encoding;
+        // A stream or an array is read once, however many fields share it.
+        private final Map<PdfStream, String> streams = new IdentityHashMap<>();
+        private final Map<PdfArray, List<String>> arrays = new IdentityHashMap<>();
+        private long left = MAX_STREAM_BYTES;
+
+        Values(PdfReader reader, String encoding) {
+            this.reader = reader;
+            this.encoding = encoding;
+        }
+
+        /** The texts of a value, which can be an array of them. */
+        List<String> all(PdfObject obj) {
+            if (!(obj instanceof PdfArray array)) {
+                String text = text(obj);
+                return text == null ? List.of() : List.of(text);
+            }
+            List<String> found = arrays.get(array);
+            if (found == null) {
+                found = new ArrayList<>();
+                for (PdfObject item : array) {
+                    String text = text(reader.resolve(item));
+                    if (text != null) {
+                        found.add(text);
+                    }
+                }
+                found = List.copyOf(found);
+                arrays.put(array, found);
+            }
+            return found;
+        }
+
+        String text(PdfObject obj) {
+            if (obj instanceof PdfString s && encoding != null) {
+                return decoded(s);
+            }
+            if (!(obj instanceof PdfStream stream)) {
+                return valueText(obj);
+            }
+            if (!streams.containsKey(stream)) {
+                streams.put(stream, text(stream));
+            }
+            return streams.get(stream);
+        }
+
+        private String decoded(PdfString string) {
+            byte[] data = string.getValue();
+            String name = Xml.lower(encoding).replace('-', '_');
+            boolean ascii = true;
+            for (byte b : data) {
+                ascii &= b >= 0;
+            }
+            boolean marked = data.length >= 2 && data[0] == (byte) 0xFE && data[1] == (byte) 0xFF
+                    || data.length >= 3 && data[0] == (byte) 0xEF && data[1] == (byte) 0xBB && data[2] == (byte) 0xBF;
+            if (ascii && !name.equals("utf_16") || marked) {
+                return string.toText();
+            }
+            if (!name.equals("utf_8") && !name.equals("utf_16")) {
+                throw new PdfUnsupportedException("values in the encoding " + encoding + " are not supported");
+            }
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            out.writeBytes(name.equals("utf_8") ? new byte[] {(byte) 0xEF, (byte) 0xBB, (byte) 0xBF}
+                    : new byte[] {(byte) 0xFE, (byte) 0xFF});
+            out.writeBytes(data);
+            return new PdfString(out.toByteArray()).toText();
+        }
+
+        /** The text of a stream, or null if it is damaged or the streams are too long. */
+        private String text(PdfStream stream) {
+            if (left < 0) {
+                return null;
+            }
+            byte[] data;
+            try {
+                data = reader.decodeStream(stream);
+            } catch (PdfException e) {
+                return null;
+            }
+            left -= data.length;
+            return left >= 0 ? new PdfString(data).toText() : null;
+        }
     }
 
     /** The normal appearances of a button's widget, by state, or null. */
@@ -322,33 +417,14 @@ final class Forms {
         Map<Integer, Integer> pages = widgetPages(reader);
         List<FormField> out = new ArrayList<>();
         // What an array or dictionary holds is read once, however many fields share it.
-        Map<PdfObject, List<String>> valuesOf = new IdentityHashMap<>();
         Map<PdfObject, List<String>> optionsOf = new IdentityHashMap<>();
         Map<PdfObject, List<String>> statesOf = new IdentityHashMap<>();
         int states = 0;
+        Values texts = new Values(reader, null);
         for (Node node : fieldNodes(reader)) {
             String kind = node.kind();
-            PdfObject v = node.inherited.get("V");
-            String value;
-            List<String> values;
-            if (v instanceof PdfArray array) {
-                values = valuesOf.get(array);
-                if (values == null) {
-                    values = new ArrayList<>();
-                    for (PdfObject item : array) {
-                        String text = valueText(reader.resolve(item));
-                        if (text != null) {
-                            values.add(text);
-                        }
-                    }
-                    values = List.copyOf(values);
-                    valuesOf.put(array, values);
-                }
-                value = values.isEmpty() ? null : values.get(0);
-            } else {
-                value = valueText(v);
-                values = value != null ? List.of(value) : List.of();
-            }
+            List<String> values = texts.all(node.inherited.get("V"));
+            String value = values.isEmpty() ? null : values.get(0);
             List<String> options = List.of();
             if (kind.equals("checkbox") || kind.equals("radio")) {
                 PdfDictionary looks = node.widgets.size() == 1 ? looks(reader, node.widgets.get(0)) : null;
@@ -1373,6 +1449,8 @@ final class Forms {
             }
         }
         if (kind.equals("checkbox") || kind.equals("radio")) {
+            List<String> first = onStates(reader, node.widgets, 1);
+            boolean bare = kind.equals("checkbox") && first.isEmpty(); // no appearances: any state may be the one that is on
             boolean known = true;
             String state;
             if (value instanceof Boolean b) {
@@ -1380,8 +1458,7 @@ final class Forms {
                     throw new IllegalArgumentException(
                             "field '" + node.name + "' is a radio group: give the value of a button");
                 }
-                List<String> first = b ? onStates(reader, node.widgets, 1) : List.of("Off");
-                state = first.isEmpty() ? "Yes" : first.get(0);
+                state = !b ? "Off" : first.isEmpty() ? "Yes" : first.get(0);
             } else if (value instanceof String s) {
                 state = s;
                 known = s.equals("Off");
@@ -1393,7 +1470,7 @@ final class Forms {
             List<PdfName> widgetStates = new ArrayList<>();
             for (Widget w : node.widgets) {
                 PdfDictionary looks = looks(reader, w);
-                String own = looks == null ? null : names.stream().filter(looks::containsKey).findFirst().orElse(null);
+                String own = bare ? state : looks == null ? null : names.stream().filter(looks::containsKey).findFirst().orElse(null);
                 shownState = shownState == null ? own : shownState;
                 widgetStates.add(new PdfName(own == null ? "Off" : own));
             }
@@ -1416,6 +1493,9 @@ final class Forms {
         int flags = flags(node.inherited.get("Ff"));
         List<?> chosen = value instanceof String ? List.of(value) // the options given for a list box
                 : kind.equals("list") && value instanceof List<?> l ? l : List.of(false);
+        if (kind.equals("list") && "".equals(value) && !filling.options(node.inherited.get("Opt")).index.containsKey("")) {
+            chosen = List.of();
+        }
         if (!chosen.stream().allMatch(v -> v instanceof String)) {
             throw new IllegalArgumentException("field '" + node.name + "' takes text");
         }
@@ -1462,13 +1542,16 @@ final class Forms {
                 if ((flags & PASSWORD) != 0) {
                     shown = "*".repeat(length);
                 }
+                if (multiline) { // a carriage return is a line break too, and how many programs write one
+                    shown = shown.replace("\r\n", "\n").replace('\r', '\n');
+                }
             } else {
                 options = filling.options(node.inherited.get("Opt"));
                 Integer index = options.index.get(shown);
                 if (index != null) {
                     indexes = List.of(index);
                     shown = options.shown.get(index);
-                } else if ((flags & EDIT) == 0) {
+                } else if (!shown.isEmpty() && (flags & EDIT) == 0) {
                     throw new IllegalArgumentException(
                             "'" + value + "' is not one of the options of field '" + node.name + "'");
                 }

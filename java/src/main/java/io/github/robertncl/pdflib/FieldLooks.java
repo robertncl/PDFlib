@@ -17,6 +17,7 @@ final class FieldLooks {
 
     private final PdfReader reader;
     private final Forms.Filling filling;
+    private final Forms.Values values;
     private final Function<PdfObject, PdfReference> add;
     private final Map<String, PdfReference> fonts = new HashMap<>();
     private long total;
@@ -28,6 +29,7 @@ final class FieldLooks {
     FieldLooks(PdfReader reader, Function<PdfObject, PdfReference> add) {
         this.reader = reader;
         this.filling = new Forms.Filling(reader);
+        this.values = new Forms.Values(reader, null);
         this.add = add;
     }
 
@@ -109,7 +111,7 @@ final class FieldLooks {
     private byte[] text(Forms.Look look, PdfDictionary widget, Map<String, PdfObject> inherited, String kind, boolean framed) {
         int flags = Forms.flags(inherited.get("Ff"));
         boolean multiline = kind.equals("text") && (flags & Forms.MULTILINE) != 0;
-        String text = kind.equals("button") ? caption(widget) : Forms.valueText(inherited.get("V"));
+        String text = kind.equals("button") ? caption(widget) : values.text(inherited.get("V"));
         text = text == null ? "" : text;
         if (kind.equals("combo")) {
             Choice choice = choice(inherited);
@@ -137,7 +139,7 @@ final class FieldLooks {
         count((inherited.get("V") instanceof PdfArray ? value.size() : 0) + (listed != null ? listed.size() : 0));
         Set<String> values = new HashSet<>();
         for (PdfObject item : value) {
-            String text = Forms.valueText(reader.resolve(item));
+            String text = this.values.text(reader.resolve(item));
             if (text != null) {
                 values.add(text);
             }

@@ -12,7 +12,7 @@ public class FormsTests
     private const string FlatSha256 = "fb7d938d1cb9f32025f96413b640acbfa3abb5d906825c6e6c2f22d28a689362";
 
     /// <summary>Built the same way in the Python and Java suites; see FormSha256.</summary>
-    private static Document Sample()
+    internal static Document Sample()
     {
         var doc = new Document();
         Page p = doc.AddPage();

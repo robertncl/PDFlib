@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- <field name="not"/> -->
+<x:xfdf xmlns:x="http://ns.adobe.com/xfdf/" xml:space="preserve">
+  <x:f href="a &amp; b.pdf"/>
+  <x:ids original="00" modified="01"/>
+  <x:annots><x:text page="0" name="note"/></x:annots>
+  <x:fields>
+    <x:field name="person">
+      <x:field name="name"><x:value>Zo&#xEB; &lt;日本&gt; 😀</x:value></x:field>
+      <x:field name="city"><x:value><![CDATA[<b>&amp;]]> Oslo</x:value></x:field>
+    </x:field>
+    <x:field name="notes"><x:value>one&#13;two
+end</x:value></x:field>
+    <x:field name="colors"><x:value>Red</x:value><x:value> Blue </x:value></x:field>
+    <x:field name="agree"><x:value>Yes</x:value></x:field>
+    <x:field name="empty"/>
+    <x:field name="none"><x:value></x:value></x:field>
+    <x:field name="rich"><x:value-richtext><body>text</body></x:value-richtext></x:field>
+  </x:fields>
+</x:xfdf>
