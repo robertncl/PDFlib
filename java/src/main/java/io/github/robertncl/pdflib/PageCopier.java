@@ -44,6 +44,7 @@ final class PageCopier {
     private final Map<PdfObject, PdfReference> shared = new IdentityHashMap<>();
 
     private FormCopier fields; // the form fields to copy, or null
+    FieldLooks looks; // draws the widgets that have no appearance, if they are to be flattened
     private TagCopier tags; // the structure elements to copy, or null
 
     // The keys in the parent tree (14.7.4.4) of forms with marked content and of annotations and XObjects that
@@ -238,6 +239,10 @@ final class PageCopier {
                 }
                 copy.put(entry.getKey(), copyDirect(entry.getKey().equals(named)
                         ? reader.explicitDestination(entry.getValue()) : entry.getValue()));
+            }
+            PdfReference look = widget && looks != null ? looks.draw(dict) : null;
+            if (look != null) {
+                copy.put("AP", new PdfDictionary().put("N", look));
             }
             return copy;
         }

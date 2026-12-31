@@ -19,6 +19,7 @@ from ._tag_copier import MergedTags, _Content
 from .assembler import _renumber
 from .document import _destination, _write_outline_items
 from .errors import PdfSyntaxError
+from .forms import FieldLooks
 from .objects import NULL, PdfArray, PdfBoolean, PdfDictionary, PdfInteger, PdfName, PdfObject, PdfReference, PdfString
 from .outline import MAX_ITEMS, OutlineItem, _OutlineReader
 
@@ -33,11 +34,12 @@ _MAX_NODES = 1_000_000  # read of a name tree
 class Insertion:
     """What one call of :meth:`Editor.insert_pages` asks for."""
 
-    def __init__(self, reader: "PdfReader", bookmarks: bool, forms: bool, tags: bool) -> None:
+    def __init__(self, reader: "PdfReader", bookmarks: bool, forms: bool, tags: bool, flattened: bool = False) -> None:
         self.reader = reader
         self.bookmarks = bookmarks
         self.forms = forms
         self.tags = tags
+        self.flattened = flattened  # the widgets are drawn into the pages afterwards
 
 
 class Writer:
@@ -77,6 +79,8 @@ class Inserter:
             source = insertion.reader
             if id(source) not in copiers:
                 copiers[id(source)] = PageCopier(source, self.writer)  # type: ignore[arg-type]
+                if insertion.flattened:
+                    copiers[id(source)].looks = FieldLooks(source, self.writer.add)
             ref, page = source._walk_pages()[index]
             copiers[id(source)].register_page(ref, target)
             sources.setdefault(id(source), []).append((page, insertion.forms))

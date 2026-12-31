@@ -48,7 +48,7 @@ from typing import TYPE_CHECKING
 from .annotations import _box, write_annotations
 from .forms import (
     _FieldFonts, _Fill, _Filling, _Node, _Objects, _check_name, _field_nodes, _form, _rect_of, apply_fills,
-    flatten_page, form_dictionary, plan_fill, record_text, write_fields,
+    FieldLooks, flatten_page, form_dictionary, plan_fill, record_text, write_fields,
 )
 from .form_data import FormData, _values
 from .document import DocumentInfo, Page, PageSize, _destination, _use_font, _write_font
@@ -573,7 +573,11 @@ class Editor(Tagging):
     def flatten_fields(self) -> None:
         """Draw every form field into its page as it looks now, with the values
         set by :meth:`set_field`, and remove the form: the result can no longer
-        be filled in. Hidden widgets are dropped."""
+        be filled in. Widgets that are not seen on the screen (hidden,
+        or NoView) are dropped. A field that has no appearance
+        in the file is drawn from its value, as :meth:`set_field` would draw it.
+
+        Saving then raises ValueError if the standard fonts cannot show such a value."""
         self._flatten = True
 
     def sign(self, signer: Signer, field: str | None = None, *, page: int = 0,
@@ -792,6 +796,7 @@ class Editor(Tagging):
         redactors: dict[int, Traces] = {}  # of the redacted pages, by object number
         removed: set[int] = set()  # the annotations removed from them
         copies = _Copies()
+        looks = FieldLooks(reader, add)
         for page in pages:
             d = PdfDictionary(page._dictionary if page._copied is None else current(page._ref))  # type: ignore[arg-type]
             existing = current(d.get("Annots")) if page._copied is not None else reader.resolve(d.get("Annots"))
@@ -800,7 +805,7 @@ class Editor(Tagging):
             annots = list(existing) if isinstance(existing, PdfArray) else []
             draws: list[tuple[PdfReference, list[float]]] = []
             if page._flatten:
-                annots, draws = flatten_page(current, annots, add)
+                annots, draws = flatten_page(current, annots, add, looks)
             if page._redactions:
                 annots = self._redact(page, d, annots, add, current, copies.count, redactors, removed)
             layers = [(layer, prefix) for layer, prefix in ((page.under, "Under"), (page, "Over"))
@@ -1059,7 +1064,7 @@ class Editor(Tagging):
         if self._flatten:  # their fields are only shown, then drawn into the pages like the others
             without: dict[int, Insertion] = {}
             for _, _, old, _ in copied:
-                without.setdefault(id(old), Insertion(old.reader, old.bookmarks, False, old.tags))
+                without.setdefault(id(old), Insertion(old.reader, old.bookmarks, False, old.tags, True))
             copied = [(place, ref, without[id(old)], index) for place, ref, old, index in copied]
         kept = {i: slot for i, slot in enumerate(self._order) if isinstance(slot, int)}
         inserter = Inserter(self.reader, copied, kept, Writer(reserve, set_new, add), current)
