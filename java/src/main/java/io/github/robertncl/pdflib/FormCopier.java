@@ -43,6 +43,7 @@ final class FormCopier {
     private static final PdfName BUTTON = new PdfName("Btn");
     private static final Pattern WHITESPACE = Pattern.compile("[\\x00\\t\\n\\x0c\\r ]+"); // white-space characters (7.2.2)
     private static final Set<String> FIELD_KEYS = Set.of("FT", "T", "TU", "TM", "Ff", "V", "DV", "Lock", "SV"); // not of a widget itself
+    private static final Set<String> WIDGET_KEYS = Set.of("MK", "H", "DA", "Q", "DR", "A", "AA"); // not of other annotations that are only seen
 
     /**
      * A field, or a widget of one: the number of its object, or null; its parent's index, or null; its place in
@@ -367,11 +368,16 @@ final class FormCopier {
     private PdfObject copy(int i) {
         Node node = tree.nodes.get(i);
         PdfDictionary d = new PdfDictionary();
+        boolean picture = node.signed() && hasPicture(node.dictionary());
         node.dictionary().entries().forEach((key, value) -> {
-            if (!key.equals("Kids") && !key.equals("Parent") && !(node.signed() && FIELD_KEYS.contains(key))) {
+            if (!key.equals("Kids") && !key.equals("Parent") && !(node.signed() && FIELD_KEYS.contains(key))
+                    && !(picture && WIDGET_KEYS.contains(key))) {
                 d.put(key, value);
             }
         });
+        if (picture) { // it has no field any more, and some viewers do not draw a widget without one
+            d.put("Subtype", new PdfName("Stamp"));
+        }
         changes.getOrDefault(i, Map.of()).forEach(d::put);
         PdfDictionary copy = (PdfDictionary) copier.copyDirect(d);
         if (kept.contains(i)) {
@@ -383,6 +389,12 @@ final class FormCopier {
             }
         }
         return copy;
+    }
+
+    /** Whether the widget of a signature shows something: a stamp without an appearance is drawn as a viewer likes. */
+    private boolean hasPicture(PdfDictionary widget) {
+        PdfReader reader = tree.reader;
+        return reader.resolve(widget.get("AP")) instanceof PdfDictionary look && reader.resolve(look.get("N")) instanceof PdfStream;
     }
 
     private List<PdfReference> references(Collection<Integer> nodes) {

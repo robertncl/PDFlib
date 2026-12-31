@@ -124,6 +124,35 @@ class AssemblerFormsTest {
         assertEquals(signed.getAnnotations(0).size(), reader.getAnnotations(0).size());
     }
 
+    /** Some viewers do not draw a widget that has no field, so it becomes a stamp if it has an appearance. */
+    @Test
+    void thePictureOfASignature() throws Exception {
+        String sig = "/V<</Type/Sig/Filter/Adobe.PPKLite/Contents<00>/ByteRange[0 0 0 0]>>";
+        String widget = "<</Type/Annot/Subtype/Widget/Rect[9 9 99 30]/F 132/DA(/Helv 0 Tf)/MK<</BG[1]>>";
+        SharedObjectsTest.Pdf pdf = new SharedObjectsTest.Pdf();
+        pdf.catalog = "/AcroForm<</Fields[20 0 R 21 0 R 22 0 R 24 0 R]>>";
+        pdf.page = "/Annots[20 0 R 21 0 R 23 0 R 24 0 R]";
+        pdf.put(20, widget + "/FT/Sig/T(a)" + sig + "/AP<</N 30 0 R>>>>").put(21, widget + "/FT/Sig/T(b)" + sig + ">>");
+        pdf.put(22, "<</FT/Sig/T(c)" + sig + "/Kids[23 0 R]>>").put(23, widget + "/Parent 22 0 R/AP<</N 30 0 R>>>>");
+        pdf.put(24, widget + "/FT/Sig/T(d)/AP<</N 30 0 R>>>>");
+        pdf.put(30, SharedObjectsTest.stream("/Subtype/Form/BBox[0 0 9 9]", "0 0 9 9 re f"));
+        PdfReader source = new PdfReader(pdf.bytes());
+        Editor editor = new Editor(new PdfReader(new SharedObjectsTest.Pdf().bytes()));
+        editor.insertPages(0, source);
+        byte[] merged = Assembler.merge(List.of(source), null);
+        for (byte[] data : List.of(merged, Assembler.split(source, 1).get(0), editor.toBytes())) {
+            PdfReader reader = new PdfReader(data);
+            assertEquals(List.of("Stamp", "Widget", "Stamp", "Widget"),
+                    reader.getAnnotations(0).stream().map(Annotation::subtype).toList());
+            PdfArray annots = (PdfArray) reader.resolve(reader.getPages().get(0).get("Annots"));
+            PdfDictionary first = (PdfDictionary) reader.resolve(annots.get(0));
+            assertEquals(List.of("AP", "F", "Rect", "Subtype", "Type"), first.keySet().stream().sorted().toList());
+            assertEquals(List.of("d"), reader.getFields().stream().map(FormField::name).toList());
+            assertTrue(reader.getSignatures().isEmpty());
+        }
+        assertEquals("da7ee5b198346fcbb0b22e88d5b1ee628142f088dd481b4115e1535dd5db2bc5", SignatureTest.sha256(merged));
+    }
+
     @Test
     void buttonsThatLoseWidgetsDoNotCopyWhatTheyShare() {
         String look = "<</N<</0 7 0 R/Off 7 0 R>>";

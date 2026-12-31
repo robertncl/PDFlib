@@ -10,7 +10,7 @@ import pytest
 
 from pdflib import Assembler, Document, Editor, PdfReader, Signer, merge, split
 from pdflib.objects import PdfDictionary
-from test_shared_objects import pdf, refs
+from test_shared_objects import pdf, refs, stream
 from test_signatures import CERTS, KEY, TIME, contract
 
 DATA = Path(__file__).resolve().parents[2] / "testdata"
@@ -193,3 +193,23 @@ def test_splitting_a_large_form_is_quick():
     parts = split(reader)
     assert time.perf_counter() - start < 10
     assert len(parts) == 500 and len(PdfReader(parts[7]).fields()) == 40
+
+
+def test_the_picture_of_a_signature():
+    """Some viewers do not draw a widget that has no field, so it becomes a stamp if it has an appearance."""
+    sig = "/V<</Type/Sig/Filter/Adobe.PPKLite/Contents<00>/ByteRange[0 0 0 0]>>"
+    widget = "<</Type/Annot/Subtype/Widget/Rect[9 9 99 30]/F 132/DA(/Helv 0 Tf)/MK<</BG[1]>>"
+    source = PdfReader(pdf({
+        20: f"{widget}/FT/Sig/T(a){sig}/AP<</N 30 0 R>>>>", 21: f"{widget}/FT/Sig/T(b){sig}>>",
+        22: f"<</FT/Sig/T(c){sig}/Kids[23 0 R]>>", 23: f"{widget}/Parent 22 0 R/AP<</N 30 0 R>>>>",
+        24: f"{widget}/FT/Sig/T(d)/AP<</N 30 0 R>>>>", 30: stream("/Subtype/Form/BBox[0 0 9 9]", "0 0 9 9 re f")},
+        "/AcroForm<</Fields[20 0 R 21 0 R 22 0 R 24 0 R]>>", page="/Annots[20 0 R 21 0 R 23 0 R 24 0 R]"))
+    editor = Editor(PdfReader(pdf({})))
+    editor.insert_pages(0, source)
+    for data in (merge([source]), split(source, 1)[0], editor.to_bytes()):
+        reader = PdfReader(data)
+        assert [a.subtype for a in reader.annotations(0)] == ["Stamp", "Widget", "Stamp", "Widget"]
+        first = reader.resolve(reader.resolve(reader.pages[0]["Annots"])[0])
+        assert sorted(first) == ["AP", "F", "Rect", "Subtype", "Type"]
+        assert [f.name for f in reader.fields()] == ["d"] and not reader.signatures()
+    assert hashlib.sha256(merge([source])).hexdigest() == "da7ee5b198346fcbb0b22e88d5b1ee628142f088dd481b4115e1535dd5db2bc5"
