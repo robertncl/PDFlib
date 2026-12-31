@@ -77,6 +77,14 @@ def test_of_inserted_pages():
     assert hashlib.sha256(data).hexdigest() == "1db44c6c371b3d307315de8a7c2e87584be48882c184f74e7d373b3d29623259"
 
 
+def test_values_that_are_streams():
+    """A long text can be a stream (7.9.3)."""
+    fields = [("/FT/Tx/T(x)/V 91 0 R", ""), ("/FT/Ch/Ff 131072/T(c)/Opt[[(a)(One)][(b)(Two)]]/V 92 0 R", ""), ("/FT/Tx/Parent 80 0 R", "")]
+    data = flattened(form(fields, {91: stream("", "Streamed"), 92: stream("", "b")}))
+    assert PdfReader(data).extract_text(0).split() == ["Inherited", "Streamed", "Two"]
+    assert hashlib.sha256(data).hexdigest() == "fe61fcc2ef0c1262eaa8459477c85e8b97ffd7878dc7938bf09d837b225cee2e"
+
+
 def test_a_field_filled_in_the_same_edit():
     editor = Editor(form())
     editor.set_field("plain", "New value")

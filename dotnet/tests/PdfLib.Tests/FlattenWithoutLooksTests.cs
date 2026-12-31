@@ -104,6 +104,17 @@ public class FlattenWithoutLooksTests
         Assert.Equal("1db44c6c371b3d307315de8a7c2e87584be48882c184f74e7d373b3d29623259", Sha256(data));
     }
 
+    /// <summary>A long text can be a stream (7.9.3).</summary>
+    [Fact]
+    public void ValuesThatAreStreams()
+    {
+        byte[] data = Flattened(Form(new[]
+        {
+            ("/FT/Tx/T(x)/V 91 0 R", ""), ("/FT/Ch/Ff 131072/T(c)/Opt[[(a)(One)][(b)(Two)]]/V 92 0 R", ""), ("/FT/Tx/Parent 80 0 R", ""),
+        }, new Dictionary<int, string> { [91] = Stream("", "Streamed"), [92] = Stream("", "b") }));
+        Assert.Equal("fe61fcc2ef0c1262eaa8459477c85e8b97ffd7878dc7938bf09d837b225cee2e", Sha256(data));
+    }
+
     [Fact]
     public void AFieldFilledInTheSameEdit()
     {
