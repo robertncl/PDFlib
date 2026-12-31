@@ -160,7 +160,7 @@ internal sealed class StructureReader
                 attributes.Add(value);
             }
         }
-        return new StructureElement(name, Role(name), Text(d.Get("T")), Text(d.Get("Alt")), Text(d.Get("ActualText")),
+        return new StructureElement(PdfName.Text(name), PdfName.Text(Role(name)), Text(d.Get("T")), Text(d.Get("Alt")), Text(d.Get("ActualText")),
             language, Text(d.Get("ID")), attributes, Kids(d.Get("K"), PageOf(d.Get("Pg"), page), language, depth + 1));
     }
 

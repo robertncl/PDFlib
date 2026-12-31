@@ -226,7 +226,7 @@ final class FontProgram {
 
     private void nameCode(long code, String name) {
         if (code >= 0 && code <= 255 && name.startsWith("/") && name.length() <= 1 + MAX_NAME) {
-            codeNames[(int) code] = name.substring(1);
+            codeNames[(int) code] = PdfName.decode(name.substring(1).getBytes(StandardCharsets.ISO_8859_1));
             size += 100;
         }
     }
@@ -413,7 +413,8 @@ final class FontProgram {
             try {
                 long[] item = indexItem(strings, 0, number - EncodingData.CFF_NAMES.length);
                 int length = (int) (item[1] - item[0]);
-                return length <= MAX_NAME ? new String(strings, (int) item[0], length, StandardCharsets.ISO_8859_1) : null;
+                return length <= MAX_NAME
+                        ? PdfName.decode(Arrays.copyOfRange(strings, (int) item[0], (int) item[1])) : null;
             } catch (Damaged e) {
                 return null;
             }
@@ -641,7 +642,7 @@ final class FontProgram {
                 }
                 int start = places[i] + 1;
                 int end = Math.min(start + (table[places[i]] & 0xFF), table.length);
-                return new String(table, start, end - start, StandardCharsets.ISO_8859_1);
+                return PdfName.decode(Arrays.copyOfRange(table, start, end));
             } catch (Damaged e) {
                 return null;
             }

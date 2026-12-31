@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING, Iterator, Sequence
 from ._encodings import CFF_NAMES, ENCODINGS, MAC_NAMES
 from ._glyph_names import glyph_text
 from .errors import PdfError
-from .objects import PdfStream
+from .objects import PdfStream, decode_name
 
 if TYPE_CHECKING:
     from .reader import PdfReader
@@ -146,7 +146,7 @@ class Program:
 
     def _name_code(self, code: int, name: bytes) -> None:
         if 0 <= code <= 255 and name[:1] == b"/" and len(name) <= 1 + _MAX_NAME:
-            self._code_names[code] = name[1:].decode("latin-1")
+            self._code_names[code] = decode_name(name[1:])
             self.size += 100
 
     # -- CFF -------------------------------------------------------------------------
@@ -378,7 +378,7 @@ class _CffNames:
             start, end = _index_item(self._strings, 0, number - len(CFF_NAMES))
         except _Damaged:
             return None
-        return self._strings[start:end].decode("latin-1") if end - start <= _MAX_NAME else None
+        return decode_name(self._strings[start:end]) if end - start <= _MAX_NAME else None
 
 
 # -- TrueType ----------------------------------------------------------------------------
@@ -443,7 +443,7 @@ class _PostNames:
         if i - len(MAC_NAMES) >= self.count:
             return None
         place = self._places[i - len(MAC_NAMES)]
-        return self._table[place + 1 : place + 1 + self._table[place]].decode("latin-1")
+        return decode_name(self._table[place + 1 : place + 1 + self._table[place]])
 
 
 class Programs:

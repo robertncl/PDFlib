@@ -238,7 +238,7 @@ internal sealed class FontProgram
     {
         if (code is >= 0 and <= 255 && name.StartsWith('/') && name.Length <= 1 + MaxName)
         {
-            _codeNames[(int)code] = name[1..];
+            _codeNames[(int)code] = PdfName.Decode(Encoding.Latin1.GetBytes(name[1..]));
             _size += 100;
         }
     }
@@ -454,7 +454,7 @@ internal sealed class FontProgram
                 return EncodingData.CffNames[number];
             }
             return Strings.Length > 2 && TryIndexItem(Strings, 0, number - EncodingData.CffNames.Length) is var (first, end)
-                && end - first <= MaxName ? Encoding.Latin1.GetString(Strings, (int)first, (int)(end - first)) : null;
+                && end - first <= MaxName ? PdfName.Decode(Strings.AsSpan((int)first, (int)(end - first))) : null;
         }
     }
 
@@ -705,7 +705,7 @@ internal sealed class FontProgram
                 return null;
             }
             int start = _places[i] + 1;
-            return Encoding.Latin1.GetString(Table, start, Math.Min(Table[start - 1], Table.Length - start));
+            return PdfName.Decode(Table.AsSpan(start, Math.Min(Table[start - 1], Table.Length - start)));
         }
     }
 

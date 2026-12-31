@@ -251,7 +251,7 @@ internal static class Forms
     private static string? ValueText(PdfObject? obj) => obj switch
     {
         PdfString s => s.ToText(),
-        PdfName n => n.Value,
+        PdfName n => PdfName.Text(n.Value),
         _ => null,
     };
 
@@ -259,6 +259,7 @@ internal static class Forms
     private static PdfDictionary? Looks(PdfReader reader, Widget widget) =>
         reader.Resolve(widget.Dictionary.Get("AP")) is PdfDictionary ap ? reader.Resolve(ap.Get("N")) as PdfDictionary : null;
 
+    /// <summary>The names of the states of a button's widgets other than Off, or the first <paramref name="limit"/> of them.</summary>
     internal static List<string> OnStates(PdfReader reader, IEnumerable<Widget> widgets, int limit = int.MaxValue)
     {
         var states = new List<string>();
@@ -276,6 +277,20 @@ internal static class Forms
             }
         }
         return states;
+    }
+
+    /// <summary>The names that <paramref name="text"/> may stand for: itself, or the one whose bytes are not UTF-8 and is shown so.</summary>
+    private static List<string> StateNames(string text)
+    {
+        if (text.All(c => c <= 0xFF))
+        {
+            string name = PdfName.Decode(Encoding.Latin1.GetBytes(text));
+            if (name != text && PdfName.Text(name) == text)
+            {
+                return new List<string> { text, name };
+            }
+        }
+        return new List<string> { text };
     }
 
     /// <summary>A choice field's options as (export value, shown text).</summary>
@@ -337,12 +352,12 @@ internal static class Forms
                 {
                     if (!statesOf.TryGetValue(looks, out options))
                     {
-                        statesOf[looks] = options = OnStates(reader, node.Widgets);
+                        statesOf[looks] = options = OnStates(reader, node.Widgets).ConvertAll(PdfName.Text);
                     }
                 }
                 else if (states < MaxStates)
                 {
-                    options = OnStates(reader, node.Widgets);
+                    options = OnStates(reader, node.Widgets).ConvertAll(PdfName.Text);
                     states += options.Count;
                 }
             }
@@ -1119,7 +1134,7 @@ internal static class Forms
             string token = tokens[i];
             if (token == "Tf" && i >= 2 && tokens[i - 2].StartsWith('/') && Number.IsMatch(tokens[i - 1]))
             {
-                fontName = tokens[i - 2][1..];
+                fontName = FormTree.NameOf(tokens[i - 2]);
                 size = Math.Abs(double.Parse(tokens[i - 1], System.Globalization.CultureInfo.InvariantCulture));
             }
             else if (token is "g" or "rg" or "k")
@@ -1337,11 +1352,13 @@ internal static class Forms
                 string text => text,
                 _ => throw new ArgumentException("a check box or radio button takes a bool or the name of a state"),
             };
-            var widgetStates = node.Widgets
-                .Select(w => new PdfName(Looks(reader, w) is PdfDictionary looks && looks.ContainsKey(state) ? state : "Off")).ToList();
-            if (value is string && state != "Off" && !widgetStates.Exists(s => s.Value == state))
+            List<string> names = StateNames(state);
+            var own = node.Widgets
+                .Select(w => Looks(reader, w) is PdfDictionary looks ? names.Find(looks.ContainsKey) : null).ToList();
+            string? shownState = own.Find(s => s is not null);
+            if (value is string && state != "Off" && shownState is null)
             {
-                List<string> states = OnStates(reader, node.Widgets, 21);
+                List<string> states = OnStates(reader, node.Widgets, 21).ConvertAll(PdfName.Text);
                 if (states.Count > 20)
                 {
                     states[20] = "...";
@@ -1349,7 +1366,7 @@ internal static class Forms
                 throw new ArgumentException(
                     $"field '{node.Name}' has no state '{value}'; it has: {string.Join(", ", states.Append("Off"))}");
             }
-            return new Fill(node, new PdfName(state), widgetStates, null, null, null, Array.Empty<int>());
+            return new Fill(node, new PdfName(shownState ?? state), own.ConvertAll(s => new PdfName(s ?? "Off")), null, null, null, Array.Empty<int>());
         }
         if (kind is not ("text" or "combo" or "list"))
         {

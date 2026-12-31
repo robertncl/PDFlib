@@ -41,7 +41,7 @@ public record Annotation(String subtype, double[] rect, String contents, String 
             if (!(reader.resolve(item) instanceof PdfDictionary d)) {
                 continue;
             }
-            String subtype = reader.resolve(d.get("Subtype")) instanceof PdfName n ? n.getValue() : "";
+            String subtype = reader.resolve(d.get("Subtype")) instanceof PdfName n ? PdfName.text(n.getValue()) : "";
             double[] rect = numbers(reader, d.get("Rect"));
             if (rect != null && rect.length == 4) {
                 rect = new double[] {Math.min(rect[0], rect[2]), Math.min(rect[1], rect[3]),
