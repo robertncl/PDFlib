@@ -63,7 +63,7 @@ from . import layers as _layers
 from .layers import Layer
 from .objects import (
     NULL, PdfArray, PdfBoolean, PdfDictionary, PdfInteger, PdfName, PdfNull, PdfObject, PdfReal, PdfReference,
-    PdfStream, PdfString, to_pdf,
+    PdfStream, PdfString, encode_name, to_pdf,
 )
 from .content import _num
 from .structure import StructureEdit, Tagging, TreeEdit, _Element, _Place, check_open, file_roles, next_key, place
@@ -131,7 +131,7 @@ _PLAIN = frozenset((PdfInteger, PdfReal, PdfReference, PdfBoolean, PdfNull))  # 
 
 
 def _hundreds(name: str) -> int:
-    return len(name.encode("utf-8")) // 100 if len(name) >= 25 else 0
+    return len(encode_name(name)) // 100 if len(name) >= 25 else 0
 
 
 def _inherited(reader: PdfReader, page: PdfDictionary, key: str) -> PdfObject:

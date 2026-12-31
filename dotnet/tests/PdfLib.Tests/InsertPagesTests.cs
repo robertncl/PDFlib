@@ -59,8 +59,8 @@ public class InsertPagesTests
     [Theory]
     [InlineData("fields", "b9e059c4ef99d94d6777359e12e77a0c65410b3ff3a77b11afb5d40f2a635500",
         "0f80a09d404bce38dc7960869bc3fffd9bd7ac340b9c64c2c246c569dd407abb")]
-    [InlineData("flat", "21b67bd0141ca6db8e41b211ab156993fa15815899f2ccd01fd69bdd28c78318",
-        "39b5d8ff87a800abbdae10f542adf1e2407e98697ea4a3b9523be2ef6a076d1e")]
+    [InlineData("flat", "577bf5023b4001c7b84d1f101278f8b7448f76514d2fc4c5533ab86929e01912",
+        "850689cd054c40094a33213566538c56d46c6ebe1f38acb43134ce98c889b193")]
     [InlineData("tagged", "cc5f3c9d9296250577f5a443fc8f856e069afeb28ed5fd86dad1f410172d798a",
         "f80c87b92d95ba224d276e4fcfa257e9fd5b5c24f232598ffa0236dbe078cb9c")]
     [InlineData("own", "9062d0af5db8a462ba5b0544b077c3fd5200723bffda139114e2dd584510c8aa",

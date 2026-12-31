@@ -283,9 +283,11 @@ final class Navigation {
             if (name == null) {
                 name = entry.key() instanceof PdfString key ? key.toText() : "";
             }
-            String mimeType = reader.resolve(stream.getDictionary().get("Subtype")) instanceof PdfName s ? s.getValue() : null;
+            String mimeType = reader.resolve(stream.getDictionary().get("Subtype")) instanceof PdfName s
+                    ? PdfName.text(s.getValue()) : null;
             String description = reader.resolve(spec.get("Desc")) instanceof PdfString d ? d.toText() : null;
-            String relationship = reader.resolve(spec.get("AFRelationship")) instanceof PdfName r ? r.getValue() : null;
+            String relationship = reader.resolve(spec.get("AFRelationship")) instanceof PdfName r
+                    ? PdfName.text(r.getValue()) : null;
             byte[] data = decoded.get(stream);
             if (data == null) {
                 data = reader.decodeStream(stream);

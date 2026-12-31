@@ -101,7 +101,7 @@ def test_names():
     assert parse(b"/A#42") == PdfName("AB")
     assert parse(b"/") == PdfName("")
     assert parse(b"/Caf#C3#A9") == PdfName("Café")
-    assert parse(b"/Caf#E9") == PdfName("Café")  # not UTF-8: bytes kept as Latin-1
+    assert parse(b"/Caf#E9") == PdfName("Caf\udce9")  # not UTF-8: the byte is kept
     assert parse(b"/A#4") == PdfName("A#4")  # an incomplete escape is kept literally
 
 

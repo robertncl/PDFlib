@@ -37,6 +37,7 @@ from .objects import (
     PdfReference,
     PdfStream,
     PdfString,
+    name_text,
 )
 
 if TYPE_CHECKING:
@@ -314,7 +315,7 @@ def read_attachments(reader: "PdfReader") -> list[Attachment]:
             decoded[id(stream)] = (stream, reader.decode_stream(stream))
         data = decoded[id(stream)][1]
         out.append(Attachment(name, data,
-                              subtype.value if isinstance(subtype, PdfName) else None,
+                              name_text(subtype.value) if isinstance(subtype, PdfName) else None,
                               description.to_text() if isinstance(description, PdfString) else None,
-                              relationship.value if isinstance(relationship, PdfName) else None))
+                              name_text(relationship.value) if isinstance(relationship, PdfName) else None))
     return out

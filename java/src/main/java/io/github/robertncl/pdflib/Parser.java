@@ -1,8 +1,5 @@
 package io.github.robertncl.pdflib;
 
-import java.nio.ByteBuffer;
-import java.nio.charset.CharacterCodingException;
-import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.function.Function;
@@ -444,20 +441,7 @@ public final class Parser {
         if (nullByte) {
             throw new PdfSyntaxException("a name cannot contain a null byte (#00)", start);
         }
-        return new PdfName(decodeName(Arrays.copyOf(raw, length)));
-    }
-
-    /** Names are byte sequences, normally UTF-8. Other bytes are kept as Latin-1. */
-    static String decodeName(byte[] raw) {
-        try {
-            return StandardCharsets.UTF_8.newDecoder()
-                    .onMalformedInput(CodingErrorAction.REPORT)
-                    .onUnmappableCharacter(CodingErrorAction.REPORT)
-                    .decode(ByteBuffer.wrap(raw))
-                    .toString();
-        } catch (CharacterCodingException e) {
-            return new String(raw, StandardCharsets.ISO_8859_1);
-        }
+        return new PdfName(PdfName.decode(Arrays.copyOf(raw, length)));
     }
 
     private PdfString parseLiteralString() {
