@@ -585,7 +585,9 @@ public sealed class Editor : IPageOwner
     /// <summary>
     /// Draws every form field into its page as it looks now, with the values set by
     /// <see cref="SetField(string, string)"/>, and removes the form: the result can no longer be
-    /// filled in. Hidden widgets are dropped.
+    /// filled in. Hidden widgets are dropped. A field that has no appearance in the file is drawn
+    /// from its value, as SetField would draw it; saving then throws an ArgumentException if the
+    /// standard fonts cannot show such a value.
     /// </summary>
     public void FlattenFields() => _flatten = true;
 
@@ -1017,7 +1019,7 @@ public sealed class Editor : IPageOwner
         if (_flatten) // their fields are only shown, then drawn into the pages like the others
         {
             Dictionary<Inserter.Insertion, Inserter.Insertion> without = copied.Select(page => page.Insertion).Distinct()
-                .ToDictionary(insertion => insertion, insertion => insertion.WithoutForms());
+                .ToDictionary(insertion => insertion, insertion => insertion.Flattened());
             copied = copied.Select(page => page with { Insertion = without[page.Insertion] }).ToList();
         }
         var kept = new Dictionary<int, int>();
@@ -1181,6 +1183,7 @@ public sealed class Editor : IPageOwner
         var redactors = new Dictionary<int, Redactor.Traces>(); // of the redacted pages, by object number
         var removed = new HashSet<int>(); // the annotations removed from them
         var copies = new Copies();
+        var looks = new FieldLooks(Reader, c.Add);
         foreach (EditPage page in changed)
         {
             bool isCopy = page.Inserted is not null;
@@ -1194,7 +1197,7 @@ public sealed class Editor : IPageOwner
             var draws = new List<Forms.Draw>();
             if (page.Flatten)
             {
-                annots = Forms.FlattenPage(Current, annots, c.Add, draws);
+                annots = Forms.FlattenPage(Current, annots, c.Add, looks, draws);
             }
             if (page.Redactions.Count > 0)
             {

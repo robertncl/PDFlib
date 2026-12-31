@@ -586,7 +586,9 @@ public final class Editor implements PageOwner {
     /**
      * Draws every form field into its page as it looks now, with the values set by
      * {@link #setField}, and removes the form: the result can no longer be filled in. Hidden
-     * widgets are dropped.
+     * widgets are dropped. A field that has no appearance in the file is drawn from its value, as
+     * {@link #setField} would draw it; saving then throws an IllegalArgumentException if the
+     * standard fonts cannot show such a value.
      */
     public void flattenFields() {
         flatten = true;
@@ -896,7 +898,7 @@ public final class Editor implements PageOwner {
         if (flatten) { // their fields are only shown, then drawn into the pages like the others
             Map<Inserter.Insertion, Inserter.Insertion> without = new HashMap<>();
             pages = copied.stream().map(page -> new Inserter.Copied(page.place(), page.target(),
-                    without.computeIfAbsent(page.insertion(), old -> new Inserter.Insertion(old.reader, old.bookmarks, false, old.tags)),
+                    without.computeIfAbsent(page.insertion(), old -> old.flattened()),
                     page.index())).toList();
         }
         Map<Integer, Integer> kept = new LinkedHashMap<>();
@@ -1077,6 +1079,7 @@ public final class Editor implements PageOwner {
         Map<Integer, Redactor.Traces> redactors = new LinkedHashMap<>(); // of the redacted pages, by object number
         Set<Integer> removed = new HashSet<>(); // the annotations removed from them
         Copies copies = new Copies();
+        FieldLooks looks = new FieldLooks(reader, c::add);
         for (EditPage page : changed) {
             PdfDictionary d = new PdfDictionary((page.inserted == null ? page.dictionary()
                     : (PdfDictionary) current.apply(page.ref())).entries());
@@ -1087,7 +1090,7 @@ public final class Editor implements PageOwner {
             }
             List<Forms.Draw> draws = new ArrayList<>();
             if (page.flatten) {
-                annots = Forms.flattenPage(current, annots, c::add, draws);
+                annots = Forms.flattenPage(current, annots, c::add, looks, draws);
             }
             if (!page.redactions.isEmpty()) {
                 annots = redact(page, d, annots, c, current, copies, redactors, removed);
