@@ -387,7 +387,7 @@ internal static class Signatures
 
         internal SignatureInfo Check(string name, PdfDictionary d)
         {
-            string sub = _reader.Resolve(d.Get("SubFilter")) is PdfName n ? n.Value : "";
+            string sub = _reader.Resolve(d.Get("SubFilter")) is PdfName n ? PdfName.Text(n.Value) : "";
             string? timeText = OptionalText(_reader, d, "M");
             var ranges = new List<long>();
             int count = 0;

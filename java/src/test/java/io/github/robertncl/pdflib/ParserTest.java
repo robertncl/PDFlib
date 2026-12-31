@@ -105,7 +105,7 @@ class ParserTest {
         assertEquals(new PdfName("AB"), parse("/A#42"));
         assertEquals(new PdfName(""), parse("/"));
         assertEquals(new PdfName("Café"), parse("/Caf#C3#A9"));
-        assertEquals(new PdfName("Café"), parse("/Caf#E9")); // not UTF-8: bytes kept as Latin-1
+        assertEquals(new PdfName("Caf\udce9"), parse("/Caf#E9")); // not UTF-8: the byte is kept
         assertEquals(new PdfName("A#4"), parse("/A#4"));
     }
 

@@ -20,7 +20,7 @@ from .content import ContentBuilder, _num
 from .fonts import StandardFont
 from ._shaping import TextLine
 from .objects import (PdfArray, PdfDictionary, PdfInteger, PdfName, PdfObject, PdfReal, PdfReference, PdfStream,
-                      PdfString)
+                      PdfString, name_text)
 
 from .truetype import TrueTypeFont
 
@@ -428,7 +428,7 @@ def read_annotations(reader: "PdfReader", index: int) -> list[Annotation]:
             continue
         subtype = reader.resolve(d.get("Subtype"))
         out.append(Annotation(
-            subtype=subtype.value if isinstance(subtype, PdfName) else "",
+            subtype=name_text(subtype.value) if isinstance(subtype, PdfName) else "",
             rect=_rect(reader, d.get("Rect")),
             contents=_text(reader, d.get("Contents")),
             author=_text(reader, d.get("T")),

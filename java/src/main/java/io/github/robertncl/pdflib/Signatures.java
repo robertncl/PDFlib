@@ -352,7 +352,7 @@ final class Signatures {
         }
 
         SignatureInfo check(String name, PdfDictionary d) {
-            String sub = reader.resolve(d.get("SubFilter")) instanceof PdfName n ? n.getValue() : "";
+            String sub = reader.resolve(d.get("SubFilter")) instanceof PdfName n ? PdfName.text(n.getValue()) : "";
             String timeText = optionalText(reader, d, "M");
             List<Long> numbers = new ArrayList<>();
             int count = 0;

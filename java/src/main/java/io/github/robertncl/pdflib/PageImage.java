@@ -1,7 +1,6 @@
 package io.github.robertncl.pdflib;
 
 import java.io.ByteArrayOutputStream;
-import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -122,16 +121,16 @@ public record PageImage(String name, int width, int height, int bitsPerComponent
             if (!image && !new PdfName("Form").equals(subtype)) {
                 continue;
             }
-            long size = prefixBytes + name.getBytes(StandardCharsets.UTF_8).length;
+            long size = prefixBytes + PdfName.encode(name).length;
             lookups.names += size;
             if (lookups.names > MAX_NAME_BYTES) {
                 return;
             }
             if (image) {
-                out.add(image(reader, prefix + name, stream, lookups, decode));
+                out.add(image(reader, prefix + PdfName.text(name), stream, lookups, decode));
                 lookups.check();
             } else {
-                walk(reader, stream.getDictionary().get("Resources"), prefix + name + "/", size, seen, depth + 1, out,
+                walk(reader, stream.getDictionary().get("Resources"), prefix + PdfName.text(name) + "/", size, seen, depth + 1, out,
                         lookups, decode);
             }
         }

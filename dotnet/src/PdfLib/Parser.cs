@@ -18,7 +18,6 @@ public sealed class Parser
     /// <summary>Arrays and dictionaries nested deeper than this are rejected, so hostile input cannot exhaust the stack.</summary>
     public const int MaxDepth = 256;
 
-    private static readonly UTF8Encoding StrictUtf8 = new(false, true);
     private static readonly byte[] EndStream = Encoding.ASCII.GetBytes("endstream");
 
     private readonly byte[] _data;
@@ -433,20 +432,7 @@ public sealed class Parser
         {
             throw new PdfSyntaxException("a name cannot contain a null byte (#00)", start);
         }
-        return new PdfName(DecodeName(raw.ToArray()));
-    }
-
-    /// <summary>Names are byte sequences, normally UTF-8. Other bytes are kept as Latin-1.</summary>
-    internal static string DecodeName(byte[] raw)
-    {
-        try
-        {
-            return StrictUtf8.GetString(raw);
-        }
-        catch (DecoderFallbackException)
-        {
-            return Encoding.Latin1.GetString(raw);
-        }
+        return new PdfName(PdfName.Decode(raw.ToArray()));
     }
 
     private PdfString ParseLiteralString()

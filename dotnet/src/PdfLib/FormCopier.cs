@@ -125,7 +125,8 @@ internal sealed class FormTree
         return name;
     }
 
-    private static string? NameOf(string token)
+    /// <summary>The name a word of a default appearance string is.</summary>
+    internal static string? NameOf(string token)
     {
         try
         {

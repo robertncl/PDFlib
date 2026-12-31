@@ -16,8 +16,8 @@ from itertools import islice
 from typing import Iterator
 
 from .errors import PdfError, PdfSyntaxError
-from .objects import PdfArray, PdfDictionary, PdfInteger, PdfName, PdfObject, PdfReal, PdfString
-from .parser import _OUT_OF_RANGE, Parser, _decode_name, _parse_number
+from .objects import PdfArray, PdfDictionary, PdfInteger, PdfName, PdfObject, PdfReal, PdfString, decode_name
+from .parser import _OUT_OF_RANGE, Parser, _parse_number
 
 #: The most objects before one operator, with those in arrays and dictionaries, and
 #: with what else is read piece by piece: escapes and parentheses in strings and
@@ -106,7 +106,7 @@ def operations(data: bytes) -> Iterator[tuple[str, list[PdfObject], int, int, in
                     parser.pos = token.start()
                     obj = parser.parse_object()
             elif kind == _NAME:
-                obj = PdfName(_decode_name(token[6]))
+                obj = PdfName(decode_name(token[6]))
             elif kind == _OPEN and items is None:
                 items, opened, within = [], token.start(), 0
                 continue

@@ -472,9 +472,9 @@ internal static class Navigation
                 }
             }
             name ??= key is PdfString k ? k.ToText() : "";
-            string? mimeType = reader.Resolve(stream.Dictionary.Get("Subtype")) is PdfName s ? s.Value : null;
+            string? mimeType = reader.Resolve(stream.Dictionary.Get("Subtype")) is PdfName s ? PdfName.Text(s.Value) : null;
             string? description = reader.Resolve(spec.Get("Desc")) is PdfString d ? d.ToText() : null;
-            string? relationship = reader.Resolve(spec.Get("AFRelationship")) is PdfName r ? r.Value : null;
+            string? relationship = reader.Resolve(spec.Get("AFRelationship")) is PdfName r ? PdfName.Text(r.Value) : null;
             if (!decoded.TryGetValue(stream, out byte[]? data))
             {
                 data = reader.DecodeStream(stream);

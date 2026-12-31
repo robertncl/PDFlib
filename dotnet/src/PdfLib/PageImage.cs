@@ -134,7 +134,7 @@ public sealed record PageImage(string Name, int Width, int Height, int BitsPerCo
             {
                 continue;
             }
-            long size = prefixBytes + Encoding.UTF8.GetByteCount(name);
+            long size = prefixBytes + PdfName.Encode(name).Length;
             lookups.NameBytes += size;
             if (lookups.NameBytes > MaxNameBytes)
             {
@@ -142,12 +142,12 @@ public sealed record PageImage(string Name, int Width, int Height, int BitsPerCo
             }
             if (image)
             {
-                output.Add(Image(reader, prefix + name, stream, lookups, decode));
+                output.Add(Image(reader, prefix + PdfName.Text(name), stream, lookups, decode));
                 lookups.Check();
             }
             else
             {
-                Walk(reader, stream.Dictionary.Get("Resources"), prefix + name + "/", size, seen, depth + 1, output, lookups,
+                Walk(reader, stream.Dictionary.Get("Resources"), prefix + PdfName.Text(name) + "/", size, seen, depth + 1, output, lookups,
                     decode);
             }
         }
