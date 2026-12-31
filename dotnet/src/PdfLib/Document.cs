@@ -27,6 +27,8 @@ internal interface IPageOwner
 public class Page
 {
     private readonly IPageOwner _document;
+    private PdfAction? _onOpen;
+    private PdfAction? _onClose;
     private readonly List<KeyValuePair<string, Font>> _fonts = new(); // resource name -> font
     private readonly List<KeyValuePair<string, Image>> _images = new(); // resource name -> image
     private readonly List<Link> _links = new();
@@ -105,8 +107,8 @@ public class Page
         }
     }
 
-    /// <summary>A link annotation (12.5.6.5): a URI, or a page of the document and the top of the view.</summary>
-    internal sealed record Link(double[] Rect, string? Uri, Page? Target, double? Top, string? Contents,
+    /// <summary>A link annotation (12.5.6.5): an action, or a page of the document and the top of the view.</summary>
+    internal sealed record Link(double[] Rect, PdfAction? Action, Page? Target, double? Top, string? Contents,
         Layer? Layer = null, Structure.Place? Place = null);
 
     internal Page(IPageOwner document, double width, double height)
@@ -360,11 +362,33 @@ public class Page
     /// </remarks>
     public void AddLink(double x, double y, double width, double height, string uri, string? contents = null)
     {
-        if (string.IsNullOrEmpty(uri) || uri.Any(c => c < 0x20 || c > 0x7E))
-        {
-            throw new ArgumentException("a link's URI is printable ASCII; percent-encode other characters", nameof(uri));
-        }
-        AddLink(new Link(LinkRect(x, y, width, height), uri, null, null, contents));
+        AddActionLink(x, y, width, height, PdfAction.Uri(uri), contents);
+    }
+
+    /// <summary>
+    /// Makes the rectangle with its lower left corner at (x, y) a link that does <paramref name="action"/> when it is
+    /// clicked. <paramref name="contents"/> describes the link, as in
+    /// <see cref="AddLink(double, double, double, double, string, string?)"/>.
+    /// </summary>
+    public void AddActionLink(double x, double y, double width, double height, PdfAction action, string? contents = null)
+    {
+        ArgumentNullException.ThrowIfNull(action);
+        PdfAction.Check(action, _document);
+        AddLink(new Link(LinkRect(x, y, width, height), action, null, null, contents));
+    }
+
+    /// <summary>What happens when a viewer opens the page (12.6.3), or null.</summary>
+    public PdfAction? OnOpen
+    {
+        get => _onOpen;
+        set => _onOpen = PdfAction.Check(value, _document);
+    }
+
+    /// <summary>What happens when a viewer goes from the page to another one, or null.</summary>
+    public PdfAction? OnClose
+    {
+        get => _onClose;
+        set => _onClose = PdfAction.Check(value, _document);
     }
 
     /// <summary>
@@ -1383,6 +1407,7 @@ public sealed class Document : IPageOwner
     private readonly SortedDictionary<int, Navigation.Label> _labels = new(); // by first page
     private readonly List<Navigation.NewFile> _files = new();
     private readonly List<Layer> _layers = new();
+    private readonly PdfAction.Acting _actions = new();
     private readonly List<List<Layer>> _radioGroups = new();
     private string? _pageLayout;
     private string? _pageMode;
@@ -1546,13 +1571,60 @@ public sealed class Document : IPageOwner
     /// <summary>
     /// Adds a top-level bookmark that opens <paramref name="page"/> of this document (with
     /// <paramref name="top"/>, at that height; otherwise the whole page). Add entries under it with
-    /// <see cref="Bookmark.Add"/>; <paramref name="open"/> says whether they show at first.
+    /// <see cref="Bookmark.Add(string, Page, double?, bool)"/>; <paramref name="open"/> says whether they show at first.
     /// </summary>
     public Bookmark AddBookmark(string title, Page page, double? top = null, bool open = true)
     {
         var bookmark = new Bookmark(this, title, page, top, open);
         _bookmarks.Add(bookmark);
         return bookmark;
+    }
+
+    /// <summary>
+    /// Adds a top-level bookmark that does <paramref name="action"/>; <paramref name="open"/> says whether the entries
+    /// under it show at first.
+    /// </summary>
+    public Bookmark AddBookmark(string title, PdfAction action, bool open = true)
+    {
+        var bookmark = new Bookmark(this, title, action, open);
+        _bookmarks.Add(bookmark);
+        return bookmark;
+    }
+
+    /// <summary>What happens when a viewer opens the document, such as going to one of its pages.</summary>
+    public PdfAction? OpenAction
+    {
+        get => _actions.Open;
+        set => _actions.Open = PdfAction.Check(value, this);
+    }
+
+    /// <summary>
+    /// Adds a script that viewers which run scripts run when they open the document (12.6.4.16), before the open
+    /// action: for functions that the scripts of links and pages use. They run in the order of their names.
+    /// </summary>
+    public void AddScript(string name, string code) => _actions.AddScript(name, code);
+
+    /// <summary>The open action, and those of the bookmarks.</summary>
+    private List<PdfAction> OwnActions()
+    {
+        var actions = new List<PdfAction>();
+        if (_actions.Open is not null)
+        {
+            actions.Add(_actions.Open);
+        }
+        var stack = new Stack<Bookmark>(_bookmarks);
+        while (stack.TryPop(out Bookmark? bookmark))
+        {
+            if (bookmark.Action is not null)
+            {
+                actions.Add(bookmark.Action);
+            }
+            foreach (Bookmark child in bookmark.Children)
+            {
+                stack.Push(child);
+            }
+        }
+        return actions;
     }
 
     void IPageOwner.CheckPage(Page page) => CheckPage(page);
@@ -1700,6 +1772,7 @@ public sealed class Document : IPageOwner
                 throw new InvalidOperationException($"PDF/A-{_pdfa} needs a tagged document and its language");
             }
             Pdfa.Check(_pdfa, Version, _encryption is not null || _recipients.Count > 0, _fonts, _pages, _images);
+            Pdfa.CheckActions(_actions.HasScripts, _pages, OwnActions());
             if (_files.Count > 0 && _pdfa.StartsWith('2'))
             {
                 throw new InvalidOperationException(
@@ -1776,6 +1849,7 @@ public sealed class Document : IPageOwner
         }
         var annotationKeys = new Structure.AnnotationKeys(parentKeys.Count);
         var spaces = new WrittenSpaces(o => writer.Add(o), _pdfa is not null);
+        var context = new PdfAction.Context(page => pageRefs[page], layer => layerRefs[layer]);
         foreach (Page page in _pages)
         {
             PdfReference content = writer.Add(new PdfStream(page.Content.Data));
@@ -1792,17 +1866,16 @@ public sealed class Document : IPageOwner
                 {
                     annot.Set("F", 4); // printed (ISO 19005-2 6.3.2)
                 }
-                if (link.Uri is not null)
+                if (link.Action is not null)
                 {
-                    annot.Set("A", new PdfDictionary().Set("S", new PdfName("URI"))
-                        .Set("URI", new PdfString(System.Text.Encoding.ASCII.GetBytes(link.Uri))));
+                    annot.Set("A", link.Action.ToDictionary(context));
                 }
                 else
                 {
                     annot.Set("Dest", Destination(pageRefs[link.Target!], link.Top));
                 }
                 // Each link needs a description (ISO 14289-1 7.18.5).
-                if ((link.Contents ?? (_pdfua ? link.Uri : null)) is { } contents)
+                if ((link.Contents ?? (_pdfua ? link.Action?.Address : null)) is { } contents)
                 {
                     annot.Set("Contents", PdfString.Text(contents));
                 }
@@ -1872,6 +1945,10 @@ public sealed class Document : IPageOwner
                 .Set("Resources", resources)
                 .Set("Contents", content);
             page.PutBoxes(pageDict);
+            if (PdfAction.Events(page, context) is { } events)
+            {
+                pageDict.Set("AA", events);
+            }
             if (page.Rotation != 0)
             {
                 pageDict.Set("Rotate", page.Rotation);
@@ -1911,7 +1988,7 @@ public sealed class Document : IPageOwner
         if (_bookmarks.Count > 0)
         {
             catalog.Set("Outlines", WriteOutline<Bookmark>(writer, _bookmarks, b => b.Title, b => b.Open, b => b.Children,
-                b => Destination(pageRefs[b.Page], b.Top)));
+                b => b.Action is null ? Destination(pageRefs[b.Page!], b.Top) : b.Action.ToDictionary(context)));
             catalog.Set("PageMode", new PdfName("UseOutlines"));
         }
         if (_labels.Count > 0)
@@ -1941,13 +2018,22 @@ public sealed class Document : IPageOwner
         {
             catalog.Set("ViewerPreferences", preferences);
         }
+        var names = new PdfDictionary();
         if (embedded is var (filesTree, specs))
         {
-            catalog.Set("Names", new PdfDictionary().Set("EmbeddedFiles", filesTree));
+            catalog.Set("Names", names.Set("EmbeddedFiles", filesTree));
             if (_pdfa is not null)
             {
                 catalog.Set("AF", new PdfArray(specs)); // associated files (ISO 19005-3 6.8)
             }
+        }
+        if (_actions.HasScripts)
+        {
+            catalog.Set("Names", names.Set("JavaScript", _actions.Tree(Array.Empty<KeyValuePair<PdfString, PdfObject>>())));
+        }
+        if (_actions.Open is not null)
+        {
+            catalog.Set("OpenAction", _actions.Open.ToDictionary(context));
         }
         if (formFields.Count > 0)
         {
@@ -1995,7 +2081,7 @@ public sealed class Document : IPageOwner
     /// <paramref name="destination"/> gives each item's destination, or null for none.
     /// </summary>
     internal static PdfReference WriteOutline<T>(PdfWriter writer, IReadOnlyList<T> items, Func<T, string> title,
-        Func<T, bool> open, Func<T, IReadOnlyList<T>> childrenOf, Func<T, PdfArray?> destination) where T : class
+        Func<T, bool> open, Func<T, IReadOnlyList<T>> childrenOf, Func<T, PdfObject?> destination) where T : class
     {
         PdfReference root = writer.Reserve();
         var (refs, shown) = WriteOutlineItems(Forms.Objects.Of(writer), items, title, open, childrenOf, destination, root);
@@ -2009,7 +2095,7 @@ public sealed class Document : IPageOwner
     /// given. Returns their references, and how many items they show.
     /// </summary>
     internal static (List<PdfReference> References, int Shown) WriteOutlineItems<T>(Forms.Objects writer, IReadOnlyList<T> items,
-        Func<T, string> title, Func<T, bool> open, Func<T, IReadOnlyList<T>> childrenOf, Func<T, PdfArray?> destination,
+        Func<T, string> title, Func<T, bool> open, Func<T, IReadOnlyList<T>> childrenOf, Func<T, PdfObject?> destination,
         PdfReference root, PdfReference? before = null, PdfReference? after = null) where T : class
     {
         var order = new List<Placed<T>>();
@@ -2073,7 +2159,7 @@ public sealed class Document : IPageOwner
             }
             if (destination(item) is { } dest)
             {
-                entry.Set("Dest", dest);
+                entry.Set(dest is PdfDictionary ? "A" : "Dest", dest);
             }
             writer.Set(placed.Ref!, entry);
         }

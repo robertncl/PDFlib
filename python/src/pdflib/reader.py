@@ -41,6 +41,7 @@ if TYPE_CHECKING:
     from .recipients import CertificateKey
     from ._layer_copier import LayerTree
     from .validation import ValidationData
+    from .actions import ActionInfo
     from .page_images import PageImage
     from .navigation import Attachment
     from .annotations import Annotation
@@ -331,6 +332,14 @@ class PdfReader:
         from .signatures import read_signatures
 
         return read_signatures(self)
+
+    def actions(self) -> list["ActionInfo"]:
+        """What the document does when it is opened, clicked and used: its actions, those of the document first, then
+        those of its scripts, pages, fields and bookmarks. See :class:`~pdflib.actions.ActionInfo`. Destinations
+        that links and bookmarks have without an action are not listed. None is run."""
+        from .actions import read_actions
+
+        return read_actions(self)
 
     def annotations(self, page: int) -> list["Annotation"]:
         """The annotations on a page (zero-based index), in the order the page

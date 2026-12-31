@@ -4227,7 +4227,7 @@ final class Html {
                 } else {
                     String uri = uri(link.href());
                     if (uri != null) {
-                        link.page().link(rect, uri, null, null, contents, link.element());
+                        link.page().link(rect, Action.uri(uri), null, null, contents, link.element());
                     }
                 }
             }

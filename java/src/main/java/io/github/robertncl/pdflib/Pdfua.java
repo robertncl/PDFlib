@@ -78,7 +78,8 @@ final class Pdfua {
                 throw new IllegalStateException(
                         "PDF/UA needs contents, a description, for each annotation; one on page " + number + " has none");
             }
-            if (page.getLinks().stream().anyMatch(link -> link.uri() == null && blank(link.contents()))) {
+            if (page.getLinks().stream().anyMatch(link -> (link.action() == null || link.action().address() == null)
+                    && blank(link.contents()))) {
                 throw new IllegalStateException(
                         "PDF/UA needs contents, a description, for each link; one on page " + number + " has none");
             }

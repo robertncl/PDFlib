@@ -251,6 +251,30 @@ internal static class Pdfa
             .Set("DestOutputProfile", profile);
     }
 
+    /// <summary>
+    /// Throws InvalidOperationException if the document does what PDF/A does not allow (ISO 19005-2, 6.5.1);
+    /// <paramref name="actions"/> are its own and its bookmarks'. Of the commands, all but Print are allowed.
+    /// </summary>
+    internal static void CheckActions(bool scripts, List<Page> pages, List<PdfAction> actions)
+    {
+        if (scripts)
+        {
+            throw new InvalidOperationException("PDF/A does not allow scripts");
+        }
+        if (pages.Exists(page => page.OnOpen is not null || page.OnClose is not null))
+        {
+            throw new InvalidOperationException("PDF/A does not allow actions for opening and closing a page");
+        }
+        IEnumerable<PdfAction> linked = pages.SelectMany(page => page.Links).Select(link => link.Action).OfType<PdfAction>();
+        foreach (PdfAction action in actions.Concat(linked).SelectMany(first => first.All()))
+        {
+            if (action.Kind is not ("GoTo" or "GoToR" or "URI" or "SubmitForm" or "Named") || action.Command == "Print")
+            {
+                throw new InvalidOperationException($"PDF/A does not allow {action.Command ?? action.Kind} actions");
+            }
+        }
+    }
+
     internal static PdfStream ProfileStream() => new(SrgbProfile(), new PdfDictionary().Set("N", 3));
 
     /// <summary>Throws InvalidOperationException if the document holds what this library cannot write as PDF/A.</summary>

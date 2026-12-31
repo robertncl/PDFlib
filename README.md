@@ -23,6 +23,7 @@ same calls produce byte-identical files in every language.
 | Encryption (passwords: RC4, AES-128, AES-256; certificates: public-key handler, with RSA or EC keys) | ✅ | ✅ | ✅ |
 | Text extraction | ✅ | ✅ | ✅ |
 | Links and bookmarks (write and read) | ✅ | ✅ | ✅ |
+| Actions of links, bookmarks, pages and documents (write, and list those of a file) | ✅ | ✅ | ✅ |
 | Annotations: notes, markup, shapes, ink, free text, stamps (write and read) | ✅ | ✅ | ✅ |
 | Forms (AcroForm): create, read, fill, flatten | ✅ | ✅ | ✅ |
 | Form data as FDF and XFDF: read, write, export from a form, fill a form in | ✅ | ✅ | ✅ |
@@ -1106,6 +1107,61 @@ name tree end the walk, and the outline is read at most 64 levels deep and
 Merging and splitting keep links between the pages that are copied, and the
 bookmarks that point at them: see "Merging and splitting".
 
+## Actions
+
+A link or a bookmark can do more than open a page or an address, and so can opening the document or a page
+(12.6):
+
+```python
+from pdflib import Action, Document, PdfReader
+
+doc = Document()
+page = doc.add_page()
+plan = doc.add_layer("Plan", visible=False)
+page.add_action_link(72, 700, 90, 16, Action.go_to_file("annex.pdf", page=2), "The annex")
+page.add_action_link(72, 670, 90, 16, Action.set_layers(toggle=[plan]), "Show or hide the plan")
+page.add_action_link(72, 640, 90, 16, Action.submit_form("https://example.com/form", "xfdf"), "Send")
+doc.add_bookmark("Print", Action.named("Print"))
+page.on_open = Action.javascript("app.alert(twice(21));")
+doc.open_action = Action.go_to(page, top=500).then(Action.named("NextPage"))    # one after another
+doc.add_script("helpers", "function twice(x) { return 2 * x; }")                # run when the file opens
+
+for action in PdfReader(doc.to_bytes()).actions():
+    print(action.place, action.trigger, action.kind, action.value)              # script open JavaScript function...
+```
+
+| Action | What it does |
+| --- | --- |
+| `uri(address)` | opens an address |
+| `go_to(page, top)` | goes to a page of the document |
+| `go_to_file(file, page, top, new_window)` | goes to a page of another PDF file |
+| `launch(file, new_window)` | opens a file with its application |
+| `named(name)` | `NextPage`, `PrevPage`, `FirstPage`, `LastPage` or `Print` |
+| `submit_form(address, format, fields, exclude, include_empty)` | sends the form as `fdf`, `xfdf`, `html` or `pdf` |
+| `reset_form(fields, exclude)` | gives fields their default values again |
+| `hide(fields, hidden)` | hides form fields, or shows them |
+| `set_layers(show, hide, toggle)` | shows and hides layers |
+| `javascript(code)` | runs a script |
+
+Java: `Action.goToFile("annex.pdf", 2)`, `page.addActionLink`, `page.setOnOpen`, `doc.setOpenAction`,
+`doc.addScript`, `reader.getActions()`. .NET: `PdfAction.GoToFile("annex.pdf", 2)`, `AddActionLink`, `OnOpen`,
+`OpenAction`, `AddScript`, `GetActions()`.
+
+All of this also works in an `Editor`. The open action and the page's own (`on_open`, `on_close`) take the place
+of those that the file has, and a script that of one of the same name. Links need the permission to annotate, the
+rest that to change the content.
+
+Viewers decide what they do: many run no scripts, most ask before they open a file or send a form. PDF/A allows
+only `uri`, `go_to`, `go_to_file`, `submit_form` and `named` without `Print`, and no scripts or page actions;
+other ones are refused when the document is written.
+
+**Untrusted files.** `reader.actions()` lists what a file does when it is opened, clicked, printed or filled in,
+with the scripts, paths and addresses, so that a program can refuse it or show it to someone; the library runs
+none of it. Fields that no page shows are included. A file with more than 500,000 actions, or 50 million
+characters of scripts, is refused instead of cut short, so that nothing hides behind the rest; a script whose
+stream cannot be read is listed without its text. Not in the list: destinations without an action, the scripts
+of XFA forms, and what attached files do.
+
 ## Page labels, viewer settings, page boxes and attachments
 
 ```python
@@ -1274,7 +1330,7 @@ a value, saving is refused with the field's name: give it a value in a font of
 your own with `set_field` first. Reading follows the field tree with
 inherited values, at most 64 levels deep and 100,000 nodes, and stops at loops.
 Not yet: push buttons and signature fields (made or filled), comb and rich-text
-fields, JavaScript actions and calculations, and XFA forms.
+fields, scripts and calculations of fields, and XFA forms.
 
 ### Form data: FDF and XFDF
 

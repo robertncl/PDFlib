@@ -14,6 +14,7 @@ public final class Bookmark {
     private final Document document;
     private final String title;
     private final Page page;
+    private final Action action;
     private final Double top;
     private final boolean open;
     private final List<Bookmark> children = new ArrayList<>();
@@ -23,7 +24,20 @@ public final class Bookmark {
         this.document = document;
         this.title = Objects.requireNonNull(title, "title");
         this.page = page;
+        this.action = null;
         this.top = Document.checkTop(top);
+        this.open = open;
+    }
+
+    Bookmark(Document document, String title, Action action, boolean open) {
+        if (action == null) {
+            throw new IllegalArgumentException("the bookmark needs an action");
+        }
+        this.document = document;
+        this.title = Objects.requireNonNull(title, "title");
+        this.page = null;
+        this.action = Action.check(action, document);
+        this.top = null;
         this.open = open;
     }
 
@@ -42,12 +56,29 @@ public final class Bookmark {
         return child;
     }
 
+    public Bookmark add(String title, Action action) {
+        return add(title, action, true);
+    }
+
+    /** Adds an entry under this one that does {@code action}; {@code open} is as above. */
+    public Bookmark add(String title, Action action, boolean open) {
+        Bookmark child = new Bookmark(document, title, action, open);
+        children.add(child);
+        return child;
+    }
+
     public String getTitle() {
         return title;
     }
 
+    /** The page that it opens, or null if it has an action. */
     public Page getPage() {
         return page;
+    }
+
+    /** The action that it does, or null if it opens a page. */
+    public Action getAction() {
+        return action;
     }
 
     /** The height at the top of the view on the page, or null to show the whole page. */

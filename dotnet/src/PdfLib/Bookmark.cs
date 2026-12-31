@@ -2,8 +2,8 @@ namespace PdfLib;
 
 /// <summary>
 /// An entry in the document outline, the bookmarks a viewer shows beside the pages (ISO 32000-1,
-/// 12.3.3). Make one with <see cref="Document.AddBookmark"/> and add entries under it with
-/// <see cref="Add"/>.
+/// 12.3.3). Make one with <see cref="Document.AddBookmark(string, Page, double?, bool)"/> and add entries under it with
+/// <see cref="Add(string, Page, double?, bool)"/>.
 /// </summary>
 public sealed class Bookmark
 {
@@ -21,11 +21,24 @@ public sealed class Bookmark
         Open = open;
     }
 
+    internal Bookmark(Document document, string title, PdfAction action, bool open)
+    {
+        ArgumentNullException.ThrowIfNull(title);
+        ArgumentNullException.ThrowIfNull(action);
+        _document = document;
+        Title = title;
+        Action = PdfAction.Check(action, document);
+        Open = open;
+    }
+
     /// <summary>The title.</summary>
     public string Title { get; }
 
-    /// <summary>The page it opens.</summary>
-    public Page Page { get; }
+    /// <summary>The page it opens, or null if it has an action.</summary>
+    public Page? Page { get; }
+
+    /// <summary>The action it does, or null if it opens a page.</summary>
+    public PdfAction? Action { get; }
 
     /// <summary>The height at the top of the view on the page, or null to show the whole page.</summary>
     public double? Top { get; }
@@ -43,6 +56,17 @@ public sealed class Bookmark
     public Bookmark Add(string title, Page page, double? top = null, bool open = true)
     {
         var child = new Bookmark(_document, title, page, top, open);
+        _children.Add(child);
+        return child;
+    }
+
+    /// <summary>
+    /// Adds an entry under this one that does <paramref name="action"/>; <paramref name="open"/> says whether its own
+    /// entries show at first.
+    /// </summary>
+    public Bookmark Add(string title, PdfAction action, bool open = true)
+    {
+        var child = new Bookmark(_document, title, action, open);
         _children.Add(child);
         return child;
     }

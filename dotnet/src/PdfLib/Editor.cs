@@ -113,7 +113,8 @@ public sealed class EditPage : Page
     internal List<double[]> Redactions { get; } = new();
 
     internal bool Changed => RotationChanged || Boxes.Count > 0 || Links.Count > 0 || Annotations.Count > 0 || Fields.Count > 0 || Flatten
-        || Signature || Content.Data.Length > 0 || _under.Content.Data.Length > 0 || Redactions.Count > 0;
+        || Signature || Content.Data.Length > 0 || _under.Content.Data.Length > 0 || Redactions.Count > 0
+        || OnOpen is not null || OnClose is not null;
 
     /// <summary>
     /// Removes what lies in a rectangle of the page, and paints over it with <paramref name="fill"/>
@@ -165,6 +166,7 @@ public sealed class EditPage : Page
 public sealed class Editor : IPageOwner
 {
     private const int MaxInheritDepth = 64;
+    private const int MaxScripts = 1_000_000; // nodes read of the name tree that new ones go in
 
     private const int Flattened = 50; // what one annotation of a page being flattened counts for
     private static readonly double[] DefaultBox = { 0, 0, 612, 792 }; // US Letter, for a page without a MediaBox
@@ -623,6 +625,22 @@ public sealed class Editor : IPageOwner
     public void FlattenFields() => _flatten = true;
 
     private readonly List<Layer> _layers = new();
+    private readonly PdfAction.Acting _actions = new();
+
+    /// <summary>What happens when a viewer opens the document, such as going to one of its pages. It is
+    /// null if it was not set, whatever the file has.</summary>
+    public PdfAction? OpenAction
+    {
+        get => _actions.Open;
+        set => _actions.Open = PdfAction.Check(value, this);
+    }
+
+    /// <summary>
+    /// Adds a script that viewers which run scripts run when they open the document (12.6.4.16), before the open
+    /// action: for functions that the scripts of links and pages use. They run in the order of their names.
+    /// It takes the place of a script of the file that has the name.
+    /// </summary>
+    public void AddScript(string name, string code) => _actions.AddScript(name, code);
     private readonly List<List<Layer>> _radioGroups = new();
     private readonly List<OptionalContent.StateChange> _layerChanges = new(); // existing layers' new states, in order
     // Certificates, OCSP responses and CRLs to add to the DSS.
@@ -887,6 +905,53 @@ public sealed class Editor : IPageOwner
             _validation[i].Clear();
             _validation[i].AddRange(unique);
         }
+    }
+
+    /// <summary>
+    /// Writes the open action into the catalog, and the scripts into the name tree that it has for them.
+    /// </summary>
+    private void WriteActions(Changes c, PdfAction.Context context, PdfReference catalogRef, Func<PdfObject?, PdfObject> current)
+    {
+        PdfDictionary catalog = Copy((PdfDictionary)current(catalogRef));
+        if (_actions.Open is not null)
+        {
+            catalog.Set("OpenAction", _actions.Open.ToDictionary(context));
+        }
+        if (_actions.HasScripts)
+        {
+            PdfObject? entry = catalog.Get("Names");
+            var old = current(entry) as PdfDictionary;
+            PdfDictionary names = old is null ? new PdfDictionary() : Copy(old);
+            var others = new Dictionary<PdfString, PdfObject>(); // a name is in the tree once: of several, the first counts
+            if (names.Get("JavaScript") is { } root)
+            {
+                var seen = new HashSet<PdfObject>(ReferenceEqualityComparer.Instance);
+                int count = 0;
+                foreach (var (name, value) in PageArranger.Pairs(current, root, "Names", () =>
+                {
+                    if (++count > MaxScripts)
+                    {
+                        throw new PdfSyntaxException($"the document has more than {MaxScripts} scripts: too many to add to");
+                    }
+                }))
+                {
+                    if (current(name) is PdfString key && seen.Add(key))
+                    {
+                        others.TryAdd(key, value);
+                    }
+                }
+            }
+            names.Set("JavaScript", c.Add(_actions.Tree(others)));
+            if (entry is PdfReference reference && old is not null)
+            {
+                c.Put(reference, names);
+            }
+            else
+            {
+                catalog.Set("Names", names);
+            }
+        }
+        c.Put(catalogRef, catalog);
     }
 
     /// <summary>Adds the validation data to the document's DSS, after what it already holds.</summary>
@@ -1174,6 +1239,12 @@ public sealed class Editor : IPageOwner
             }
         }
         var layerRefs = OptionalContent.WriteGroups(c.Add, _layers);
+        PdfReference PageReference(Page page)
+        {
+            Position((EditPage)page); // an exception if it was deleted
+            return ((EditPage)page).Reference;
+        }
+        var context = new PdfAction.Context(PageReference, layer => layerRefs[layer]);
         PdfObject catalogRef = Reader.Trailer.Get("Root")!;
         PdfDictionary catalog = Reader.Resolve(catalogRef) as PdfDictionary ?? new PdfDictionary();
         PdfObject? acroEntry = catalog.Get("AcroForm");
@@ -1363,6 +1434,15 @@ public sealed class Editor : IPageOwner
                 d.Set("Rotate", page.Rotation);
             }
             page.PutBoxes(d);
+            if (PdfAction.Events(page, context) is { } events)
+            {
+                PdfDictionary merged = Current(d.Get("AA")) is PdfDictionary old ? Copy(old) : new PdfDictionary();
+                foreach (var (key, action) in events)
+                {
+                    merged.Set(key, action);
+                }
+                d.Set("AA", merged);
+            }
             if (page.Links.Count > 0 || page.Annotations.Count > 0 || page.Fields.Count > 0 || page.Flatten
                 || page.Signature || page.Redactions.Count > 0)
             {
@@ -1374,16 +1454,13 @@ public sealed class Editor : IPageOwner
                         .Set("Subtype", new PdfName("Link"))
                         .Set("Rect", PdfArray.Of(r[0], r[1], r[2], r[3]))
                         .Set("Border", PdfArray.Of(0, 0, 0));
-                    if (link.Uri is not null)
+                    if (link.Action is not null)
                     {
-                        annot.Set("A", new PdfDictionary().Set("S", new PdfName("URI"))
-                            .Set("URI", new PdfString(Encoding.ASCII.GetBytes(link.Uri))));
+                        annot.Set("A", link.Action.ToDictionary(context));
                     }
                     else
                     {
-                        var target = (EditPage)link.Target!;
-                        Position(target); // an exception if it was deleted
-                        annot.Set("Dest", Document.Destination(target.Reference, link.Top));
+                        annot.Set("Dest", Document.Destination(PageReference(link.Target!), link.Top));
                     }
                     if (link.Contents is not null)
                     {
@@ -1558,6 +1635,10 @@ public sealed class Editor : IPageOwner
         if (_layers.Count > 0 || _layerChanges.Count > 0 || insertedLayers is not null)
         {
             WriteLayers(c, layerRefs, insertedLayers, rootRef, Current);
+        }
+        if (_actions.Any)
+        {
+            WriteActions(c, context, rootRef, Current);
         }
         if (_validation.Any(items => items.Count > 0))
         {
@@ -1790,8 +1871,8 @@ public sealed class Editor : IPageOwner
         List<EditPage> edited = Edited();
         string? refused = null;
         if (_flatten || Info.ToDictionary() is not null || _layers.Count > 0 || _layerChanges.Count > 0
-            || edited.Exists(p => p.RotationChanged || p.Boxes.Count > 0 || p.Content.Data.Length > 0
-                || p.Under.Content.Data.Length > 0))
+            || _actions.Any || edited.Exists(p => p.RotationChanged || p.Boxes.Count > 0 || p.Content.Data.Length > 0
+                || p.Under.Content.Data.Length > 0 || p.OnOpen is not null || p.OnClose is not null))
         {
             refused = "change its content";
         }
@@ -1831,8 +1912,8 @@ public sealed class Editor : IPageOwner
         Permission allowed = Reader.Permissions;
         List<EditPage> edited = Edited();
         bool modify = _flatten || Info.ToDictionary() is not null || _layers.Count > 0 || _layerChanges.Count > 0
-            || edited.Exists(p => p.Redactions.Count > 0 ||
-            p.RotationChanged || p.Boxes.Count > 0 || p.Content.Data.Length > 0 || p.Under.Content.Data.Length > 0);
+            || _actions.Any || edited.Exists(p => p.Redactions.Count > 0 || p.RotationChanged || p.Boxes.Count > 0
+                || p.Content.Data.Length > 0 || p.Under.Content.Data.Length > 0 || p.OnOpen is not null || p.OnClose is not null);
         bool annotate = edited.Exists(p => p.Links.Count > 0 || p.Annotations.Count > 0);
         bool newFields = edited.Exists(p => p.Fields.Count > 0);
         string? refused = null;

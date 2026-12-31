@@ -126,7 +126,8 @@ public final class EditPage extends Page {
     boolean changed() {
         return rotated || !boxes.isEmpty() || !getLinks().isEmpty() || !getAnnotations().isEmpty() || !getFields().isEmpty() || flatten
                 || signature || getContent().getData().length > 0
-                || under.getContent().getData().length > 0 || !redactions.isEmpty();
+                || under.getContent().getData().length > 0 || !redactions.isEmpty()
+                || getOnOpen() != null || getOnClose() != null;
     }
 
     /** {@link #redact(double, double, double, double, Paint)}, painted over in black. */

@@ -1,5 +1,6 @@
 """An MIT-licensed PDF library written from the PDF specification (ISO 32000)."""
 
+from .actions import Action, ActionInfo
 from .annotations import Annotation
 from .barcodes import Barcode, Code128, LinearBarcode, QRCode
 from .data_matrix import DataMatrix
@@ -81,6 +82,8 @@ __all__ = [
     "PdfPasswordError",
     "PdfPermissionError",
     "Permission",
+    "Action",
+    "ActionInfo",
     "Annotation",
     "Assembler",
     "merge",

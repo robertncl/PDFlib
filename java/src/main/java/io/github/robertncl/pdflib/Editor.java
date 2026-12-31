@@ -58,6 +58,7 @@ import java.util.function.Function;
 public final class Editor implements PageOwner {
 
     private static final int MAX_INHERIT_DEPTH = 64;
+    private static final int MAX_SCRIPTS = 1_000_000; // nodes read of the name tree that new ones go in
 
     private static final int FLATTENED = 50; // what one annotation of a page being flattened counts for
     private static final double[] DEFAULT_BOX = {0, 0, 612, 792}; // US Letter, for a page without a MediaBox
@@ -80,6 +81,7 @@ public final class Editor implements PageOwner {
     private TreeSet<String> fullNames; // of the file's fields
     private Signing signing;
     private final List<Layer> layers = new ArrayList<>();
+    private final Action.Acting actions = new Action.Acting();
     private final List<List<Layer>> radioGroups = new ArrayList<>();
     private final List<Layers.StateChange> layerChanges = new ArrayList<>(); // existing layers' new states, in order
     // Certificates, OCSP responses and CRLs to add to the DSS.
@@ -728,6 +730,25 @@ public final class Editor implements PageOwner {
         }
     }
 
+    /** What happens when a viewer opens the document, or null if it was not set, whatever the file has. */
+    public Action getOpenAction() {
+        return actions.open;
+    }
+
+    /** Sets what happens when a viewer opens the document, such as going to one of its pages; null for the one that the file has. */
+    public void setOpenAction(Action action) {
+        actions.open = Action.check(action, this);
+    }
+
+    /**
+     * Adds a script that viewers which run scripts run when they open the document (12.6.4.16), before the open
+     * action: for functions that the scripts of links and pages use. They run in the order of their names.
+     * It takes the place of a script of the file that has the name.
+     */
+    public void addScript(String name, String code) {
+        actions.addScript(name, code);
+    }
+
     @Override
     public void checkPage(Page page) {
         if (!(page instanceof EditPage) || page.owner() != this) {
@@ -785,6 +806,40 @@ public final class Editor implements PageOwner {
         if (!catalog.equals(original)) {
             c.replaced.put(catalogRef.getNumber(), new Replaced(catalogRef, catalog));
         }
+    }
+
+    /** Writes the open action into the catalog, and the scripts into the name tree that it has for them. */
+    private void writeActions(Changes c, Action.Context context, PdfReference catalogRef, PageArranger.Output objects) {
+        PdfDictionary catalog = new PdfDictionary(((PdfDictionary) objects.current(catalogRef)).entries());
+        if (actions.open != null) {
+            catalog.put("OpenAction", actions.open.dictionary(context));
+        }
+        if (actions.hasScripts()) {
+            PdfObject entry = catalog.get("Names");
+            PdfDictionary old = objects.current(entry) instanceof PdfDictionary d ? d : null;
+            PdfDictionary names = old != null ? new PdfDictionary(old.entries()) : new PdfDictionary();
+            Map<PdfString, PdfObject> others = new HashMap<>(); // a name is in the tree once: of several, the first counts
+            if (names.containsKey("JavaScript")) {
+                Set<PdfObject> seen = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
+                int[] count = {0};
+                for (PageArranger.Pair pair : PageArranger.pairs(objects, names.get("JavaScript"), "Names", () -> {
+                    if (++count[0] > MAX_SCRIPTS) {
+                        throw new PdfSyntaxException("the document has more than " + MAX_SCRIPTS + " scripts: too many to add to");
+                    }
+                })) {
+                    if (objects.current(pair.key()) instanceof PdfString key && seen.add(key)) {
+                        others.putIfAbsent(key, pair.value());
+                    }
+                }
+            }
+            names.put("JavaScript", c.add(actions.tree(others)));
+            if (entry instanceof PdfReference ref && old != null) {
+                c.put(ref, names);
+            } else {
+                catalog.put("Names", names);
+            }
+        }
+        c.put(catalogRef, catalog);
     }
 
     /** Adds the validation data to the document's DSS, after what it already holds. */
@@ -1068,6 +1123,11 @@ public final class Editor implements PageOwner {
             }
         }
         Map<Layer, PdfReference> layerRefs = Layers.writeGroups(c::add, layers);
+        Function<Page, PdfReference> pageRef = page -> {
+            position((EditPage) page); // an exception if it was deleted
+            return ((EditPage) page).ref();
+        };
+        Action.Context context = new Action.Context(pageRef, layerRefs::get);
         PdfObject catalogRef = reader.getTrailer().get("Root");
         PdfDictionary catalog = reader.resolve(catalogRef) instanceof PdfDictionary cd ? cd : new PdfDictionary();
         PdfObject acroEntry = catalog.get("AcroForm");
@@ -1231,6 +1291,13 @@ public final class Editor implements PageOwner {
                 d.put("Rotate", page.getRotation());
             }
             page.putBoxes(d);
+            PdfDictionary events = Action.events(page, context);
+            if (events != null) {
+                PdfDictionary merged = current.apply(d.get("AA")) instanceof PdfDictionary old
+                        ? new PdfDictionary(old.entries()) : new PdfDictionary();
+                events.entries().forEach(merged::put);
+                d.put("AA", merged);
+            }
             if (!page.getLinks().isEmpty() || !page.getAnnotations().isEmpty() || !page.getFields().isEmpty()
                     || page.flatten || page.signature || !page.redactions.isEmpty()) {
                 for (Page.Link link : page.getLinks()) {
@@ -1240,13 +1307,10 @@ public final class Editor implements PageOwner {
                             .put("Subtype", new PdfName("Link"))
                             .put("Rect", PdfArray.of(r[0], r[1], r[2], r[3]))
                             .put("Border", PdfArray.of(0, 0, 0));
-                    if (link.uri() != null) {
-                        annot.put("A", new PdfDictionary().put("S", new PdfName("URI"))
-                                .put("URI", new PdfString(link.uri().getBytes(StandardCharsets.US_ASCII))));
+                    if (link.action() != null) {
+                        annot.put("A", link.action().dictionary(context));
                     } else {
-                        EditPage target = (EditPage) link.target();
-                        position(target); // an exception if it was deleted
-                        annot.put("Dest", Document.destination(target.ref(), link.top()));
+                        annot.put("Dest", Document.destination(pageRef.apply(link.target()), link.top()));
                     }
                     if (link.contents() != null) {
                         annot.put("Contents", PdfString.text(link.contents()));
@@ -1402,6 +1466,9 @@ public final class Editor implements PageOwner {
         Layers.Settings insertedLayers = inserter == null ? null : inserter.layers();
         if (!layers.isEmpty() || !layerChanges.isEmpty() || insertedLayers != null) {
             writeLayers(c, layerRefs, insertedLayers, (PdfReference) catalogRef, current);
+        }
+        if (!actions.isEmpty()) {
+            writeActions(c, context, (PdfReference) catalogRef, objects);
         }
         if (validation.stream().anyMatch(items -> !items.isEmpty())) {
             writeDss(c, (PdfReference) catalogRef, current);
@@ -1601,9 +1668,10 @@ public final class Editor implements PageOwner {
         }
         Certification allowed = certified.allowed();
         String refused = null;
-        if (flatten || info.toDictionary() != null || !layers.isEmpty() || !layerChanges.isEmpty()
+        if (flatten || info.toDictionary() != null || !layers.isEmpty() || !layerChanges.isEmpty() || !actions.isEmpty()
                 || edited().stream().anyMatch(p -> p.rotated() || !p.boxes.isEmpty()
-                        || p.getContent().getData().length > 0 || p.getUnder().getContent().getData().length > 0)) {
+                        || p.getContent().getData().length > 0 || p.getUnder().getContent().getData().length > 0
+                        || p.getOnOpen() != null || p.getOnClose() != null)) {
             refused = "change its content";
         } else if (arranged()) {
             refused = "move, delete or add pages";
@@ -1629,13 +1697,13 @@ public final class Editor implements PageOwner {
      */
     private void checkPermissions() {
         int allowed = reader.getPermissions();
-        boolean modify = flatten || info.toDictionary() != null || !layers.isEmpty() || !layerChanges.isEmpty()
+        boolean modify = flatten || info.toDictionary() != null || !layers.isEmpty() || !layerChanges.isEmpty() || !actions.isEmpty()
                 || edited().stream().anyMatch(p -> !p.redactions.isEmpty());
         boolean annotate = false;
         boolean newFields = false;
         for (EditPage page : edited()) {
             modify |= page.rotated() || !page.boxes.isEmpty() || page.getContent().getData().length > 0
-                    || page.getUnder().getContent().getData().length > 0;
+                    || page.getUnder().getContent().getData().length > 0 || page.getOnOpen() != null || page.getOnClose() != null;
             annotate |= !page.getLinks().isEmpty() || !page.getAnnotations().isEmpty();
             newFields |= !page.getFields().isEmpty();
         }

@@ -74,7 +74,7 @@ internal static class Pdfua
                 throw new InvalidOperationException(
                     $"PDF/UA needs contents, a description, for each annotation; one on page {number} has none");
             }
-            if (page.Links.Any(link => link.Uri is null && string.IsNullOrWhiteSpace(link.Contents)))
+            if (page.Links.Any(link => link.Action?.Address is null && string.IsNullOrWhiteSpace(link.Contents)))
             {
                 throw new InvalidOperationException(
                     $"PDF/UA needs contents, a description, for each link; one on page {number} has none");
