@@ -1,5 +1,3 @@
-using System.Text;
-
 namespace PdfLib;
 
 /// <summary>Counts the entries that an edit copies of the file's arrays and dictionaries.</summary>
@@ -65,5 +63,5 @@ internal sealed class Copies
         }
     }
 
-    private static int Hundreds(string name) => name.Length >= 25 ? Encoding.UTF8.GetByteCount(name) / 100 : 0;
+    private static int Hundreds(string name) => name.Length >= 25 ? PdfName.Encode(name).Length / 100 : 0;
 }

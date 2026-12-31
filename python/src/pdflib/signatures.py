@@ -28,7 +28,7 @@ from typing import TYPE_CHECKING, Callable, Sequence
 from . import _asn1 as asn1
 from . import _ec
 from ._asn1 import Asn1Error, Node
-from .objects import NULL, PdfArray, PdfDictionary, PdfInteger, PdfName, PdfString, utf16
+from .objects import NULL, PdfArray, PdfDictionary, PdfInteger, PdfName, PdfString, name_text, utf16
 
 if TYPE_CHECKING:
     from .reader import PdfReader
@@ -962,7 +962,7 @@ class _Checker:
     def check(self, name: str, d: PdfDictionary) -> SignatureInfo:
         reader = self._reader
         sub_filter = reader.resolve(d.get("SubFilter"))
-        sub = sub_filter.value if isinstance(sub_filter, PdfName) else ""
+        sub = name_text(sub_filter.value) if isinstance(sub_filter, PdfName) else ""
         time_text = _optional_text(d, "M", reader)
         byte_range = reader.resolve(d.get("ByteRange"))
         numbers = [reader.resolve(v) for v in byte_range[:_MAX_RANGES]] if isinstance(byte_range, PdfArray) else []

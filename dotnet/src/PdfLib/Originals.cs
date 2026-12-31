@@ -410,7 +410,7 @@ internal sealed class Originals
                     raw.Add(value);
                 }
             }
-            string name = Parser.DecodeName(raw.ToArray());
+            string name = PdfName.Decode(raw.ToArray());
             if (_names.Contains(name))
             {
                 found.Add(name);

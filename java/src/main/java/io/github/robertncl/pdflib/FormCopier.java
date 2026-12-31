@@ -158,7 +158,8 @@ final class FormCopier {
         return -1;
     }
 
-    private static String name(String token) {
+    /** The name a word of a default appearance string is, or null. */
+    static String name(String token) {
         try {
             return new Parser(token.getBytes(StandardCharsets.ISO_8859_1)).parseObject() instanceof PdfName name
                     ? name.getValue() : null;

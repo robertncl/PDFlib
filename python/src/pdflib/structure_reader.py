@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Union
 
 from .errors import PdfSyntaxError
-from .objects import PdfArray, PdfDictionary, PdfInteger, PdfName, PdfObject, PdfReference, PdfStream, PdfString
+from .objects import PdfArray, PdfDictionary, PdfInteger, PdfName, PdfObject, PdfReference, PdfStream, PdfString, name_text
 from .structure import resolve_role
 
 if TYPE_CHECKING:
@@ -172,7 +172,7 @@ class _TreeReader:
             if isinstance(value, PdfDictionary):
                 attributes.append(value)
         return StructureElement(
-            type=name, role=self.role(name), title=self.text(d.get("T")), alt=self.text(d.get("Alt")),
+            type=name_text(name), role=name_text(self.role(name)), title=self.text(d.get("T")), alt=self.text(d.get("Alt")),
             actual_text=self.text(d.get("ActualText")), language=language, id=self.text(d.get("ID")),
             attributes=tuple(attributes),
             kids=tuple(self.kids(d.get("K"), self.page(d.get("Pg"), page), language, depth + 1)))

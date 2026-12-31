@@ -159,7 +159,7 @@ final class StructureReader {
                 attributes.add(value);
             }
         }
-        return new StructureElement(name, role(name), text(d.get("T")), text(d.get("Alt")), text(d.get("ActualText")),
+        return new StructureElement(PdfName.text(name), PdfName.text(role(name)), text(d.get("T")), text(d.get("Alt")), text(d.get("ActualText")),
                 lang, text(d.get("ID")), Collections.unmodifiableList(attributes),
                 kids(d.get("K"), page(d.get("Pg"), page), lang, depth + 1));
     }

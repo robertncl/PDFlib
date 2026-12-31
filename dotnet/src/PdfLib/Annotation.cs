@@ -36,7 +36,7 @@ public sealed record Annotation(string Subtype, double[]? Rect, string? Contents
             {
                 continue;
             }
-            string subtype = reader.Resolve(d.Get("Subtype")) is PdfName n ? n.Value : "";
+            string subtype = reader.Resolve(d.Get("Subtype")) is PdfName n ? PdfName.Text(n.Value) : "";
             double[]? rect = Numbers(reader, d.Get("Rect"));
             rect = rect is { Length: 4 }
                 ? new[] { Math.Min(rect[0], rect[2]), Math.Min(rect[1], rect[3]), Math.Max(rect[0], rect[2]), Math.Max(rect[1], rect[3]) }
