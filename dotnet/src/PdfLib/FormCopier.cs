@@ -160,6 +160,7 @@ internal sealed class FormCopier
     internal static readonly PdfName Signature = new("Sig");
     private static readonly PdfName Button = new("Btn");
     private static readonly HashSet<string> FieldKeys = new() { "FT", "T", "TU", "TM", "Ff", "V", "DV", "Lock", "SV" }; // not of a widget itself
+    private static readonly HashSet<string> WidgetKeys = new() { "MK", "H", "DA", "Q", "DR", "A", "AA" }; // not of other annotations that are only seen
     private static readonly char[] WhiteSpace = { '\0', '\t', '\n', '\f', '\r', ' ' }; // white-space characters (7.2.2)
 
     private readonly PdfReader _reader;
@@ -436,16 +437,25 @@ internal sealed class FormCopier
     /// <summary>The copy of a widget on a copied page, or null if the object is none.</summary>
     internal PdfObject? CopyWidget(int number) => _tree.Index.TryGetValue(number, out int i) ? Copy(i) : null;
 
+    /// <summary>Whether the widget of a signature shows something: a stamp without an appearance is drawn as a viewer likes.</summary>
+    private bool HasPicture(PdfDictionary widget) =>
+        _reader.Resolve(widget.Get("AP")) is PdfDictionary look && _reader.Resolve(look.Get("N")) is PdfStream;
+
     private PdfDictionary Copy(int i)
     {
         FormTree.Node node = _tree.Nodes[i];
         var d = new PdfDictionary();
+        bool picture = node.Signed && HasPicture(node.Dictionary);
         foreach (var (key, value) in node.Dictionary)
         {
-            if (key is not ("Kids" or "Parent") && !(node.Signed && FieldKeys.Contains(key)))
+            if (key is not ("Kids" or "Parent") && !(node.Signed && FieldKeys.Contains(key)) && !(picture && WidgetKeys.Contains(key)))
             {
                 d.Set(key, value);
             }
+        }
+        if (picture) // it has no field any more, and some viewers do not draw a widget without one
+        {
+            d.Set("Subtype", new PdfName("Stamp"));
         }
         if (_changes.TryGetValue(i, out PdfDictionary? changes))
         {

@@ -1708,7 +1708,7 @@ becomes `name_2`, `name_3` and so on, and `address.city` becomes `address_2.city
 reader keep one form however many calls add them, but a page that is added twice shares its fields.
 The fonts that the fields use come along, and so does the order of calculations.
 
-- A signed signature field only shows its picture: the signature is of the source file and could not be
+- A signed signature field only shows its picture, as a stamp annotation: the signature is of the source file and could not be
   valid in another. An empty one stays a field.
 - When a group of radio buttons loses some of its buttons, one that was chosen may be among them: then
   none is chosen.

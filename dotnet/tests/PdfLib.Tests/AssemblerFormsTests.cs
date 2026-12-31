@@ -102,6 +102,38 @@ public class AssemblerFormsTests
         Assert.Equal(signed.GetAnnotations(0).Count, reader.GetAnnotations(0).Count);
     }
 
+    /// <summary>Some viewers do not draw a widget that has no field, so it becomes a stamp if it has an appearance.</summary>
+    [Fact]
+    public void ThePictureOfASignature()
+    {
+        const string sig = "/V<</Type/Sig/Filter/Adobe.PPKLite/Contents<00>/ByteRange[0 0 0 0]>>";
+        const string widget = "<</Type/Annot/Subtype/Widget/Rect[9 9 99 30]/F 132/DA(/Helv 0 Tf)/MK<</BG[1]>>";
+        PdfReader source = new SharedObjectsTests.Pdf
+        {
+            Catalog = "/AcroForm<</Fields[20 0 R 21 0 R 22 0 R 24 0 R]>>",
+            Page = "/Annots[20 0 R 21 0 R 23 0 R 24 0 R]",
+        }
+            .Put(20, $"{widget}/FT/Sig/T(a){sig}/AP<</N 30 0 R>>>>").Put(21, $"{widget}/FT/Sig/T(b){sig}>>")
+            .Put(22, $"<</FT/Sig/T(c){sig}/Kids[23 0 R]>>").Put(23, $"{widget}/Parent 22 0 R/AP<</N 30 0 R>>>>")
+            .Put(24, $"{widget}/FT/Sig/T(d)/AP<</N 30 0 R>>>>")
+            .Put(30, SharedObjectsTests.Stream("/Subtype/Form/BBox[0 0 9 9]", "0 0 9 9 re f"))
+            .Open();
+        var editor = new Editor(new SharedObjectsTests.Pdf().Open());
+        editor.InsertPages(0, source);
+        byte[] merged = Assembler.Merge(new[] { source });
+        foreach (byte[] data in new[] { merged, Assembler.Split(source, 1)[0], editor.ToBytes() })
+        {
+            var reader = new PdfReader(data);
+            Assert.Equal(new[] { "Stamp", "Widget", "Stamp", "Widget" }, reader.GetAnnotations(0).Select(a => a.Subtype));
+            var annots = (PdfArray)reader.Resolve(reader.Pages[0].Get("Annots"));
+            var first = (PdfDictionary)reader.Resolve(annots[0]);
+            Assert.Equal(new[] { "AP", "F", "Rect", "Subtype", "Type" }, first.Keys.Order(StringComparer.Ordinal));
+            Assert.Equal(new[] { "d" }, reader.GetFields().Select(f => f.Name));
+            Assert.Empty(reader.GetSignatures());
+        }
+        Assert.Equal("da7ee5b198346fcbb0b22e88d5b1ee628142f088dd481b4115e1535dd5db2bc5", Convert.ToHexString(SHA256.HashData(merged)).ToLowerInvariant());
+    }
+
     [Theory]
     [InlineData(100_000, 0)]
     [InlineData(1, 50_000)]

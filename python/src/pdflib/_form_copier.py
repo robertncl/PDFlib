@@ -8,7 +8,7 @@ the same name; the later one gets a new name, or the two would be one field
 itself (12.7.2) is written in them.
 
 A signature that is already made covers the document it was made in, so its
-field is not copied: the page shows its picture only.
+field is not copied: the page shows its picture only, as a stamp (12.5.6.12).
 """
 
 from __future__ import annotations
@@ -38,6 +38,8 @@ _SIGNATURE = PdfName("Sig")
 _BUTTON = PdfName("Btn")
 _WHITESPACE = re.compile(rb"[\x00\t\n\x0c\r ]+")  # white-space characters (7.2.2)
 _FIELD_KEYS = frozenset(("FT", "T", "TU", "TM", "Ff", "V", "DV", "Lock", "SV"))  # not of a widget itself
+_WIDGET_KEYS = frozenset(("MK", "H", "DA", "Q", "DR", "A", "AA"))  # not of other annotations that are only seen
+_STAMP = PdfName("Stamp")
 
 
 class _Node:
@@ -292,9 +294,13 @@ class FormCopier:
     def _copy(self, i: int) -> PdfObject:
         node = self.tree.nodes[i]
         d = PdfDictionary()
+        picture = node.signed and self._has_picture(node.dictionary)
         for key, value in node.dictionary.items():
-            if key not in ("Kids", "Parent") and not (node.signed and key in _FIELD_KEYS):
+            if key not in ("Kids", "Parent") and not (node.signed and key in _FIELD_KEYS) \
+                    and not (picture and key in _WIDGET_KEYS):
                 d[key] = value
+        if picture:  # it has no field any more, and some viewers do not draw a widget without one
+            d["Subtype"] = _STAMP
         for key, value in self.changes.get(i, {}).items():
             d[key] = value
         copy = self.copier._copy_direct(d)
@@ -305,6 +311,12 @@ class FormCopier:
             if i in self.kids:
                 copy["Kids"] = self.references(self.kids[i])
         return copy
+
+    def _has_picture(self, widget: PdfDictionary) -> bool:
+        """Whether the widget of a signature shows something: a stamp without an appearance is drawn as a viewer likes."""
+        resolve = self.copier.reader.resolve
+        look = resolve(widget.get("AP"))
+        return isinstance(look, PdfDictionary) and isinstance(resolve(look.get("N")), PdfStream)
 
     def references(self, nodes: Iterable[int]) -> list[PdfReference]:
         found = (self.above.get(i) or self.copier.copy_of(self.tree.nodes[i].number) for i in nodes)
