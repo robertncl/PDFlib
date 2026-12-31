@@ -120,6 +120,19 @@ def xref_stream():
     return b.out
 
 
+def lost_catalog() -> bytes:
+    """The page's content is not where the file says it is, and a repair takes the last object 1, which is no catalog."""
+    objects = [(1, b"<</Type/Catalog/Pages 2 0 R>>"), (2, b"<</Type/Pages/Kids[3 0 R]/Count 1>>"),
+               (3, b"<</Type/Page/Parent 2 0 R/MediaBox[0 0 99 99]/Contents 4 0 R>>"),
+               (1, b"<</Length 14>>\nstream\n0 0 9 9 re f  \nendstream")]
+    out = b"%PDF-1.7\n"
+    table = b"xref\n0 5\n0000000000 65535 f \n"
+    for number, body in objects:
+        table += b"%010d 00000 n \n" % len(out)
+        out += b"%d 0 obj\n%s\nendobj\n" % (number, body)
+    return out + table + b"trailer\n<</Size 5/Root 1 0 R>>\nstartxref\n%d\n%%%%EOF\n" % len(out)
+
+
 def no_xref():
     """Objects only: no cross-reference table, trailer or startxref."""
     b, start = classic()
@@ -1816,6 +1829,7 @@ def main():
         "xref-stream.pdf": xref_stream(),
         "broken-xref.pdf": classic(shift=13)[0].out,
         "no-xref.pdf": no_xref(),
+        "lost-catalog.pdf": lost_catalog(),
         "length-chain.pdf": length_chain(),
         "xref-stream-bomb.pdf": xref_stream_bomb(),
         "object-stream-cache.pdf": object_stream_cache(),

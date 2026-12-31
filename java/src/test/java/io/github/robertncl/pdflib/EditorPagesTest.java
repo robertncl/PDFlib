@@ -14,6 +14,7 @@ import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
+import java.util.function.Consumer;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 import org.junit.jupiter.api.Test;
@@ -301,5 +302,20 @@ class EditorPagesTest {
         Editor many = new Editor(shared.open());
         many.deletePage(0);
         assertTrue(assertThrows(PdfSyntaxException.class, many::toBytes).getMessage().contains("too many to delete pages"));
+    }
+
+    /** Object 4, the page's content, is not where the file says, and object 1 is there twice. */
+    @Test
+    void aCatalogThatARepairLoses() throws Exception {
+        byte[] data = Files.readAllBytes(Path.of("..", "testdata", "lost-catalog.pdf"));
+        List<Consumer<Editor>> edits = List.of(e -> { }, e -> e.insertPage(0), e -> e.page(0).drawLine(0, 0, 9, 9, 1, Color.BLACK));
+        for (Consumer<Editor> edit : edits) {
+            Editor editor = new Editor(new PdfReader(data));
+            edit.accept(editor);
+            for (int i = 0; i < 2; i++) {
+                assertEquals("the document catalog is missing",
+                        assertThrows(PdfSyntaxException.class, editor::toBytes).getMessage());
+            }
+        }
     }
 }

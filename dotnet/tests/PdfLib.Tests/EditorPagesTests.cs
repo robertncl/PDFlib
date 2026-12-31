@@ -296,4 +296,20 @@ public class EditorPagesTests
         many.DeletePage(0);
         Assert.Contains("too many to delete pages", Assert.Throws<PdfSyntaxException>(() => many.ToBytes()).Message);
     }
+
+    /// <summary>Object 4, the page's content, is not where the file says, and object 1 is there twice.</summary>
+    [Fact]
+    public void ACatalogThatARepairLoses()
+    {
+        byte[] data = File.ReadAllBytes(TestData("lost-catalog.pdf"));
+        foreach (Action<Editor> edit in new Action<Editor>[] { _ => { }, e => e.InsertPage(0), e => e.Page(0).DrawLine(0, 0, 9, 9) })
+        {
+            var editor = new Editor(new PdfReader(data));
+            edit(editor);
+            for (int i = 0; i < 2; i++)
+            {
+                Assert.Equal("the document catalog is missing", Assert.Throws<PdfSyntaxException>(() => editor.ToBytes()).Message);
+            }
+        }
+    }
 }

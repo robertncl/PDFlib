@@ -1625,7 +1625,12 @@ public sealed class Editor : IPageOwner
     /// </summary>
     private long FirstNewNumber(bool incremental)
     {
-        _highestReference ??= HighestReference(Reader);
+        if (_highestReference is null)
+        {
+            int highest = HighestReference(Reader);
+            _ = Reader.Catalog; // that read all objects, and if one made the reader repair the file it may be gone
+            _highestReference = highest;
+        }
         IReadOnlyList<int> numbers = Reader.ObjectNumbers;
         long start = Math.Max(numbers.Count == 0 ? 1 : numbers[^1] + 1L, _highestReference.Value + 1L);
         if (incremental && Reader.Trailer.Get("Size") is PdfInteger size)
