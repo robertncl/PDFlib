@@ -1217,7 +1217,9 @@ class Editor(Tagging):
         An update must also stay above the file's Size; a whole file is numbered
         anew, so a hostile Size does not matter to it."""
         if self._highest_reference is None:
-            self._highest_reference = _highest_reference(self.reader)
+            highest = _highest_reference(self.reader)
+            self.reader.catalog  # that read all objects, and if one made the reader repair the file it may be gone
+            self._highest_reference = highest
         numbers = self.reader.object_numbers
         start = max((numbers[-1] + 1) if numbers else 1, self._highest_reference + 1)
         size = self.reader.trailer.get("Size")

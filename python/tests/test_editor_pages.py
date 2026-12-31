@@ -370,3 +370,14 @@ def test_large_label_numbers():
     reader = PdfReader(editor.to_bytes())
     nums = reader.resolve(reader.resolve(reader.catalog["PageLabels"])["Nums"])
     assert [reader.resolve(label)["St"].value for label in nums[1::2]] == [2147483647, 2147483647]
+
+
+def test_a_catalog_that_a_repair_loses():
+    """Object 4, the page's content, is not where the file says, and object 1 is there twice."""
+    data = (DATA / "lost-catalog.pdf").read_bytes()
+    for edit in (lambda e: None, lambda e: e.insert_page(0), lambda e: e.page(0).draw_line(0, 0, 9, 9)):
+        editor = Editor(PdfReader(data))
+        edit(editor)
+        for _ in range(2):
+            with pytest.raises(PdfSyntaxError, match="the document catalog is missing"):
+                editor.to_bytes()

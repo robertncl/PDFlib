@@ -1462,7 +1462,9 @@ public final class Editor implements PageOwner {
      */
     private long firstNewNumber(boolean incremental) {
         if (highestReference < 0) {
-            highestReference = highestReference(reader);
+            int highest = highestReference(reader);
+            reader.getCatalog(); // that read all objects, and if one made the reader repair the file it may be gone
+            highestReference = highest;
         }
         List<Integer> numbers = reader.getObjectNumbers();
         long start = Math.max(numbers.isEmpty() ? 1 : numbers.get(numbers.size() - 1) + 1L, highestReference + 1L);
