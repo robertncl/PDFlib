@@ -1263,7 +1263,8 @@ characters typed there in a font of its own.
 
 Flattening draws
 each visible widget's appearance into its page, as a viewer places it (12.5.5),
-drops hidden widgets and removes the form; fields added in the same edit must
+drops widgets that are not seen on the screen (hidden, or NoView, even if they
+are printed) and removes the form; fields added in the same edit must
 be saved before they can be flattened. A widget without an appearance in the file
 is drawn from the field's value, since that is what a viewer shows: text, the
 chosen options of a choice, a check mark or dot, and the caption of a push

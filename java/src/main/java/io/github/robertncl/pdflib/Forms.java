@@ -42,7 +42,7 @@ final class Forms {
     static final int MULTI_SELECT = 1 << 21;
 
     private static final int PRINT = 4; // annotation flags (12.5.3)
-    private static final int HIDDEN = 2;
+    private static final int NOT_SEEN = 2 | 32; // the annotation flags Hidden and NoView (12.5.3)
     private static final double[] SELECTED = {0.6, 0.75, 0.86}; // the background of a chosen item in a list box
     private static final double KAPPA = 0.5522847498;
     static final int MAX_DEPTH = 64;
@@ -1553,7 +1553,7 @@ final class Forms {
                 keep.add(item);
                 continue;
             }
-            if (resolve.apply(d.get("F")) instanceof PdfInteger f && (f.getValue() & HIDDEN) != 0) {
+            if (resolve.apply(d.get("F")) instanceof PdfInteger f && (f.getValue() & NOT_SEEN) != 0) {
                 continue;
             }
             PdfObject normalRef = resolve.apply(d.get("AP")) instanceof PdfDictionary ap ? ap.get("N") : null;

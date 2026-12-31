@@ -84,6 +84,16 @@ public class FlattenWithoutLooksTests
     }
 
     [Fact]
+    public void WidgetsThatAreNotSeen()
+    {
+        const string looks = "/AP<</N 90 0 R>>";
+        byte[] data = Flattened(Form(new[] { 4, 2, 32, 36, 256 }.Select(flags => ($"/FT/Tx/V(v{flags})/F {flags}", ""))
+            .Append(("/FT/Tx/F 36" + looks, "")).Append(("/FT/Tx/F 4" + looks, "")).ToArray()));
+        Assert.Equal(new[] { "v256", "v4" }, Words(new PdfReader(data).ExtractText(0)));
+        Assert.Equal(4, Encoding.Latin1.GetString(data).Split(" Do Q").Length);
+    }
+
+    [Fact]
     public void OfInsertedPages()
     {
         var editor = new Editor(new Pdf().Open());

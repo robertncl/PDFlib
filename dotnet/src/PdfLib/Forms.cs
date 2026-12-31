@@ -23,7 +23,7 @@ internal static class Forms
     internal const int MultiSelect = 1 << 21;
 
     private const int Print = 4; // annotation flags (12.5.3)
-    private const int Hidden = 2;
+    private const int NotSeen = 2 | 32; // the annotation flags Hidden and NoView (12.5.3)
     private static readonly double[] Selected = { 0.6, 0.75, 0.86 }; // the background of a chosen item in a list box
     private const double Kappa = 0.5522847498;
     internal const int MaxDepth = 64;
@@ -1541,7 +1541,7 @@ internal static class Forms
                 keep.Add(item);
                 continue;
             }
-            if (resolve(d.Get("F")) is PdfInteger f && (f.Value & Hidden) != 0)
+            if (resolve(d.Get("F")) is PdfInteger f && (f.Value & NotSeen) != 0)
             {
                 continue;
             }

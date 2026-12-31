@@ -551,7 +551,8 @@ class Editor(Tagging):
     def flatten_fields(self) -> None:
         """Draw every form field into its page as it looks now, with the values
         set by :meth:`set_field`, and remove the form: the result can no longer
-        be filled in. Hidden widgets are dropped. A field that has no appearance
+        be filled in. Widgets that are not seen on the screen (hidden,
+        or NoView) are dropped. A field that has no appearance
         in the file is drawn from its value, as :meth:`set_field` would draw it.
 
         Saving then raises ValueError if the standard fonts cannot show such a value."""

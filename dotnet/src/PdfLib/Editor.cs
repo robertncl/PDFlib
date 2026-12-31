@@ -585,7 +585,7 @@ public sealed class Editor : IPageOwner
     /// <summary>
     /// Draws every form field into its page as it looks now, with the values set by
     /// <see cref="SetField(string, string)"/>, and removes the form: the result can no longer be
-    /// filled in. Hidden widgets are dropped. A field that has no appearance in the file is drawn
+    /// filled in. Widgets that are not seen on the screen (hidden, or NoView) are dropped. A field that has no appearance in the file is drawn
     /// from its value, as SetField would draw it; saving then throws an ArgumentException if the
     /// standard fonts cannot show such a value.
     /// </summary>

@@ -59,6 +59,15 @@ def test_values_are_drawn():
     assert hashlib.sha256(data).hexdigest() == "a6cb2d62a826d3c4c8f073a8bcd2f86cebebfe93d1acb8c301f5ba78b1887afd"
 
 
+def test_widgets_that_are_not_seen():
+    looks = "/AP<</N 90 0 R>>"
+    reader = form([(f"/FT/Tx/T(f{flags})/V(v{flags})/F {flags}", "") for flags in (4, 2, 32, 36, 256)]
+                  + [("/FT/Tx/F 36" + looks, ""), ("/FT/Tx/F 4" + looks, "")])
+    data = flattened(reader)
+    assert sorted(PdfReader(data).extract_text(0).split()) == ["v256", "v4"]
+    assert data.count(b" Do Q") == 3
+
+
 def test_of_inserted_pages():
     editor = Editor(PdfReader(pdf({})))
     editor.insert_pages(1, form())

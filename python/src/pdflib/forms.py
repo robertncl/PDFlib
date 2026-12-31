@@ -54,7 +54,7 @@ EDIT = 1 << 18
 MULTI_SELECT = 1 << 21
 
 _PRINT = 4  # annotation flag (12.5.3)
-_HIDDEN = 2
+_NOT_SEEN = 2 | 32  # Hidden and NoView (12.5.3)
 _ALIGNS = ("left", "center", "right")
 _SELECTED = (0.6, 0.75, 0.86)  # the background of a chosen item in a list box
 _KAPPA = 0.5522847498
@@ -1328,7 +1328,7 @@ def flatten_page(resolve: Callable[[PdfObject | None], PdfObject], annots: Seque
             keep.append(item)
             continue
         flags = resolve(d.get("F"))
-        if isinstance(flags, PdfInteger) and flags.value & _HIDDEN:
+        if isinstance(flags, PdfInteger) and flags.value & _NOT_SEEN:
             continue
         ap = resolve(d.get("AP"))
         normal_ref = ap.get("N") if isinstance(ap, PdfDictionary) else None
