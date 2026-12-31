@@ -585,8 +585,8 @@ public final class Editor implements PageOwner {
 
     /**
      * Draws every form field into its page as it looks now, with the values set by
-     * {@link #setField}, and removes the form: the result can no longer be filled in. Hidden
-     * widgets are dropped. A field that has no appearance in the file is drawn from its value, as
+     * {@link #setField}, and removes the form: the result can no longer be filled in. Widgets
+     * that are not seen on the screen (hidden, or NoView) are dropped. A field that has no appearance in the file is drawn from its value, as
      * {@link #setField} would draw it; saving then throws an IllegalArgumentException if the
      * standard fonts cannot show such a value.
      */

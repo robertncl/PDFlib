@@ -88,6 +88,16 @@ class FlattenWithoutLooksTest {
     }
 
     @Test
+    void widgetsThatAreNotSeen() {
+        String looks = "/AP<</N 90 0 R>>";
+        byte[] data = flattened(form(new String[][] {{"/FT/Tx/V(v4)/F 4", ""}, {"/FT/Tx/V(v2)/F 2", ""}, {"/FT/Tx/V(v32)/F 32", ""},
+            {"/FT/Tx/V(v36)/F 36", ""}, {"/FT/Tx/V(v256)/F 256", ""}, {"/FT/Tx/F 36" + looks, ""}, {"/FT/Tx/F 4" + looks, ""}},
+                Map.of()));
+        assertEquals(List.of("v256", "v4"), words(new PdfReader(data).extractText(0)));
+        assertEquals(4, new String(data, StandardCharsets.ISO_8859_1).split(" Do Q", -1).length);
+    }
+
+    @Test
     void ofInsertedPages() throws Exception {
         Editor editor = new Editor(new PdfReader(new SharedObjectsTest.Pdf().bytes()));
         editor.insertPages(1, form(FIELDS, Map.of()));
