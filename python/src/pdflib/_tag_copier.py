@@ -14,7 +14,7 @@ but not one meaning gets a new name. The parent tree (14.7.4.4) is made anew.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Union
+from typing import TYPE_CHECKING, Callable, Union
 
 from ._form_copier import _free
 from .objects import (NULL, PdfArray, PdfBoolean, PdfDictionary, PdfInteger, PdfName, PdfObject, PdfReference,
@@ -392,14 +392,22 @@ class TagCopier:
         resolve = self.copier.reader.resolve
         old = resolve(value)
         if not isinstance(old, PdfArray):
-            return self._class(old) if isinstance(old, PdfName) else None
+            new = self._class(old) if isinstance(old, PdfName) else old
+            return new if new is not old else None
         if id(old) not in self._class_lists:
-            items = [resolve(item) for item in old]
-            new = [self._class(item) if isinstance(item, PdfName) else item if isinstance(item, PdfInteger) else NULL
-                   for item in items]
-            self._class_lists[id(old)] = (old, self.merged.writer.add(PdfArray(new)) if any(
-                a is not b for a, b in zip(items, new)) else None)
+            self._class_lists[id(old)] = (old, self._changed(old, lambda item: self._class(item) if isinstance(
+                item, PdfName) else item if isinstance(item, PdfInteger) else NULL))
         return self._class_lists[id(old)][1]
+
+    def _changed(self, array: PdfArray, now: Callable[[PdfObject], PdfObject]) -> PdfReference | None:
+        """A new array of what ``now`` gives for each item, or None if that is the item itself for all. An item
+        that stays is copied as it is in the array: many arrays can refer to one long name."""
+        items = [self.copier.reader.resolve(item) for item in array]
+        new = [now(item) for item in items]
+        if all(a is b for a, b in zip(items, new)):
+            return None
+        return self.merged.writer.add(PdfArray([
+            self.copier._copy_direct(entry) if a is b else b for entry, a, b in zip(array, items, new)]))
 
     def _class(self, name: PdfName) -> PdfName:
         if name.value not in self.tree.class_map or len(name.value) > _MAX_TEXT:
@@ -460,11 +468,8 @@ class TagCopier:
         if not part.ids or not isinstance(headers, PdfArray):
             return None
         if id(headers) not in part.changed:
-            ids = [self.copier.reader.resolve(item) for item in headers]
-            new = [NULL if not isinstance(item, PdfString) else _id(part.ids[item.value]) if item.value in part.ids else item
-                   for item in ids]
-            part.changed[id(headers)] = (headers, self.merged.writer.add(PdfArray(new)) if any(
-                a is not b for a, b in zip(ids, new)) else None)
+            part.changed[id(headers)] = (headers, self._changed(headers, lambda item: NULL if not isinstance(
+                item, PdfString) else _id(part.ids[item.value]) if item.value in part.ids else item))
         return part.changed[id(headers)][1]
 
 

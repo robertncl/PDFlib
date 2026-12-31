@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 from pdflib import Assembler, PdfReader, merge, split
-from pdflib.objects import NULL, PdfArray, PdfDictionary, PdfInteger, PdfReference, PdfStream
+from pdflib.objects import NULL, PdfArray, PdfDictionary, PdfInteger, PdfName, PdfReference, PdfStream, PdfString
 from pdflib.structure_reader import StructureContent, StructureElement
 from test_shared_objects import pdf, refs
 
@@ -262,6 +262,26 @@ def test_damaged_trees_stay_small():
     deep = document(2, {100 + i: f"<</S/P/K[{101 + i} 0 R]/Pg 11 0 R>>" for i in range(5000)}, "100 0 R")
     assert "StructTreeRoot" not in PdfReader(merge([deep])).catalog  # nothing in it
     assert time.perf_counter() - start < 10
+
+
+def test_long_names_and_ids_are_not_copied_for_each_element():
+    def document(size: int) -> PdfReader:
+        return PdfReader(pdf({
+            3: f"<</K[{refs(100, 700)}]/ClassMap<</big<</O/Layout/Size {size}>>>>>>",
+            **{100 + i: "<</S/TD/K 0/Pg 10 0 R/ID(a)/C 95 0 R>>" for i in range(300)},
+            **{400 + i: "<</S/TD/K 0/Pg 10 0 R/C[/big 95 0 R 1]/A<</O/Table/Headers[(a) 94 0 R]>>>>" for i in range(300)},
+            94: f"({'y' * 50_000})", 95: f"/{'x' * 50_000}"}, catalog="/StructTreeRoot 3 0 R"))
+
+    data = merge([document(1), document(2)])
+    assert len(data) < 600_000
+    assert hashlib.sha256(data).hexdigest() == "acbe3f032b1f25651e5dbe762bbde635058d5f85f5cde348b20399af41ce4229"
+    reader = PdfReader(data)
+    r = reader.resolve
+    first, *_, last = r(r(reader.catalog["StructTreeRoot"])["K"])
+    assert r(r(first)["C"]) == PdfName("x" * 50_000)
+    assert [r(c) for c in r(r(last)["C"])] == [PdfName("big_2"), PdfName("x" * 50_000), PdfInteger(1)]
+    headers = r(r(r(last)["A"])["Headers"])
+    assert [r(h) for h in headers] == [PdfString(b"a_2"), PdfString(b"y" * 50_000)]
 
 
 def test_splitting_a_large_tree_is_quick():
