@@ -351,6 +351,20 @@ class AssemblerTagsTest {
         });
     }
 
+    private static PdfReader longNames(int size) {
+        return tagged(1, refs(100, 600), "/ClassMap<</big<</O/Layout/Size " + size + ">>>>")
+                .put(100, 300, i -> "<</S/TD/K 0/Pg 10 0 R/ID(a)/C 95 0 R>>")
+                .put(400, 300, i -> "<</S/TD/K 0/Pg 10 0 R/C[/big 95 0 R 1]/A<</O/Table/Headers[(a) 94 0 R]>>>>")
+                .put(94, "(" + "y".repeat(50_000) + ")").put(95, "/" + "x".repeat(50_000)).open();
+    }
+
+    @Test
+    void longNamesAndIdsAreNotCopiedForEachElement() throws Exception {
+        byte[] data = Assembler.merge(List.of(longNames(1), longNames(2)), null);
+        assertTrue(data.length < 600_000);
+        assertEquals("acbe3f032b1f25651e5dbe762bbde635058d5f85f5cde348b20399af41ce4229", SignatureTest.sha256(data));
+    }
+
     @Test
     void splittingALargeTreeIsQuick() {
         int pages = 1500;

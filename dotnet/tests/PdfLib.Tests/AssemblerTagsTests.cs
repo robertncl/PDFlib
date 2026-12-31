@@ -304,6 +304,19 @@ public class AssemblerTagsTests
     }
 
     [Fact]
+    public void LongNamesAndIdsAreNotCopiedForEachElement()
+    {
+        static PdfReader Document(int size) => Tagged(1, Refs(100, 600), $"/ClassMap<</big<</O/Layout/Size {size}>>>>")
+            .Put(100, 300, _ => "<</S/TD/K 0/Pg 10 0 R/ID(a)/C 95 0 R>>")
+            .Put(400, 300, _ => "<</S/TD/K 0/Pg 10 0 R/C[/big 95 0 R 1]/A<</O/Table/Headers[(a) 94 0 R]>>>>")
+            .Put(94, $"({Times("y", 50_000)})").Put(95, $"/{Times("x", 50_000)}").Open();
+
+        byte[] data = Assembler.Merge(new[] { Document(1), Document(2) });
+        Assert.True(data.Length < 600_000);
+        Assert.Equal("acbe3f032b1f25651e5dbe762bbde635058d5f85f5cde348b20399af41ce4229", Convert.ToHexString(SHA256.HashData(data)).ToLowerInvariant());
+    }
+
+    [Fact]
     public void SplittingALargeTreeIsQuick()
     {
         const int pages = 1500;

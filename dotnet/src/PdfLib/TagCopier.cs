@@ -690,7 +690,7 @@ internal sealed class TagCopier
         PdfObject old = _reader.Resolve(value);
         if (old is not PdfArray array)
         {
-            return old is PdfName name ? ClassName(name) : null;
+            return old is PdfName name && ClassName(name) is var now && !ReferenceEquals(now, name) ? now : null;
         }
         if (!_classLists.TryGetValue(old, out PdfReference? reference))
         {
@@ -699,19 +699,22 @@ internal sealed class TagCopier
         return reference;
     }
 
-    /// <summary>A new array of what <paramref name="now"/> gives for each item, or null if that is the item itself for all.</summary>
+    /// <summary>A new array of what <paramref name="now"/> gives for each item, or null if that is the item itself for all. An item that
+    /// stays is copied as it is in the array: many arrays can refer to one long name.</summary>
     private PdfReference? Changed(PdfArray array, Func<PdfObject, PdfObject?> now)
     {
-        var list = new PdfArray();
-        bool changed = false;
-        foreach (PdfObject item in array)
+        List<PdfObject?> changed = array.Select(item => _reader.Resolve(item))
+            .Select(was => now(was) is var to && ReferenceEquals(to, was) ? null : to ?? PdfNull.Instance).ToList();
+        if (changed.TrueForAll(to => to is null))
         {
-            PdfObject was = _reader.Resolve(item);
-            PdfObject to = now(was) ?? PdfNull.Instance;
-            changed |= !ReferenceEquals(to, was);
-            list.Add(to);
+            return null;
         }
-        return changed ? _merged.Writer.Add(list) : null;
+        var list = new PdfArray();
+        for (int i = 0; i < array.Count; i++)
+        {
+            list.Add(changed[i] ?? _copier.CopyDirect(array[i]));
+        }
+        return _merged.Writer.Add(list);
     }
 
     private PdfName ClassName(PdfName name)

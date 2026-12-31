@@ -14,6 +14,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
+import java.util.function.UnaryOperator;
 
 /**
  * The structure tree that goes into a new document with the pages it describes: the elements of one source.
@@ -539,20 +540,39 @@ final class TagCopier {
     private PdfObject classList(PdfObject value) {
         PdfObject old = reader.resolve(value);
         if (!(old instanceof PdfArray array)) {
-            return old instanceof PdfName name ? className(name) : null;
+            PdfObject now = old instanceof PdfName name ? className(name) : old;
+            return now != old ? now : null;
         }
         if (!classLists.containsKey(old)) {
-            PdfArray list = new PdfArray();
-            boolean changed = false;
-            for (PdfObject item : array) {
-                PdfObject was = reader.resolve(item);
-                PdfObject now = was instanceof PdfName name ? className(name) : was instanceof PdfInteger ? was : PdfNull.INSTANCE;
-                changed |= now != was;
-                list.add(now);
-            }
-            classLists.put(old, changed ? merged.writer.add(list) : null);
+            classLists.put(old, changed(array, item -> item instanceof PdfName name ? className(name)
+                    : item instanceof PdfInteger ? item : PdfNull.INSTANCE));
         }
         return classLists.get(old);
+    }
+
+    /**
+     * A new array of what {@code now} gives for each item, or null if that is the item itself for all. An item
+     * that stays is copied as it is in the array: many arrays can refer to one long name.
+     */
+    private PdfReference changed(PdfArray array, UnaryOperator<PdfObject> now) {
+        List<PdfObject> items = new ArrayList<>();
+        List<PdfObject> changed = new ArrayList<>();
+        boolean any = false;
+        for (PdfObject item : array) {
+            PdfObject was = reader.resolve(item);
+            PdfObject to = now.apply(was);
+            items.add(item);
+            changed.add(to != was ? to : null);
+            any |= to != was;
+        }
+        if (!any) {
+            return null;
+        }
+        PdfArray list = new PdfArray();
+        for (int i = 0; i < items.size(); i++) {
+            list.add(changed.get(i) != null ? changed.get(i) : copier.copyDirect(items.get(i)));
+        }
+        return merged.writer.add(list);
     }
 
     private PdfName className(PdfName name) {
@@ -632,16 +652,8 @@ final class TagCopier {
             return null;
         }
         if (!part.changed.containsKey(headers)) {
-            PdfArray list = new PdfArray();
-            boolean changed = false;
-            for (PdfObject item : headers) {
-                PdfObject was = reader.resolve(item);
-                PdfObject now = !(was instanceof PdfString id) ? PdfNull.INSTANCE
-                        : part.ids.containsKey(key(id)) ? id(part.ids.get(key(id))) : was;
-                changed |= now != was;
-                list.add(now);
-            }
-            part.changed.put(headers, changed ? merged.writer.add(list) : null);
+            part.changed.put(headers, changed(headers, item -> !(item instanceof PdfString id) ? PdfNull.INSTANCE
+                    : part.ids.containsKey(key(id)) ? id(part.ids.get(key(id))) : item));
         }
         return part.changed.get(headers);
     }
