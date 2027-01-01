@@ -231,6 +231,10 @@ final class Pdfa {
         if (pages.stream().anyMatch(page -> page.getOnOpen() != null || page.getOnClose() != null)) {
             throw new IllegalStateException("PDF/A does not allow actions for opening and closing a page");
         }
+        if (pages.stream().flatMap(page -> page.getFields().stream()) // 6.4.1
+                .anyMatch(f -> f.action != null || f.scripts != null)) {
+            throw new IllegalStateException("PDF/A does not allow actions of push buttons and scripts of fields");
+        }
         List<Action> all = new ArrayList<>(actions);
         pages.forEach(page -> page.getLinks().stream().map(Page.Link::action).filter(java.util.Objects::nonNull).forEach(all::add));
         for (Action first : all) {

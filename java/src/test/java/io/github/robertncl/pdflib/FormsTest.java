@@ -428,6 +428,9 @@ class FormsTest {
         Editor first = editor(many(2000, 2000, 1));
         String message = assertThrows(IllegalArgumentException.class, () -> first.setField("f0", "7")).getMessage();
         assertTrue(message.contains("too much text"), message);
+        Editor comb = editor(many(1000, 1, 1).replace("/FT/Ch", "/FT/Tx/Ff 16777216/MaxLen 1000")); // cells count too
+        message = assertThrows(IllegalArgumentException.class, () -> comb.setField("f0", "")).getMessage();
+        assertTrue(message.contains("too much text"), message);
         // Options are read once for all the fields that share them, also for a value that is not one.
         Editor second = editor(many(1, 50_000, 5000));
         for (int i = 0; i < 5000; i++) {

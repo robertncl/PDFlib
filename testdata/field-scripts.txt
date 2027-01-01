@@ -1,0 +1,18 @@
+# The scripts that the functions of FieldScripts make, for the tests in Python, Java and .NET: each test makes them in
+# this order, and lists the keystroke, format, validate and calculate scripts that they have.
+AFNumber_Keystroke(2, 0, 0, 0, "", true);
+AFNumber_Format(2, 0, 0, 0, "", true);
+AFNumber_Keystroke(0, 3, 0, 0, " \u20ac", false);
+AFNumber_Format(0, 3, 0, 0, " \u20ac", false);
+AFPercent_Keystroke(1, 4);
+AFPercent_Format(1, 4);
+AFDate_KeystrokeEx("dd \"mmm\" yyyy\\");
+AFDate_FormatEx("dd \"mmm\" yyyy\\");
+AFRange_Validate(true, -1.5, true, 100);
+AFRange_Validate(false, 0, true, 0.000001);
+AFRange_Validate(true, 1000000, false, 0);
+AFSimple_Calculate("SUM", ["a.b", "\ud83d\ude00\u007f"]);
+AFSimple_Calculate("PRD", ["x"]);
+AFSimple_Calculate("AVG", ["x"]);
+AFSimple_Calculate("MIN", ["x"]);
+AFSimple_Calculate("MAX", ["x", "y"]);

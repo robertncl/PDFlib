@@ -20,7 +20,9 @@ internal static class Forms
     internal const int Pushbutton = 1 << 16;
     internal const int Combo = 1 << 17;
     internal const int Edit = 1 << 18;
+    internal const int FileSelect = 1 << 20;
     internal const int MultiSelect = 1 << 21;
+    internal const int Comb = 1 << 24;
     internal const int NoExport = 1 << 2;
 
     private const int Print = 4; // annotation flags (12.5.3)
@@ -39,9 +41,10 @@ internal static class Forms
     /// <summary>
     /// The most characters that the fields an editor fills in may draw together: a field draws its
     /// text, and a list box all of its options, in each place the field is shown. Those of text in
-    /// several lines count five times.
+    /// several lines count five times, and so do the characters and the cells of a comb field.
     /// </summary>
     internal const long MaxFilledText = 5_000_000;
+    private const int MaxComb = 1000; // cells of a comb field
     internal static readonly string[] InheritedKeys = { "FT", "Ff", "V", "DA", "Q", "Opt", "MaxLen" };
     // A number as content streams write them (7.3.3): no exponents, no "Infinity" or "NaN".
     private static readonly Regex Number = new(@"^[+-]?(?:[0-9]+\.?[0-9]*|\.[0-9]+)$", RegexOptions.CultureInvariant);
@@ -540,20 +543,98 @@ internal static class Forms
     private static readonly byte[] Clip = Encoding.ASCII.GetBytes("W n");
     private static readonly byte[] Emc = Encoding.ASCII.GetBytes("EMC");
 
+    /// <summary>The number of cells of an existing text field (Table 228, Comb), or 0.</summary>
+    internal static int CombOf(int flags, PdfObject? maxLength) =>
+        (flags & Comb) != 0 && (flags & (Multiline | Password | FileSelect)) == 0
+            && maxLength is PdfInteger { Value: > 0 and <= MaxComb } length ? (int)length.Value : 0;
+
+    /// <summary>What is in each cell of a comb field, from left to right: a character, with the marks on it.</summary>
+    internal static List<string> Cells(string text)
+    {
+        int[] chars = UnicodeText.CodePoints(text);
+        var runs = new List<int[]>(); // start, end, level
+        for (int i = 0; i < chars.Length; i++)
+        {
+            if (runs.Count > 0 && UnicodeText.IsMarks(UnicodeText.ToText(chars[i])))
+            {
+                runs[^1][1]++;
+            }
+            else
+            {
+                runs.Add(new[] { i, i + 1, 0 });
+            }
+        }
+        if (UnicodeText.IsRtl(text))
+        {
+            var found = UnicodeText.Levels(chars, -1);
+            int[] levels = UnicodeText.LineLevels(chars, found.Levels, found.Base);
+            runs.ForEach(run => run[2] = levels[run[0]]);
+            UnicodeText.Reorder(runs);
+        }
+        return runs.ConvertAll(run => run[1] == run[0] + 1 && (run[2] & 1) != 0
+            ? UnicodeText.ToText(UnicodeText.Mirror(chars[run[0]]))
+            : string.Concat(chars[run[0]..run[1]].Select(UnicodeText.ToText)));
+    }
+
+    /// <summary>Draws the text of a comb field, each character in the middle of its cell.</summary>
+    private static void ShowCells(Look look, string text, int comb, ContentBuilder c)
+    {
+        Font font = look.Font;
+        List<TextLine> lines = Cells(text).Take(comb).Select(font.Line).ToList();
+        double cell = look.Width / comb;
+        double size = look.Size;
+        if (size == 0)
+        {
+            size = (look.Height - 2 * (look.Inset + 2)) * 1000 / (font.Ascent - font.Descent);
+            size = Math.Min(size, 12.0);
+            double widest = lines.Max(line => (double)line.Width);
+            if (widest > 0)
+            {
+                size = Math.Min(size, cell * 1000 / widest);
+            }
+            size = Math.Max(size, 1.0);
+        }
+        int empty = comb - lines.Count;
+        int first = look.Align == 0 ? 0 : look.Align == 1 ? empty / 2 : empty;
+        double baseline = (look.Height - (font.Ascent - font.Descent) * size / 1000) / 2 - font.Descent * size / 1000;
+        c.BeginText().SetFont(look.FontName, size).Raw(ColorOp(look.Color, false));
+        for (int i = 0; i < lines.Count; i++)
+        {
+            TextLine line = lines[i];
+            c.SetTextMatrix(1, 0, 0, 1, (first + i) * cell + (cell - line.Width * size / 1000) / 2, baseline);
+            line.Show(c, size);
+        }
+        c.EndText();
+    }
+
     /// <summary>
     /// Variable text in a field (12.7.3.3): the frame, then the text clipped to the field inside a
-    /// marked-content sequence tagged Tx.
+    /// marked-content sequence tagged Tx. <paramref name="comb"/> is the number of cells that the text is
+    /// laid out in, one character in each, or 0.
     /// </summary>
-    internal static byte[] TextAppearance(Look look, string text, bool multiline)
+    internal static byte[] TextAppearance(Look look, string text, bool multiline, int comb = 0)
     {
         var c = new ContentBuilder();
         look.Frame(c, false);
+        if (comb > 1 && look.Border is not null && look.BorderWidth > 0)
+        {
+            for (int i = 1; i < comb; i++)
+            {
+                double x = i * look.Width / comb;
+                c.MoveTo(x, 0).LineTo(x, look.Height);
+            }
+            c.Stroke();
+        }
         c.Raw(Tx);
         double inset = look.Inset;
         double pad = inset + 2;
         Font font = look.Font;
         c.SaveState().Rectangle(inset, inset, look.Width - 2 * inset, look.Height - 2 * inset).Raw(Clip);
-        if (text.Length > 0)
+        if (text.Length > 0 && comb > 0)
+        {
+            ShowCells(look, text, comb, c);
+        }
+        else if (text.Length > 0)
         {
             double size;
             List<TextLine> lines;
@@ -796,6 +877,25 @@ internal static class Forms
             FieldFlags = (o.ReadOnly ? ReadOnly : 0) | (o.Required ? Required : 0);
         }
 
+        private static long _made;
+
+        /// <summary>When it was made, among the others.</summary>
+        internal long Order { get; } = Interlocked.Increment(ref _made);
+
+        internal FieldScripts? Scripts { get; init; }
+
+        /// <summary>What a push button does.</summary>
+        internal PdfAction? Action { get; init; }
+
+        /// <summary>The pages and layers that the action names, while the field is written.</summary>
+        internal PdfAction.Context? Context { get; set; }
+
+        /// <summary>Where it was written last.</summary>
+        internal PdfReference? Reference { get; set; }
+
+        /// <summary>The text on a push button.</summary>
+        internal virtual string Caption => "";
+
         internal string Name { get; }
         internal string? Tooltip { get; }
         internal Font? Font { get; }
@@ -855,6 +955,10 @@ internal static class Forms
             {
                 mk.Set("BG", Annotation.Array(Background));
             }
+            if (Caption.Length > 0)
+            {
+                mk.Set("CA", PdfString.Text(Caption));
+            }
             if (mk.Count > 0)
             {
                 d.Set("MK", mk);
@@ -870,6 +974,14 @@ internal static class Forms
             if (NextKey >= 0)
             {
                 d.Set("StructParent", NextKey++);
+            }
+            if (Scripts is not null)
+            {
+                d.Set("AA", Scripts.ToDictionary());
+            }
+            if (Action is not null)
+            {
+                d.Set("A", Action.ToDictionary(Context!));
             }
         }
 
@@ -906,9 +1018,14 @@ internal static class Forms
                 throw new ArgumentException("max length is a whole number of at least 1 (0 for no limit)");
             }
             value ??= "";
-            if (o.MaxLength > 0 && value.Length > o.MaxLength)
+            if (o.MaxLength > 0 && CodePoints(value) > o.MaxLength)
             {
                 throw new ArgumentException($"the value is longer than max length ({o.MaxLength})");
+            }
+            if (o.Comb && (o.MaxLength == 0 || o.MaxLength > MaxComb || o.Multiline || o.Password))
+            {
+                throw new ArgumentException(
+                    $"a comb field needs a max length of at most {MaxComb}, and cannot be multiline or a password");
             }
             // Fails now for characters the font cannot show; only a multiline field takes line breaks.
             Font!.Encode(o.Multiline ? value.Replace("\n", "") : value);
@@ -916,10 +1033,12 @@ internal static class Forms
             _value = value;
             _align = (int)o.Align;
             _maxLength = o.MaxLength;
-            FieldFlags |= (o.Multiline ? Multiline : 0) | (o.Password ? Password : 0);
+            FieldFlags |= (o.Multiline ? Multiline : 0) | (o.Password ? Password : 0) | (o.Comb ? Comb : 0);
+            Scripts = o.Scripts;
         }
 
-        internal override IEnumerable<string> Texts => new[] { (FieldFlags & Password) != 0 ? "*" : _value, " " };
+        internal override IEnumerable<string> Texts => (FieldFlags & Comb) != 0 ? Cells(_value).Append(" ")
+            : new[] { (FieldFlags & Password) != 0 ? "*" : _value, " " };
 
         internal override List<TextLine>? Lines() => (FieldFlags & Multiline) == 0 || (FieldFlags & Password) != 0 ? null
             : TextLines(MakeLook(_rect[2] - _rect[0], _rect[3] - _rect[1], "", _align), _value);
@@ -930,8 +1049,9 @@ internal static class Forms
         {
             var (fontName, fontRef) = fonts.Use(Font!);
             Look look = MakeLook(_rect[2] - _rect[0], _rect[3] - _rect[1], fontName, _align);
-            string shown = (FieldFlags & Password) != 0 ? new string('*', _value.Length) : _value;
-            byte[] data = TextAppearance(look, shown, (FieldFlags & Multiline) != 0);
+            string shown = (FieldFlags & Password) != 0 ? new string('*', CodePoints(_value)) : _value;
+            byte[] data = TextAppearance(look, shown, (FieldFlags & Multiline) != 0,
+                (FieldFlags & Comb) != 0 ? _maxLength : 0);
             PdfReference normal = objects.Add(Form(data, look.Width, look.Height,
                 new PdfDictionary().Set("Font", new PdfDictionary().Set(fontName, fontRef))));
             PdfDictionary d = NewWidget("Tx");
@@ -955,6 +1075,49 @@ internal static class Forms
         }
     }
 
+    internal sealed class PushButton : NewField
+    {
+        private readonly double[] _rect;
+
+        internal PushButton(string name, double[] rect, string caption, PdfAction? action, FieldOptions o)
+            : base(name, o.Font, o.Size, o)
+        {
+            NoScripts(o);
+            ArgumentNullException.ThrowIfNull(caption);
+            Font!.Encode(caption);
+            _rect = rect;
+            Caption = caption;
+            Action = action;
+            FieldFlags = (FieldFlags & ~Required) | Pushbutton;
+        }
+
+        internal override string Caption { get; }
+
+        internal override IEnumerable<string> Texts => new[] { Caption };
+
+        internal override (PdfReference, List<PdfReference>) Write(Objects objects, PdfReference page, FieldFonts fonts)
+        {
+            var (fontName, fontRef) = fonts.Use(Font!);
+            Look look = MakeLook(_rect[2] - _rect[0], _rect[3] - _rect[1], fontName, 1);
+            PdfReference normal = objects.Add(Form(TextAppearance(look, Caption, false), look.Width, look.Height,
+                new PdfDictionary().Set("Font", new PdfDictionary().Set(fontName, fontRef))));
+            PdfDictionary d = NewWidget("Btn").Set("DA", Da(fontName));
+            WidgetEntries(d, _rect, page);
+            d.Set("AP", new PdfDictionary().Set("N", normal));
+            PdfReference reference = objects.Add(d);
+            return (reference, new List<PdfReference> { reference });
+        }
+    }
+
+    /// <summary>Scripts of other fields would never run, or not as meant.</summary>
+    private static void NoScripts(FieldOptions o)
+    {
+        if (o.Scripts is not null)
+        {
+            throw new ArgumentException("scripts are for text fields and combo boxes");
+        }
+    }
+
     internal sealed class Checkbox : NewField
     {
         private readonly double[] _rect;
@@ -963,6 +1126,7 @@ internal static class Forms
         internal Checkbox(string name, double x, double y, double size, bool isChecked, FieldOptions o)
             : base(name, null, 0, o)
         {
+            NoScripts(o);
             _rect = Annotation.Box(x, y, size, size);
             _checked = isChecked;
         }
@@ -993,6 +1157,7 @@ internal static class Forms
         internal RadioGroup(string name, IReadOnlyList<(string Value, double X, double Y)> buttons, string? selected,
             double size, FieldOptions o) : base(name, null, 0, o)
         {
+            NoScripts(o);
             if (buttons is null || buttons.Count == 0)
             {
                 throw new ArgumentException("a radio group needs at least one button");
@@ -1092,6 +1257,11 @@ internal static class Forms
             _values = byIndex.Values.ToList();
             _indexes = combo ? new List<int>() : byIndex.Keys.ToList();
             _combo = combo;
+            if (!combo)
+            {
+                NoScripts(o);
+            }
+            Scripts = o.Scripts;
             FieldFlags |= (combo ? Combo : 0) | (combo && o.Editable ? Edit : 0) | (!combo && o.Multiple ? MultiSelect : 0);
         }
 
@@ -1131,7 +1301,7 @@ internal static class Forms
     /// </summary>
     internal static void WriteFields(Objects objects, IEnumerable<NewField> fields, PdfReference page,
         FieldFonts fonts, Dictionary<Layer, PdfReference> layers, List<PdfReference> fieldRefs,
-        List<PdfReference> widgetRefs, Structure.AnnotationKeys? keys = null)
+        List<PdfReference> widgetRefs, Structure.AnnotationKeys? keys = null, PdfAction.Context? context = null)
     {
         keys ??= new Structure.AnnotationKeys(0); // it notes the widgets in the structure tree
         foreach (NewField field in fields)
@@ -1140,7 +1310,9 @@ internal static class Forms
             field.NextKey = field.Places.Count == 0 ? -1 : first;
             keys.Next += field.Places.Count;
             field.Oc = field.Layer is null ? null : layers[field.Layer];
+            field.Context = context;
             var (reference, widgets) = field.Write(objects, page, fonts);
+            field.Reference = reference;
             fieldRefs.Add(reference);
             widgetRefs.AddRange(widgets);
             for (int i = 0; i < field.Places.Count; i++)
@@ -1150,9 +1322,12 @@ internal static class Forms
         }
     }
 
-    /// <summary>The interactive form dictionary (12.7.2): an existing one with the new fields and fonts added, or a new one.</summary>
+    /// <summary>
+    /// The interactive form dictionary (12.7.2): an existing one with the new fields and fonts added, or a new one.
+    /// Those of the fields <paramref name="made"/> that are calculated are so in the order that they were made in (CO).
+    /// </summary>
     internal static PdfDictionary FormDictionary(List<PdfReference> fields, FieldFonts fonts, PdfDictionary? existing,
-        Func<PdfObject?, PdfObject> resolve)
+        Func<PdfObject?, PdfObject> resolve, IEnumerable<NewField> made)
     {
         PdfDictionary d = existing is not null ? Copy(existing) : new PdfDictionary();
         var all = new PdfArray();
@@ -1168,6 +1343,12 @@ internal static class Forms
             all.Add(field);
         }
         d.Set("Fields", all);
+        List<NewField> calculated = made.Where(f => f.Scripts?.Calculate is not null).OrderBy(f => f.Order).ToList();
+        if (calculated.Count > 0)
+        {
+            d.Set("CO", new PdfArray((resolve(d.Get("CO")) as PdfArray ?? Enumerable.Empty<PdfObject>())
+                .Concat(calculated.Select(f => f.Reference!))));
+        }
         if (fonts.Used.Count > 0)
         {
             PdfDictionary dr = resolve(d.Get("DR")) is PdfDictionary r ? Copy(r) : new PdfDictionary();
@@ -1475,6 +1656,7 @@ internal static class Forms
         var (fontName, daSize, daColor, standard, align) = StyleOf(filling, node);
         Font font = embedded is not null ? embedded : standard;
         bool multiline = kind == "text" && (flags & Multiline) != 0;
+        int comb = kind == "text" ? CombOf(flags, node.Get("MaxLen")) : 0;
         IReadOnlyList<int> indexes = Array.Empty<int>();
         Options? options = null;
         string shown;
@@ -1511,7 +1693,7 @@ internal static class Forms
                 {
                     throw new ArgumentException($"field '{node.Name}' takes at most {maxLen.Value} characters");
                 }
-                filling.Count(node, (length + 1L) * (multiline ? 5 : 1));
+                filling.Count(node, (length + 1L + comb) * (multiline || comb > 0 ? 5 : 1));
                 if ((flags & Password) != 0)
                 {
                     shown = new string('*', length);
@@ -1546,7 +1728,8 @@ internal static class Forms
         foreach (Widget w in node.Widgets)
         {
             var (look, matrix) = WidgetLook(reader, w.Dictionary, font, fontName, daSize, daColor, align);
-            byte[] data = kind == "list" ? ListAppearance(look, options!.Shown, indexes) : TextAppearance(look, shown, multiline);
+            byte[] data = kind == "list" ? ListAppearance(look, options!.Shown, indexes)
+                : TextAppearance(look, shown, multiline, comb);
             if (kind != "list")
             {
                 lines?.AddRange(TextLines(look, shown));
@@ -1555,7 +1738,8 @@ internal static class Forms
         }
         return new Fill(node, newValue, new List<PdfName>(), appearances, font, fontName, indexes)
         {
-            Texts = kind == "list" ? options!.Shown : multiline ? new List<string> { shown, " " } : new List<string> { shown },
+            Texts = kind == "list" ? options!.Shown : multiline ? new List<string> { shown, " " }
+                : comb > 0 ? Cells(shown) : new List<string> { shown },
             Lines = lines,
             Typed = (flags & ReadOnly) == 0 && (kind == "text" || (kind == "combo" && (flags & Edit) != 0)),
         };

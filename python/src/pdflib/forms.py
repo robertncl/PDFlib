@@ -2,7 +2,7 @@
 
 Implemented from ISO 32000-1:2008, section 12.7 "Interactive Forms": the
 interactive form dictionary (12.7.2), the field tree and inheritance (12.7.3),
-text fields (12.7.4.3), check boxes and radio buttons (12.7.4.2), choice fields
+text fields (12.7.4.3), push buttons, check boxes and radio buttons (12.7.4.2), choice fields
 (12.7.4.4) and variable text with its default appearance string (12.7.3.3);
 and from 12.5 the widget annotations that show fields on a page and their
 appearance streams (12.5.5, 12.5.6.19).
@@ -20,14 +20,16 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from itertools import islice
+from itertools import count, islice
 from typing import TYPE_CHECKING, Callable, Container, Iterable, Sequence
 
 from .annotations import _box, _finite
 from .content import ContentBuilder, _num
 from .errors import PdfError, PdfUnsupportedError
+from .field_scripts import FieldScripts
 from .fonts import STANDARD_FONTS, StandardFont, standard_font
 from ._shaping import TextLine
+from . import _unicode
 from .objects import (
     PdfArray, PdfBoolean, PdfDictionary, PdfInteger, PdfName, PdfObject, PdfReal, PdfReference, PdfStream, PdfString,
     decode_name, name_text,
@@ -38,6 +40,7 @@ from .text import _Extractor
 from .truetype import TrueTypeFont
 
 if TYPE_CHECKING:
+    from .actions import Action, Context
     from .reader import PdfReader
     from .structure import AnnotationKeys, _Place
 
@@ -56,7 +59,9 @@ RADIO = 1 << 15
 PUSHBUTTON = 1 << 16
 COMBO = 1 << 17
 EDIT = 1 << 18
+FILE_SELECT = 1 << 20
 MULTI_SELECT = 1 << 21
+COMB = 1 << 24
 
 _PRINT = 4  # annotation flag (12.5.3)
 _NOT_SEEN = 2 | 32  # Hidden and NoView (12.5.3)
@@ -125,8 +130,10 @@ _MAX_NAME_BYTES = 64 * 1024 * 1024  # of all the full names together, as the fil
 _MAX_STATES = 10 * _MAX_NODES  # of all the buttons of groups together
 _MAX_STREAM_BYTES = 64 * 1024 * 1024  # of all the values that are streams together
 #: The most characters that the fields an editor fills in may draw together: a field draws its text, and a list
-#: box all of its options, in each place the field is shown. Those of text in several lines count five times.
+#: box all of its options, in each place the field is shown. Those of text in several lines count five times,
+#: and so do the characters and the cells of a comb field.
 MAX_FILLED_TEXT = 5_000_000
+_MAX_COMB = 1000  # cells of a comb field
 _INHERITED = ("FT", "Ff", "V", "DA", "Q", "Opt", "MaxLen")
 
 
@@ -477,17 +484,73 @@ def _text_lines(look: _Look, text: str, multiline: bool) -> tuple[list[TextLine]
     return [line], look.size or _auto_size(look, line)
 
 
-def _text_appearance(look: _Look, text: str, multiline: bool) -> bytes:
+def _comb(flags: int, max_length: PdfObject | None) -> int:
+    """The number of cells of an existing text field (Table 228, Comb), or 0."""
+    if not flags & COMB or flags & (MULTILINE | PASSWORD | FILE_SELECT) or not isinstance(max_length, PdfInteger):
+        return 0
+    return max_length.value if 0 < max_length.value <= _MAX_COMB else 0
+
+
+def _cells(text: str) -> list[str]:
+    """What is in each cell of a comb field, from left to right: a character, with the marks on it."""
+    cells: list[str] = []
+    starts: list[int] = []
+    for i, char in enumerate(text):
+        if cells and _unicode.is_marks(char):
+            cells[-1] += char
+        else:
+            cells.append(char)
+            starts.append(i)
+    if not _unicode.is_rtl(text):
+        return cells
+    chars = [ord(c) for c in text]
+    found, base = _unicode.levels(chars)
+    found = _unicode.line_levels(chars, found, base)
+    return [chr(_unicode.mirror(ord(cell))) if level & 1 and len(cell) == 1 else cell
+            for cell, level in _unicode.reorder([(cell, found[i]) for cell, i in zip(cells, starts)])]
+
+
+def _show_cells(look: _Look, text: str, comb: int, c: ContentBuilder) -> None:
+    """Draws the text of a comb field, each character in the middle of its cell."""
+    font = look.font
+    lines = [font.line(cell) for cell in _cells(text)[:comb]]
+    cell = look.width / comb
+    size = look.size
+    if not size:
+        size = min((look.height - 2 * (look.inset + 2)) * 1000 / (font.ascent - font.descent), 12.0)
+        widest = max(line.width for line in lines)
+        if widest > 0:
+            size = min(size, cell * 1000 / widest)
+        size = max(size, 1.0)
+    empty = comb - len(lines)
+    first = 0 if look.align == 0 else empty // 2 if look.align == 1 else empty
+    baseline = (look.height - (font.ascent - font.descent) * size / 1000) / 2 - font.descent * size / 1000
+    c.begin_text().set_font(look.font_name, size).raw(_color_op(look.color, False))
+    for i, line in enumerate(lines):
+        c.set_text_matrix(1, 0, 0, 1, (first + i) * cell + (cell - line.width * size / 1000) / 2, baseline)
+        line.show(c, size)
+    c.end_text()
+
+
+def _text_appearance(look: _Look, text: str, multiline: bool, comb: int = 0) -> bytes:
     """Variable text in a field (12.7.3.3): the frame, then the text clipped to the
-    field inside a marked-content sequence tagged Tx."""
+    field inside a marked-content sequence tagged Tx. ``comb`` is the number of cells
+    that the text is laid out in, one character in each, or 0."""
     c = ContentBuilder()
     look.frame(c)
+    if comb > 1 and look.border is not None and look.border_width > 0:
+        for i in range(1, comb):
+            x = i * look.width / comb
+            c.move_to(x, 0).line_to(x, look.height)
+        c.stroke()
     c.raw(b"/Tx BMC")
     inset = look.inset
     pad = inset + 2
     font = look.font
     c.save_state().rectangle(inset, inset, look.width - 2 * inset, look.height - 2 * inset).raw(b"W n")
-    if text:
+    if text and comb:
+        _show_cells(look, text, comb, c)
+    elif text:
         lines, size = _text_lines(look, text, multiline)
         if multiline:
             baseline = look.height - pad - font.ascent * size / 1000
@@ -615,6 +678,9 @@ def record_text(use: Callable[..., object], font: StandardFont | TrueTypeFont | 
             use(font, text)
 
 
+_made = count()
+
+
 class _NewField:
     """A field made on a page. Subclasses write its widget dictionaries and appearances."""
 
@@ -636,6 +702,11 @@ class _NewField:
         self.border = _rgb(border, "border")
         self.background = _rgb(background, "background")
         self.flags = (READ_ONLY if read_only else 0) | (REQUIRED if required else 0)
+        self.order = next(_made)  # when it was made, among the others
+        self.scripts: FieldScripts | None = None
+        self.action: Action | None = None  # of a push button
+        self.context: Context | None = None  # the pages and layers that the action names, while the field is written
+        self.ref: PdfReference | None = None  # where it was written last
         self.layer: object = None  # the Layer open when the field was added
         self.oc: PdfReference | None = None  # its group, while the field is written
         self.places: list[_Place | None] = []  # its widgets' places in the structure tree, in a tagged document
@@ -654,6 +725,8 @@ class _NewField:
             mk["BC"] = list(self.border)
         if self.background is not None:
             mk["BG"] = list(self.background)
+        if self.caption():
+            mk["CA"] = PdfString.text(self.caption())
         if mk:
             d["MK"] = mk
         if self.border is not None:
@@ -662,9 +735,17 @@ class _NewField:
             d["OC"] = self.oc
         if self.keys:
             d["StructParent"] = self.keys.pop(0)
+        if self.scripts is not None:
+            d["AA"] = self.scripts._dictionary()
+        if self.action is not None and self.context is not None:
+            d["A"] = self.action._dictionary(self.context)
 
     def widget_count(self) -> int:
         return 1
+
+    def caption(self) -> str:
+        """The text on a push button."""
+        return ""
 
     def texts(self) -> list[str]:
         """What the field shows in its font."""
@@ -733,7 +814,8 @@ class _TextField(_NewField):
     def __init__(self, name: str, rect: tuple[float, float, float, float], value: str,
                  font: str | StandardFont | TrueTypeFont, size: float, color: Color, align: str, multiline: bool,
                  password: bool, max_length: int | None, border: Color | None, background: Color | None,
-                 read_only: bool, required: bool, tooltip: str | None) -> None:
+                 read_only: bool, required: bool, tooltip: str | None, comb: bool = False,
+                 scripts: FieldScripts | None = None) -> None:
         super().__init__(name, font, size, color, border, background, read_only, required, tooltip)
         if align not in _ALIGNS:
             raise ValueError("align is 'left', 'center' or 'right'")
@@ -742,15 +824,21 @@ class _TextField(_NewField):
         value = str(value)
         if max_length is not None and len(value) > max_length:
             raise ValueError(f"the value is longer than max_length ({max_length})")
+        if comb and (max_length is None or max_length > _MAX_COMB or multiline or password):
+            raise ValueError(f"a comb field needs a max_length of at most {_MAX_COMB}, "
+                             "and cannot be multiline or a password")
         # Fails now for characters the font cannot show; only a multiline field takes line breaks.
         self.font.encode(value.replace("\n", "") if multiline else value)  # type: ignore[union-attr]
         self.rect = rect
         self.value = value
         self.align = _ALIGNS.index(align)
         self.max_length = max_length
-        self.flags |= (MULTILINE if multiline else 0) | (PASSWORD if password else 0)
+        self.flags |= (MULTILINE if multiline else 0) | (PASSWORD if password else 0) | (COMB if comb else 0)
+        self.scripts = _check_scripts(scripts)
 
     def texts(self) -> list[str]:
+        if self.flags & COMB:
+            return [*_cells(self.value), " "]
         return ["*" if self.flags & PASSWORD else self.value, " "]
 
     def lines(self) -> list[TextLine] | None:
@@ -768,7 +856,8 @@ class _TextField(_NewField):
         x1, y1, x2, y2 = self.rect
         look = self.look(x2 - x1, y2 - y1, font_name, self.align)
         shown = "*" * len(self.value) if self.flags & PASSWORD else self.value
-        data = _text_appearance(look, shown, bool(self.flags & MULTILINE))
+        data = _text_appearance(look, shown, bool(self.flags & MULTILINE),
+                                self.max_length or 0 if self.flags & COMB else 0)
         normal = objects.add(_form(data, look.width, look.height, PdfDictionary({"Font": {font_name: font_ref}})))
         d = self.named(PdfDictionary({"Type": PdfName("Annot"), "Subtype": PdfName("Widget"), "FT": PdfName("Tx")}))
         if self.flags:
@@ -780,6 +869,38 @@ class _TextField(_NewField):
             d["Q"] = self.align
         if self.max_length is not None:
             d["MaxLen"] = self.max_length
+        self.widget_entries(d, self.rect, page)
+        d["AP"] = {"N": normal}
+        ref = objects.add(d)
+        return ref, [ref]
+
+
+class _PushButton(_NewField):
+    def __init__(self, name: str, rect: tuple[float, float, float, float], caption: str, action: Action | None,
+                 font: str | StandardFont | TrueTypeFont, size: float, color: Color, border: Color | None,
+                 background: Color | None, read_only: bool, tooltip: str | None) -> None:
+        super().__init__(name, font, size, color, border, background, read_only, False, tooltip)
+        self._caption = str(caption)
+        self.font.encode(self._caption)  # type: ignore[union-attr]
+        self.rect = rect
+        self.action = action
+        self.flags |= PUSHBUTTON
+
+    def caption(self) -> str:
+        return self._caption
+
+    def texts(self) -> list[str]:
+        return [self._caption]
+
+    def write(self, objects: _Objects, page: PdfReference,
+              fonts: _FieldFonts) -> tuple[PdfReference, list[PdfReference]]:
+        font_name, font_ref = fonts.use(self.font)  # type: ignore[arg-type]
+        look = self.look(self.rect[2] - self.rect[0], self.rect[3] - self.rect[1], font_name, 1)
+        normal = objects.add(_form(_text_appearance(look, self._caption, False), look.width, look.height,
+                                   PdfDictionary({"Font": {font_name: font_ref}})))
+        d = self.named(PdfDictionary({"Type": PdfName("Annot"), "Subtype": PdfName("Widget"), "FT": PdfName("Btn")}))
+        d["Ff"] = self.flags
+        d["DA"] = self.da(font_name)
         self.widget_entries(d, self.rect, page)
         d["AP"] = {"N": normal}
         ref = objects.add(d)
@@ -859,7 +980,7 @@ class _Choice(_NewField):
                  value: str | Sequence[str] | None, combo: bool, editable: bool,
                  font: str | StandardFont | TrueTypeFont, size: float, color: Color, border: Color | None,
                  background: Color | None, read_only: bool, required: bool, tooltip: str | None,
-                 multiple: bool = False) -> None:
+                 multiple: bool = False, scripts: FieldScripts | None = None) -> None:
         super().__init__(name, font, size, color, border, background, read_only, required, tooltip)
         options = [str(o) for o in options]
         if not options:
@@ -882,6 +1003,7 @@ class _Choice(_NewField):
             raise ValueError("a list box takes one option, unless it is made with multiple=True")
         self.values = values if combo else [options[i] for i in self.indexes]
         self.combo = combo
+        self.scripts = _check_scripts(scripts)
         self.flags |= (COMBO if combo else 0) | (EDIT if combo and editable else 0) | (MULTI_SELECT if multiple else 0)
 
     def texts(self) -> list[str]:
@@ -916,20 +1038,30 @@ class _Choice(_NewField):
         return ref, [ref]
 
 
+def _check_scripts(scripts: FieldScripts | None) -> FieldScripts | None:
+    if scripts is not None and not isinstance(scripts, FieldScripts):
+        raise TypeError("scripts are FieldScripts")
+    return scripts
+
+
 def write_fields(objects: _Objects, fields: Sequence[_NewField], page: PdfReference,
                  fonts: _FieldFonts, layers: dict[int, PdfReference] | None = None,
-                 tree: "AnnotationKeys | None" = None) -> tuple[list[PdfReference], list[PdfReference]]:
+                 tree: "AnnotationKeys | None" = None,
+                 context: "Context | None" = None) -> tuple[list[PdfReference], list[PdfReference]]:
     """Writes a page's new fields; returns the fields' references (for the form's
     Fields) and the widgets' (for the page's Annots). ``layers`` are the groups'
     references, by id of their Layer, for the widgets' OC entries; ``tree``
-    notes the widgets in the structure tree."""
+    notes the widgets in the structure tree, and ``context`` gives what the
+    actions of push buttons name."""
     field_refs: list[PdfReference] = []
     widget_refs: list[PdfReference] = []
     for f in fields:
         f.oc = None if f.layer is None or layers is None else layers[id(f.layer)]
         keys = [tree.take() for _ in f.places] if tree is not None else []
         f.keys = list(keys)
+        f.context = context
         ref, widgets = f.write(objects, page, fonts)
+        f.ref = ref
         for place, key, widget in zip(f.places, keys, widgets):
             tree.written[id(place)] = (key, widget)  # type: ignore[union-attr]
         field_refs.append(ref)
@@ -938,12 +1070,19 @@ def write_fields(objects: _Objects, fields: Sequence[_NewField], page: PdfRefere
 
 
 def form_dictionary(fields: list[PdfReference], fonts: _FieldFonts, existing: PdfDictionary | None = None,
-                    resolve: Callable[[PdfObject | None], PdfObject] = lambda o: o) -> PdfDictionary:  # type: ignore[assignment,return-value]
+                    resolve: Callable[[PdfObject | None], PdfObject] = lambda o: o,  # type: ignore
+                    made: Iterable[_NewField] = ()) -> PdfDictionary:
     """The interactive form dictionary (12.7.2): an existing one with the new
-    fields and fonts added, or a new one."""
+    fields and fonts added, or a new one. Those of the fields ``made`` that are
+    calculated are so in the order that they were made in (CO)."""
     d = PdfDictionary(existing) if existing is not None else PdfDictionary()
     old = resolve(d.get("Fields"))
     d["Fields"] = [*(old if isinstance(old, PdfArray) else []), *fields]
+    calculated = [f for f in made if f.scripts is not None and f.scripts.calculate is not None]
+    if calculated:
+        order = resolve(d.get("CO"))
+        d["CO"] = [*(order if isinstance(order, PdfArray) else []),
+                   *(f.ref for f in sorted(calculated, key=lambda f: f.order))]
     if fonts.used:
         dr = resolve(d.get("DR"))
         dr = PdfDictionary(dr) if isinstance(dr, PdfDictionary) else PdfDictionary()
@@ -1168,6 +1307,7 @@ def plan_fill(filling: _Filling, node: _Node, value: str | bool | Sequence[str],
     font_name, size, color, standard, align = _style(filling, node.inherited)
     font: StandardFont | TrueTypeFont = embedded if embedded is not None else standard
     multiline = kind == "text" and bool(flags & MULTILINE)
+    comb = _comb(flags, node.inherited.get("MaxLen")) if kind == "text" else 0
     indexes: list[int] = []
     options = None
     new_value: PdfObject
@@ -1191,7 +1331,7 @@ def plan_fill(filling: _Filling, node: _Node, value: str | bool | Sequence[str],
             max_len = node.inherited.get("MaxLen")
             if isinstance(max_len, PdfInteger) and 0 < max_len.value < len(shown):  # 0 is no limit
                 raise ValueError(f"field {node.name!r} takes at most {max_len.value} characters")
-            filling.count(node, (len(shown) + 1) * (5 if multiline else 1))
+            filling.count(node, (len(shown) + 1 + comb) * (5 if multiline or comb else 1))
             if flags & PASSWORD:
                 shown = "*" * len(shown)
             if multiline:  # a carriage return is a line break too, and how many programs write one
@@ -1215,11 +1355,12 @@ def plan_fill(filling: _Filling, node: _Node, value: str | bool | Sequence[str],
         if kind == "list":
             data = _list_appearance(look, options.shown, indexes)  # type: ignore[union-attr]
         else:
-            data = _text_appearance(look, shown, multiline)
+            data = _text_appearance(look, shown, multiline, comb)
         if lines is not None:
             lines += _text_lines(look, shown, True)[0]
         appearances.append((data, look, matrix))
-    drawn = options.shown if kind == "list" and options is not None else [shown, " "] if multiline else [shown]
+    drawn = options.shown if kind == "list" and options is not None \
+        else [shown, " "] if multiline else _cells(shown) if comb else [shown]
     typed = not flags & READ_ONLY and (kind == "text" or kind == "combo" and bool(flags & EDIT))
     return _Fill(node, new_value, [], appearances, font, font_name, indexes, drawn, typed, lines)
 
@@ -1344,6 +1485,7 @@ class FieldLooks:
         reader = self._filling.reader
         font_name, size, color, font, align = _style(self._filling, inherited)
         look, matrix = _widget_look(reader, widget, font, font_name, size, color, 1 if kind == "button" else align)
+        comb = _comb(_flags(inherited.get("Ff")), inherited.get("MaxLen")) if kind == "text" else 0
         if not (look.width > 0 and look.height > 0):
             return None
         framed = look.border is not None or look.background is not None
@@ -1371,9 +1513,9 @@ class FieldLooks:
                 text = self._text(widget, kind, inherited)
                 if not (text or framed):
                     return None
-                self._count((len(text) + 1) * (5 if multiline else 1))
+                self._count((len(text) + 1 + comb) * (5 if multiline or comb else 1))
                 text = _LINE_END.sub("\n" if multiline else " ", text).replace("\t", " ")
-                data = _text_appearance(look, text, multiline)
+                data = _text_appearance(look, text, multiline, comb)
         except ValueError as error:
             why = "has to be drawn anew (NeedAppearances)" if pictured else "has no appearance in the file"
             raise ValueError(f"field {_full_name(reader, widget)!r} {why} and cannot be drawn: "

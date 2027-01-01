@@ -653,7 +653,7 @@ public final class Document implements PageOwner {
             if (!page.getFields().isEmpty()) {
                 List<PdfReference> widgets = new ArrayList<>();
                 Forms.writeFields(objects, page.getFields(), pageRefs.get(page), fieldFonts, layerRefs, formFields,
-                        widgets, annotationKeys);
+                        widgets, annotationKeys, context);
                 widgets.forEach(annots::add);
             }
             PdfDictionary resources = new PdfDictionary();
@@ -763,7 +763,8 @@ public final class Document implements PageOwner {
             catalog.put("OpenAction", actions.open.dictionary(context));
         }
         if (!formFields.isEmpty()) {
-            catalog.put("AcroForm", Forms.formDictionary(formFields, fieldFonts, null, o -> o));
+            catalog.put("AcroForm", Forms.formDictionary(formFields, fieldFonts, null, o -> o,
+                    pages.stream().flatMap(page -> page.getFields().stream()).toList()));
         }
         if (written != null) {
             catalog.put("OCProperties", written.properties());

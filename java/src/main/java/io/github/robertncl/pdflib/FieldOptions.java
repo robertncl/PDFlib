@@ -23,6 +23,8 @@ public final class FieldOptions {
     boolean editable;
     boolean multiple;
     List<String> chosen = List.of();
+    boolean comb;
+    FieldScripts scripts;
 
     /** One of the standard 14 fonts, for the text of a text field or a choice; Helvetica by default. */
     public FieldOptions font(String font) {
@@ -117,6 +119,21 @@ public final class FieldOptions {
     /** The options chosen at first in a list box that takes several; its {@code value} is then null. */
     public FieldOptions chosen(List<String> chosen) {
         this.chosen = List.copyOf(chosen);
+        return this;
+    }
+
+    /** A text field divided into {@link #maxLength} cells of the same width, one for each character. */
+    public FieldOptions comb(boolean comb) {
+        this.comb = comb;
+        return this;
+    }
+
+    /**
+     * Scripts of a text field or combo box: they show a number or a date in some way, limit the value, or
+     * calculate it. Null for none.
+     */
+    public FieldOptions scripts(FieldScripts scripts) {
+        this.scripts = scripts;
         return this;
     }
 }

@@ -59,6 +59,17 @@ public sealed class FieldOptions
     /// <summary>The most characters a text field takes; 0 for no limit.</summary>
     public int MaxLength { get; init; }
 
+    /// <summary>
+    /// A text field divided into <see cref="MaxLength"/> cells of the same width, one for each character.
+    /// </summary>
+    public bool Comb { get; init; }
+
+    /// <summary>
+    /// Scripts of a text field or combo box: they show a number or a date in some way, limit the value, or
+    /// calculate it. Null for none.
+    /// </summary>
+    public FieldScripts? Scripts { get; init; }
+
     /// <summary>The color of the field's border, or null for none; black by default.</summary>
     public Color? Border { get; init; } = Color.Black;
 
