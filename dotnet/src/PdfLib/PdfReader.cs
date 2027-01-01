@@ -547,8 +547,9 @@ public sealed class PdfReader
 
     /// <summary>
     /// References to the page objects, in document order (null for a page that is no object
-    /// of its own, which the spec does not allow: one stored directly in its parent's Kids array, or
-    /// one that the page tree lists again).
+    /// of its own, which the spec does not allow: one stored directly in its parent's Kids array, one
+    /// that the page tree lists again, or one whose object turned out to be another one when the file
+    /// had to be repaired).
     /// </summary>
     public IReadOnlyList<PdfReference?> PageReferences =>
         _pageReferences ??= WalkPages().Select(p => p.Reference).ToList().AsReadOnly();
@@ -608,6 +609,13 @@ public sealed class PdfReader
             }
             if (obj is PdfDictionary page && type.Equals(page.Get("Type")))
             {
+                if (Trailer.Get("Root") is PdfReference root && root.Number == number) // the file says it is the catalog
+                {
+                    pages.Add(new PageEntry(null, Forms.Copy(page)));
+                    page.Set("Type", new PdfName("Catalog"));
+                    HasLostPages = true;
+                    continue;
+                }
                 pages.Add(new PageEntry(new PdfReference(number), page));
                 kids.Add(new PdfReference(number));
             }
@@ -1105,13 +1113,43 @@ public sealed class PdfReader
     }
 
     /// <summary>Rebuilds the cross-reference information by scanning the whole file.</summary>
+    /// <summary>Whether the file has to be written with new objects for some pages.</summary>
+    internal bool HasLostPages { get; private set; }
+
+    /// <summary>Takes its reference from each page already found whose object is another one since the file was repaired.</summary>
+    private void CheckPages()
+    {
+        if (_pages is null)
+        {
+            return;
+        }
+        var pages = new List<PageEntry>();
+        foreach (PageEntry entry in _pages)
+        {
+            PdfObject obj = PdfNull.Instance;
+            try
+            {
+                obj = entry.Reference is not null ? Get(entry.Reference.Number) : entry.Page;
+            }
+            catch (PdfException)
+            {
+                // it cannot be read now
+            }
+            bool same = obj is PdfDictionary d && Equals(d.Get("Type"), entry.Page.Get("Type"));
+            pages.Add(same ? entry : new PageEntry(null, entry.Page));
+            HasLostPages |= !same;
+        }
+        _pages = pages.AsReadOnly();
+        _pageReferences = null;
+    }
+
     private void Rebuild()
     {
         IsRepaired = true;
         StartXref = null; // the file's own sections are wrong: nothing to update
         _entries.Clear();
         ForgetObjects();
-        // Pages already found stay as they are: page numbers given out must not change.
+        // Pages already found stay as they are (see CheckPages): page numbers given out must not change.
         string text = Encoding.Latin1.GetString(_data);
         // Keep first-seen order, so later scans see objects in file order.
         var order = new List<int>();
@@ -1213,6 +1251,7 @@ public sealed class PdfReader
             }
         }
 
+        CheckPages();
         Trailer = new PdfDictionary();
         foreach (var (key, value) in newTrailer ?? new PdfDictionary())
         {

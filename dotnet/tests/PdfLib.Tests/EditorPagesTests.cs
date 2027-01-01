@@ -312,4 +312,75 @@ public class EditorPagesTests
             }
         }
     }
+
+    /// <summary>
+    /// Repairing the first file, which reading page 1 does, its object turns out to be a stream that comes
+    /// later; the trailer of the second names page 1 as the catalog, and there is no page tree.
+    /// </summary>
+    [Theory]
+    [InlineData("lost-page.pdf", "nothing", "First|Second", "248939c619b79ceb227d8d7df2792c841ac2859d5b0031f982282aedba0341b5")]
+    [InlineData("lost-page.pdf", "insert", "|First|Second", "4b590ebfcc3968d42480b1c79fb807501dd7b397070807a7554b1f2eff330796")]
+    [InlineData("lost-page.pdf", "lost", "Second", "d73239566373afb3e9adff63cc1c256496d1b4bbf27a30396cc490d72f32a405")]
+    [InlineData("lost-page.pdf", "other", "First", "dc19df6fa4a7cc29499eb40bc26a07a607c0f1ac0e7ab36875fa610fee1649cb")]
+    [InlineData("lost-page.pdf", "draw", "First Mark|Second", "60931a4b7843e081b726c96e2091ba68e5cb3b1018da4ed0f22576a2b4d498ec")]
+    [InlineData("lost-page.pdf", "copy", "First|Second|First", "bef71fc5b97e0c1bb745cb4235e9c1de184ffefcbd9d5aecc2975f54bf97f32a")]
+    [InlineData("page-as-catalog.pdf", "nothing", "First|Second", "96de144b74329e18522334876293e4b0656c334a42c6b61f231d6141c07a435a")]
+    [InlineData("page-as-catalog.pdf", "insert", "|First|Second", "560dec62c6712dcde41cf2a5b274199497f77e614a0662c0a72d2b69fc14ccb8")]
+    [InlineData("page-as-catalog.pdf", "lost", "Second", "3b19e6f6b3f31616f4fd5f5cdb0333a83627b9e1fcba13083c45553b4720a351")]
+    [InlineData("page-as-catalog.pdf", "other", "First", "2fd2b035678f3e79c31e46592861905fe5fa0aed2786f1e98576598d97498a30")]
+    [InlineData("page-as-catalog.pdf", "draw", "First Mark|Second", "8991562392d72815eca2d487427bc9a096a3c43b71c5643138a89344d3a1934f")]
+    [InlineData("page-as-catalog.pdf", "copy", "First|Second|First", "13d0ef61d5ad27b39f81c1c23d2425ce9b67fa67867b5d86e2c613dd173bb66d")]
+    public void APageThatLosesItsObjectStays(string file, string name, string texts, string hash)
+    {
+        foreach (bool readBefore in new[] { false, true })
+        {
+            var reader = new PdfReader(File.ReadAllBytes(TestData(file)));
+            if (readBefore)
+            {
+                Assert.Contains("First", reader.ExtractText(0));
+            }
+            var editor = new Editor(reader);
+            switch (name)
+            {
+                case "insert":
+                    editor.InsertPage(0);
+                    break;
+                case "lost":
+                    editor.DeletePage(0);
+                    break;
+                case "other":
+                    editor.DeletePage(1);
+                    break;
+                case "draw":
+                    editor.Page(0).DrawText("Mark", 20, 20);
+                    break;
+                case "copy":
+                    editor.InsertPages(2, reader, new[] { 0 });
+                    break;
+            }
+            for (int i = 0; i < 2; i++)
+            {
+                byte[] data = editor.ToBytes();
+                var output = new PdfReader(data);
+                Assert.Equal(texts, string.Join("|", Enumerable.Range(0, output.Pages.Count).Select(page =>
+                    string.Join(" ", output.ExtractText(page).Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries)))));
+                Assert.Equal(new PdfName("Catalog"), output.Catalog.Get("Type"));
+                Assert.Equal(hash, Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(data)).ToLowerInvariant());
+            }
+        }
+    }
+
+    /// <summary>Nothing can be added to such a file, and the catalog is not taken for a new object.</summary>
+    [Fact]
+    public void TheCatalogHasTheHighestObjectNumber()
+    {
+        byte[] data = System.Text.Encoding.Latin1.GetBytes("%PDF-1.7 2147483647 0 obj<</Type/Catalog/Pages 2 0 R>>endobj 2 0 obj<</Type/Pages/Kids[3 0 R 4 0 R]/Count 2/MediaBox[0 0 9 9]>>endobj "
+            + "3 0 obj<</Type/Page/Parent 2 0 R>>endobj 4 0 obj<</Type/Page/Parent 2 0 R>>endobj trailer<</Root 2147483647 0 R>>");
+        foreach (Action<Editor> edit in new Action<Editor>[] { e => { }, e => e.DeletePage(0), e => e.MovePage(0, 1) })
+        {
+            var editor = new Editor(new PdfReader(data));
+            edit(editor);
+            Assert.Contains("leave no room for new objects", Assert.Throws<PdfSyntaxException>(() => editor.ToBytes()).Message);
+        }
+    }
 }

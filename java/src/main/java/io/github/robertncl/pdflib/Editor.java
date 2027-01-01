@@ -65,7 +65,7 @@ public final class Editor implements PageOwner {
 
     private final PdfReader reader;
     private final DocumentInfo info = new DocumentInfo();
-    private final List<PdfReference> refs;
+    private List<PdfReference> refs;
     private final Map<Integer, EditPage> pages = new HashMap<>(); // those opened, by their index in the file
     private final List<Object> order = new ArrayList<>(); // the pages: new ones, or indexes in the file
     private Map<Object, Integer> positions; // in order, found when first needed
@@ -1417,7 +1417,7 @@ public final class Editor implements PageOwner {
             }
         }
 
-        if (arranged() || sharePages(changed)) {
+        if (arranged() || reader.hasLostPages() || sharePages(changed)) {
             List<PageArranger.Slot> slots = new ArrayList<>();
             for (Object slot : order) {
                 slots.add(new PageArranger.Slot(slot instanceof Integer source ? source : null, reference(slot)));
@@ -1661,7 +1661,11 @@ public final class Editor implements PageOwner {
         tags.checkOpen(edited);
         tags.checkOpen(edited.stream().map(EditPage::getUnder).toList());
         long start = firstNewNumber(incremental);
-        Changes c = changes((int) Math.min(start, Integer.MAX_VALUE));
+        refs = reader.getPageReferences(); // if that repaired the file, a page may have lost its object
+        if (start >= Integer.MAX_VALUE) {
+            throw noRoom();
+        }
+        Changes c = changes((int) start);
         // With room for an update's cross-reference stream.
         if (start + c.added.size() >= Integer.MAX_VALUE) {
             throw noRoom();

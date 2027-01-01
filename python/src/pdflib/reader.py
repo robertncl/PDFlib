@@ -138,6 +138,7 @@ class PdfReader:
         self._bounds: list[int] = [len(self.data)]
         self._pages: list[tuple[PdfReference | None, PdfDictionary]] | None = None
         self._page_list: list[PdfDictionary] | None = None
+        self._lost_pages = False  # whether the file has to be written with new objects for some
         self._destinations: _OutlineReader | None = None  # for the named destinations, read once
         self._form: "FormTree | None" = None  # for copying fields, read once
         self._tags: "TagTree | None" = None  # for copying the structure tree, read once
@@ -459,7 +460,8 @@ class PdfReader:
     def page_references(self) -> list[PdfReference | None]:
         """References to the page objects, in document order (None for a page
         that is no object of its own, which the spec does not allow: one stored directly in
-        its parent's Kids array, or one that the page tree lists again)."""
+        its parent's Kids array, one that the page tree lists again, or one whose object
+        turned out to be another one when the file had to be repaired)."""
         return [ref for ref, _ in self._walk_pages()]
 
     def _walk_pages(self) -> list[tuple[PdfReference | None, PdfDictionary]]:
@@ -495,18 +497,24 @@ class PdfReader:
         """The pages of a file whose page tree is lost, by their object numbers. They get a tree again,
         for what goes by that, such as saving the file."""
         pages: list[tuple[PdfReference | None, PdfDictionary]] = []
+        root = self.trailer.get("Root")
         for number in self.object_numbers:
             try:
                 obj = self.get(number)
             except PdfError:
                 continue
             if isinstance(obj, PdfDictionary) and obj.get("Type") == PdfName("Page"):
-                pages.append((PdfReference(number), obj))
+                if isinstance(root, PdfReference) and root.number == number:  # the file says it is the catalog
+                    pages.append((None, PdfDictionary(obj)))
+                    obj["Type"] = PdfName("Catalog")
+                    self._lost_pages = True
+                else:
+                    pages.append((PdfReference(number), obj))
         number = max(self._entries, default=0) + 1
         if pages and number <= _MAX_OBJECT_NUMBER:
             self._entries[number] = ("n", 0)
             self._cache[number] = PdfDictionary({
-                "Type": PdfName("Pages"), "Kids": PdfArray([ref for ref, _ in pages]), "Count": len(pages)})
+                "Type": PdfName("Pages"), "Kids": PdfArray([ref for ref, _ in pages if ref is not None]), "Count": len(pages)})
             self.catalog["Pages"] = PdfReference(number)
         return pages
 
@@ -832,7 +840,7 @@ class PdfReader:
         self._startxref = None  # the file's own sections are wrong: nothing to update
         self._entries.clear()
         self._forget_objects()
-        # Pages already found stay as they are: page numbers given out must not change.
+        # Pages already found stay as they are (see _check_pages): page numbers given out must not change.
         starts = []
         for match in _OBJECT_HEADER.finditer(self.data):
             starts.append(match.start())
@@ -882,6 +890,7 @@ class PdfReader:
                 if 1 <= number <= _MAX_OBJECT_NUMBER:
                     self._entries.setdefault(number, ("c", stream_number, index))
 
+        self._check_pages()
         self.trailer = PdfDictionary(trailer.items() if trailer is not None else ())
         root = self.trailer.get("Root")
         if not isinstance(root, PdfReference) or not self._is_catalog(root):
@@ -890,6 +899,19 @@ class PdfReader:
                 self.trailer["Root"] = catalog
             elif not isinstance(root, PdfReference):
                 raise PdfSyntaxError("cannot find the document catalog")
+
+    def _check_pages(self) -> None:
+        """Take its reference from each page already found whose object is another one since the file was repaired."""
+        for i, (ref, page) in enumerate(self._pages or ()):
+            if ref is None:
+                continue
+            try:
+                obj = self.get(ref)
+            except PdfError:
+                obj = NULL
+            if not isinstance(obj, PdfDictionary) or obj.get("Type") != page.get("Type"):
+                self._pages[i] = (None, page)  # type: ignore[index]
+                self._lost_pages = True
 
     def _is_catalog(self, ref: PdfReference) -> bool:
         try:

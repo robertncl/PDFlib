@@ -968,7 +968,7 @@ class Editor(Acting, Tagging):
                 changed["AcroForm"] = form
                 replaced[catalog_ref.number] = (catalog_ref, changed)
 
-        if self._arranged() or self._share_pages(pages):
+        if self._arranged() or reader._lost_pages or self._share_pages(pages):
             from ._arrange import Arranger
 
             Arranger(reader, [(None if isinstance(slot, EditPage) else slot, self._reference(slot)) for slot in self._order], current, put, add, copies.count).write()
@@ -1334,9 +1334,13 @@ class Editor(Acting, Tagging):
                 raise ValueError("a scope (opacity, transform, clip or layer) is still open on a page; close it first")
         check_open(self, [layer for page in edited for layer in (page.under, page)])
         start = self._first_new_number(incremental)
+        self._refs = self.reader.page_references  # if that repaired the file, a page may have lost its object
+        no_room = PdfSyntaxError("the file's object numbers leave no room for new objects")
+        if start >= _MAX_OBJECT_NUMBER:
+            raise no_room
         replaced, new, info, signature = self._changes(start)
         if start + len(new) >= _MAX_OBJECT_NUMBER:  # with room for an update's cross-reference stream
-            raise PdfSyntaxError("the file's object numbers leave no room for new objects")
+            raise no_room
         write = self._incremental if incremental else self._whole
         out, offsets = write(start, replaced, new, info)
         if signature is not None:

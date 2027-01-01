@@ -8,8 +8,8 @@ import pypdf
 import pytest
 
 from pdflib import (Certification, Document, Editor, PdfPermissionError, PdfReader, PdfReference, PdfSyntaxError,
-                    Permission, Signer)
-from pdflib.objects import NULL
+                    Permission, Signer, merge)
+from pdflib.objects import NULL, PdfName
 from test_shared_objects import pdf, refs
 from test_signatures import CERTS, KEY, TIME, contract
 
@@ -381,3 +381,57 @@ def test_a_catalog_that_a_repair_loses():
         for _ in range(2):
             with pytest.raises(PdfSyntaxError, match="the document catalog is missing"):
                 editor.to_bytes()
+
+
+@pytest.mark.parametrize("file", ["lost-page.pdf", "page-as-catalog.pdf"])
+def test_a_page_that_loses_its_object_stays(file):
+    """Repairing the first file, which reading page 1 does, its object turns out to be a stream that comes
+    later; the trailer of the second names page 1 as the catalog, and there is no page tree."""
+    edits = {
+        "nothing": (lambda e: None, "First|Second"),
+        "insert": (lambda e: e.insert_page(0), "|First|Second"),
+        "lost": (lambda e: e.delete_page(0), "Second"),
+        "other": (lambda e: e.delete_page(1), "First"),
+        "draw": (lambda e: e.page(0).draw_text("Mark", 20, 20), "First Mark|Second"),
+        "copy": (lambda e: e.insert_pages(2, e.reader, [0]), "First|Second|First"),
+    }
+    hashes = {
+        ("lost-page.pdf", "nothing"): "248939c619b79ceb227d8d7df2792c841ac2859d5b0031f982282aedba0341b5",
+        ("lost-page.pdf", "insert"): "4b590ebfcc3968d42480b1c79fb807501dd7b397070807a7554b1f2eff330796",
+        ("lost-page.pdf", "lost"): "d73239566373afb3e9adff63cc1c256496d1b4bbf27a30396cc490d72f32a405",
+        ("lost-page.pdf", "other"): "dc19df6fa4a7cc29499eb40bc26a07a607c0f1ac0e7ab36875fa610fee1649cb",
+        ("lost-page.pdf", "draw"): "60931a4b7843e081b726c96e2091ba68e5cb3b1018da4ed0f22576a2b4d498ec",
+        ("lost-page.pdf", "copy"): "bef71fc5b97e0c1bb745cb4235e9c1de184ffefcbd9d5aecc2975f54bf97f32a",
+        ("page-as-catalog.pdf", "nothing"): "96de144b74329e18522334876293e4b0656c334a42c6b61f231d6141c07a435a",
+        ("page-as-catalog.pdf", "insert"): "560dec62c6712dcde41cf2a5b274199497f77e614a0662c0a72d2b69fc14ccb8",
+        ("page-as-catalog.pdf", "lost"): "3b19e6f6b3f31616f4fd5f5cdb0333a83627b9e1fcba13083c45553b4720a351",
+        ("page-as-catalog.pdf", "other"): "2fd2b035678f3e79c31e46592861905fe5fa0aed2786f1e98576598d97498a30",
+        ("page-as-catalog.pdf", "draw"): "8991562392d72815eca2d487427bc9a096a3c43b71c5643138a89344d3a1934f",
+        ("page-as-catalog.pdf", "copy"): "13d0ef61d5ad27b39f81c1c23d2425ce9b67fa67867b5d86e2c613dd173bb66d",
+    }
+    for name, (edit, texts) in edits.items():
+        for read_before in False, True:
+            reader = PdfReader((DATA / file).read_bytes())
+            if read_before:
+                assert "First" in reader.extract_text(0)
+            editor = Editor(reader)
+            edit(editor)
+            for _ in range(2):
+                data = editor.to_bytes()
+                out = PdfReader(data)
+                assert "|".join(" ".join(out.extract_text(i).split()) for i in range(len(out.pages))) == texts
+                assert not out.repaired and out.catalog["Type"] == PdfName("Catalog")
+                assert hashlib.sha256(data).hexdigest() == hashes[file, name]
+    merged = PdfReader(merge([PdfReader((DATA / file).read_bytes())]))
+    assert [merged.extract_text(i).strip() for i in range(2)] == ["First", "Second"]
+
+
+def test_the_catalog_has_the_highest_object_number():
+    """Nothing can be added to such a file, and the catalog is not taken for a new object."""
+    data = (b"%PDF-1.7 2147483647 0 obj<</Type/Catalog/Pages 2 0 R>>endobj 2 0 obj<</Type/Pages/Kids[3 0 R 4 0 R]/Count 2/MediaBox[0 0 9 9]>>endobj "
+            b"3 0 obj<</Type/Page/Parent 2 0 R>>endobj 4 0 obj<</Type/Page/Parent 2 0 R>>endobj trailer<</Root 2147483647 0 R>>")
+    for edit in (lambda e: None, lambda e: e.delete_page(0), lambda e: e.move_page(0, 1)):
+        editor = Editor(PdfReader(data))
+        edit(editor)
+        with pytest.raises(PdfSyntaxError, match="leave no room for new objects"):
+            editor.to_bytes()

@@ -133,6 +133,7 @@ public final class PdfReader {
     // up to the next one, so a damaged object cannot make every object scan the rest of the file.
     private long[] bounds;
     private List<PageEntry> pages;
+    private boolean lostPages; // whether the file has to be written with new objects for some
     private List<PdfDictionary> pageList;
     private OutlineReader destinations; // for the named destinations, read once
     private FormCopier.Tree form; // for copying fields, read once
@@ -637,8 +638,9 @@ public final class PdfReader {
 
     /**
      * References to the page objects, in document order (null for a page that is no object
-     * of its own, which the spec does not allow: one stored directly in its parent's Kids array, or
-     * one that the page tree lists again).
+     * of its own, which the spec does not allow: one stored directly in its parent's Kids array, one
+     * that the page tree lists again, or one whose object turned out to be another one when the file
+     * had to be repaired).
      */
     public List<PdfReference> getPageReferences() {
         List<PdfReference> refs = new ArrayList<>();
@@ -699,6 +701,12 @@ public final class PdfReader {
                 continue;
             }
             if (obj instanceof PdfDictionary page && type.equals(page.get("Type"))) {
+                if (trailer.get("Root") instanceof PdfReference root && root.getNumber() == number) { // the file says it is the catalog
+                    pages.add(new PageEntry(null, new PdfDictionary(page.entries())));
+                    page.put("Type", new PdfName("Catalog"));
+                    lostPages = true;
+                    continue;
+                }
                 pages.add(new PageEntry(new PdfReference(number), page));
                 kids.add(new PdfReference(number));
             }
@@ -1139,12 +1147,37 @@ public final class PdfReader {
     }
 
     /** Rebuilds the cross-reference information by scanning the whole file. */
+    boolean hasLostPages() {
+        return lostPages;
+    }
+
+    /** Takes its reference from each page already found whose object is another one since the file was repaired. */
+    private void checkPages() {
+        if (pages == null) {
+            return;
+        }
+        List<PageEntry> checked = new ArrayList<>();
+        for (PageEntry entry : pages) {
+            PdfObject obj = PdfNull.INSTANCE;
+            try {
+                obj = entry.reference() != null ? get(entry.reference().getNumber()) : entry.page();
+            } catch (PdfException e) {
+                // it cannot be read now
+            }
+            boolean same = obj instanceof PdfDictionary d
+                    && java.util.Objects.equals(d.get("Type"), entry.page().get("Type"));
+            checked.add(same ? entry : new PageEntry(null, entry.page()));
+            lostPages |= !same;
+        }
+        pages = java.util.Collections.unmodifiableList(checked);
+    }
+
     private void rebuild() {
         repaired = true;
         startxref = null; // the file's own sections are wrong: nothing to update
         entries.clear();
         forgetObjects();
-        // Pages already found stay as they are: page numbers given out must not change.
+        // Pages already found stay as they are (see checkPages): page numbers given out must not change.
         String text = new String(data, StandardCharsets.ISO_8859_1);
         // Keep file order (as Python's dict does), so later scans see objects in that order.
         Map<Integer, Entry> found = new LinkedHashMap<>();
@@ -1224,6 +1257,7 @@ public final class PdfReader {
             }
         }
 
+        checkPages();
         trailer = new PdfDictionary();
         if (newTrailer != null) {
             newTrailer.entries().forEach(trailer::put);

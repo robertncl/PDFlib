@@ -171,7 +171,7 @@ public sealed class Editor : IPageOwner
     private const int Flattened = 50; // what one annotation of a page being flattened counts for
     private static readonly double[] DefaultBox = { 0, 0, 612, 792 }; // US Letter, for a page without a MediaBox
 
-    private readonly IReadOnlyList<PdfReference?> _refs;
+    private IReadOnlyList<PdfReference?> _refs;
     private readonly Dictionary<int, EditPage> _pages = new(); // those opened, by their index in the file
     private readonly List<(int? Source, EditPage? New)> _order; // the pages: new ones, or indexes in the file
     private Dictionary<object, int>? _positions; // in _order, found when first needed
@@ -1584,7 +1584,7 @@ public sealed class Editor : IPageOwner
             }
         }
 
-        if (Arranged || SharePages(changed))
+        if (Arranged || Reader.HasLostPages || SharePages(changed))
         {
             var slots = _order.Select(s => (s.Source, ReferenceOf(s))).ToList();
             new PageArranger(Reader, slots, new PageArranger.Output(Current, c.Put, c.Add), o => copies.Count(o)).Write();
@@ -1859,7 +1859,12 @@ public sealed class Editor : IPageOwner
         }
         _tags.CheckOpen(edited.SelectMany(p => new[] { p, p.Under }));
         long start = FirstNewNumber(incremental);
-        Changes c = GetChanges((int)Math.Min(start, int.MaxValue));
+        _refs = Reader.PageReferences; // if that repaired the file, a page may have lost its object
+        if (start >= int.MaxValue)
+        {
+            throw NoRoom();
+        }
+        Changes c = GetChanges((int)start);
         if (start + c.Added.Count >= int.MaxValue) // with room for an update's cross-reference stream
         {
             throw NoRoom();
