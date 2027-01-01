@@ -458,7 +458,8 @@ class PdfReader:
     @property
     def page_references(self) -> list[PdfReference | None]:
         """References to the page objects, in document order (None for a page
-        stored directly in its parent's Kids array, which the spec does not allow)."""
+        that is no object of its own, which the spec does not allow: one stored directly in
+        its parent's Kids array, or one that the page tree lists again)."""
         return [ref for ref, _ in self._walk_pages()]
 
     def _walk_pages(self) -> list[tuple[PdfReference | None, PdfDictionary]]:
@@ -514,12 +515,22 @@ class PdfReader:
         root = self.trailer.get("Root")
         visited = {root.number} if isinstance(root, PdfReference) else set()  # the catalog is no page
         lists: dict[int, PdfArray] = {}  # the Kids arrays read, by id: nodes can share one
+        found: dict[int, PdfDictionary] = {}  # the pages, by object number
+        repeated = None
         stack: list[PdfObject] = [self.catalog.get("Pages", NULL)]
         while stack:
             item = stack.pop()
             if isinstance(item, PdfReference):
                 if item.number in visited:
-                    continue  # a cycle in the page tree
+                    page = found.get(item.number)
+                    if page is not None:  # listed again: one more page, that looks the same
+                        if repeated is None:
+                            from .editor import _Copies
+
+                            repeated = _Copies("the pages that the page tree lists again have")
+                        repeated.count(page, 1)
+                        pages.append((None, page))
+                    continue  # otherwise a cycle in the page tree
                 visited.add(item.number)
             node = self.resolve(item)
             if not isinstance(node, PdfDictionary):
@@ -532,6 +543,8 @@ class PdfReader:
                     stack.extend(reversed(list(kids)))
             else:
                 pages.append((item if isinstance(item, PdfReference) else None, node))
+                if isinstance(item, PdfReference):
+                    found[item.number] = node
         return pages
 
     # -- loading objects ---------------------------------------------------

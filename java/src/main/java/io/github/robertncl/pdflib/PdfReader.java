@@ -636,8 +636,9 @@ public final class PdfReader {
     }
 
     /**
-     * References to the page objects, in document order (null for a page stored directly in
-     * its parent's Kids array, which the spec does not allow).
+     * References to the page objects, in document order (null for a page that is no object
+     * of its own, which the spec does not allow: one stored directly in its parent's Kids array, or
+     * one that the page tree lists again).
      */
     public List<PdfReference> getPageReferences() {
         List<PdfReference> refs = new ArrayList<>();
@@ -719,6 +720,8 @@ public final class PdfReader {
             visited.add(root.getNumber()); // the catalog is no page
         }
         Set<PdfObject> lists = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>()); // nodes can share one
+        Map<Integer, PdfDictionary> found = new HashMap<>(); // the pages, by object number
+        Copies repeated = new Copies("the pages that the page tree lists again have");
         Deque<PdfObject> stack = new ArrayDeque<>();
         PdfObject top = getCatalog().get("Pages");
         stack.push(top == null ? PdfNull.INSTANCE : top);
@@ -726,7 +729,12 @@ public final class PdfReader {
         while (!stack.isEmpty()) {
             PdfObject item = stack.pop();
             if (item instanceof PdfReference && !visited.add(((PdfReference) item).getNumber())) {
-                continue; // a cycle in the page tree
+                PdfDictionary page = found.get(((PdfReference) item).getNumber());
+                if (page != null) { // listed again: one more page, that looks the same
+                    repeated.count(page, 1);
+                    pages.add(new PageEntry(null, page));
+                }
+                continue; // otherwise a cycle in the page tree
             }
             PdfObject node = resolve(item);
             if (!(node instanceof PdfDictionary)) {
@@ -744,6 +752,9 @@ public final class PdfReader {
                 }
             } else {
                 pages.add(new PageEntry(item instanceof PdfReference ? (PdfReference) item : null, dict));
+                if (item instanceof PdfReference ref) {
+                    found.put(ref.getNumber(), dict);
+                }
             }
         }
         return pages;

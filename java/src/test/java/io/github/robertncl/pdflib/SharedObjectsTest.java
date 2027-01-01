@@ -198,10 +198,10 @@ class SharedObjectsTest {
                 .put(5006, "<</Title(t)/Dest(d)>>");
         pdf.catalog = "/Pages 3 0 R/Outlines 5005 0 R/Names<</Dests 5004 0 R/EmbeddedFiles 5004 0 R>>/PageLabels 5004 0 R";
         PdfReader reader = pdf.open();
-        assertEquals(1, reader.getPages().size());
+        assertEquals(20_000, reader.getPages().size()); // not 2,000 times as many
         assertEquals(List.of(0), reader.getOutline().stream().map(OutlineItem::page).toList());
         assertEquals(List.of(), reader.getAttachments());
-        assertEquals(List.of("1"), reader.getPageLabels());
+        assertEquals(List.of("1", "2"), reader.getPageLabels().subList(0, 2));
     }
 
     @Test

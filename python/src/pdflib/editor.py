@@ -96,7 +96,8 @@ _DEFAULT_BOX = (0.0, 0.0, 612.0, 792.0)  # US Letter, for a page without a Media
 class _Copies:
     """Counts the entries that an edit copies of the file's arrays and dictionaries."""
 
-    def __init__(self) -> None:
+    def __init__(self, what: str = "the edit copies") -> None:
+        self._what = what
         self._total = 0
         self._weights: dict[int, tuple[PdfObject, int]] = {}  # of big ones, by id (kept, so the id stays its own)
 
@@ -108,7 +109,7 @@ class _Copies:
             self._weights[id(obj)] = entry
         self._total += entry[1] + more
         if self._total > MAX_COPIED:
-            raise PdfSyntaxError(f"the edit copies more than {MAX_COPIED} entries of the file's arrays and dictionaries")
+            raise PdfSyntaxError(f"{self._what} more than {MAX_COPIED} entries of the file's arrays and dictionaries")
 
 
 def _weight(obj: PdfObject) -> int:
@@ -339,6 +340,18 @@ class Editor(Acting, Tagging):
         """Whether pages were moved, deleted or added."""
         return len(self._order) != len(self._refs) or any(slot != i for i, slot in enumerate(self._order))
 
+    def _reference(self, slot: EditPage | int) -> PdfReference | None:
+        """The object of a page in ``_order`` as it is saved, or None if it gets one from the :class:`Arranger`."""
+        page = slot if isinstance(slot, EditPage) else self._pages.get(slot)
+        return page._ref if page is not None else self._refs[slot]  # type: ignore[index]
+
+    def _share_pages(self, edited: list[EditPage]) -> bool:
+        """Whether one of these pages is no object of its own, or is listed by the page tree again: then each
+        page becomes an object, so that what is done to one is not done to the others."""
+        dicts = self.reader._page_dicts()
+        shared = {id(dicts[i]) for i, ref in enumerate(self._refs) if ref is None}
+        return any(page._source is not None and id(page._dictionary) in shared for page in edited)
+
     def insert_page(self, index: int, width: float = PageSize.A4[0], height: float = PageSize.A4[1]) -> EditPage:
         """Add an empty page before the page at ``index``, or after the last page if
         ``index`` is :attr:`page_count`, and return it, to draw on as on any other."""
@@ -437,9 +450,7 @@ class Editor(Acting, Tagging):
             return slot
         page = self._pages.get(slot)
         if page is None:
-            ref = self._refs[slot]
-            if ref is None:
-                raise PdfUnsupportedError("the page is not an indirect object, so it cannot be replaced")
+            ref = self._refs[slot] or PdfReference(1)  # or the object it gets when saved
             dictionary = self.reader._page_dicts()[slot]
             corners, rotation = _measure(self.reader, dictionary)
             if corners is None:
@@ -757,8 +768,11 @@ class Editor(Acting, Tagging):
                 if found[id(annots)][1]:
                     self.page(index)._flatten = True
             edited = self._edited()
+        for page in edited:
+            if page._source is not None and self._refs[page._source] is None:
+                page._ref = reserve()
         inserter = self._insert(copied, reserve, set_new, add, current) if copied else None
-        pages = [page for page in edited if page._source is None or page._changed()]
+        pages = [page for page in edited if page._source is None or page._changed() or self._refs[page._source] is None]
         font_refs = {key: _write_font(add, key, self._glyphs) for key in self._fonts
                      if pages or any(f.font is key for f in self._fills.values())}
         image_refs: dict[int, PdfReference] = {}
@@ -810,6 +824,9 @@ class Editor(Acting, Tagging):
         looks = FieldLooks(reader, add)
         for page in pages:
             d = PdfDictionary(page._dictionary if page._copied is None else current(page._ref))  # type: ignore[arg-type]
+            if page._source is not None and self._refs[page._source] is None:
+                copies.count(page._dictionary)
+                d.pop("StructParents", None)  # see Arranger
             existing = current(d.get("Annots")) if page._copied is not None else reader.resolve(d.get("Annots"))
             if isinstance(existing, PdfArray):
                 copies.count(existing, len(existing) * _FLATTENED if page._flatten else 0)
@@ -951,12 +968,10 @@ class Editor(Acting, Tagging):
                 changed["AcroForm"] = form
                 replaced[catalog_ref.number] = (catalog_ref, changed)
 
-        if self._arranged():
+        if self._arranged() or self._share_pages(pages):
             from ._arrange import Arranger
 
-            refs = self._refs
-            Arranger(reader, [(slot._source, slot._ref) if isinstance(slot, EditPage) else (slot, refs[slot])
-                              for slot in self._order], current, put, add, copies.count).write()
+            Arranger(reader, [(None if isinstance(slot, EditPage) else slot, self._reference(slot)) for slot in self._order], current, put, add, copies.count).write()
             if signing is not None and signing.node is not None and current(signing.node.ref) is NULL:
                 raise ValueError("the signature field is on a page that was deleted")
 
@@ -978,7 +993,7 @@ class Editor(Acting, Tagging):
             if inserted_tags:  # in the order of the pages
                 top.sort(key=lambda item: len(self._order) if item[0] is None else item[0])
             edit.place(top, {ref.number: i for i, slot in reversed(list(enumerate(self._order)))
-                             if (ref := slot._ref if isinstance(slot, EditPage) else self._refs[slot]) is not None})
+                             if (ref := self._reference(slot)) is not None})
             edit.add_parents(nums, key)
             edit.write()
             if inserter is not None and inserted_tags:

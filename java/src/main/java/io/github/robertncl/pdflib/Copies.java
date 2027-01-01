@@ -13,7 +13,16 @@ final class Copies {
      */
     static final int MAX = 10_000_000;
 
+    private final String what;
     private long total;
+
+    Copies() {
+        this("the edit copies");
+    }
+
+    Copies(String what) {
+        this.what = what;
+    }
 
     void count(PdfObject obj) {
         count(obj, 0);
@@ -44,7 +53,7 @@ final class Copies {
                 total += hundreds(name.getValue());
             }
             if (total > MAX) {
-                throw new PdfSyntaxException("the edit copies more than " + MAX
+                throw new PdfSyntaxException(what + " more than " + MAX
                         + " entries of the file's arrays and dictionaries");
             }
         }

@@ -119,10 +119,10 @@ def test_tree_nodes_with_the_same_kids():
         5004: f"<</Kids[{refs(8000, 10_000)}]>>", **{8000 + i: "<</Kids 5001 0 R/Names 5003 0 R>>" for i in range(2000)},
         5005: "<</First 5006 0 R>>", 5006: "<</Title(t)/Dest(d)>>",
     }, "/Pages 3 0 R/Outlines 5005 0 R/Names<</Dests 5004 0 R/EmbeddedFiles 5004 0 R>>/PageLabels 5004 0 R"))
-    assert len(reader.pages) == 1
+    assert len(reader.pages) == 20_000  # not 2,000 times as many
     assert [item.page for item in reader.outline()] == [0]
     assert reader.attachments() == []
-    assert reader.page_labels() == ["1"]
+    assert reader.page_labels()[:2] == ["1", "2"]
 
 
 def test_images_with_the_same_decode_array_and_filters():

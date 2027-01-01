@@ -546,8 +546,9 @@ public sealed class PdfReader
     public IReadOnlyList<PdfDictionary> Pages => _pageList ??= WalkPages().Select(p => p.Page).ToList().AsReadOnly();
 
     /// <summary>
-    /// References to the page objects, in document order (null for a page stored directly in
-    /// its parent's Kids array, which the spec does not allow).
+    /// References to the page objects, in document order (null for a page that is no object
+    /// of its own, which the spec does not allow: one stored directly in its parent's Kids array, or
+    /// one that the page tree lists again).
     /// </summary>
     public IReadOnlyList<PdfReference?> PageReferences =>
         _pageReferences ??= WalkPages().Select(p => p.Reference).ToList().AsReadOnly();
@@ -631,6 +632,8 @@ public sealed class PdfReader
             visited.Add(root.Number); // the catalog is no page
         }
         var lists = new HashSet<PdfArray>(ReferenceEqualityComparer.Instance); // the Kids arrays read: nodes can share one
+        var found = new Dictionary<int, PdfDictionary>(); // the pages, by object number
+        var repeated = new Copies("the pages that the page tree lists again have");
         var stack = new Stack<PdfObject>();
         stack.Push(Catalog.Get("Pages") ?? PdfNull.Instance);
         var pagesType = new PdfName("Pages");
@@ -639,7 +642,12 @@ public sealed class PdfReader
             PdfObject item = stack.Pop();
             if (item is PdfReference reference && !visited.Add(reference.Number))
             {
-                continue; // a cycle in the page tree
+                if (found.TryGetValue(reference.Number, out PdfDictionary? page)) // listed again: one more page, that looks the same
+                {
+                    repeated.Count(page, 1);
+                    pages.Add(new PageEntry(null, page));
+                }
+                continue; // otherwise a cycle in the page tree
             }
             if (Resolve(item) is not PdfDictionary node)
             {
@@ -660,6 +668,10 @@ public sealed class PdfReader
             else
             {
                 pages.Add(new PageEntry(item as PdfReference, node));
+                if (item is PdfReference own)
+                {
+                    found[own.Number] = node;
+                }
             }
         }
         return pages;

@@ -75,6 +75,9 @@ is damaged or missing, or leads to no page, it rebuilds it by scanning the file 
 tells you this happened). A damaged object is then read as far as it makes sense: words and brackets
 that do not belong in an array or a dictionary are left out, and one that lacks its end stops where
 the object does. The pages of a file whose page tree is lost come in the order of their object numbers.
+A page that the page tree lists more than once is there each time. An edit gives each of them an
+object of its own, so what is done to one is not done to the others; bookmarks, links and the
+structure tree go to the first.
 A file may lack its `%PDF-` header. Supported stream filters: FlateDecode and LZWDecode
 (both with PNG and TIFF predictors), ASCIIHexDecode, ASCII85Decode,
 RunLengthDecode, and the image codecs CCITTFaxDecode, DCTDecode, JBIG2Decode and
