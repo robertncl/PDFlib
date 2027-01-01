@@ -36,12 +36,46 @@ public class FlattenWithoutLooksTests
         ("/Parent 80 0 R/T(kid)", "Inherited"),
     };
 
-    private static PdfReader Form((string Entries, string Shown)[] fields, Dictionary<int, string>? extra = null)
+    /// <summary>Each with an appearance, and what a viewer shows if the form has NeedAppearances.</summary>
+    private static readonly (string Entries, string Shown)[] Outdated =
+    {
+        ("/FT/Tx/T(changed)/V(New)/AP<</N 90 0 R>>", "New"),
+        ("/FT/Tx/T(same)/V(O\\tld)/DA(/Helv 9 Tf 0 g)/AP<</N 90 0 R>>", "Old"),
+        ("/FT/Tx/T(letter)/V<FEFF0418>/AP<</N 91 0 R>>", "И"),
+        ("/FT/Tx/T(cleared)/V()/AP<</N 90 0 R>>", ""),
+        ("/FT/Tx/T(secret)/V(abc)/Ff 8192/AP<</N 92 0 R>>", "***"),
+        ("/FT/Tx/T(empty)/V(Value)/AP<</N 93 0 R>>", "Value"),
+        ("/FT/Tx/T(broken)/V(Broken)/AP<</N 94 0 R>>", "Broken"),
+        ("/FT/Tx/T(states)/V(States)/AS/On/AP<</N<</On 90 0 R>>>>", "States"),
+        ("/FT/Ch/T(combo)/Ff 131072/Opt[[(a)(Old)][(b)(Two)]]/V(a)/AP<</N 90 0 R>>", "Old"),
+        ("/FT/Ch/T(other)/Ff 131072/Opt[[(a)(Old)][(b)(Two)]]/V(b)/AP<</N 90 0 R>>", "Two"),
+        ("/FT/Ch/T(list)/Opt[(Old)]/V(Old)/AP<</N 90 0 R>>", "Old"),
+        ("/FT/Btn/T(check)/AS/On/V/Off/AP<</N<</On 90 0 R>>>>", "Old"),
+        ("/FT/Btn/T(push)/Ff 65536/MK<</CA(Press)>>/AP<</N 90 0 R>>", "Old"),
+        ("/FT/Sig/T(sig)/AP<</N 90 0 R>>", "Old"),
+        ("/Parent 80 0 R/T(kid)/AP<</N 90 0 R>>", "Inherited"),
+    };
+
+    private const string Look = "/Subtype/Form/BBox[0 0 90 15]/Resources<</Font<</F 81 0 R/U 82 0 R>>>>";
+
+    private static Dictionary<int, string> Looks() => new()
+    {
+        [82] = "<</Type/Font/Subtype/Type1/BaseFont/Own/ToUnicode 83 0 R>>",
+        [83] = Stream("", "1 beginbfchar <01><0418> endbfchar"),
+        [90] = Stream(Look, "BT /F 8 Tf 2 4 Td (Old) Tj ET"),
+        [91] = Stream(Look, "BT /U 8 Tf 2 4 Td <01> Tj ET"),
+        [92] = Stream(Look, "BT /F 8 Tf 2 4 Td (***) Tj ET"),
+        [93] = Stream(Look),
+        [94] = Stream(Look + "/Filter/None", "x"),
+        [95] = "true",
+    };
+
+    private static PdfReader Form((string Entries, string Shown)[] fields, Dictionary<int, string>? extra = null, string entries = "")
     {
         int count = fields.Length;
         var pdf = new Pdf
         {
-            Catalog = $"/AcroForm<</Fields[{Refs(20, 19 + count)} 80 0 R]/DA(/Helv 8 Tf 0 g)/DR<</Font<</Cour 81 0 R>>>>>>",
+            Catalog = $"/AcroForm<</Fields[{Refs(20, 19 + count)} 80 0 R]/DA(/Helv 8 Tf 0 g)/DR<</Font<</Cour 81 0 R>>>>{entries}>>",
             Page = $"/Annots[{Refs(20, 20 + count)}]",
         }
             .Put(20, count, i =>
@@ -150,5 +184,55 @@ public class FlattenWithoutLooksTests
             [92] = $"[{string.Concat(Enumerable.Repeat("(abc)", 150_000))}]",
         });
         Assert.Contains("too much text", Assert.Throws<ArgumentException>(() => Flattened(reader)).Message);
+    }
+
+    /// <summary>With NeedAppearances, viewers draw texts and choices from their values, whatever appearance they have.</summary>
+    [Fact]
+    public void OutdatedAppearances()
+    {
+        foreach (string entries in new[] { "", "/NeedAppearances false" })
+        {
+            string[] shown = Words(new PdfReader(Flattened(Form(Outdated, Looks(), entries))).ExtractText(0));
+            Assert.Equal(11, shown.Count(word => word == "Old"));
+            Assert.DoesNotContain("New", shown);
+        }
+        byte[] data = Flattened(Form(Outdated, Looks(), "/NeedAppearances 95 0 R"));
+        Assert.Equal(Words(string.Join(" ", Outdated.Select(f => f.Shown))), Words(new PdfReader(data).ExtractText(0)));
+        Assert.Equal("03bfe5051ecfbd4a4b81ce1615d4dea140e571e4283c47d51335a49b810c8a0e", Sha256(data));
+        var editor = new Editor(new Pdf().Open());
+        editor.InsertPages(1, Form(Outdated, Looks(), "/NeedAppearances true"));
+        editor.FlattenFields();
+        byte[] inserted = editor.ToBytes();
+        Assert.Equal(new PdfReader(data).ExtractText(0), new PdfReader(inserted).ExtractText(1));
+        Assert.Equal("f8ef47b5fbde8c5bd9d0c41f13d113a5900e9d2e1a8c1e14c1777b6b18bf1e0a", Sha256(inserted));
+    }
+
+    [Fact]
+    public void AnOutdatedAppearanceThatCannotBeDrawn()
+    {
+        PdfReader reader = Form(new[] { ("/FT/Tx/T(x)/V<FEFF0418>/AP<</N 90 0 R>>", ""), ("/FT/Tx/Parent 80 0 R", "") },
+            Looks(), "/NeedAppearances true");
+        string message = Assert.Throws<ArgumentException>(() => Flattened(reader)).Message;
+        Assert.StartsWith("field 'x' has to be drawn anew (NeedAppearances) and cannot be drawn: Helvetica", message);
+        var editor = new Editor(reader);
+        editor.SetField("x", "Old and new");
+        editor.FlattenFields();
+        Assert.Equal(new[] { "Inherited", "Old", "and", "new" }, Words(new PdfReader(editor.ToBytes()).ExtractText(0)));
+    }
+
+    /// <summary>The text of all appearances is read within the limits of one page; the rest is drawn anew.</summary>
+    [Fact]
+    public void AppearancesThatShareMuchText()
+    {
+        Dictionary<int, string> looks = Looks();
+        looks[96] = Stream("/Subtype/Form/BBox[0 0 1 1]", string.Concat(Enumerable.Repeat("n ", 300_000)));
+        var fields = new (string, string)[50];
+        for (int i = 0; i < 50; i++)
+        {
+            fields[i] = ($"/FT/Tx/V(Old)/AP<</N {100 + i} 0 R>>", "");
+            looks[100 + i] = Stream("/Subtype/Form/BBox[0 0 90 15]/Resources<</XObject<</X 90 0 R/Y 96 0 R>>>>", "/Y Do /X Do");
+        }
+        byte[] data = Flattened(Form(fields, looks, "/NeedAppearances true"));
+        Assert.Equal(45, Encoding.Latin1.GetString(data).Split("/Tx BMC").Length);
     }
 }

@@ -599,6 +599,16 @@ class _Extractor:
             return chunk
         return _placed(chunk, chunk.x - x, chunk.y - y, chunk.end_x - x, chunk.end_y - y)
 
+    def form_text(self, form: PdfObject | None) -> str:
+        """The text that a form XObject shows by itself, in reading order. The limits of a page are for all
+        the forms that are asked for together."""
+        for of_last in (self.chunks, self.marks, self.places, self._open):
+            of_last.clear()  # type: ignore[attr-defined]
+        self._actual = None
+        if form is not None:
+            self._form(PdfDictionary({"XObject": PdfDictionary({"X": form})}), "X", _IDENTITY)
+        return _layout([chunk for chunk, _ in self.pieces()])
+
     def _font(self, resources: PdfDictionary | None, name: str, default: PdfDictionary | None = None) -> Font | None:
         """The font with a name in the resources, or ``default`` if it is not there; None if it cannot be read."""
         r = self.reader.resolve

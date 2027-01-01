@@ -580,7 +580,9 @@ class Editor(Acting, Tagging):
         set by :meth:`set_field`, and remove the form: the result can no longer
         be filled in. Widgets that are not seen on the screen (hidden,
         or NoView) are dropped. A field that has no appearance
-        in the file is drawn from its value, as :meth:`set_field` would draw it.
+        in the file is drawn from its value, as :meth:`set_field` would draw it,
+        and so are all texts and choices if the form asks viewers for that
+        (NeedAppearances), since the file may then show old values.
 
         Saving then raises ValueError if the standard fonts cannot show such a value."""
         self._flatten = True
@@ -808,6 +810,7 @@ class Editor(Acting, Tagging):
         removed: set[int] = set()  # the annotations removed from them
         copies = _Copies()
         looks = FieldLooks(reader, add)
+        filled = {ref.number for fill in self._fills.values() for ref, _ in fill.node.widgets if ref is not None}
         for page in pages:
             d = PdfDictionary(page._dictionary if page._copied is None else current(page._ref))  # type: ignore[arg-type]
             existing = current(d.get("Annots")) if page._copied is not None else reader.resolve(d.get("Annots"))
@@ -816,7 +819,7 @@ class Editor(Acting, Tagging):
             annots = list(existing) if isinstance(existing, PdfArray) else []
             draws: list[tuple[PdfReference, list[float]]] = []
             if page._flatten:
-                annots, draws = flatten_page(current, annots, add, looks)
+                annots, draws = flatten_page(current, annots, add, looks, filled if page._copied is None else None)
             if page._redactions:
                 annots = self._redact(page, d, annots, add, current, copies.count, redactors, removed)
             layers = [(layer, prefix) for layer, prefix in ((page.under, "Under"), (page, "Over"))

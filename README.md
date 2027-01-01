@@ -1325,7 +1325,11 @@ are printed) and removes the form; fields added in the same edit must
 be saved before they can be flattened. A widget without an appearance in the file
 is drawn from the field's value, since that is what a viewer shows: text, the
 chosen options of a choice, a check mark or dot, and the caption of a push
-button, with their border and background. If the standard fonts cannot show such
+button, with their border and background. If the form has `NeedAppearances`, viewers draw all
+texts and choices anew, since programs that fill in a form set it and may leave the old
+values in the appearances: then only an appearance that has the text of the field's
+value is kept, and the other texts and choices, and all list boxes, are drawn from
+their values. If the standard fonts cannot show such
 a value, saving is refused with the field's name: give it a value in a font of
 your own with `set_field` first. Reading follows the field tree with
 inherited values, at most 64 levels deep and 100,000 nodes, and stops at loops.

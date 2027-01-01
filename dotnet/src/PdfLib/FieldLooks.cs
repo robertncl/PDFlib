@@ -2,7 +2,9 @@ namespace PdfLib;
 
 /// <summary>
 /// Draws the widgets of a document that have no appearance in it. A viewer draws those itself from the field's value,
-/// so they are seen as well (12.7.3.3): text and choices, the marks of buttons and the captions of push buttons.
+/// so they are seen as well (12.7.3.3): text and choices, the marks of buttons and the captions of push buttons. If the
+/// form has NeedAppearances, viewers do so for all text and choices: what the file has may show an old value.
+/// An appearance with the text of the value is kept, as it may have a font that can show more.
 /// </summary>
 internal sealed class FieldLooks
 {
@@ -11,6 +13,9 @@ internal sealed class FieldLooks
     private readonly Forms.ValueReader _values;
     private readonly Func<PdfObject, PdfReference> _add;
     private readonly Dictionary<string, PdfReference> _fonts = new(StringComparer.Ordinal);
+    private readonly bool _needed; // NeedAppearances
+    private readonly Dictionary<PdfStream, string?> _pictures = new(ReferenceEqualityComparer.Instance); // the text of appearances
+    private readonly TextExtractor.Extractor _extractor;
     private long _total;
 
     internal FieldLooks(PdfReader reader, Func<PdfObject, PdfReference> add)
@@ -19,14 +24,21 @@ internal sealed class FieldLooks
         _filling = new Forms.Filling(reader);
         _values = new Forms.ValueReader(reader);
         _add = add;
+        _extractor = new TextExtractor.Extractor(reader);
+        _needed = reader.Resolve(reader.Catalog.Get("AcroForm")) is PdfDictionary form
+            && reader.Resolve(form.Get("NeedAppearances")) is PdfBoolean { Value: true };
     }
 
-    /// <summary>The appearance for a widget, or null if it has one or shows nothing.</summary>
-    internal PdfReference? Draw(PdfDictionary widget)
+    /// <summary>Whether a widget is seen otherwise than as the appearance that the file has for it, and the
+    /// appearance for it then, or null if it shows nothing.</summary>
+    internal (bool Otherwise, PdfReference? Look) Draw(PdfDictionary widget)
     {
-        if (_reader.Resolve(widget.Get("AP")) is PdfDictionary ap && _reader.Resolve(ap.Get("N")) is PdfDictionary or PdfStream)
+        PdfObject? reference = (_reader.Resolve(widget.Get("AP")) as PdfDictionary)?.Get("N");
+        PdfObject picture = _reader.Resolve(reference);
+        bool pictured = picture is PdfDictionary or PdfStream;
+        if (pictured && !_needed)
         {
-            return null;
+            return (false, null);
         }
         var inherited = new Dictionary<string, PdfObject>(StringComparer.Ordinal);
         PdfObject at = widget;
@@ -43,10 +55,55 @@ internal sealed class FieldLooks
         }
         var node = new Forms.Node("", null, widget, inherited, new List<Forms.Widget>());
         string kind = node.Kind();
-        if (kind is "" or "signature")
+        if (pictured && (kind is not ("text" or "combo" or "list") || IsRight(node, kind, reference!, picture)))
         {
-            return null;
+            return (false, null);
         }
+        return (true, kind is "" or "signature" ? null : Draw(node, kind, pictured));
+    }
+
+    /// <summary>Whether an appearance has the text of the field's value. Which options of a list are chosen is not
+    /// told by its text.</summary>
+    private bool IsRight(Forms.Node node, string kind, PdfObject reference, PdfObject picture)
+    {
+        if (kind == "list" || picture is not PdfStream stream)
+        {
+            return false;
+        }
+        string text = TextOf(node, kind);
+        Count(Forms.CodePoints(text) + 1L);
+        if (!_pictures.TryGetValue(stream, out string? found))
+        {
+            try
+            {
+                found = WithoutSpace(_extractor.FormText(reference));
+            }
+            catch (PdfException)
+            {
+                found = null;
+            }
+            _pictures[stream] = found;
+        }
+        return found == WithoutSpace(text);
+    }
+
+    private static string WithoutSpace(string text) => string.Concat(text.Where(c => c is not ((>= '\t' and <= ' ') or '\u00A0')));
+
+    /// <summary>The text that a field shows, if it is not a list.</summary>
+    private string TextOf(Forms.Node node, string kind)
+    {
+        string text = (kind == "button" ? Caption(node.Dictionary) : _values.Text(node.Get("V"))) ?? "";
+        if (kind == "combo")
+        {
+            var (options, chosen) = Choice(node);
+            return chosen.Count > 0 ? options.Shown[chosen[0]] : text;
+        }
+        return kind == "text" && (Forms.Flags(node.Get("Ff")) & Forms.Password) != 0 ? new string('*', Forms.CodePoints(text)) : text;
+    }
+
+    private PdfReference? Draw(Forms.Node node, string kind, bool pictured)
+    {
+        PdfDictionary widget = node.Dictionary;
         var (fontName, size, color, font, align) = Forms.StyleOf(_filling, node);
         var (look, matrix) = Forms.WidgetLook(_reader, widget, font, fontName, size, color, kind == "button" ? 1 : align);
         if (!(look.Width > 0 && look.Height > 0))
@@ -72,18 +129,19 @@ internal sealed class FieldLooks
         }
         catch (ArgumentException e)
         {
-            throw new ArgumentException($"field '{FullName(widget)}' has no appearance in the file and cannot be drawn: "
+            string why = pictured ? "has to be drawn anew (NeedAppearances)" : "has no appearance in the file";
+            throw new ArgumentException($"field '{FullName(widget)}' {why} and cannot be drawn: "
                 + $"{e.Message}; SetField can draw text in an embedded font", e);
         }
         if (data is null)
         {
             return null;
         }
-        if (!_fonts.TryGetValue(font.Name, out PdfReference? reference))
+        if (!_fonts.TryGetValue(font.Name, out PdfReference? resource))
         {
-            _fonts[font.Name] = reference = _add(font.ToDictionary());
+            _fonts[font.Name] = resource = _add(font.ToDictionary());
         }
-        PdfDictionary resources = new PdfDictionary().Set("Font", new PdfDictionary().Set(fontName, reference));
+        PdfDictionary resources = new PdfDictionary().Set("Font", new PdfDictionary().Set(fontName, resource));
         return _add(Forms.Form(data, look.Width, look.Height, resources, matrix));
     }
 
@@ -103,18 +161,8 @@ internal sealed class FieldLooks
 
     private byte[]? Text(Forms.Look look, Forms.Node node, string kind, bool framed)
     {
-        int flags = Forms.Flags(node.Get("Ff"));
-        bool multiline = kind == "text" && (flags & Forms.Multiline) != 0;
-        string text = (kind == "button" ? Caption(node.Dictionary) : _values.Text(node.Get("V"))) ?? "";
-        if (kind == "combo")
-        {
-            var (options, chosen) = Choice(node);
-            text = chosen.Count > 0 ? options.Shown[chosen[0]] : text;
-        }
-        else if (kind == "text" && (flags & Forms.Password) != 0)
-        {
-            text = new string('*', Forms.CodePoints(text));
-        }
+        bool multiline = kind == "text" && (Forms.Flags(node.Get("Ff")) & Forms.Multiline) != 0;
+        string text = TextOf(node, kind);
         if (text.Length == 0 && !framed)
         {
             return null;

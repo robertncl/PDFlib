@@ -618,9 +618,10 @@ public sealed class Editor : IPageOwner
     /// <summary>
     /// Draws every form field into its page as it looks now, with the values set by
     /// <see cref="SetField(string, string)"/>, and removes the form: the result can no longer be
-    /// filled in. Widgets that are not seen on the screen (hidden, or NoView) are dropped. A field that has no appearance in the file is drawn
-    /// from its value, as SetField would draw it; saving then throws an ArgumentException if the
-    /// standard fonts cannot show such a value.
+    /// filled in. Widgets that are not seen on the screen (hidden, or NoView) are dropped. A field that
+    /// has no appearance in the file is drawn from its value, as SetField would draw it, and so are all
+    /// texts and choices if the form asks viewers for that (NeedAppearances), since the file may then
+    /// show old values. Saving throws an ArgumentException if the standard fonts cannot show such a value.
     /// </summary>
     public void FlattenFields() => _flatten = true;
 
@@ -1286,6 +1287,8 @@ public sealed class Editor : IPageOwner
         var removed = new HashSet<int>(); // the annotations removed from them
         var copies = new Copies();
         var looks = new FieldLooks(Reader, c.Add);
+        HashSet<int> filled = _fills.SelectMany(f => f.Fill.Node.Widgets).Select(w => w.Reference).OfType<PdfReference>()
+            .Select(r => r.Number).ToHashSet(); // the widgets with a new appearance
         foreach (EditPage page in changed)
         {
             bool isCopy = page.Inserted is not null;
@@ -1299,7 +1302,7 @@ public sealed class Editor : IPageOwner
             var draws = new List<Forms.Draw>();
             if (page.Flatten)
             {
-                annots = Forms.FlattenPage(Current, annots, c.Add, looks, draws);
+                annots = Forms.FlattenPage(Current, annots, c.Add, looks, isCopy ? null : filled, draws);
             }
             if (page.Redactions.Count > 0)
             {
