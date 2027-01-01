@@ -1,6 +1,6 @@
 # Linear barcodes, the same in all three languages. On each line, separated by tabs: the kind,
 # the data (with \t, \x and \u escapes), its options (an add-on for EAN and UPC; "ascii", "check"
-# and the width of wide elements for the others; for Codabar its start and stop characters; or -),
+# and the width of wide elements for the others; for Codabar its start and stop characters; for MSI the number of check digits; or -),
 # and the widths of the bars and spaces in modules, or ! and the error message.
 EAN13	590123412345	-	11131121123122221221411231111111222121221411113212311312111
 EAN13	4006381333931	-	11132111123111414113121122211111141114111411311214112221111
@@ -61,3 +61,12 @@ GS1	(10)a b	-	! the value of (10) has a character that GS1 does not allow
 GS1	(17)2712AB	-	! the value of (17) needs 6 digits
 GS1	(1)2	-	! GS1 data starts with an application identifier in parentheses, such as "(01)"
 GS1	(10)AAAAAAAAAAAAAAAAAAAAAAAAAAAAAA(21)BBBBBBBBBBBBBBB	-	! a GS1-128 barcode holds at most 48 characters
+MSI	0123456789	-	2112121212121212211212211212122121122112121221122112212112122121212112121221121221121
+MSI	0123456789	1	211212121212121221121221121212212112211212122112211221211212212121211212122112122112212121121
+MSI	0123456789	2	21121212121212122112122112121221211221121212211221122121121221212121121212211212211221212121121212121
+MSI	7	1	211221212112211221121
+MSI	00	2	2112121212121212121212121212121212121
+MSI	98765432109876543210	2	2121121221211212121221212112212112122112211221121212122121121221121212122112121212211212212112121212212121122121121221122112211212121221211212211212121221121212121221211212121221121
+MSI	12a	-	! MSI encodes digits only
+MSI		1	! MSI encodes digits only
+MSI	12	3	! check_digits must be 0, 1 or 2

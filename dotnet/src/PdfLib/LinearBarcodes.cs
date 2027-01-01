@@ -105,7 +105,7 @@ public abstract class LinearBarcode : Barcode
 
     internal static bool IsDigits(string text) => text.All(c => c is >= '0' and <= '9');
 
-    private protected static void CheckDigits(string data, string name)
+    internal static void CheckDigits(string data, string name)
     {
         if (string.IsNullOrEmpty(data) || !IsDigits(data))
         {
@@ -575,6 +575,56 @@ public sealed class Codabar : LinearBarcode
 
     /// <inheritdoc/>
     public override string Text => _text;
+}
+
+/// <summary>An MSI barcode (Modified Plessey) of digits, as on shelves in shops.</summary>
+public sealed class MSI : LinearBarcode
+{
+    private readonly string _text;
+
+    /// <summary>
+    /// An MSI barcode. <paramref name="checkDigits"/> adds no check digit (0), one (modulo 10) or two
+    /// (modulo 10 twice): the reader has to be set to expect them.
+    /// </summary>
+    public MSI(string data, int checkDigits = 0)
+    {
+        CheckDigits(data, "MSI");
+        if (checkDigits is < 0 or > 2)
+        {
+            throw new ArgumentException("check_digits must be 0, 1 or 2", nameof(checkDigits));
+        }
+        _text = data;
+        for (int i = 0; i < checkDigits; i++)
+        {
+            _text += CheckDigit(_text);
+        }
+        // A bit is a narrow bar and a wide space (0), or a wide bar and a narrow space (1).
+        Add("21");
+        foreach (char digit in _text)
+        {
+            for (int bit = 8; bit > 0; bit >>= 1)
+            {
+                Add((digit - '0' & bit) != 0 ? "21" : "12");
+            }
+        }
+        Add("121");
+        Caption(_text);
+    }
+
+    /// <inheritdoc/>
+    public override string Text => _text;
+
+    /// <summary>Luhn's check digit: every second digit from the last one on is doubled, and its digits added.</summary>
+    private static char CheckDigit(string digits)
+    {
+        int total = 0;
+        for (int i = 0; i < digits.Length; i++)
+        {
+            int d = (digits[^(i + 1)] - '0') * (i % 2 == 0 ? 2 : 1);
+            total += d > 9 ? d - 9 : d;
+        }
+        return (char)('0' + (10 - total % 10) % 10);
+    }
 }
 
 /// <summary>GS1 element strings: application identifiers and their values.</summary>

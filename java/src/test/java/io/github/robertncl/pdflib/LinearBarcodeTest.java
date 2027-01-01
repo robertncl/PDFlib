@@ -50,6 +50,7 @@ class LinearBarcodeTest {
             case "ITF" -> new ITF(data, given.contains("check"), wide);
             case "Codabar" -> addon == null ? new Codabar(data)
                     : new Codabar(data, given.get(0).charAt(0), given.get(1).charAt(0), wide);
+            case "MSI" -> addon == null ? new MSI(data) : new MSI(data, Integer.parseInt(options));
             case "GS1" -> Code128.gs1(data);
             default -> throw new AssertionError(kind);
         };
