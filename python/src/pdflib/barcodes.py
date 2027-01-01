@@ -5,7 +5,8 @@ symbol, or the dark and light squares of a QR Code. :meth:`Barcode.shape`
 turns them into a :class:`~pdflib.graphics.Shape` of rectangles at any size,
 and :meth:`Page.draw_barcode` fills it. Quiet zones (11 modules beside
 EAN and UPC, 10 beside other linear barcodes, 4 around a QR Code, 1 around Data
-Matrix, 2 around PDF417) are not drawn: leave them clear.
+Matrix, 2 around PDF417, and 1/8 inch beside postal barcodes) are not drawn: leave them
+clear.
 """
 
 from __future__ import annotations
@@ -34,6 +35,10 @@ class Barcode:
         """The dark modules as runs: (row from the top, first column, length)."""
         raise NotImplementedError
 
+    def _blocks(self) -> list[tuple[int, int, int, int]]:
+        """The rectangles to draw: (row from the top, first column, length, height)."""
+        return [(row, column, length, 1) for row, column, length in self._runs()]
+
     def _default_height(self, width: float) -> float:
         """The height of a symbol ``width`` points wide, if none is given."""
         return width
@@ -47,9 +52,9 @@ class Barcode:
         shape = Shape()
         module_width = width / self.columns
         module_height = height / self.rows
-        for row, column, length in self._runs():
-            shape.rect(x + column * module_width, y + (self.rows - 1 - row) * module_height,
-                       length * module_width, module_height)
+        for row, column, length, rows in self._blocks():
+            shape.rect(x + column * module_width, y + (self.rows - rows - row) * module_height,
+                       length * module_width, rows * module_height)
         return shape
 
 

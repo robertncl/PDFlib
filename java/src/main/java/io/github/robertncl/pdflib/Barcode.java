@@ -5,12 +5,12 @@ import java.util.List;
 
 /**
  * A barcode's modules, to draw at any size: a {@link LinearBarcode}, a {@link QRCode} (ISO/IEC
- * 18004), a {@link DataMatrix} or a {@link PDF417}. {@link #shape} turns them into a {@link Shape}
- * of rectangles, and {@link Page#drawBarcode} fills it. Quiet zones (11 modules beside EAN and UPC,
- * 10 beside other linear barcodes, 4 around a QR Code, 1 around Data Matrix, 2 around PDF417) are
- * not drawn: leave them clear.
+ * 18004), a {@link DataMatrix}, a {@link PDF417} or a {@link PostalBarcode}. {@link #shape} turns them into a
+ * {@link Shape} of rectangles, and {@link Page#drawBarcode} fills it. Quiet zones (11 modules beside EAN and UPC,
+ * 10 beside other linear barcodes, 4 around a QR Code, 1 around Data Matrix, 2 around PDF417, and 1/8 inch
+ * beside postal barcodes) are not drawn: leave them clear.
  */
-public abstract sealed class Barcode permits LinearBarcode, QRCode, DataMatrix, PDF417 {
+public abstract sealed class Barcode permits LinearBarcode, QRCode, DataMatrix, PDF417, PostalBarcode {
 
     Barcode() {
     }
@@ -26,6 +26,15 @@ public abstract sealed class Barcode permits LinearBarcode, QRCode, DataMatrix, 
 
     /** The dark modules as runs: row from the top, first column, length. */
     abstract List<int[]> runs();
+
+    /** The rectangles to draw: row from the top, first column, length, height. */
+    List<int[]> blocks() {
+        List<int[]> blocks = new ArrayList<>();
+        for (int[] run : runs()) {
+            blocks.add(new int[] {run[0], run[1], run[2], 1});
+        }
+        return blocks;
+    }
 
     /** The dark modules of a matrix as runs. */
     static List<int[]> moduleRuns(boolean[][] modules) {
@@ -63,9 +72,9 @@ public abstract sealed class Barcode permits LinearBarcode, QRCode, DataMatrix, 
         Shape shape = new Shape();
         double moduleWidth = width / getColumns();
         double moduleHeight = height / getRows();
-        for (int[] run : runs()) {
-            shape.rect(x + run[1] * moduleWidth, y + (getRows() - 1 - run[0]) * moduleHeight,
-                    run[2] * moduleWidth, moduleHeight);
+        for (int[] block : blocks()) {
+            shape.rect(x + block[1] * moduleWidth, y + (getRows() - block[3] - block[0]) * moduleHeight,
+                    block[2] * moduleWidth, block[3] * moduleHeight);
         }
         return shape;
     }

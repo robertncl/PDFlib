@@ -1,5 +1,5 @@
 """Linear barcodes: EAN and UPC (ISO/IEC 15420), Code 39 (ISO/IEC 16388),
-Interleaved 2 of 5 (ISO/IEC 16390) and Codabar (EN 798).
+Interleaved 2 of 5 (ISO/IEC 16390), Codabar (EN 798) and MSI.
 
 Each is a row of bars and spaces whose widths are whole numbers of modules.
 :meth:`Page.draw_barcode` draws them, with their text below if it is given a
@@ -34,7 +34,6 @@ _UPCE_SETS = ("BBBAAA", "BBABAA", "BBAABA", "BBAAAB", "BABBAA", "BAABBA", "BAAAB
 _ADDON2_SETS = ("AA", "AB", "BA", "BB")
 _ADDON5_SETS = ("BBAAA", "BABAA", "BAABA", "BAAAB", "ABBAA", "AABBA", "AAABB", "ABABA", "ABAAB", "AABAB")
 _ADDON_GAP = 9  # modules between a symbol and its add-on: 7 to 12 are allowed
-
 
 
 def _complete(data: str, length: int, name: str) -> str:
@@ -354,3 +353,38 @@ class Codabar(LinearBarcode):
                 self._add("1")
             self._add_elements(_CODABAR_PATTERNS[_CODABAR.index(c)], wide)
         self._caption()
+
+
+# -- MSI -----------------------------------------------------------------------
+
+
+class MSI(LinearBarcode):
+    """An MSI barcode (Modified Plessey) of digits, as on shelves in shops.
+
+    ``check_digits`` adds no check digit, one (modulo 10) or two (modulo 10
+    twice): the reader has to be set to expect them."""
+
+    def __init__(self, data: str, *, check_digits: int = 0) -> None:
+        super().__init__()
+        _digits(data, "MSI")
+        if check_digits not in (0, 1, 2) or isinstance(check_digits, bool):
+            raise ValueError("check_digits must be 0, 1 or 2")
+        for _ in range(check_digits):
+            data += _msi_check_digit(data)
+        self.text = data
+        # A bit is a narrow bar and a wide space (0), or a wide bar and a narrow space (1).
+        self._add("21")
+        for digit in data:
+            for bit in (8, 4, 2, 1):
+                self._add("21" if int(digit) & bit else "12")
+        self._add("121")
+        self._caption()
+
+
+def _msi_check_digit(digits: str) -> str:
+    """Luhn's check digit: every second digit from the last one on is doubled, and its digits added."""
+    total = 0
+    for i, c in enumerate(reversed(digits)):
+        d = int(c) * (2 if i % 2 == 0 else 1)
+        total += d - 9 if d > 9 else d
+    return str(-total % 10)
