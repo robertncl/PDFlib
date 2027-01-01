@@ -77,7 +77,8 @@ that do not belong in an array or a dictionary are left out, and one that lacks 
 the object does. The pages of a file whose page tree is lost come in the order of their object numbers.
 A page that the page tree lists more than once is there each time. An edit gives each of them an
 object of its own, so what is done to one is not done to the others; bookmarks, links and the
-structure tree go to the first.
+structure tree go to the first. A page keeps its place, and gets an object of its own, if repairing
+the file shows that its object is another one.
 A file may lack its `%PDF-` header. Supported stream filters: FlateDecode and LZWDecode
 (both with PNG and TIFF predictors), ASCIIHexDecode, ASCII85Decode,
 RunLengthDecode, and the image codecs CCITTFaxDecode, DCTDecode, JBIG2Decode and
