@@ -11,8 +11,9 @@ import java.util.zip.Inflater;
 /**
  * Stream filters (decoding), from ISO 32000-1:2008 section 7.4.
  *
- * <p>Supported: FlateDecode and LZWDecode (both with PNG and TIFF predictors),
- * ASCIIHexDecode, ASCII85Decode, RunLengthDecode, CCITTFaxDecode, DCTDecode, JBIG2Decode and JPXDecode;
+ * <p>Supported: FlateDecode and LZWDecode (with PNG and TIFF predictors),
+ * ASCIIHexDecode, ASCII85Decode, RunLengthDecode, CCITTFaxDecode, DCTDecode, JBIG2Decode and JPXDecode,
+ * and BrotliDecode, which the PDF Association adds to PDF 2.0;
  * Crypt passes data through, because the reader decrypts streams before decoding them. Others throw
  * {@link PdfUnsupportedException}: see {@link PageImage} for getting those images out as they are.
  * {@link #flateEncode} compresses data for writing.
@@ -21,7 +22,7 @@ public final class Filters {
 
     public static final List<String> SUPPORTED_FILTERS =
             List.of("FlateDecode", "LZWDecode", "ASCIIHexDecode", "ASCII85Decode", "RunLengthDecode",
-                    "CCITTFaxDecode", "DCTDecode", "JBIG2Decode", "JPXDecode");
+                    "CCITTFaxDecode", "DCTDecode", "JBIG2Decode", "JPXDecode", "BrotliDecode");
 
     /**
      * The most bytes one filter may produce (256 MiB). A few kilobytes of Flate data can
@@ -42,6 +43,8 @@ public final class Filters {
             "LZW", "LZWDecode",
             "DCT", "DCTDecode",
             "CCF", "CCITTFaxDecode");
+
+    private static final List<String> PREDICTOR_KEYS = List.of("Predictor", "Colors", "BitsPerComponent", "Columns");
 
     private Filters() {
     }
@@ -126,6 +129,17 @@ public final class Filters {
                 return Jbig2.decode(data, parms != null ? shared.apply(parms.get("JBIG2Globals")) : null, maxSize);
             case "JPXDecode": // 7.4.9
                 return Jpx.decode(data, maxSize);
+            case "BrotliDecode": // with the parameters of FlateDecode
+                if (parms != null) {
+                    for (Map.Entry<String, PdfObject> entry : parms.entries().entrySet()) {
+                        if (!PREDICTOR_KEYS.contains(entry.getKey())
+                                && (entry.getValue() instanceof PdfReference || entry.getValue() instanceof PdfStream)) {
+                            throw new PdfUnsupportedException(
+                                    "BrotliDecode data with a dictionary of their own are not supported yet");
+                        }
+                    }
+                }
+                return applyPredictor(Brotli.decode(data, maxSize), parms);
             default:
                 throw new PdfUnsupportedException("the " + name + " filter is not supported yet");
         }
