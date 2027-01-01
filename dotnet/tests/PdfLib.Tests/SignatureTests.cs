@@ -16,7 +16,7 @@ public class SignatureTests
 
     internal static string Text(string name) => File.ReadAllText(TestData(Path.Combine("signing", name)));
 
-    private static Signer MakeSigner() => Signer.FromPem(Text("signer-key.pem"), Text("signer.pem") + Text("ca.pem"));
+    internal static Signer MakeSigner() => Signer.FromPem(Text("signer-key.pem"), Text("signer.pem") + Text("ca.pem"));
 
     internal static byte[] Contract()
     {

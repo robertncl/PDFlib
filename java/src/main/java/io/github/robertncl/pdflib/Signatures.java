@@ -14,6 +14,7 @@ import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Optional;
 
 /**
  * Digital signatures (ISO 32000-1, 12.8; PAdES, ETSI EN 319 142-1): reading and checking them, and
@@ -29,6 +30,7 @@ final class Signatures {
 
     private static final int MAX_RSA_BITS = 16384;
     private static final int MAX_RANGES = 100; // numbers read from a ByteRange, which has 4
+    private static final int MAX_REFERENCES = 100; // transforms read of a signature, which has one or two
     /**
      * Checking all the signatures of a document may take about this many microseconds in Python, which counts the
      * same here. A signature with a 2048-bit RSA key costs 300 and one on P-256 3,500, and each 10 MB of signed
@@ -196,26 +198,62 @@ final class Signatures {
      */
     static Certified certification(PdfReader reader) {
         if (!(reader.resolve(reader.getCatalog().get("Perms")) instanceof PdfDictionary perms)
-                || !(reader.resolve(perms.get("DocMDP")) instanceof PdfDictionary signature)
-                || !(reader.resolve(signature.get("Reference")) instanceof PdfArray references)) {
+                || !(reader.resolve(perms.get("DocMDP")) instanceof PdfDictionary signature)) {
             return null;
         }
-        for (PdfObject item : references) {
-            if (!(reader.resolve(item) instanceof PdfDictionary reference)
-                    || !new PdfName("DocMDP").equals(reader.resolve(reference.get("TransformMethod")))) {
-                continue;
+        PdfObject given = transform(reader, signature, "DocMDP");
+        if (given == null) {
+            return null;
+        }
+        PdfObject p = given instanceof PdfDictionary parameters ? reader.resolve(parameters.get("P"))
+                : PdfNull.INSTANCE;
+        Certification allowed = Certification.NO_CHANGES;
+        if (p == PdfNull.INSTANCE || p instanceof PdfInteger two && two.getValue() == 2) {
+            allowed = Certification.FORM_FILLING; // the default
+        } else if (p instanceof PdfInteger three && three.getValue() == 3) {
+            allowed = Certification.ANNOTATIONS;
+        }
+        return new Certified(allowed, signature);
+    }
+
+    /** The parameters of a transform of a signature (12.8.1, Table 253), or null if it does not have it. */
+    private static PdfObject transform(PdfReader reader, PdfDictionary signature, String method) {
+        if (reader.resolve(signature.get("Reference")) instanceof PdfArray references) {
+            for (int i = 0; i < Math.min(references.size(), MAX_REFERENCES); i++) {
+                if (reader.resolve(references.get(i)) instanceof PdfDictionary reference
+                        && new PdfName(method).equals(reader.resolve(reference.get("TransformMethod")))) {
+                    return reader.resolve(reference.get("TransformParams"));
+                }
             }
-            PdfObject p = reader.resolve(reference.get("TransformParams")) instanceof PdfDictionary parameters
-                    ? reader.resolve(parameters.get("P")) : PdfNull.INSTANCE;
-            Certification allowed = Certification.NO_CHANGES;
-            if (p == PdfNull.INSTANCE || p instanceof PdfInteger two && two.getValue() == 2) {
-                allowed = Certification.FORM_FILLING; // the default
-            } else if (p instanceof PdfInteger three && three.getValue() == 3) {
-                allowed = Certification.ANNOTATIONS;
-            }
-            return new Certified(allowed, signature);
         }
         return null;
+    }
+
+    /** The fields that a signature locks (the FieldMDP transform, 12.8.2.4), or null. */
+    static FieldLock lock(PdfReader reader, PdfDictionary signature) {
+        PdfObject parameters = transform(reader, signature, "FieldMDP");
+        if (parameters == null) {
+            return null;
+        }
+        FieldLock lock = FieldLock.read(reader, parameters);
+        return lock != null ? lock : FieldLock.all();
+    }
+
+    /** The locks of the document's signatures. */
+    static List<FieldLock> locks(PdfReader reader) {
+        Map<PdfDictionary, Boolean> seen = new IdentityHashMap<>();
+        List<FieldLock> out = new ArrayList<>();
+        for (Forms.Node node : Forms.fieldNodes(reader)) {
+            if (new PdfName("Sig").equals(node.inherited.get("FT"))
+                    && node.inherited.get("V") instanceof PdfDictionary signature
+                    && seen.put(signature, true) == null) {
+                FieldLock lock = lock(reader, signature);
+                if (lock != null) {
+                    out.add(lock);
+                }
+            }
+        }
+        return out;
     }
 
     /** What is signed: {@code data} up to {@code first}, and from {@code second} to {@code end}. */
@@ -290,6 +328,7 @@ final class Signatures {
         CertificateInfo cert;
         TimestampInfo timestamp;
         OffsetDateTime time; // a document time stamp's
+        String digest;
 
         Outcome(String problem) {
             this.problem = problem;
@@ -324,6 +363,7 @@ final class Signatures {
         private byte[] certifying;
         private final Map<PdfString, Message> messages = new IdentityHashMap<>();
         private final Map<Key, Outcome> outcomes = new HashMap<>();
+        private final Map<PdfDictionary, Optional<FieldLock>> locks = new IdentityHashMap<>(); // by the signature
         private long work;
 
         Checker(PdfReader reader) {
@@ -385,7 +425,8 @@ final class Signatures {
             return new SignatureInfo(name, found.signer, time, optionalText(reader, d, "Reason"),
                     optionalText(reader, d, "Location"), optionalText(reader, d, "ContactInfo"), sub, ranges,
                     found.signedLength, found.covers, found.intact, found.valid, found.problem, found.certificates,
-                    found.cert, found.timestamp, message != null ? message.certification : null);
+                    found.cert, found.timestamp, message != null ? message.certification : null, found.digest,
+                    locks.computeIfAbsent(d, key -> Optional.ofNullable(lock(reader, key))).orElse(null));
         }
 
         private Outcome outcome(Message message, List<Long> ranges, String sub) {
@@ -417,6 +458,7 @@ final class Signatures {
                 found.cert = stamp.certificate();
                 found.timestamp = stamp;
                 found.time = stamp.time();
+                found.digest = stamp.digest();
                 return found;
             }
             if (!sub.equals("adbe.pkcs7.detached") && !sub.equals("ETSI.CAdES.detached")) {
@@ -442,6 +484,7 @@ final class Signatures {
             found.certificates = sd.certificates;
             found.cert = sd.cert;
             found.timestamp = sd.timestamp;
+            found.digest = sd.digest;
             return found;
         }
     }
@@ -735,7 +778,8 @@ final class Signatures {
      * signature, which are filled in when the file is written.
      */
     static PdfDictionary signatureDictionary(Signer signer, OffsetDateTime time, String reason, String location,
-            String contactInfo, TimestampAuthority timestamp, Certification certify) {
+            String contactInfo, TimestampAuthority timestamp, Certification certify, FieldLock lock,
+            PdfObject catalog) {
         PdfDictionary d = new PdfDictionary()
                 .put("Type", new PdfName("Sig"))
                 .put("Filter", new PdfName("Adobe.PPKLite"))
@@ -756,12 +800,20 @@ final class Signatures {
         if (contactInfo != null) {
             d.put("ContactInfo", PdfString.text(contactInfo));
         }
+        PdfArray references = new PdfArray();
         if (certify != null) { // the DocMDP transform (12.8.2.2)
-            PdfArray references = new PdfArray();
             references.add(new PdfDictionary().put("Type", new PdfName("SigRef"))
                     .put("TransformMethod", new PdfName("DocMDP"))
                     .put("TransformParams", new PdfDictionary().put("Type", new PdfName("TransformParams"))
                             .put("P", certify.ordinal() + 1).put("V", new PdfName("1.2"))));
+        }
+        if (lock != null) { // the FieldMDP transform (12.8.2.4), of the whole document
+            references.add(new PdfDictionary().put("Type", new PdfName("SigRef"))
+                    .put("TransformMethod", new PdfName("FieldMDP"))
+                    .put("TransformParams", lock.dictionary("TransformParams").put("V", new PdfName("1.2")))
+                    .put("Data", catalog));
+        }
+        if (references.size() > 0) {
             d.put("Reference", references);
         }
         return d;

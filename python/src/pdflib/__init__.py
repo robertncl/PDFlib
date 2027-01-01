@@ -7,10 +7,13 @@ from .data_matrix import DataMatrix
 from .linear_barcodes import EAN8, EAN13, ITF, MSI, UPCA, UPCE, Codabar, Code39
 from .form_data import FormData
 from .forms import FieldWidget, FormField
-from .signatures import CertificateInfo, Certification, SignatureInfo, Signer, TimestampAuthority, TimestampInfo
+from .signatures import (
+    CertificateInfo, Certification, FieldLock, SignatureInfo, Signer, TimestampAuthority, TimestampInfo,
+)
 from .structure import MarkedContent, StructureGroup
 from .tables import Cell, Table, TableResult
 from .assembler import Assembler, merge, split
+from .changes import ChangeKind, DocumentChange
 from .colors import IccProfile, LabColors, SpaceColor, SpotColor
 from .content import ContentBuilder
 from .graphics import GraphicsScope, LinearGradient, Pattern, RadialGradient, Shape, TilingPattern
@@ -125,12 +128,15 @@ __all__ = [
     "StructureGroup",
     "Table",
     "TableResult",
+    "ChangeKind",
+    "DocumentChange",
     "DocumentInfo",
     "Page",
     "PageSize",
     "STANDARD_FONTS",
     "StandardFont",
     "TrueTypeFont",
+    "FieldLock",
     "FontFormatError",
     "standard_font",
     "FALSE",

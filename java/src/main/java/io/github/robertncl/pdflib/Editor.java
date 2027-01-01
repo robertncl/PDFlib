@@ -94,7 +94,7 @@ public final class Editor implements PageOwner {
     /** A signature to make: see {@link #sign(Signer, SignatureOptions)}. */
     private record Signing(Signer signer, String name, Forms.Node node, EditPage page, double[] rect, String reason,
             String location, String contactInfo, OffsetDateTime time, TimestampAuthority timestamp,
-            Certification certify) {
+            Certification certify, FieldLock lock) {
         // signer is null for a document time stamp, and page for a field the document has
     }
 
@@ -662,11 +662,21 @@ public final class Editor implements PageOwner {
      */
     public void sign(Signer signer, SignatureOptions options) {
         java.util.Objects.requireNonNull(signer, "signer");
+        Forms.Node node = options.field != null ? fields().get(options.field) : null;
+        if (options.lock != null && node != null && ownLock(node) != null) {
+            throw new IllegalArgumentException(
+                    "the field '" + options.field + "' says itself which fields it locks: give no lock");
+        }
         if (options.certify != null && fields().values().stream()
-                .anyMatch(node -> node.kind().equals("signature") && node.inherited.get("V") != null)) {
+                .anyMatch(other -> other.kind().equals("signature") && other.inherited.get("V") != null)) {
             throw new IllegalArgumentException("a certification signature must be the document's first signature");
         }
         newSignature(signer, options);
+    }
+
+    /** What an empty signature field says that its signature is to lock (12.7.4.5), or null. */
+    private FieldLock ownLock(Forms.Node node) {
+        return FieldLock.read(reader, reader.resolve(node.dictionary.get("Lock")));
     }
 
     /**
@@ -709,7 +719,8 @@ public final class Editor implements PageOwner {
                 throw new PdfUnsupportedException("the signature field is not an indirect object with a widget");
             }
             signing = new Signing(signer, node.name, node, null, new double[4], options.reason, options.location,
-                    options.contactInfo, time, options.timestamp, options.certify);
+                    options.contactInfo, time, options.timestamp, options.certify,
+                    signer == null ? null : options.lock != null ? options.lock : ownLock(node));
             return;
         }
         if (field == null) {
@@ -734,7 +745,7 @@ public final class Editor implements PageOwner {
         target.signature = true;
         signing = new Signing(signer, field, null, target, options.rect != null ? options.rect : new double[4],
                 options.reason, options.location, options.contactInfo, time, options.timestamp,
-                options.certify);
+                options.certify, options.lock);
     }
 
     @Override
@@ -1519,7 +1530,8 @@ public final class Editor implements PageOwner {
             List<String> lines;
             if (signing.signer() != null) {
                 c.signature = c.add(Signatures.signatureDictionary(signing.signer(), signing.time(), signing.reason(),
-                        signing.location(), signing.contactInfo(), signing.timestamp(), signing.certify()));
+                        signing.location(), signing.contactInfo(), signing.timestamp(), signing.certify(),
+                        signing.lock(), catalogRef));
                 if (signing.certify() != null) {
                     PdfReference ref = (PdfReference) catalogRef;
                     PdfDictionary changedCatalog = new PdfDictionary(((PdfDictionary) current.apply(ref)).entries());
@@ -1546,6 +1558,9 @@ public final class Editor implements PageOwner {
                         .put("Rect", PdfArray.of(r[0], r[1], r[2], r[3]))
                         .put("P", signing.page().ref())
                         .put("AP", new PdfDictionary().put("N", signatureLook(c, lines, r[2] - r[0], r[3] - r[1])));
+                if (signing.lock() != null) { // an indirect object (Table 232)
+                    widget.put("Lock", c.add(signing.lock().dictionary("SigFieldLock")));
+                }
                 if (c.signatureKey != null) {
                     widget.put("StructParent", c.signatureKey);
                 }
@@ -1693,10 +1708,25 @@ public final class Editor implements PageOwner {
     }
 
     /**
-     * Throws PdfPermissionException if the document is certified and its signature does not allow
-     * the changes (12.8.2.2): an update would make it invalid.
+     * Throws PdfPermissionException if a signature locks a field that was filled in (12.8.2.4), or the
+     * document is certified and its signature does not allow the changes (12.8.2.2): an update would
+     * make it invalid.
      */
     private void checkCertification() {
+        List<String> filled = new ArrayList<>(fills.keySet());
+        if (signing != null && signing.node() != null) {
+            filled.add(signing.name());
+        }
+        if (!filled.isEmpty()) {
+            for (FieldLock lock : Signatures.locks(reader)) {
+                for (String name : filled) {
+                    if (lock.covers(name)) {
+                        throw new PdfPermissionException("a signature of the document locks the field '" + name
+                                + "'; saved whole, the document loses its signatures");
+                    }
+                }
+            }
+        }
         Signatures.Certified certified = Signatures.certification(reader);
         if (certified == null) {
             return;

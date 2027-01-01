@@ -32,7 +32,7 @@ same calls produce byte-identical files in every language.
 | Moving, deleting, adding and copying pages of an existing document; inserting pages of others | ✅ | ✅ | ✅ |
 | Editing encrypted files (same passwords, permissions enforced) | ✅ | ✅ | ✅ |
 | Redaction: text, images, paths, forms, patterns, soft masks, gradients and annotations removed from areas of a page | ✅ | ✅ | ✅ |
-| Digital signatures: sign (PAdES B-B; RSA PKCS #1 v1.5, RSA-PSS, or ECDSA on P-256/P-384/P-521) and verify; RFC 3161 time stamps on signatures (B-T) and documents; validation data in a DSS (B-LT, B-LTA); certification (DocMDP) | ✅ | ✅ | ✅ |
+| Digital signatures: sign (PAdES B-B; RSA PKCS #1 v1.5, RSA-PSS, or ECDSA on P-256/P-384/P-521) and verify; RFC 3161 time stamps on signatures (B-T) and documents; validation data in a DSS (B-LT, B-LTA); certification (DocMDP) and locked fields (FieldMDP); what changed after signing | ✅ | ✅ | ✅ |
 | Tables: wrapped cells, column and row spans, repeated headers, page breaks, rows split across pages | ✅ | ✅ | ✅ |
 | Barcodes: EAN-13, EAN-8, UPC-A, UPC-E (with add-ons), Code 128, GS1-128, Code 39, Interleaved 2 of 5, Codabar, MSI, POSTNET, PLANET, QR Code, Data Matrix, GS1 DataMatrix, PDF417 | ✅ | ✅ | ✅ |
 | Text extraction from Chinese, Japanese and Korean fonts without ToUnicode: Adobe's CMaps and character collections | ✅ | ✅ | ✅ |
@@ -1660,8 +1660,8 @@ or a key service and use `Signer.external`.
 
 `problem` says why a signature is not valid. Whether to trust the certificate is the application's
 business: chains and revocation are not checked. A signature that names its signing certificate, as
-PAdES ones do, must name the one it carries. Not yet: encrypted private keys, and reading what
-changed after a signature.
+PAdES ones do, must name the one it carries. `digest` says what hashed the signed bytes, so an
+application can refuse the old SHA-1. Not yet: encrypted private keys.
 
 ### Certification signatures
 
@@ -1683,10 +1683,77 @@ PdfReader("form.pdf").signatures()[0].certification  # Certification.FORM_FILLIN
 
 An `Editor` keeps to this: an incremental save with a change the certification does not allow
 raises `PdfPermissionError`. Saving the whole file anew is allowed, but its signatures are no
-longer valid. For a signature someone else has added to, `certification` says what was allowed,
-not whether later changes kept to it. Java: `new
+longer valid. For a signature someone else has added to, `certification` says what was allowed;
+`changes_since`, below, whether later changes kept to it. Java: `new
 SignatureOptions().certify(Certification.FORM_FILLING)`; .NET: `new SignatureOptions { Certify =
-Certification.FormFilling }`. Not yet: locking single fields (FieldMDP).
+Certification.FormFilling }`.
+
+### Locked fields
+
+Any signature can lock form fields, which must then keep the values they have (the FieldMDP
+transform, ISO 32000-1, 12.8.2.4):
+
+```python
+from pdflib import FieldLock
+
+editor.sign(signer, lock=FieldLock.only(["amount", "address"]))  # or all(), or all_but([...])
+
+PdfReader("signed.pdf").signatures()[0].lock.covers("address.city")  # True: below "address"
+```
+
+An empty signature field can say itself what its signature is to lock (its `Lock` entry); `sign`
+does as it says. An `Editor` refuses an incremental save that fills in a locked field
+(`PdfPermissionError`). The fields are not marked read-only, so a viewer that does not know these
+locks still lets people type in them; a reader that checks the signature notices. Java: `new
+SignatureOptions().lock(FieldLock.only(List.of("amount")))`; .NET: `new SignatureOptions { Lock =
+FieldLock.Only(new[] { "amount" }) }`.
+
+### What changed after signing
+
+A signature stays valid when something is appended to the file, for the version that was signed.
+What a reader shows is the newest version, so for a signature whose `covers_document` is false
+the question is what was added:
+
+```python
+reader = PdfReader("contract-filled.pdf")
+for sig in reader.signatures():
+    if sig.valid:
+        for change in reader.changes_since(sig):
+            print(sig.name, change.kind, change.action, change.name, change.page, change.allowed)
+```
+
+Java: `reader.changesSince(signature)`; .NET: `reader.ChangesSince(signature)`. Both versions are
+opened and compared from the catalog down, object by object, so it does not matter how an update
+was written, and objects that nothing refers to are no change. Each change has a `kind`, an
+`action` (added, changed or removed), a name, and the page it is on:
+
+| Kind | What | Allowed if the document is certified |
+|---|---|---|
+| `VALIDATION_DATA` | the security store (DSS) | always |
+| `TIMESTAMP` | a document time stamp | always, if it is invisible |
+| `SIGNATURE` | a new field or an empty one was signed | from `FORM_FILLING` |
+| `FIELD_VALUE`, `FIELD_APPEARANCE` | a field was filled in, or only looks different | from `FORM_FILLING` |
+| `FIELD` | a field was added, removed, moved, given a script...; a signed one changed at all | no (becoming read-only: from `FORM_FILLING`) |
+| `ANNOTATION` | other annotations, links included | from `ANNOTATIONS` |
+| `STRUCTURE` | the tags | if elements were only added |
+| `METADATA` | title, author, dates, PDF version | from `FORM_FILLING`; the version always |
+| `PAGE` | what a page shows, or which pages there are | no |
+| `OTHER` | bookmarks, scripts, attachments, layers... | no |
+
+`allowed` is this table, for the document's certification, with the signature's own lock: a locked
+field that was filled in or signed is not allowed. Without a certification it is taken as
+`ANNOTATIONS`, the most that one can allow. `changes_since` raises an error for a signature that
+is not `intact` (then it is not known what was signed), and for a file whose versions cannot be
+compared (damaged, or made to take too long); do not trust such a file.
+
+Other programs can be stricter: pyHanko does not accept a new *visible* signature field after a
+certification signature (an invisible one, or one that was there already, it does).
+
+Limits: what was allowed can still mislead. The look of a field that was filled in need not show
+its value, and an added annotation or visible signature can cover text of the page; the list says
+on which page to look. Added signatures are listed whether they are valid or not: check each. Forms
+made with XFA are reported as `OTHER` once filled in. What a viewer itself repairs in a damaged
+update is not foreseen.
 
 ### Time stamps
 

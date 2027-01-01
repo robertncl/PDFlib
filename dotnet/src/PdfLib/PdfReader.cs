@@ -200,7 +200,8 @@ public sealed class PdfReader
         {
             fileId = first.Value.ToArray();
         }
-        _security = SecurityHandler.Open(encrypt, fileId, credential);
+        _security = credential as SecurityHandler // that of a later version
+            ?? SecurityHandler.Open(encrypt, fileId, credential);
         // Objects read so far (to find the catalog or the encryption dictionary) were not decrypted.
         ForgetObjects();
         if (IsRepaired) // nor were the object streams, so what is in them was not found
@@ -499,6 +500,28 @@ public sealed class PdfReader
     /// fields are left out.
     /// </summary>
     public List<SignatureInfo> GetSignatures() => Signatures.Read(this);
+
+    /// <summary>
+    /// What changed in the document after <paramref name="signature"/>, one of <see cref="GetSignatures"/>,
+    /// and whether the signatures allow it. Empty if nothing did that a reader of the document can notice.
+    /// </summary>
+    /// <exception cref="ArgumentException">The signature is not intact: then it is not known what was signed.</exception>
+    /// <exception cref="PdfException">
+    /// The versions cannot be compared, for which the document should not be trusted.
+    /// </exception>
+    public List<DocumentChange> ChangesSince(SignatureInfo signature)
+    {
+        ArgumentNullException.ThrowIfNull(signature);
+        return Versions.ChangesSince(this, signature);
+    }
+
+    /// <summary>The version of the document that the first bytes of the file are, opened as this one is.</summary>
+    internal PdfReader VersionOf(long length) => new(_data[..(int)length], (object?)_security ?? "", 0);
+
+    /// <summary>Whether an object is at the same place of the file as one in <paramref name="other"/>.</summary>
+    internal bool SameEntry(PdfReader other, int mine, int theirs) =>
+        (_entries.TryGetValue(mine, out Entry a) ? a : (Entry?)null)
+            == (other._entries.TryGetValue(theirs, out Entry b) ? b : (Entry?)null);
 
     /// <summary>
     /// What the document does when it is opened, clicked and used: its actions, those of the document first, then
