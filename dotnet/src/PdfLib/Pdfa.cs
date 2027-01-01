@@ -265,6 +265,10 @@ internal static class Pdfa
         {
             throw new InvalidOperationException("PDF/A does not allow actions for opening and closing a page");
         }
+        if (pages.SelectMany(page => page.Fields).Any(f => f.Action is not null || f.Scripts is not null)) // 6.4.1
+        {
+            throw new InvalidOperationException("PDF/A does not allow actions of push buttons and scripts of fields");
+        }
         IEnumerable<PdfAction> linked = pages.SelectMany(page => page.Links).Select(link => link.Action).OfType<PdfAction>();
         foreach (PdfAction action in actions.Concat(linked).SelectMany(first => first.All()))
         {

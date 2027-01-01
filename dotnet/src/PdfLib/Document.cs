@@ -214,11 +214,22 @@ public class Page
     /// A text field (12.7.4.3) named <paramref name="name"/>, unique in the document and without
     /// periods, showing <paramref name="value"/>. The options set the font (one of the standard 14),
     /// size (0 fits the text), color, alignment, border and background, and make it multiline, a
-    /// password, limited in length, read-only or required.
+    /// password, limited in length, divided into cells, read-only or required, and give it <see cref="FieldScripts"/>.
     /// </summary>
     public void AddTextField(string name, double x, double y, double width, double height, string value = "",
         FieldOptions? options = null) =>
         AddField(new Forms.TextField(name, Annotation.Box(x, y, width, height), value, options ?? new FieldOptions()));
+
+    /// <summary>
+    /// A push button (12.7.4.2.2), with <paramref name="caption"/> in the middle. A click on it does
+    /// <paramref name="action"/>, such as <see cref="PdfAction.SubmitForm"/>, <see cref="PdfAction.ResetForm"/> or
+    /// <see cref="PdfAction.JavaScript"/>. The options set the font, size, color, border, background and tooltip. A
+    /// push button has no value.
+    /// </summary>
+    public void AddPushButton(string name, double x, double y, double width, double height, string caption,
+        PdfAction? action = null, FieldOptions? options = null) =>
+        AddField(new Forms.PushButton(name, Annotation.Box(x, y, width, height), caption,
+            PdfAction.Check(action, _document), options ?? new FieldOptions()));
 
     /// <summary>
     /// A check box (12.7.4.2.3), <paramref name="size"/> points square. Its states are <c>Yes</c> and
@@ -1893,7 +1904,7 @@ public sealed class Document : IPageOwner
             {
                 var widgets = new List<PdfReference>();
                 Forms.WriteFields(objects, page.Fields, pageRefs[page], fieldFonts, layerRefs, formFields, widgets,
-                    annotationKeys);
+                    annotationKeys, context);
                 foreach (PdfReference widget in widgets)
                 {
                     annots.Add(widget);
@@ -2037,7 +2048,8 @@ public sealed class Document : IPageOwner
         }
         if (formFields.Count > 0)
         {
-            catalog.Set("AcroForm", Forms.FormDictionary(formFields, fieldFonts, null, o => o!));
+            catalog.Set("AcroForm", Forms.FormDictionary(formFields, fieldFonts, null, o => o!,
+                _pages.SelectMany(page => page.Fields)));
         }
         if (ocProperties is not null)
         {

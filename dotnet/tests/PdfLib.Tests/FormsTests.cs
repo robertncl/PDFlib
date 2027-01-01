@@ -311,6 +311,8 @@ public class FormsTests
         var clock = System.Diagnostics.Stopwatch.StartNew();
         Editor first = Edit(Many(2000, 2000, 1));
         Assert.Contains("too much text", Assert.ThrowsAny<ArgumentException>(() => first.SetField("f0", "7")).Message);
+        Editor comb = Edit(Many(1000, 1, 1).Replace("/FT/Ch", "/FT/Tx/Ff 16777216/MaxLen 1000")); // cells count too
+        Assert.Contains("too much text", Assert.ThrowsAny<ArgumentException>(() => comb.SetField("f0", "")).Message);
         // Options are read once for all the fields that share them, also for a value that is not one.
         Editor second = Edit(Many(1, 50_000, 2000));
         for (int i = 0; i < 2000; i++)

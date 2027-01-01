@@ -23,8 +23,10 @@ from .annotations import _Ink, _Line, _Markup, _New, _Note, _Shape, _Text, _box,
 from .colors import ColorSpace, SpaceColor, Spaces, UsedSpaces
 from .content import ContentBuilder
 from .forms import (
-    _Checkbox, _Choice, _FieldFonts, _NewField, _Objects, _RadioGroup, _TextField, form_dictionary, record_text, write_fields,
+    _Checkbox, _Choice, _FieldFonts, _NewField, _Objects, _PushButton, _RadioGroup, _TextField, form_dictionary,
+    record_text, write_fields,
 )
+from .field_scripts import FieldScripts
 from .fonts import StandardFont, standard_font
 from ._shaping import Paragraph, TextLine
 from ._unicode import is_complex
@@ -396,17 +398,32 @@ class Page:
                        multiline: bool = False, password: bool = False, max_length: int | None = None,
                        border: Color | None = (0, 0, 0), background: Color | None = None,
                        read_only: bool = False, required: bool = False,
-                       tooltip: str | None = None) -> None:
+                       tooltip: str | None = None, comb: bool = False, scripts: FieldScripts | None = None) -> None:
         """A text field (12.7.4.3) named ``name``, unique in the document and
         without periods. ``size`` 0 fits the text to the field. ``border`` and
         ``background`` color the box (None for none); ``max_length`` limits the
         number of characters. ``tooltip`` describes the field to people, also those
-        who cannot see it (TU), as for every kind of field.
+        who cannot see it (TU), as for every kind of field. ``comb`` divides the field
+        into ``max_length`` cells of the same width, one for each character. ``scripts``
+        show a number or a date in some way, limit the value, or calculate it: see
+        :class:`~pdflib.FieldScripts`.
 
         ``font`` is a standard font's name or a TrueTypeFont, which is embedded with
         the characters of the value and, for people to type, those of Latin-1."""
         self._add_field(_TextField(name, _box(x, y, width, height), value, font, size, color, align, multiline,
-                                   password, max_length, border, background, read_only, required, tooltip))
+                                   password, max_length, border, background, read_only, required, tooltip, comb,
+                                   scripts))
+
+    def add_push_button(self, name: str, x: float, y: float, width: float, height: float, caption: str,
+                        action: Action | None = None, *, font: str | StandardFont | TrueTypeFont = "Helvetica",
+                        size: float = 12, color: Color = (0, 0, 0), border: Color | None = (0, 0, 0),
+                        background: Color | None = None, read_only: bool = False,
+                        tooltip: str | None = None) -> None:
+        """A push button (12.7.4.2.2), with ``caption`` in the middle. A click on it does ``action``,
+        such as ``Action.submit_form``, ``Action.reset_form`` or ``Action.javascript``. The rest is as
+        for :meth:`add_text_field`; a push button has no value."""
+        self._add_field(_PushButton(name, _box(x, y, width, height), caption, check_action(action, self.document),
+                                    font, size, color, border, background, read_only, tooltip))
 
     def add_checkbox(self, name: str, x: float, y: float, size: float = 12, checked: bool = False, *,
                      color: Color = (0, 0, 0), border: Color | None = (0, 0, 0), background: Color | None = None,
@@ -429,11 +446,11 @@ class Page:
                       value: str | None = None, *, editable: bool = False, font: str | StandardFont | TrueTypeFont = "Helvetica",
                       size: float = 12, color: Color = (0, 0, 0), border: Color | None = (0, 0, 0),
                       background: Color | None = None, read_only: bool = False, required: bool = False,
-                       tooltip: str | None = None) -> None:
+                      tooltip: str | None = None, scripts: FieldScripts | None = None) -> None:
         """A drop-down list (a combo box, 12.7.4.4). With ``editable`` the user
-        may also type a value that is not an option."""
+        may also type a value that is not an option. ``scripts`` are as for :meth:`add_text_field`."""
         self._add_field(_Choice(name, _box(x, y, width, height), options, value, True, editable, font, size, color,
-                                border, background, read_only, required, tooltip))
+                                border, background, read_only, required, tooltip, scripts=scripts))
 
     def add_list_box(self, name: str, x: float, y: float, width: float, height: float, options: Sequence[str],
                      value: str | Sequence[str] | None = None, *, multiple: bool = False,
@@ -1465,7 +1482,7 @@ class Document(Acting, Tagging):
             annots.extend(write_annotations(writer.add, page.annotations, layer_refs, font_refs, annotation_keys))
             if page.fields:
                 refs, widgets = write_fields(objects, page.fields, page_refs[id(page)], field_fonts, layer_refs,
-                                             annotation_keys)
+                                             annotation_keys, context)
                 form_fields.extend(refs)
                 annots.extend(widgets)
             resources = PdfDictionary()
@@ -1553,7 +1570,8 @@ class Document(Acting, Tagging):
         if self._open_action is not None:
             catalog["OpenAction"] = self._open_action._dictionary(context)
         if form_fields:
-            catalog["AcroForm"] = form_dictionary(form_fields, field_fonts)
+            catalog["AcroForm"] = form_dictionary(form_fields, field_fonts,
+                                                  made=[f for page in self.pages for f in page.fields])
         if oc_properties is not None:
             catalog["OCProperties"] = oc_properties
         if self.language:

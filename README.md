@@ -25,7 +25,7 @@ same calls produce byte-identical files in every language.
 | Links and bookmarks (write and read) | ✅ | ✅ | ✅ |
 | Actions of links, bookmarks, pages and documents (write, and list those of a file) | ✅ | ✅ | ✅ |
 | Annotations: notes, markup, shapes, ink, free text, stamps (write and read) | ✅ | ✅ | ✅ |
-| Forms (AcroForm): create, read, fill, flatten | ✅ | ✅ | ✅ |
+| Forms (AcroForm): create, read, fill, flatten; push buttons, comb fields, scripts for formats, limits and calculations | ✅ | ✅ | ✅ |
 | Form data as FDF and XFDF: read, write, export from a form, fill a form in | ✅ | ✅ | ✅ |
 | Compressed output (FlateDecode), LZWDecode and BrotliDecode reading | ✅ | ✅ | ✅ |
 | Editing: stamps, watermarks, rotation, links, info; incremental update | ✅ | ✅ | ✅ |
@@ -1270,7 +1270,7 @@ sound, and editing or removing annotations a file already has.
 ## Forms
 
 Interactive forms (AcroForm, ISO 32000-1, 12.7): text fields, check boxes,
-radio buttons, combo boxes and list boxes. Every field is written with
+radio buttons, combo boxes, list boxes and push buttons. Every field is written with
 appearance streams, so it shows its value in any viewer, and its text is
 drawn in one of the standard 14 fonts or in an embedded `TrueTypeFont`.
 
@@ -1283,6 +1283,8 @@ page.add_radio_group("size", [("S", 140, 500), ("M", 160, 500)], selected="M")
 page.add_combo_box("country", 140, 460, 120, 20, ["France", "Japan"], "Japan")
 page.add_list_box("color", 140, 380, 120, 60, ["Red", "Green", "Blue"])
 page.add_list_box("extras", 140, 300, 120, 60, ["Tea", "Milk", "Sugar"], ["Tea", "Sugar"], multiple=True)
+page.add_text_field("iban", 140, 270, 360, 20, max_length=24, comb=True)       # a cell for each character
+page.add_push_button("send", 140, 230, 90, 24, "Send", Action.submit_form("https://example.com/form", "xfdf"))
 
 for f in PdfReader("form.pdf").fields():            # full names, kinds, values
     print(f.name, f.kind, f.value, f.options, f.widgets)
@@ -1303,11 +1305,11 @@ Field names are unique and have no periods; a field read from a file has its
 full name, the parts joined by periods (`address.city`). Options for new
 fields: `font`, `size` (0 fits the text to the field), `color`, `align`,
 `border` and `background` (None for none), `multiline`, `password`,
-`max_length`, `read_only`, `required`, `tooltip` (describes the field, also to
+`max_length`, `comb`, `scripts`, `read_only`, `required`, `tooltip` (describes the field, also to
 people who cannot see it), `editable` for a combo box and `multiple` for a list
 box in which any number of options can be chosen. Java:
 `page.addTextField`, `addCheckbox`, `addRadioGroup` (with `RadioButton`s),
-`addComboBox`, `addListBox`, each with an optional `FieldOptions` built with
+`addComboBox`, `addListBox`, `addPushButton`, each with an optional `FieldOptions` built with
 chained setters (`new FieldOptions().multiple(true).chosen(List.of("Tea", "Sugar"))`);
 `reader.getFields()`, `editor.setField`, `editor.flattenFields()`.
 .NET: `AddTextField` and the others with a `FieldOptions` initializer
@@ -1322,7 +1324,8 @@ standard 14 (a subset prefix such as `ABCDEF+` is ignored), Helvetica stands
 in; text the standard fonts cannot show (outside Windows-1252) is refused. A field's
 old value as rich text (RV) is dropped. A list box draws all of its options in
 every place it is shown, so a small hostile file could ask for gigabytes: the
-fields that one editor fills in may draw 5 million characters together. Give
+fields that one editor fills in may draw 5 million characters together (those of text in several
+lines, and the cells of comb fields, count five times). Give
 `set_field` a `TrueTypeFont` to draw the text in, and it becomes the field's font:
 `editor.set_field("name", "Ирина", font)`.
 
@@ -1345,8 +1348,56 @@ their values. If the standard fonts cannot show such
 a value, saving is refused with the field's name: give it a value in a font of
 your own with `set_field` first. Reading follows the field tree with
 inherited values, at most 64 levels deep and 100,000 nodes, and stops at loops.
-Not yet: push buttons and signature fields (made or filled), comb and rich-text
-fields, scripts and calculations of fields, and XFA forms.
+Not yet: signature fields without a signature, rich-text fields, and XFA forms.
+
+**Push buttons** do an [action](#actions) when they are clicked, or nothing without one. They have a
+caption but no icon, and no value, so they cannot be filled in. `Action.reset_form` empties the fields
+made here: they have no default value of their own.
+
+**Comb fields** put each character in the middle of its own cell, for account numbers and the like. With
+`comb=True`, a text field has `max_length` cells (at most 1,000) with lines in the border's color between them.
+`align` says at which end text shorter than that is. Marks share the cell of their letter, and text from
+right to left fills the cells from right to left. Comb fields of existing files are filled in and flattened the
+same way.
+
+### Formats, limits and calculations
+
+`FieldScripts` are scripts of a text field or combo box that viewers run while somebody fills in the form:
+
+```python
+from pdflib import Document, FieldScripts
+
+page = Document().add_page()
+price = FieldScripts.number(2, currency="$")                                    # 1234.5 is shown as $1,234.50
+page.add_text_field("price", 140, 700, 90, 20, "10", scripts=price)
+page.add_text_field("postage", 140, 670, 90, 20, "2.5", scripts=price.plus(FieldScripts.range(0, 100)))
+page.add_text_field("total", 140, 640, 90, 20, "12.5", read_only=True,
+                    scripts=price.plus(FieldScripts.calculation("sum", ["price", "postage"])))
+page.add_text_field("code", 140, 610, 90, 20, scripts=FieldScripts(validate="event.rc = event.value != '0';"))
+```
+
+| Scripts | What they do |
+| --- | --- |
+| `number(decimals, style, currency, currency_after)` | takes numbers only, and shows them as `1,234.56`, `1.234,56`... |
+| `percent(decimals, style)` | the same for a percentage: 0.25 is shown as 25% |
+| `date(pattern)` | takes dates only, and shows them as `yyyy-mm-dd` or another pattern |
+| `range(minimum, maximum)` | refuses numbers outside a range |
+| `calculation(function, fields)` | the `sum`, `product`, `average`, `minimum` or `maximum` of fields |
+| `FieldScripts(keystroke, format, validate, calculate)` | your own code for each event (Table 196) |
+
+Java: `new FieldOptions().scripts(FieldScripts.number(2, "$"))`. .NET:
+`new FieldOptions { Scripts = FieldScripts.Number(2, currency: "$") }`.
+
+**The library runs no scripts.** A calculated field shows the value you give it until a viewer calculates it, text is
+drawn as it is given and not in the format, and `set_field` neither checks a limit nor changes a total. Viewers that run
+scripts (Acrobat Reader, Firefox, Chrome, Edge) do all that; others take the form as one without scripts. So check what
+comes back from a form in your own program too.
+
+Fields are calculated in the order that they were added, whatever page they are on: add one after those that it needs.
+In an `Editor`, they come after those of the file. Numbers are typed with the decimal mark of their style; Firefox
+wants a comma for `1'234.56` too. PDF/A allows neither scripts nor buttons with an action; they are
+refused when the document is written. Scripts cannot be added to fields that a file has, and the names in them are
+not changed when merging files renames a field.
 
 ### Form data: FDF and XFDF
 

@@ -49,7 +49,7 @@ from typing import TYPE_CHECKING
 from .actions import Acting, Context, page_events, script_names
 from .annotations import _box, write_annotations
 from .forms import (
-    _FieldFonts, _Fill, _Filling, _Node, _Objects, _check_name, _field_nodes, _form, _rect_of, apply_fills,
+    _FieldFonts, _Fill, _Filling, _NewField, _Node, _Objects, _check_name, _field_nodes, _form, _rect_of, apply_fills,
     FieldLooks, flatten_page, form_dictionary, plan_fill, record_text, write_fields,
 )
 from .form_data import FormData, _values
@@ -820,6 +820,7 @@ class Editor(Acting, Tagging):
                         structure.key(layer)
         keys = structure.keys if structure is not None else None
         form_fields: list[PdfReference] = []
+        made: list[_NewField] = []  # the new fields
         redactors: dict[int, Traces] = {}  # of the redacted pages, by object number
         removed: set[int] = set()  # the annotations removed from them
         copies = _Copies()
@@ -924,8 +925,10 @@ class Editor(Acting, Tagging):
                     annots.append(keys.write(position, annot, add) if keys is not None else add(annot))
                 annots.extend(write_annotations(add, page.annotations, layer_refs, font_refs, keys))
                 if page.fields:
-                    refs, widgets = write_fields(objects, page.fields, page._ref, field_fonts, layer_refs, keys)
+                    refs, widgets = write_fields(objects, page.fields, page._ref, field_fonts, layer_refs, keys,
+                                                 context)
                     form_fields.extend(refs)
+                    made.extend(page.fields)
                     annots.extend(widgets)
                 if page._signature:
                     signature_widget = reserve()  # written last, once the signature dictionary is
@@ -957,7 +960,7 @@ class Editor(Acting, Tagging):
         elif form_fields or field_fonts.used or signing is not None or inserted_form is not None:
             if inserted_form is not None:
                 form_fields = [*inserted_form["Fields"], *form_fields]  # type: ignore[misc]
-            form = form_dictionary(form_fields, field_fonts, acro, current)
+            form = form_dictionary(form_fields, field_fonts, acro, current, made)
             if inserter is not None and inserted_form is not None:
                 inserter.join_form(form)
             if signing is not None:

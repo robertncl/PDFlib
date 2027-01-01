@@ -4,6 +4,7 @@ from .actions import Action, ActionInfo
 from .annotations import Annotation
 from .barcodes import Barcode, Code128, LinearBarcode, QRCode
 from .data_matrix import DataMatrix
+from .field_scripts import FieldScripts
 from .linear_barcodes import EAN8, EAN13, ITF, MSI, UPCA, UPCE, Codabar, Code39
 from .form_data import FormData
 from .forms import FieldWidget, FormField
@@ -116,6 +117,7 @@ __all__ = [
     "TimestampInfo",
     "ValidationData",
     "CertificateKey",
+    "FieldScripts",
     "FieldWidget",
     "FormData",
     "FormField",

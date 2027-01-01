@@ -230,11 +230,28 @@ public class Page {
      * A text field (12.7.4.3) named {@code name}, unique in the document and without periods,
      * showing {@code value}. The options set the font (one of the standard 14), size (0 fits the
      * text), color, alignment, border and background, and make it multiline, a password, limited
-     * in length, read-only or required.
+     * in length, divided into cells, read-only or required, and give it {@link FieldScripts}.
      */
     public void addTextField(String name, double x, double y, double width, double height, String value,
             FieldOptions options) {
         addField(new Forms.TextField(name, Annotation.box(x, y, width, height), value, options));
+    }
+
+    /** A push button with the default options; see the full form. */
+    public void addPushButton(String name, double x, double y, double width, double height, String caption,
+            Action action) {
+        addPushButton(name, x, y, width, height, caption, action, new FieldOptions());
+    }
+
+    /**
+     * A push button (12.7.4.2.2), with {@code caption} in the middle. A click on it does {@code action}, such as
+     * {@link Action#submitForm}, {@link Action#resetForm} or {@link Action#javaScript}; null for none. The options
+     * set the font, size, color, border, background and tooltip. A push button has no value.
+     */
+    public void addPushButton(String name, double x, double y, double width, double height, String caption,
+            Action action, FieldOptions options) {
+        addField(new Forms.PushButton(name, Annotation.box(x, y, width, height), caption,
+                Action.check(action, owner()), options));
     }
 
     /** A check box, {@code size} points square, with the default options. */

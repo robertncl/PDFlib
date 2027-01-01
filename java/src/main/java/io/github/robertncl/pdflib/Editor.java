@@ -1177,6 +1177,7 @@ public final class Editor implements PageOwner {
             return (PdfDictionary) entry.obj();
         }, fieldFonts);
         List<PdfReference> formFields = new ArrayList<>();
+        List<Forms.NewField> made = new ArrayList<>(); // the new fields
         TagCopier.Merged insertedTags = inserter != null ? inserter.tags() : null;
         StructureEdit structure = !tags.on ? null
                 : new StructureEdit(tags, fileRoles, insertedTags != null ? insertedTags.nextKey() : StructureEdit.nextKey(reader));
@@ -1356,7 +1357,8 @@ public final class Editor implements PageOwner {
                 if (!page.getFields().isEmpty()) {
                     List<PdfReference> widgets = new ArrayList<>();
                     Forms.writeFields(objects, page.getFields(), page.ref(), fieldFonts, layerRefs, formFields,
-                            widgets, keys);
+                            widgets, keys, context);
+                    made.addAll(page.getFields());
                     annots.addAll(widgets);
                 }
                 if (page.signature) {
@@ -1405,7 +1407,7 @@ public final class Editor implements PageOwner {
                 ((PdfArray) insertedForm.get("Fields")).forEach(ref -> first.add((PdfReference) ref));
                 formFields.addAll(0, first);
             }
-            PdfDictionary form = Forms.formDictionary(formFields, fieldFonts, acro, current);
+            PdfDictionary form = Forms.formDictionary(formFields, fieldFonts, acro, current, made);
             if (insertedForm != null) {
                 inserter.joinForm(form);
             }

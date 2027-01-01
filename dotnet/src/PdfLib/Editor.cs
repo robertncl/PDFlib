@@ -1292,6 +1292,7 @@ public sealed class Editor : IPageOwner
             return (PdfDictionary)entry.Object;
         }, fieldFonts);
         var formFields = new List<PdfReference>();
+        var made = new List<Forms.NewField>(); // the new fields
         MergedTags? insertedTags = inserter?.Tags;
         StructureEdit? structure = _tags.On
             ? new StructureEdit(_tags, _fileRoles, insertedTags?.NextKey ?? StructureEdit.NextKey(Reader)) : null;
@@ -1504,7 +1505,9 @@ public sealed class Editor : IPageOwner
                 if (page.Fields.Count > 0)
                 {
                     var widgets = new List<PdfReference>();
-                    Forms.WriteFields(objects, page.Fields, page.Reference, fieldFonts, layerRefs, formFields, widgets, keys);
+                    Forms.WriteFields(objects, page.Fields, page.Reference, fieldFonts, layerRefs, formFields, widgets,
+                        keys, context);
+                    made.AddRange(page.Fields);
                     annots.AddRange(widgets);
                 }
                 if (page.Signature)
@@ -1564,7 +1567,7 @@ public sealed class Editor : IPageOwner
             {
                 formFields.InsertRange(0, ((PdfArray)inserted.Get("Fields")!).Cast<PdfReference>());
             }
-            PdfDictionary form = Forms.FormDictionary(formFields, fieldFonts, acro, Current);
+            PdfDictionary form = Forms.FormDictionary(formFields, fieldFonts, acro, Current, made);
             if (inserter?.Form is not null)
             {
                 inserter.JoinForm(form);

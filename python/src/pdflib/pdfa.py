@@ -205,6 +205,8 @@ def check(doc: "Document") -> None:
         raise ValueError("PDF/A does not allow scripts")
     if any(page._on_open or page._on_close for page in doc.pages):
         raise ValueError("PDF/A does not allow actions for opening and closing a page")
+    if any(f.action or f.scripts for page in doc.pages for f in page.fields):  # ISO 19005-2, 6.4.1
+        raise ValueError("PDF/A does not allow actions of push buttons and scripts of fields")
     linked = [link[1] for page in doc.pages for link in page.links if link[1] is not None]
     for first in [*doc._actions(), *linked]:
         for action in first._all():

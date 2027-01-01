@@ -172,9 +172,10 @@ final class FieldLooks {
         if (text.isEmpty() && !framed) {
             return null;
         }
-        count((Forms.codePoints(text) + 1L) * (multiline ? 5 : 1));
+        int comb = kind.equals("text") ? Forms.comb(Forms.flags(inherited.get("Ff")), inherited.get("MaxLen")) : 0;
+        count((Forms.codePoints(text) + 1L + comb) * (multiline || comb > 0 ? 5 : 1));
         text = text.replace("\r\n", "\n").replace('\r', '\n').replace('\t', ' ');
-        return Forms.textAppearance(look, multiline ? text : text.replace('\n', ' '), multiline);
+        return Forms.textAppearance(look, multiline ? text : text.replace('\n', ' '), multiline, comb);
     }
 
     /**

@@ -167,9 +167,10 @@ internal sealed class FieldLooks
         {
             return null;
         }
-        Count((Forms.CodePoints(text) + 1L) * (multiline ? 5 : 1));
+        int comb = kind == "text" ? Forms.CombOf(Forms.Flags(node.Get("Ff")), node.Get("MaxLen")) : 0;
+        Count((Forms.CodePoints(text) + 1L + comb) * (multiline || comb > 0 ? 5 : 1));
         text = text.Replace("\r\n", "\n", StringComparison.Ordinal).Replace('\r', '\n').Replace('\t', ' ');
-        return Forms.TextAppearance(look, multiline ? text : text.Replace('\n', ' '), multiline);
+        return Forms.TextAppearance(look, multiline ? text : text.Replace('\n', ' '), multiline, comb);
     }
 
     /// <summary>

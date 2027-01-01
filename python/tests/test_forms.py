@@ -207,6 +207,9 @@ def test_filling_is_bounded():
     editor = Editor(PdfReader(many(2000, 2000)))
     with pytest.raises(ValueError, match="too much text"):
         editor.set_field("f0", "7")
+    editor = Editor(PdfReader(many(1000, 1).replace(b"/FT/Ch", b"/FT/Tx/Ff 16777216/MaxLen 1000")))  # cells count too
+    with pytest.raises(ValueError, match="too much text"):
+        editor.set_field("f0", "")
     # Options are read once for all the fields that share them, also for a value that is not one.
     editor = Editor(PdfReader(many(1, 50_000, 5000)))
     for i in range(5000):

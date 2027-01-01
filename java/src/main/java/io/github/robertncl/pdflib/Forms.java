@@ -40,7 +40,9 @@ final class Forms {
     static final int PUSHBUTTON = 1 << 16;
     static final int COMBO = 1 << 17;
     static final int EDIT = 1 << 18;
+    static final int FILE_SELECT = 1 << 20;
     static final int MULTI_SELECT = 1 << 21;
+    static final int COMB = 1 << 24;
     static final int NO_EXPORT = 1 << 2;
 
     private static final int PRINT = 4; // annotation flags (12.5.3)
@@ -57,9 +59,10 @@ final class Forms {
     /**
      * The most characters that the fields an editor fills in may draw together: a field draws its text,
      * and a list box all of its options, in each place the field is shown. Those of text in several
-     * lines count five times.
+     * lines count five times, and so do the characters and the cells of a comb field.
      */
     static final long MAX_FILLED_TEXT = 5_000_000;
+    private static final int MAX_COMB = 1000; // cells of a comb field
     static final List<String> INHERITED = List.of("FT", "Ff", "V", "DA", "Q", "Opt", "MaxLen");
     // A number as content streams write them (7.3.3): no exponents, no "Infinity" or "NaN".
     private static final Pattern NUMBER = Pattern.compile("[+-]?(?:[0-9]+\\.?[0-9]*|\\.[0-9]+)");
@@ -572,19 +575,94 @@ final class Forms {
     private static final byte[] CLIP = "W n".getBytes(StandardCharsets.US_ASCII);
     private static final byte[] EMC = "EMC".getBytes(StandardCharsets.US_ASCII);
 
+    /** The number of cells of an existing text field (Table 228, Comb), or 0. */
+    static int comb(int flags, PdfObject maxLength) {
+        return (flags & COMB) != 0 && (flags & (MULTILINE | PASSWORD | FILE_SELECT)) == 0
+                && maxLength instanceof PdfInteger length && length.getValue() > 0 && length.getValue() <= MAX_COMB
+                ? (int) length.getValue() : 0;
+    }
+
+    /** What is in each cell of a comb field, from left to right: a character, with the marks on it. */
+    static List<String> cells(String text) {
+        int[] chars = text.codePoints().toArray();
+        List<int[]> runs = new ArrayList<>(); // start, end, level
+        for (int i = 0; i < chars.length; i++) {
+            if (!runs.isEmpty() && UnicodeText.isMarks(Character.toString(chars[i]))) {
+                runs.get(runs.size() - 1)[1]++;
+            } else {
+                runs.add(new int[] {i, i + 1, 0});
+            }
+        }
+        if (UnicodeText.isRtl(text)) {
+            UnicodeText.Levels found = UnicodeText.levels(chars, -1);
+            int[] levels = UnicodeText.lineLevels(chars, found.levels(), found.base());
+            runs.forEach(run -> run[2] = levels[run[0]]);
+            UnicodeText.reorder(runs);
+        }
+        List<String> cells = new ArrayList<>();
+        for (int[] run : runs) {
+            cells.add(run[1] == run[0] + 1 && (run[2] & 1) != 0
+                    ? Character.toString(UnicodeText.mirror(chars[run[0]]))
+                    : new String(chars, run[0], run[1] - run[0]));
+        }
+        return cells;
+    }
+
+    /** Draws the text of a comb field, each character in the middle of its cell. */
+    private static void showCells(Look look, String text, int comb, ContentBuilder c) {
+        Font font = look.font;
+        List<TextLine> lines = cells(text).stream().limit(comb).map(font::line).toList();
+        double cell = look.width / comb;
+        double size = look.size;
+        if (size == 0) {
+            size = (look.height - 2 * (look.inset() + 2)) * 1000 / (font.getAscent() - font.getDescent());
+            size = Math.min(size, 12.0);
+            double widest = lines.stream().mapToDouble(line -> line.width).max().orElse(0);
+            if (widest > 0) {
+                size = Math.min(size, cell * 1000 / widest);
+            }
+            size = Math.max(size, 1.0);
+        }
+        int empty = comb - lines.size();
+        int first = look.align == 0 ? 0 : look.align == 1 ? empty / 2 : empty;
+        double baseline = (look.height - (font.getAscent() - font.getDescent()) * size / 1000) / 2
+                - font.getDescent() * size / 1000;
+        c.beginText().setFont(look.fontName, size).raw(colorOp(look.color, false));
+        for (int i = 0; i < lines.size(); i++) {
+            TextLine line = lines.get(i);
+            c.setTextMatrix(1, 0, 0, 1, (first + i) * cell + (cell - line.width * size / 1000) / 2, baseline);
+            line.show(c, size);
+        }
+        c.endText();
+    }
+
+    static byte[] textAppearance(Look look, String text, boolean multiline) {
+        return textAppearance(look, text, multiline, 0);
+    }
+
     /**
      * Variable text in a field (12.7.3.3): the frame, then the text clipped to the field inside a
-     * marked-content sequence tagged Tx.
+     * marked-content sequence tagged Tx. {@code comb} is the number of cells that the text is laid
+     * out in, one character in each, or 0.
      */
-    static byte[] textAppearance(Look look, String text, boolean multiline) {
+    static byte[] textAppearance(Look look, String text, boolean multiline, int comb) {
         ContentBuilder c = new ContentBuilder();
         look.frame(c, false);
+        if (comb > 1 && look.border != null && look.borderWidth > 0) {
+            for (int i = 1; i < comb; i++) {
+                double x = i * look.width / comb;
+                c.moveTo(x, 0).lineTo(x, look.height);
+            }
+            c.stroke();
+        }
         c.raw(TX);
         double inset = look.inset();
         double pad = inset + 2;
         Font font = look.font;
         c.saveState().rectangle(inset, inset, look.width - 2 * inset, look.height - 2 * inset).raw(CLIP);
-        if (!text.isEmpty()) {
+        if (!text.isEmpty() && comb > 0) {
+            showCells(look, text, comb, c);
+        } else if (!text.isEmpty()) {
             double size;
             List<TextLine> lines;
             double baseline;
@@ -798,6 +876,13 @@ final class Forms {
 
     /** A field made on a page. Subclasses write its widget dictionaries and appearances. */
     abstract static class NewField {
+        private static final java.util.concurrent.atomic.AtomicLong MADE = new java.util.concurrent.atomic.AtomicLong();
+
+        final long order = MADE.getAndIncrement(); // when it was made, among the others
+        FieldScripts scripts;
+        Action action; // of a push button
+        Action.Context context; // the pages and layers that the action names, while the field is written
+        PdfReference ref; // where it was written last
         final String name;
         final Font font;
         final String tooltip;
@@ -844,6 +929,9 @@ final class Forms {
             if (background != null) {
                 mk.put("BG", Annotation.array(background));
             }
+            if (!caption().isEmpty()) {
+                mk.put("CA", PdfString.text(caption()));
+            }
             if (mk.size() > 0) {
                 d.put("MK", mk);
             }
@@ -856,10 +944,21 @@ final class Forms {
             if (nextKey >= 0) {
                 d.put("StructParent", nextKey++);
             }
+            if (scripts != null) {
+                d.put("AA", scripts.dictionary());
+            }
+            if (action != null) {
+                d.put("A", action.dictionary(context));
+            }
         }
 
         int widgetCount() {
             return 1;
+        }
+
+        /** The text on a push button. */
+        String caption() {
+            return "";
         }
 
         /** What the field shows in its font. */
@@ -917,8 +1016,12 @@ final class Forms {
                 throw new IllegalArgumentException("max length is a whole number of at least 1 (0 for no limit)");
             }
             value = value == null ? "" : value;
-            if (o.maxLength > 0 && value.length() > o.maxLength) {
+            if (o.maxLength > 0 && codePoints(value) > o.maxLength) {
                 throw new IllegalArgumentException("the value is longer than max length (" + o.maxLength + ")");
+            }
+            if (o.comb && (o.maxLength == 0 || o.maxLength > MAX_COMB || o.multiline || o.password)) {
+                throw new IllegalArgumentException("a comb field needs a max length of at most " + MAX_COMB
+                        + ", and cannot be multiline or a password");
             }
             // Fails now for characters the font cannot show; only a multiline field takes line breaks.
             font.encode(o.multiline ? value.replace("\n", "") : value);
@@ -926,11 +1029,17 @@ final class Forms {
             this.value = value;
             this.align = java.util.Objects.requireNonNull(o.align, "align").ordinal();
             this.maxLength = o.maxLength;
-            this.flags |= (o.multiline ? MULTILINE : 0) | (o.password ? PASSWORD : 0);
+            this.flags |= (o.multiline ? MULTILINE : 0) | (o.password ? PASSWORD : 0) | (o.comb ? COMB : 0);
+            this.scripts = o.scripts;
         }
 
         @Override
         List<String> texts() {
+            if ((flags & COMB) != 0) {
+                List<String> texts = cells(value);
+                texts.add(" ");
+                return texts;
+            }
             return List.of((flags & PASSWORD) != 0 ? "*" : value, " ");
         }
 
@@ -950,8 +1059,8 @@ final class Forms {
             Object[] font = fonts.use(this.font);
             String fontName = (String) font[0];
             Look look = look(rect[2] - rect[0], rect[3] - rect[1], fontName, align);
-            String shown = (flags & PASSWORD) != 0 ? "*".repeat(value.length()) : value;
-            byte[] data = textAppearance(look, shown, (flags & MULTILINE) != 0);
+            String shown = (flags & PASSWORD) != 0 ? "*".repeat(codePoints(value)) : value;
+            byte[] data = textAppearance(look, shown, (flags & MULTILINE) != 0, (flags & COMB) != 0 ? maxLength : 0);
             PdfReference normal = objects.add(form(data, look.width, look.height,
                     new PdfDictionary().put("Font", new PdfDictionary().put(fontName, font[1])), null));
             PdfDictionary d = widget("Tx");
@@ -972,12 +1081,59 @@ final class Forms {
         }
     }
 
+    static final class PushButton extends NewField {
+        private final double[] rect;
+        private final String caption;
+
+        PushButton(String name, double[] rect, String caption, Action action, FieldOptions o) {
+            super(name, o.font, o.size, o);
+            this.rect = rect;
+            this.caption = caption == null ? "" : caption;
+            font.encode(this.caption);
+            this.action = action;
+            this.flags = flags & ~REQUIRED | PUSHBUTTON;
+            noScripts(o);
+        }
+
+        @Override
+        String caption() {
+            return caption;
+        }
+
+        @Override
+        List<String> texts() {
+            return List.of(caption);
+        }
+
+        @Override
+        List<PdfReference> write(Objects objects, PdfReference page, FieldFonts fonts) {
+            Object[] font = fonts.use(this.font);
+            String fontName = (String) font[0];
+            Look look = look(rect[2] - rect[0], rect[3] - rect[1], fontName, 1);
+            PdfReference normal = objects.add(form(textAppearance(look, caption, false), look.width, look.height,
+                    new PdfDictionary().put("Font", new PdfDictionary().put(fontName, font[1])), null));
+            PdfDictionary d = widget("Btn").put("DA", da(fontName));
+            widgetEntries(d, rect, page);
+            d.put("AP", new PdfDictionary().put("N", normal));
+            PdfReference ref = objects.add(d);
+            return List.of(ref, ref);
+        }
+    }
+
+    /** Scripts of other fields would never run, or not as meant. */
+    private static void noScripts(FieldOptions o) {
+        if (o.scripts != null) {
+            throw new IllegalArgumentException("scripts are for text fields and combo boxes");
+        }
+    }
+
     static final class Checkbox extends NewField {
         private final double[] rect;
         private final boolean checked;
 
         Checkbox(String name, double x, double y, double size, boolean checked, FieldOptions o) {
             super(name, null, 0, o);
+            noScripts(o);
             this.rect = Annotation.box(x, y, size, size);
             this.checked = checked;
         }
@@ -1010,6 +1166,7 @@ final class Forms {
 
         RadioGroup(String name, List<RadioButton> buttons, String selected, double size, FieldOptions o) {
             super(name, null, 0, o);
+            noScripts(o);
             if (buttons == null || buttons.isEmpty()) {
                 throw new IllegalArgumentException("a radio group needs at least one button");
             }
@@ -1101,6 +1258,10 @@ final class Forms {
             this.values = List.copyOf(byIndex.values());
             this.indexes = combo ? List.of() : List.copyOf(byIndex.keySet());
             this.combo = combo;
+            if (!combo) {
+                noScripts(o);
+            }
+            this.scripts = o.scripts;
             this.flags |= (combo ? COMBO : 0) | (combo && o.editable ? EDIT : 0)
                     | (!combo && o.multiple ? MULTI_SELECT : 0);
         }
@@ -1152,19 +1313,24 @@ final class Forms {
      */
     static void writeFields(Objects objects, List<NewField> fields, PdfReference page, FieldFonts fonts,
             Map<Layer, PdfReference> layers, List<PdfReference> fieldRefs, List<PdfReference> widgetRefs) {
-        writeFields(objects, fields, page, fonts, layers, fieldRefs, widgetRefs, new Structure.AnnotationKeys(0));
+        writeFields(objects, fields, page, fonts, layers, fieldRefs, widgetRefs, new Structure.AnnotationKeys(0), null);
     }
 
-    /** As above; {@code keys} notes the widgets in the structure tree. */
+    /**
+     * As above; {@code keys} notes the widgets in the structure tree, and {@code context} gives what the
+     * actions of push buttons name.
+     */
     static void writeFields(Objects objects, List<NewField> fields, PdfReference page, FieldFonts fonts,
             Map<Layer, PdfReference> layers, List<PdfReference> fieldRefs, List<PdfReference> widgetRefs,
-            Structure.AnnotationKeys keys) {
+            Structure.AnnotationKeys keys, Action.Context context) {
         for (NewField field : fields) {
             int first = keys.next;
             field.nextKey = field.places.isEmpty() ? -1 : first;
             keys.next += field.places.size();
             field.oc = field.layer == null ? null : layers.get(field.layer);
+            field.context = context;
             List<PdfReference> refs = field.write(objects, page, fonts);
+            field.ref = refs.get(0);
             fieldRefs.add(refs.get(0));
             widgetRefs.addAll(refs.subList(1, refs.size()));
             for (int i = 0; i < field.places.size(); i++) {
@@ -1173,9 +1339,12 @@ final class Forms {
         }
     }
 
-    /** The interactive form dictionary (12.7.2): an existing one with the new fields and fonts added, or a new one. */
+    /**
+     * The interactive form dictionary (12.7.2): an existing one with the new fields and fonts added, or a new one.
+     * Those of the fields {@code made} that are calculated are so in the order that they were made in (CO).
+     */
     static PdfDictionary formDictionary(List<PdfReference> fields, FieldFonts fonts, PdfDictionary existing,
-            Function<PdfObject, PdfObject> resolve) {
+            Function<PdfObject, PdfObject> resolve, List<NewField> made) {
         PdfDictionary d = existing != null ? new PdfDictionary(existing.entries()) : new PdfDictionary();
         PdfArray all = new PdfArray();
         if (resolve.apply(d.get("Fields")) instanceof PdfArray old) {
@@ -1183,6 +1352,16 @@ final class Forms {
         }
         fields.forEach(all::add);
         d.put("Fields", all);
+        List<NewField> calculated = made.stream().filter(f -> f.scripts != null && f.scripts.calculate() != null)
+                .sorted(java.util.Comparator.comparingLong(f -> f.order)).toList();
+        if (!calculated.isEmpty()) {
+            PdfArray order = new PdfArray();
+            if (resolve.apply(d.get("CO")) instanceof PdfArray old) {
+                old.forEach(order::add);
+            }
+            calculated.forEach(f -> order.add(f.ref));
+            d.put("CO", order);
+        }
         if (!fonts.used.isEmpty()) {
             PdfDictionary dr = resolve.apply(d.get("DR")) instanceof PdfDictionary r
                     ? new PdfDictionary(r.entries()) : new PdfDictionary();
@@ -1503,6 +1682,7 @@ final class Forms {
         String fontName = style.fontName();
         Font font = embedded != null ? embedded : style.font();
         boolean multiline = kind.equals("text") && (flags & MULTILINE) != 0;
+        int comb = kind.equals("text") ? comb(flags, node.inherited.get("MaxLen")) : 0;
         List<Integer> indexes = List.of();
         Options options = null;
         String shown;
@@ -1538,7 +1718,7 @@ final class Forms {
                     throw new IllegalArgumentException(
                             "field '" + node.name + "' takes at most " + maxLen.getValue() + " characters");
                 }
-                filling.count(node, (length + 1L) * (multiline ? 5 : 1));
+                filling.count(node, (length + 1L + comb) * (multiline || comb > 0 ? 5 : 1));
                 if ((flags & PASSWORD) != 0) {
                     shown = "*".repeat(length);
                 }
@@ -1568,14 +1748,15 @@ final class Forms {
             Object[] lm = widgetLook(reader, w.dictionary(), font, fontName, style.size(), style.color(), style.align());
             Look look = (Look) lm[0];
             byte[] data = kind.equals("list") ? listAppearance(look, options.shown, indexes)
-                    : textAppearance(look, shown, multiline);
+                    : textAppearance(look, shown, multiline, comb);
             if (multiline) {
                 lines.addAll(textLines(look, shown));
             }
             appearances.add(new Object[] {data, look, lm[1]});
         }
         Fill fill = new Fill(node, newValue, List.of(), appearances, font, fontName, indexes);
-        fill.texts = kind.equals("list") ? options.shown : multiline ? List.of(shown, " ") : List.of(shown);
+        fill.texts = kind.equals("list") ? options.shown : multiline ? List.of(shown, " ")
+                : comb > 0 ? cells(shown) : List.of(shown);
         fill.lines = lines;
         fill.typed = (flags & READ_ONLY) == 0 && (kind.equals("text") || kind.equals("combo") && (flags & EDIT) != 0);
         return fill;
