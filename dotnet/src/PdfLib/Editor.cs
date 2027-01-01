@@ -231,6 +231,23 @@ public sealed class Editor : IPageOwner
     private List<EditPage> Edited() =>
         _order.Select(s => s.New ?? _pages.GetValueOrDefault(s.Source!.Value)).Where(p => p is not null).ToList()!;
 
+    /// <summary>Whether a page gets its object when the document is saved.</summary>
+    private bool HasNoObject(EditPage page) => page.Source is not int source || _refs[source] is null;
+
+    /// <summary>The object of a page in the order as it is saved, or null if it gets one from the PageArranger.</summary>
+    private PdfReference? ReferenceOf((int? Source, EditPage? New) slot) =>
+        (slot.New ?? _pages.GetValueOrDefault(slot.Source!.Value))?.Reference ?? _refs[slot.Source!.Value];
+
+    /// <summary>
+    /// Whether one of these pages is no object of its own, or is listed by the page tree again: then each
+    /// page becomes an object, so that what is done to one is not done to the others.
+    /// </summary>
+    private bool SharePages(List<EditPage> edited)
+    {
+        var shared = new HashSet<PdfDictionary>(Reader.Pages.Where((_, i) => _refs[i] is null), ReferenceEqualityComparer.Instance);
+        return edited.Exists(page => page.Source is not null && shared.Contains(page.Dictionary));
+    }
+
     /// <summary>Whether pages were moved, deleted or added.</summary>
     private bool Arranged => _order.Count != _refs.Count || _order.Where((s, i) => s.Source != i).Any();
 
@@ -471,8 +488,7 @@ public sealed class Editor : IPageOwner
         int source = _order[index].Source!.Value;
         if (!_pages.TryGetValue(source, out EditPage? page))
         {
-            PdfReference reference = _refs[source]
-                ?? throw new PdfUnsupportedException("the page is not an indirect object, so it cannot be replaced");
+            PdfReference reference = _refs[source] ?? new PdfReference(1); // or the object it gets when saved
             PdfDictionary dictionary = Reader.Pages[source];
             var (corners, rotation) = Measure(Reader, dictionary);
             page = new EditPage(this, source, reference, dictionary,
@@ -1214,8 +1230,12 @@ public sealed class Editor : IPageOwner
             }
         }
         var objects = new StructureEdit.Output(c.Add, c.Reserve, c.Set, c.Put, Current);
+        foreach (EditPage page in Edited().Where(p => p.Source is not null && HasNoObject(p)))
+        {
+            page.Reference = c.Reserve();
+        }
         Inserter? inserter = copied.Count > 0 ? Insert(copied, objects) : null;
-        List<EditPage> changed = Edited().Where(p => p.Source is null || p.Changed).ToList();
+        List<EditPage> changed = Edited().Where(p => HasNoObject(p) || p.Changed).ToList();
         var fontRefs = new Dictionary<Font, PdfReference>(ReferenceEqualityComparer.Instance);
         var imageRefs = new Dictionary<Image, PdfReference>(ReferenceEqualityComparer.Instance);
         foreach (Font font in _fonts)
@@ -1293,6 +1313,11 @@ public sealed class Editor : IPageOwner
         {
             bool isCopy = page.Inserted is not null;
             PdfDictionary d = Copy(isCopy ? (PdfDictionary)Current(page.Reference) : page.Dictionary);
+            if (page.Source is not null && HasNoObject(page))
+            {
+                copies.Count(page.Dictionary);
+                d.Remove("StructParents"); // see PageArranger
+            }
             var annots = new List<PdfObject>();
             if ((isCopy ? Current(d.Get("Annots")) : Reader.Resolve(d.Get("Annots"))) is PdfArray existingAnnots)
             {
@@ -1562,9 +1587,9 @@ public sealed class Editor : IPageOwner
             }
         }
 
-        if (Arranged)
+        if (Arranged || SharePages(changed))
         {
-            var slots = _order.Select(s => (s.Source, s.New is not null ? s.New.Reference : _refs[s.Source!.Value])).ToList();
+            var slots = _order.Select(s => (s.Source, ReferenceOf(s))).ToList();
             new PageArranger(Reader, slots, new PageArranger.Output(Current, c.Put, c.Add), o => copies.Count(o)).Write();
             if (_signing is { Node.Reference: { } signed } && Current(signed) is PdfNull)
             {
@@ -1602,7 +1627,7 @@ public sealed class Editor : IPageOwner
             var numbers = new Dictionary<int, int>();
             for (int i = 0; i < _order.Count; i++)
             {
-                if ((_order[i].New is { } added ? added.Reference : _refs[_order[i].Source!.Value]) is { } reference)
+                if (ReferenceOf(_order[i]) is { } reference)
                 {
                     numbers.TryAdd(reference.Number, i);
                 }

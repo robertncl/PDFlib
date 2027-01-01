@@ -170,6 +170,10 @@ internal sealed class PageArranger
                 _copied(d);
             }
             d = Forms.Copy(d);
+            if (reference is null)
+            {
+                d.Remove("StructParents"); // it may be that of an equal page, and no element can name this one
+            }
             if (source is null) // a new page takes nothing from the tree
             {
                 if (root.ContainsKey("CropBox") && !d.ContainsKey("CropBox"))
@@ -296,7 +300,10 @@ internal sealed class PageArranger
         foreach (int i in _deleted)
         {
             PdfDictionary page = _reader.Pages[i];
-            NoteKey(page, "StructParents");
+            if (_refs[i] is not null)
+            {
+                NoteKey(page, "StructParents");
+            }
             foreach (PdfObject item in Annotations(page))
             {
                 var annotation = item as PdfReference;

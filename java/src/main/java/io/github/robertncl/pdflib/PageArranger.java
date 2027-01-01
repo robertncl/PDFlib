@@ -186,6 +186,9 @@ final class PageArranger {
                 copied.accept(d);
             }
             d = copy(d);
+            if (ref == null) {
+                d.remove("StructParents"); // it may be that of an equal page, and no element can name this one
+            }
             if (slot.source() == null) { // a new page takes nothing from the tree
                 if (root.containsKey("CropBox") && !d.containsKey("CropBox")) {
                     d.put("CropBox", d.get("MediaBox"));
@@ -293,7 +296,9 @@ final class PageArranger {
                 continue;
             }
             PdfDictionary page = reader.pageList().get(i);
-            key(page, "StructParents");
+            if (refs.get(i) != null) {
+                key(page, "StructParents");
+            }
             if (out.current(page.get("Annots")) instanceof PdfArray annots && read.add(annots)) {
                 for (PdfObject item : annots) {
                     if (item instanceof PdfReference ref && listed.contains(ref.getNumber())) {

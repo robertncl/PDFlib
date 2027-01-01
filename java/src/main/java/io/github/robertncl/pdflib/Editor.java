@@ -150,6 +150,26 @@ public final class Editor implements PageOwner {
         return order.stream().map(this::opened).filter(java.util.Objects::nonNull).toList();
     }
 
+    /** The object of a page in {@link #order} as it is saved, or null if it gets one from the PageArranger. */
+    private PdfReference reference(Object slot) {
+        EditPage page = opened(slot);
+        return page != null ? page.ref() : refs.get((Integer) slot);
+    }
+
+    /**
+     * Whether one of these pages is no object of its own, or is listed by the page tree again: then each
+     * page becomes an object, so that what is done to one is not done to the others.
+     */
+    private boolean sharePages(List<EditPage> edited) {
+        Set<PdfObject> shared = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
+        for (int i = 0; i < refs.size(); i++) {
+            if (refs.get(i) == null) {
+                shared.add(reader.pageList().get(i));
+            }
+        }
+        return edited.stream().anyMatch(page -> page.source() != null && shared.contains(page.dictionary()));
+    }
+
     /** Whether pages were moved, deleted or added. */
     private boolean arranged() {
         if (order.size() != refs.size()) {
@@ -383,10 +403,7 @@ public final class Editor implements PageOwner {
         if (page == null) {
             Integer source = (Integer) order.get(index);
             PdfReference ref = refs.get(source);
-            if (ref == null) {
-                throw new PdfUnsupportedException("the page is not an indirect object, so it cannot be replaced");
-            }
-            PdfDictionary dictionary = reader.pageList().get(source);
+            PdfDictionary dictionary = reader.pageList().get(source); // without a reference, it gets one when saved
             double[] corners = corners(reader, dictionary);
             if (corners == null) {
                 throw new PdfSyntaxException("page " + index + " has an empty media box");
@@ -1100,10 +1117,15 @@ public final class Editor implements PageOwner {
                 return current.apply(obj);
             }
         };
+        for (EditPage page : edited()) {
+            if (page.source() != null && refs.get(page.source()) == null) {
+                page.setRef(c.reserve());
+            }
+        }
         Inserter inserter = copied.isEmpty() ? null : insert(copied, objects);
         List<EditPage> changed = new ArrayList<>();
         for (EditPage page : edited()) {
-            if (page.source() == null || page.changed()) {
+            if (page.source() == null || page.changed() || refs.get(page.source()) == null) {
                 changed.add(page);
             }
         }
@@ -1177,6 +1199,10 @@ public final class Editor implements PageOwner {
         for (EditPage page : changed) {
             PdfDictionary d = new PdfDictionary((page.inserted == null ? page.dictionary()
                     : (PdfDictionary) current.apply(page.ref())).entries());
+            if (page.source() != null && refs.get(page.source()) == null) {
+                copies.count(page.dictionary());
+                d.remove("StructParents"); // see PageArranger
+            }
             List<PdfObject> annots = new ArrayList<>();
             if ((page.inserted == null ? reader.resolve(d.get("Annots")) : current.apply(d.get("Annots"))) instanceof PdfArray existing) {
                 copies.count(existing, page.flatten ? (long) existing.size() * FLATTENED : 0);
@@ -1396,11 +1422,10 @@ public final class Editor implements PageOwner {
             }
         }
 
-        if (arranged()) {
+        if (arranged() || sharePages(changed)) {
             List<PageArranger.Slot> slots = new ArrayList<>();
             for (Object slot : order) {
-                slots.add(slot instanceof EditPage page ? new PageArranger.Slot(null, page.ref())
-                        : new PageArranger.Slot((Integer) slot, refs.get((Integer) slot)));
+                slots.add(new PageArranger.Slot(slot instanceof Integer source ? source : null, reference(slot)));
             }
             new PageArranger(reader, slots, objects, copies::count).write();
             if (signing != null && signing.node() != null && current.apply(signing.node().ref) == PdfNull.INSTANCE) {
@@ -1434,7 +1459,7 @@ public final class Editor implements PageOwner {
             }
             Map<Integer, Integer> numbers = new HashMap<>();
             for (int i = 0; i < order.size(); i++) {
-                PdfReference ref = order.get(i) instanceof EditPage page ? page.ref() : refs.get((Integer) order.get(i));
+                PdfReference ref = reference(order.get(i));
                 if (ref != null) {
                     numbers.putIfAbsent(ref.getNumber(), i);
                 }

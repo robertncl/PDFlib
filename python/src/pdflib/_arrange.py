@@ -124,6 +124,8 @@ class Arranger:
             if ref is None:
                 self.copied(d)
             d = PdfDictionary(d)
+            if ref is None:
+                d.pop("StructParents", None)  # it may be that of an equal page, and no element can name this one
             if source is None:  # a new page takes nothing from the tree
                 if "CropBox" in root and "CropBox" not in d:
                     d["CropBox"] = d["MediaBox"]
@@ -213,7 +215,8 @@ class Arranger:
                     self.listed.add(item.number)
         for i in self.deleted:
             page = self.reader._page_dicts()[i]
-            key(page, "StructParents")
+            if self.refs[i] is not None:
+                key(page, "StructParents")
             for item in annotations(page):
                 if isinstance(item, PdfReference) and item.number in self.listed:
                     continue

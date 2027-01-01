@@ -9,7 +9,10 @@ internal sealed class Copies
     /// </summary>
     internal const int Max = 10_000_000;
 
+    private readonly string _what;
     private long _total;
+
+    internal Copies(string what = "the edit copies") => _what = what;
 
     internal void Count(PdfObject obj) => Count(obj, 0);
 
@@ -50,7 +53,7 @@ internal sealed class Copies
             }
             if (_total > Max)
             {
-                throw new PdfSyntaxException($"the edit copies more than {Max} entries of the file's arrays and dictionaries");
+                throw new PdfSyntaxException($"{_what} more than {Max} entries of the file's arrays and dictionaries");
             }
         }
     }

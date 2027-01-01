@@ -198,10 +198,10 @@ public class SharedObjectsTests
             .Put(5002, "<</Names 5003 0 R>>").Put(5003, "[(d)[10 0 R/Fit]]").Put(5004, $"<</Kids[{Refs(8000, 10_000)}]>>")
             .Put(8000, 2000, i => "<</Kids 5001 0 R/Names 5003 0 R>>").Put(5005, "<</First 5006 0 R>>")
             .Put(5006, "<</Title(t)/Dest(d)>>").Open();
-        Assert.Single(reader.Pages);
+        Assert.Equal(20_000, reader.Pages.Count); // not 2,000 times as many
         Assert.Equal(new int?[] { 0 }, reader.GetOutline().Select(item => item.Page));
         Assert.Empty(reader.GetAttachments());
-        Assert.Equal(new[] { "1" }, reader.GetPageLabels());
+        Assert.Equal(new[] { "1", "2" }, reader.GetPageLabels().Take(2));
     }
 
     [Fact]
