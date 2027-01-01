@@ -15,6 +15,7 @@ import java.io.ByteArrayOutputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
+import java.util.Locale;
 import org.apache.pdfbox.pdmodel.PDDocument;
 import org.apache.pdfbox.pdmodel.PDPage;
 import org.apache.pdfbox.pdmodel.common.PDRectangle;
@@ -228,7 +229,7 @@ class PdfReaderTest {
         int xref = out.length();
         out.append("xref\n0 ").append(objects.length + 1).append("\n0000000000 65535 f\r\n");
         for (int offset : offsets) {
-            out.append(String.format("%010d 00000 n\r\n", offset));
+            out.append(String.format(Locale.ROOT, "%010d 00000 n\r\n", offset));
         }
         out.append("trailer\n<< /Size ").append(objects.length + 1).append(" /Root 1 0 R >>\nstartxref\n")
                 .append(xref).append("\n%%EOF\n");
@@ -293,7 +294,7 @@ class PdfReaderTest {
         int xref = file.length();
         file.append("xref\n0 6\n0000000000 65535 f\r\n");
         for (int number = 1; number < 6; number++) {
-            file.append(String.format("%010d 00000 n\r\n", offsets[number]));
+            file.append(String.format(Locale.ROOT, "%010d 00000 n\r\n", offsets[number]));
         }
         file.append("trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n").append(xref).append("\n%%EOF\n");
         PdfReader reader = new PdfReader(b(file.toString()));

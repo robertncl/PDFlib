@@ -13,6 +13,7 @@ import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.Locale;
 import java.util.zip.Inflater;
 import javax.imageio.ImageIO;
 import org.apache.pdfbox.Loader;
@@ -64,7 +65,8 @@ class PageImageTest {
     void identicalAcrossLanguages() throws Exception {
         MessageDigest sha = MessageDigest.getInstance("SHA-256");
         for (PageImage im : images()) {
-            sha.update(String.format("%s|%d|%d|%d|%s|%s|%s\n", im.name(), im.width(), im.height(), im.bitsPerComponent(),
+            sha.update(String.format(Locale.ROOT, "%s|%d|%d|%d|%s|%s|%s\n", im.name(), im.width(), im.height(),
+                    im.bitsPerComponent(),
                     im.colorSpace(), im.filter() == null ? "" : im.filter(), im.format()).getBytes(StandardCharsets.UTF_8));
             sha.update(im.format().equals("png") ? pngParts(im.data()) : im.data());
         }
