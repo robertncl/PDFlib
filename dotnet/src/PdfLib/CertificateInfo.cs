@@ -378,11 +378,16 @@ public enum Certification
 /// <param name="Certification">
 /// What the signature lets others change, if it is the document's certification signature; or null.
 /// </param>
+/// <param name="Digest">
+/// What hashed the signed bytes: <c>"SHA-256"</c>, <c>"SHA-1"</c> (not safe any more)...; null if it is not
+/// supported or the signature cannot be read.
+/// </param>
+/// <param name="Lock">The fields that the signature locks, or null if it locks none.</param>
 public sealed record SignatureInfo(string Name, string Signer, DateTimeOffset? SigningTime, string? Reason,
     string? Location, string? ContactInfo, string SubFilter, IReadOnlyList<long> ByteRange, long SignedLength,
     bool CoversDocument, bool Intact, bool Valid, string? Problem, IReadOnlyList<CertificateInfo> Certificates,
     CertificateInfo? SignerCertificate, TimestampInfo? Timestamp = null,
-    Certification? Certification = null);
+    Certification? Certification = null, string? Digest = null, FieldLock? Lock = null);
 
 /// <summary>
 /// An RFC 3161 time stamp token, and what checking it found. <see cref="Intact"/> means the token
@@ -458,4 +463,10 @@ public sealed class SignatureOptions
     /// the author's, and so the document's first signature.
     /// </summary>
     public Certification? Certify { get; init; }
+
+    /// <summary>
+    /// The form fields that must keep their values from then on (12.8.2.4). An empty signature field of
+    /// the document can name them itself; they are then locked without it.
+    /// </summary>
+    public FieldLock? Lock { get; init; }
 }

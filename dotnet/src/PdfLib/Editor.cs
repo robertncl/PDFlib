@@ -715,7 +715,7 @@ public sealed class Editor : IPageOwner
     /// <remarks>Signer is null for a document time stamp.</remarks>
     private sealed record Signing(Signer? Signer, string Name, Forms.Node? Node, EditPage? Page, double[] Rect,
         string? Reason, string? Location, string? ContactInfo, DateTimeOffset Time, TimestampAuthority? Timestamp,
-        Certification? Certify);
+        Certification? Certify, FieldLock? Lock);
 
     private Signing? _signing;
 
@@ -733,6 +733,12 @@ public sealed class Editor : IPageOwner
     public void Sign(Signer signer, SignatureOptions? options = null)
     {
         ArgumentNullException.ThrowIfNull(signer);
+        if (options?.Lock is not null && options.Field is not null
+            && FieldNodes().TryGetValue(options.Field, out Forms.Node? named) && OwnLock(named) is not null)
+        {
+            throw new ArgumentException($"the field '{options.Field}' says itself which fields it locks: give no lock",
+                nameof(options));
+        }
         if (options?.Certify is not null
             && FieldNodes().Values.Any(node => node.Kind() == "signature" && node.Get("V") is not null))
         {
@@ -740,6 +746,9 @@ public sealed class Editor : IPageOwner
         }
         NewSignature(signer, options ?? new SignatureOptions());
     }
+
+    /// <summary>What an empty signature field says that its signature is to lock (12.7.4.5), or null.</summary>
+    private FieldLock? OwnLock(Forms.Node node) => FieldLock.Read(Reader, Reader.Resolve(node.Dictionary.Get("Lock")));
 
     /// <summary>
     /// Adds a document time stamp when the document is written (ISO 32000-2, 12.8.5; PAdES B-LTA):
@@ -782,7 +791,8 @@ public sealed class Editor : IPageOwner
                 throw new PdfUnsupportedException("the signature field is not an indirect object with a widget");
             }
             _signing = new Signing(signer, node.Name, node, null, new double[4], options.Reason, options.Location,
-                options.ContactInfo, time, options.Timestamp, options.Certify);
+                options.ContactInfo, time, options.Timestamp, options.Certify,
+                signer is null ? null : options.Lock ?? OwnLock(node));
             return;
         }
         IPageOwner owner = this;
@@ -816,7 +826,7 @@ public sealed class Editor : IPageOwner
         }
         target.Signature = true;
         _signing = new Signing(signer, field, null, target, rect, options.Reason, options.Location,
-            options.ContactInfo, time, options.Timestamp, options.Certify);
+            options.ContactInfo, time, options.Timestamp, options.Certify, options.Lock);
     }
 
     void IPageOwner.ClaimFieldName(string name)
@@ -1692,7 +1702,8 @@ public sealed class Editor : IPageOwner
             if (signing.Signer is Signer signer)
             {
                 c.Signature = c.Add(Signatures.SignatureDictionary(signer, signing.Time, signing.Reason,
-                    signing.Location, signing.ContactInfo, signing.Timestamp, signing.Certify));
+                    signing.Location, signing.ContactInfo, signing.Timestamp, signing.Certify,
+                    signing.Lock, rootRef));
                 if (signing.Certify is not null)
                 {
                     PdfDictionary changedCatalog = Copy((PdfDictionary)Current(rootRef));
@@ -1720,6 +1731,10 @@ public sealed class Editor : IPageOwner
                     .Set("Rect", PdfArray.Of(r[0], r[1], r[2], r[3]))
                     .Set("P", signing.Page!.Reference)
                     .Set("AP", new PdfDictionary().Set("N", SignatureLook(c, lines, r[2] - r[0], r[3] - r[1])));
+                if (signing.Lock is not null) // an indirect object (Table 232)
+                {
+                    widget.Set("Lock", c.Add(signing.Lock.Dictionary("SigFieldLock")));
+                }
                 if (c.SignatureKey is int signatureKey)
                 {
                     widget.Set("StructParent", signatureKey);
@@ -1892,11 +1907,28 @@ public sealed class Editor : IPageOwner
     public void Save(string path, bool incremental = false) => File.WriteAllBytes(path, ToBytes(incremental));
 
     /// <summary>
-    /// Throws PdfPermissionException if the document is certified and its signature does not allow
-    /// the changes (12.8.2.2): an update would make it invalid.
+    /// Throws PdfPermissionException if a signature locks a field that was filled in (12.8.2.4), or the
+    /// document is certified and its signature does not allow the changes (12.8.2.2): an update would
+    /// make it invalid.
     /// </summary>
     private void CheckCertification()
     {
+        List<string> filled = _fills.Select(fill => fill.Name).ToList();
+        if (_signing is { Node: not null })
+        {
+            filled.Add(_signing.Name);
+        }
+        if (filled.Count > 0)
+        {
+            foreach (FieldLock locked in Signatures.Locks(Reader))
+            {
+                if (filled.Find(locked.Covers) is string name)
+                {
+                    throw new PdfPermissionException($"a signature of the document locks the field '{name}'; "
+                        + "saved whole, the document loses its signatures");
+                }
+            }
+        }
         if (Signatures.ReadCertification(Reader) is not var (allowed, _))
         {
             return;

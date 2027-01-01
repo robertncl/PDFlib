@@ -19,9 +19,13 @@ import java.util.List;
  *     ({@code subFilter} {@code ETSI.RFC3161}), the time stamp itself; null if there is none
  * @param certification what the signature lets others change, if it is the document's certification
  *     signature, or null
+ * @param digest what hashed the signed bytes: {@code "SHA-256"}, {@code "SHA-1"} (not safe any more)...; null if it is
+ *     not supported or the signature cannot be read
+ * @param lock the fields that the signature locks, or null if it locks none
  */
 public record SignatureInfo(String name, String signer, OffsetDateTime signingTime, String reason, String location,
         String contactInfo, String subFilter, List<Long> byteRange, long signedLength, boolean coversDocument,
         boolean intact, boolean valid, String problem, List<CertificateInfo> certificates,
-        CertificateInfo signerCertificate, TimestampInfo timestamp, Certification certification) {
+        CertificateInfo signerCertificate, TimestampInfo timestamp, Certification certification, String digest,
+        FieldLock lock) {
 }

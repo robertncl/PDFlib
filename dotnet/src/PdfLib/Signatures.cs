@@ -20,6 +20,7 @@ internal static class Signatures
 {
     private const int MaxRsaBits = 16384;
     private const int MaxRanges = 100; // numbers read from a ByteRange, which has 4
+    private const int MaxReferences = 100; // transforms read of a signature, which has one or two
 
     /// <summary>
     /// Checking all the signatures of a document may take about this many microseconds in Python, which counts
@@ -192,29 +193,54 @@ internal static class Signatures
     internal static (Certification Allowed, PdfDictionary Signature)? ReadCertification(PdfReader reader)
     {
         if (reader.Resolve(reader.Catalog.Get("Perms")) is not PdfDictionary perms
-            || reader.Resolve(perms.Get("DocMDP")) is not PdfDictionary signature
-            || reader.Resolve(signature.Get("Reference")) is not PdfArray references)
+            || reader.Resolve(perms.Get("DocMDP")) is not PdfDictionary signature)
         {
             return null;
         }
-        foreach (PdfObject item in references)
+        PdfObject? given = Transform(reader, signature, "DocMDP");
+        if (given is null)
         {
-            if (reader.Resolve(item) is not PdfDictionary reference
-                || reader.Resolve(reference.Get("TransformMethod")) is not PdfName { Value: "DocMDP" })
+            return null;
+        }
+        PdfObject? p = given is PdfDictionary parameters ? reader.Resolve(parameters.Get("P")) : null;
+        return (p switch
+        {
+            null or PdfNull => Certification.FormFilling, // the default
+            PdfInteger { Value: 2 } => Certification.FormFilling,
+            PdfInteger { Value: 3 } => Certification.Annotations,
+            _ => Certification.NoChanges,
+        }, signature);
+    }
+
+    /// <summary>The parameters of a transform of a signature (12.8.1, Table 253), or null if it does not have it.</summary>
+    private static PdfObject? Transform(PdfReader reader, PdfDictionary signature, string method)
+    {
+        if (reader.Resolve(signature.Get("Reference")) is PdfArray references)
+        {
+            for (int i = 0; i < Math.Min(references.Count, MaxReferences); i++)
             {
-                continue;
+                if (reader.Resolve(references[i]) is PdfDictionary reference
+                    && reader.Resolve(reference.Get("TransformMethod")) is PdfName name && name.Value == method)
+                {
+                    return reader.Resolve(reference.Get("TransformParams"));
+                }
             }
-            PdfObject? p = reader.Resolve(reference.Get("TransformParams")) is PdfDictionary parameters
-                ? reader.Resolve(parameters.Get("P")) : null;
-            return (p switch
-            {
-                null or PdfNull => Certification.FormFilling, // the default
-                PdfInteger { Value: 2 } => Certification.FormFilling,
-                PdfInteger { Value: 3 } => Certification.Annotations,
-                _ => Certification.NoChanges,
-            }, signature);
         }
         return null;
+    }
+
+    /// <summary>The fields that a signature locks (the FieldMDP transform, 12.8.2.4), or null.</summary>
+    internal static FieldLock? LockOf(PdfReader reader, PdfDictionary signature) =>
+        Transform(reader, signature, "FieldMDP") is PdfObject parameters
+            ? FieldLock.Read(reader, parameters) ?? FieldLock.All() : null;
+
+    /// <summary>The locks of the document's signatures.</summary>
+    internal static List<FieldLock> Locks(PdfReader reader)
+    {
+        var signatures = new HashSet<PdfDictionary>(Forms.FieldNodes(reader)
+            .Where(node => new PdfName("Sig").Equals(node.Get("FT")))
+            .Select(node => node.Get("V")).OfType<PdfDictionary>(), ReferenceEqualityComparer.Instance);
+        return signatures.Select(signature => LockOf(reader, signature)).OfType<FieldLock>().ToList();
     }
 
     /// <summary>What is signed: the data up to <c>First</c>, and from <c>Second</c> to <c>End</c>.</summary>
@@ -326,6 +352,8 @@ internal static class Signatures
 
         /// <summary>A document time stamp's.</summary>
         internal DateTimeOffset? Time { get; init; }
+
+        internal string? Digest { get; init; }
     }
 
     /// <summary>About how many microseconds a check with the key of <paramref name="cert"/> takes in Python.</summary>
@@ -356,6 +384,7 @@ internal static class Signatures
         private readonly PdfString? _certifying;
         private readonly Dictionary<PdfString, Message> _messages = new(ReferenceEqualityComparer.Instance);
         private readonly Dictionary<(Message?, long, long, long, string), Outcome> _outcomes = new();
+        private readonly Dictionary<PdfDictionary, FieldLock?> _locks = new(ReferenceEqualityComparer.Instance); // by the signature
         private long _work;
 
         internal Checker(PdfReader reader)
@@ -424,10 +453,14 @@ internal static class Signatures
                 }
             }
             DateTimeOffset? time = found.Time ?? (string.IsNullOrEmpty(timeText) ? null : ParsePdfDate(timeText));
+            if (!_locks.TryGetValue(d, out FieldLock? locked))
+            {
+                _locks[d] = locked = LockOf(_reader, d);
+            }
             return new SignatureInfo(name, found.Signer, time, OptionalText(_reader, d, "Reason"),
                 OptionalText(_reader, d, "Location"), OptionalText(_reader, d, "ContactInfo"), sub, ranges.ToArray(),
                 found.SignedLength, found.Covers, found.Intact, found.Valid, found.Problem, found.Certificates,
-                found.Cert, found.Timestamp, message?.Certification);
+                found.Cert, found.Timestamp, message?.Certification, found.Digest, locked);
         }
 
         private Outcome OutcomeOf(Message? message, long first, long second, long length, string sub)
@@ -459,6 +492,7 @@ internal static class Signatures
                     Cert = stamp.Certificate,
                     Timestamp = stamp,
                     Time = stamp.Time,
+                    Digest = stamp.Digest,
                 };
             }
             if (sub is not ("adbe.pkcs7.detached" or "ETSI.CAdES.detached"))
@@ -486,6 +520,7 @@ internal static class Signatures
                 Certificates = sd.Certificates,
                 Cert = sd.Cert,
                 Timestamp = sd.Timestamp,
+                Digest = sd.Digest,
             };
         }
     }
@@ -836,7 +871,8 @@ internal static class Signatures
     /// signature, which are filled in when the file is written.
     /// </summary>
     internal static PdfDictionary SignatureDictionary(Signer signer, DateTimeOffset time, string? reason,
-        string? location, string? contactInfo, TimestampAuthority? timestamp = null, Certification? certify = null)
+        string? location, string? contactInfo, TimestampAuthority? timestamp = null, Certification? certify = null,
+        FieldLock? locks = null, PdfReference? catalog = null)
     {
         PdfDictionary d = new PdfDictionary()
             .Set("Type", new PdfName("Sig"))
@@ -861,14 +897,24 @@ internal static class Signatures
         {
             d.Set("ContactInfo", PdfString.Text(contactInfo));
         }
+        var references = new PdfArray();
         if (certify is Certification changes) // the DocMDP transform (12.8.2.2)
         {
-            d.Set("Reference", new PdfArray(new object[]
-            {
-                new PdfDictionary().Set("Type", new PdfName("SigRef")).Set("TransformMethod", new PdfName("DocMDP"))
-                    .Set("TransformParams", new PdfDictionary().Set("Type", new PdfName("TransformParams"))
-                        .Set("P", (int)changes).Set("V", new PdfName("1.2"))),
-            }));
+            references.Add(new PdfDictionary().Set("Type", new PdfName("SigRef"))
+                .Set("TransformMethod", new PdfName("DocMDP"))
+                .Set("TransformParams", new PdfDictionary().Set("Type", new PdfName("TransformParams"))
+                    .Set("P", (int)changes).Set("V", new PdfName("1.2"))));
+        }
+        if (locks is not null) // the FieldMDP transform (12.8.2.4), of the whole document
+        {
+            references.Add(new PdfDictionary().Set("Type", new PdfName("SigRef"))
+                .Set("TransformMethod", new PdfName("FieldMDP"))
+                .Set("TransformParams", locks.Dictionary("TransformParams").Set("V", new PdfName("1.2")))
+                .Set("Data", catalog));
+        }
+        if (references.Count > 0)
+        {
+            d.Set("Reference", references);
         }
         return d;
     }
