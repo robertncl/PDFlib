@@ -3,6 +3,7 @@ package io.github.robertncl.pdflib;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -11,7 +12,9 @@ import java.util.function.Function;
 
 /**
  * Draws the widgets of a document that have no appearance in it. A viewer draws those itself from the field's value,
- * so they are seen as well (12.7.3.3): text and choices, the marks of buttons and the captions of push buttons.
+ * so they are seen as well (12.7.3.3): text and choices, the marks of buttons and the captions of push buttons. If the
+ * form has NeedAppearances, viewers do so for all text and choices: what the file has may show an old value.
+ * An appearance with the text of the value is kept, as it may have a font that can show more.
  */
 final class FieldLooks {
 
@@ -20,10 +23,17 @@ final class FieldLooks {
     private final Forms.Values values;
     private final Function<PdfObject, PdfReference> add;
     private final Map<String, PdfReference> fonts = new HashMap<>();
+    private final boolean needed; // NeedAppearances
+    private final Map<PdfStream, String> pictures = new IdentityHashMap<>(); // the text of appearances, or null
+    private final TextExtractor.Extractor extractor;
     private long total;
 
     /** The options of a choice, and which are chosen. */
     private record Choice(Forms.Options options, List<Integer> chosen) {
+    }
+
+    /** What a widget is seen as, otherwise than as its appearance in the file; null if it shows nothing. */
+    record Drawn(PdfReference look) {
     }
 
     FieldLooks(PdfReader reader, Function<PdfObject, PdfReference> add) {
@@ -31,15 +41,18 @@ final class FieldLooks {
         this.filling = new Forms.Filling(reader);
         this.values = new Forms.Values(reader, null);
         this.add = add;
+        this.extractor = new TextExtractor.Extractor(reader);
+        this.needed = reader.resolve(reader.getCatalog().get("AcroForm")) instanceof PdfDictionary form
+                && reader.resolve(form.get("NeedAppearances")) instanceof PdfBoolean b && b.getValue();
     }
 
-    /** The appearance for a widget, or null if it has one or shows nothing. */
-    PdfReference draw(PdfDictionary widget) {
-        if (reader.resolve(widget.get("AP")) instanceof PdfDictionary ap) {
-            PdfObject normal = reader.resolve(ap.get("N"));
-            if (normal instanceof PdfDictionary || normal instanceof PdfStream) {
-                return null;
-            }
+    /** The appearance for a widget that is seen otherwise than as the one that the file has for it, or null. */
+    Drawn draw(PdfDictionary widget) {
+        PdfObject ref = reader.resolve(widget.get("AP")) instanceof PdfDictionary ap ? ap.get("N") : null;
+        PdfObject picture = reader.resolve(ref);
+        boolean pictured = picture instanceof PdfDictionary || picture instanceof PdfStream;
+        if (pictured && !needed) {
+            return null;
         }
         Map<String, PdfObject> inherited = new HashMap<>();
         PdfObject at = widget;
@@ -54,9 +67,53 @@ final class FieldLooks {
             at = reader.resolve(d.get("Parent"));
         }
         String kind = new Forms.Node("", null, widget, inherited, List.of()).kind();
-        if (kind.isEmpty() || kind.equals("signature")) {
+        if (pictured && (!List.of("text", "combo", "list").contains(kind) || isRight(widget, kind, inherited, ref, picture))) {
             return null;
         }
+        return new Drawn(kind.isEmpty() || kind.equals("signature") ? null : draw(widget, kind, inherited, pictured));
+    }
+
+    /**
+     * Whether an appearance has the text of the field's value. Which options of a list are chosen is not told by its
+     * text.
+     */
+    private boolean isRight(PdfDictionary widget, String kind, Map<String, PdfObject> inherited, PdfObject ref, PdfObject picture) {
+        if (kind.equals("list") || !(picture instanceof PdfStream stream)) {
+            return false;
+        }
+        String text = text(widget, kind, inherited);
+        count(Forms.codePoints(text) + 1L);
+        if (!pictures.containsKey(stream)) {
+            String found;
+            try {
+                found = withoutSpace(extractor.formText(ref));
+            } catch (PdfException e) {
+                found = null;
+            }
+            pictures.put(stream, found);
+        }
+        return withoutSpace(text).equals(pictures.get(stream));
+    }
+
+    private static String withoutSpace(String text) {
+        StringBuilder out = new StringBuilder(text.length());
+        text.chars().filter(c -> c != 0xA0 && (c < 0x09 || c > 0x20)).forEach(c -> out.append((char) c));
+        return out.toString();
+    }
+
+    /** The text that a field shows, if it is not a list. */
+    private String text(PdfDictionary widget, String kind, Map<String, PdfObject> inherited) {
+        String text = kind.equals("button") ? caption(widget) : values.text(inherited.get("V"));
+        text = text == null ? "" : text;
+        if (kind.equals("combo")) {
+            Choice choice = choice(inherited);
+            return choice.chosen().isEmpty() ? text : choice.options().shown.get(choice.chosen().get(0));
+        }
+        return kind.equals("text") && (Forms.flags(inherited.get("Ff")) & Forms.PASSWORD) != 0
+                ? "*".repeat(Forms.codePoints(text)) : text;
+    }
+
+    private PdfReference draw(PdfDictionary widget, String kind, Map<String, PdfObject> inherited, boolean pictured) {
         Forms.Style style = Forms.style(filling, inherited);
         Object[] lookAndMatrix = Forms.widgetLook(reader, widget, style.font(), style.fontName(), style.size(), style.color(),
                 kind.equals("button") ? 1 : style.align());
@@ -79,7 +136,8 @@ final class FieldLooks {
         try {
             data = kind.equals("list") ? list(look, inherited, framed) : text(look, widget, inherited, kind, framed);
         } catch (IllegalArgumentException e) {
-            throw new IllegalArgumentException("field '" + fullName(widget) + "' has no appearance in the file and cannot be drawn: "
+            String why = pictured ? "has to be drawn anew (NeedAppearances)" : "has no appearance in the file";
+            throw new IllegalArgumentException("field '" + fullName(widget) + "' " + why + " and cannot be drawn: "
                     + e.getMessage() + "; setField can draw text in an embedded font", e);
         }
         if (data == null) {
@@ -109,16 +167,8 @@ final class FieldLooks {
     }
 
     private byte[] text(Forms.Look look, PdfDictionary widget, Map<String, PdfObject> inherited, String kind, boolean framed) {
-        int flags = Forms.flags(inherited.get("Ff"));
-        boolean multiline = kind.equals("text") && (flags & Forms.MULTILINE) != 0;
-        String text = kind.equals("button") ? caption(widget) : values.text(inherited.get("V"));
-        text = text == null ? "" : text;
-        if (kind.equals("combo")) {
-            Choice choice = choice(inherited);
-            text = choice.chosen().isEmpty() ? text : choice.options().shown.get(choice.chosen().get(0));
-        } else if (kind.equals("text") && (flags & Forms.PASSWORD) != 0) {
-            text = "*".repeat(Forms.codePoints(text));
-        }
+        boolean multiline = kind.equals("text") && (Forms.flags(inherited.get("Ff")) & Forms.MULTILINE) != 0;
+        String text = text(widget, kind, inherited);
         if (text.isEmpty() && !framed) {
             return null;
         }

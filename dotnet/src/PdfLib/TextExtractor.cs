@@ -825,6 +825,21 @@ public static class TextExtractor
             return found;
         }
 
+        /// <summary>
+        /// The text that a form XObject shows by itself, in reading order. The limits of a page are for all
+        /// the forms that are asked for together.
+        /// </summary>
+        internal string FormText(PdfObject form)
+        {
+            Chunks.Clear();
+            Marks.Clear();
+            _places.Clear();
+            _open.Clear();
+            _actual = null;
+            DrawForm(new PdfDictionary().Set("XObject", new PdfDictionary().Set("X", form)), "X", Identity);
+            return Layout(Pieces().Select(piece => piece.Chunk).ToList());
+        }
+
         private void DrawForm(PdfDictionary? resources, string name, double[] ctm)
         {
             if (resources is null || _reader.Resolve(resources.Get("XObject")) is not PdfDictionary xobjects)

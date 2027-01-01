@@ -80,7 +80,7 @@ class PageCopier:
         self._queue: deque[tuple[int, PdfReference]] = deque()
         #: The form fields to copy, if any.
         self.fields: "FormCopier | None" = None
-        #: Draws the widgets that have no appearance, if they are to be flattened.
+        #: Draws the widgets that have no appearance, or an outdated one, if they are to be flattened.
         self.looks: "FieldLooks | None" = None
         #: The structure elements to copy, if any.
         self.tags: "TagCopier | None" = None
@@ -203,11 +203,11 @@ class PageCopier:
             widget = obj.get("Subtype") == _WIDGET
             # Named destinations are not copied, so a link by name gets the page itself.
             named = "Dest" if obj.get("Subtype") == _LINK else "D" if obj.get("S") == _GO_TO else None
+            redrawn, look = self.looks.draw(obj) if widget and self.looks is not None else (False, None)
             for key, value in obj.items():
-                if widget and key == "Parent" or key in _KEYS:
+                if widget and key == "Parent" or redrawn and key == "AP" or key in _KEYS:
                     continue  # see the module docstring
                 copy[key] = self._copy_direct(explicit_destination(self.reader, value) if key == named else value)
-            look = self.looks.draw(obj) if widget and self.looks is not None else None
             if look is not None:
                 copy["AP"] = PdfDictionary({"N": look})
             return copy

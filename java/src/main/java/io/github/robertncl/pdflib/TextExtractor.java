@@ -787,6 +787,17 @@ public final class TextExtractor {
             return fonts.get(font);
         }
 
+        /**
+         * The text that a form XObject shows by itself, in reading order. The limits of a page are for all
+         * the forms that are asked for together.
+         */
+        String formText(PdfObject form) {
+            List.of(chunks, marks, places, open).forEach(List::clear);
+            actual = null;
+            form(new PdfDictionary().put("XObject", new PdfDictionary().put("X", form)), "X", IDENTITY);
+            return layout(pieces().stream().map(Piece::chunk).toList());
+        }
+
         private void form(PdfDictionary resources, String name, double[] ctm) {
             if (resources == null || !(reader.resolve(resources.get("XObject")) instanceof PdfDictionary xobjects)) {
                 return;

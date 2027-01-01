@@ -34,13 +34,38 @@ FIELDS = [  # each with /Rect, and what a viewer shows
 ]
 
 
-def form(fields=FIELDS, extra=None):
+OUTDATED = [  # each with an appearance, and what a viewer shows if the form has NeedAppearances
+    ("/FT/Tx/T(changed)/V(New)/AP<</N 90 0 R>>", "New"),
+    ("/FT/Tx/T(same)/V(O\\tld)/DA(/Helv 9 Tf 0 g)/AP<</N 90 0 R>>", "Old"),
+    ("/FT/Tx/T(letter)/V<FEFF0418>/AP<</N 91 0 R>>", "И"),
+    ("/FT/Tx/T(cleared)/V()/AP<</N 90 0 R>>", ""),
+    ("/FT/Tx/T(secret)/V(abc)/Ff 8192/AP<</N 92 0 R>>", "***"),
+    ("/FT/Tx/T(empty)/V(Value)/AP<</N 93 0 R>>", "Value"),
+    ("/FT/Tx/T(broken)/V(Broken)/AP<</N 94 0 R>>", "Broken"),
+    ("/FT/Tx/T(states)/V(States)/AS/On/AP<</N<</On 90 0 R>>>>", "States"),
+    ("/FT/Ch/T(combo)/Ff 131072/Opt[[(a)(Old)][(b)(Two)]]/V(a)/AP<</N 90 0 R>>", "Old"),
+    ("/FT/Ch/T(other)/Ff 131072/Opt[[(a)(Old)][(b)(Two)]]/V(b)/AP<</N 90 0 R>>", "Two"),
+    ("/FT/Ch/T(list)/Opt[(Old)]/V(Old)/AP<</N 90 0 R>>", "Old"),
+    ("/FT/Btn/T(check)/AS/On/V/Off/AP<</N<</On 90 0 R>>>>", "Old"),
+    ("/FT/Btn/T(push)/Ff 65536/MK<</CA(Press)>>/AP<</N 90 0 R>>", "Old"),
+    ("/FT/Sig/T(sig)/AP<</N 90 0 R>>", "Old"),
+    ("/Parent 80 0 R/T(kid)/AP<</N 90 0 R>>", "Inherited"),
+]
+LOOK = "/Subtype/Form/BBox[0 0 90 15]/Resources<</Font<</F 81 0 R/U 82 0 R>>>>"
+LOOKS = {
+    82: "<</Type/Font/Subtype/Type1/BaseFont/Own/ToUnicode 83 0 R>>", 83: stream("", "1 beginbfchar <01><0418> endbfchar"),
+    90: stream(LOOK, "BT /F 8 Tf 2 4 Td (Old) Tj ET"), 91: stream(LOOK, "BT /U 8 Tf 2 4 Td <01> Tj ET"),
+    92: stream(LOOK, "BT /F 8 Tf 2 4 Td (***) Tj ET"), 93: stream(LOOK), 94: stream(LOOK + "/Filter/None", "x"), 95: "true",
+}
+
+
+def form(fields=FIELDS, extra=None, entries=""):
     widgets = {20 + i: f"<</Type/Annot/Subtype/Widget/Rect[{10 + 95 * (i % 2)} {10 + i // 2 * 17} {100 + 95 * (i % 2)} "
                        f"{25 + i // 2 * 17}]{f[0]}>>" for i, f in enumerate(fields)}
     return PdfReader(pdf({
         **widgets, 80: f"<</T(above)/FT/Tx/V(Inherited)/Kids[{19 + len(fields)} 0 R]>>",
         81: "<</Type/Font/Subtype/Type1/BaseFont/Courier>>", 90: stream("/Subtype/Form/BBox[0 0 1 1]"), **(extra or {})},
-        f"/AcroForm<</Fields[{refs(20, 19 + len(fields))} 80 0 R]/DA(/Helv 8 Tf 0 g)/DR<</Font<</Cour 81 0 R>>>>>>",
+        f"/AcroForm<</Fields[{refs(20, 19 + len(fields))} 80 0 R]/DA(/Helv 8 Tf 0 g)/DR<</Font<</Cour 81 0 R>>>>{entries}>>",
         page=f"/Annots[{refs(20, 20 + len(fields))}]"))
 
 
@@ -108,3 +133,39 @@ def test_what_many_fields_share_is_drawn_so_often(field):
     reader = form([(field, "")] * 50, {91: f"({'a' * 200_000})", 92: f"[{'(abc)' * 150_000}]"})
     with pytest.raises(ValueError, match="too much text"):
         flattened(reader)
+
+
+def test_outdated_appearances():
+    """With NeedAppearances, viewers draw texts and choices from their values, whatever appearance they have."""
+    for entries in ("", "/NeedAppearances false"):
+        text = PdfReader(flattened(form(OUTDATED, LOOKS, entries))).extract_text(0)
+        assert text.split().count("Old") == 11 and "New" not in text
+    data = flattened(form(OUTDATED, LOOKS, "/NeedAppearances 95 0 R"))
+    assert sorted(PdfReader(data).extract_text(0).split()) == sorted(" ".join(shown for _, shown in OUTDATED).split())
+    assert hashlib.sha256(data).hexdigest() == "03bfe5051ecfbd4a4b81ce1615d4dea140e571e4283c47d51335a49b810c8a0e"
+    editor = Editor(PdfReader(pdf({})))
+    editor.insert_pages(1, form(OUTDATED, LOOKS, "/NeedAppearances true"))
+    editor.flatten_fields()
+    inserted = editor.to_bytes()
+    assert PdfReader(inserted).extract_text(1) == PdfReader(data).extract_text(0)
+    assert hashlib.sha256(inserted).hexdigest() == "f8ef47b5fbde8c5bd9d0c41f13d113a5900e9d2e1a8c1e14c1777b6b18bf1e0a"
+
+
+def test_an_outdated_appearance_that_cannot_be_drawn():
+    reader = form([("/FT/Tx/T(x)/V<FEFF0418>/AP<</N 90 0 R>>", ""), ("/FT/Tx/Parent 80 0 R", "")], LOOKS, "/NeedAppearances true")
+    with pytest.raises(ValueError, match=r"field 'x' has to be drawn anew \(NeedAppearances\) and cannot be drawn: Helvetica"):
+        flattened(reader)
+    editor = Editor(reader)
+    editor.set_field("x", "Old and new")
+    editor.flatten_fields()
+    assert sorted(PdfReader(editor.to_bytes()).extract_text(0).split()) == ["Inherited", "Old", "and", "new"]
+
+
+def test_appearances_that_share_much_text():
+    """The text of all appearances is read within the limits of one page; the rest is drawn anew."""
+    reader = form([("/FT/Tx/V(Old)/AP<</N %d 0 R>>" % (100 + i), "Old") for i in range(50)], {
+        **LOOKS, **{100 + i: stream("/Subtype/Form/BBox[0 0 90 15]/Resources<</XObject<</X 90 0 R/Y 96 0 R>>>>", "/Y Do /X Do")
+                    for i in range(50)}, 96: stream("/Subtype/Form/BBox[0 0 1 1]", "n " * 300_000)}, "/NeedAppearances true")
+    data = flattened(reader)
+    assert PdfReader(data).resolve(PdfReader(data).pages[0]["Contents"]) is not None
+    assert data.count(b"/Tx BMC") == 44

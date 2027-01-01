@@ -70,7 +70,7 @@ internal sealed class PageCopier
     /// <summary>The form fields to copy, if any.</summary>
     internal FormCopier? Fields { get; set; }
 
-    /// <summary>Draws the widgets that have no appearance, if they are to be flattened.</summary>
+    /// <summary>Draws the widgets that have no appearance, or an outdated one, if they are to be flattened.</summary>
     internal FieldLooks? Looks { get; init; }
 
     /// <summary>The structure elements to copy, if any.</summary>
@@ -238,15 +238,16 @@ internal sealed class PageCopier
                 // Named destinations are not copied, so a link by name gets the page itself.
                 string? named = new PdfName("Link").Equals(dict.Get("Subtype")) ? "Dest"
                     : new PdfName("GoTo").Equals(dict.Get("S")) ? "D" : null;
+                var (redrawn, look) = widget && Looks is not null ? Looks.Draw(dict) : (false, null);
                 foreach (var (key, value) in dict)
                 {
-                    if ((widget && key == "Parent") || key is "StructParent" or "StructParents")
+                    if ((widget && key == "Parent") || (redrawn && key == "AP") || key is "StructParent" or "StructParents")
                     {
                         continue; // the parent tree is not copied
                     }
                     copy.Set(key, CopyDirect(key == named ? _reader.ExplicitDestination(value) : value));
                 }
-                if (widget && Looks?.Draw(dict) is { } look)
+                if (look is not null)
                 {
                     copy.Set("AP", new PdfDictionary().Set("N", look));
                 }

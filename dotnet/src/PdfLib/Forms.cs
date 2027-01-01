@@ -1624,11 +1624,12 @@ internal static class Forms
     /// Splits a page's annotations: returns those that stay, and adds to <paramref name="draws"/>
     /// the widgets to draw in the page instead, in the order of the page's annotations.
     /// <paramref name="resolve"/> sees the edit's new and changed objects, and
-    /// <paramref name="looks"/> draws the widgets that have no appearance. The matrix maps the
-    /// appearance's box, after its own Matrix, onto the widget's rectangle, as a viewer does (12.5.5).
+    /// <paramref name="looks"/> draws the widgets that have no appearance, or an outdated one;
+    /// <paramref name="current"/> has the object numbers of those that got theirs in this edit, and is
+    /// null if all did. The matrix maps the appearance's box, after its own Matrix, onto the widget's rectangle, as a viewer does (12.5.5).
     /// </summary>
     internal static List<PdfObject> FlattenPage(Func<PdfObject?, PdfObject> resolve, IEnumerable<PdfObject> annots,
-        Func<PdfObject, PdfReference> add, FieldLooks looks, List<Draw> draws)
+        Func<PdfObject, PdfReference> add, FieldLooks looks, HashSet<int>? current, List<Draw> draws)
     {
         var keep = new List<PdfObject>();
         foreach (PdfObject item in annots)
@@ -1644,9 +1645,10 @@ internal static class Forms
             }
             PdfObject? normalRef = resolve(d.Get("AP")) is PdfDictionary ap ? ap.Get("N") : null;
             PdfObject normal = resolve(normalRef);
-            if (normal is not (PdfDictionary or PdfStream))
+            bool isNew = current is null || (item is PdfReference reference && current.Contains(reference.Number));
+            if ((!isNew || normal is not (PdfDictionary or PdfStream)) && looks.Draw(d) is (true, var look))
             {
-                normalRef = looks.Draw(d);
+                normalRef = look;
                 normal = resolve(normalRef);
             }
             if (normal is PdfDictionary states)

@@ -1638,11 +1638,12 @@ final class Forms {
     /**
      * Splits a page's annotations: returns those that stay, and adds to {@code draws} the widgets to
      * draw in the page instead, in the order of the page's annotations. {@code resolve} sees the
-     * edit's new and changed objects, and {@code looks} draws the widgets that have no appearance. The matrix maps the appearance's box, after its own Matrix,
-     * onto the widget's rectangle, as a viewer does (12.5.5).
+     * edit's new and changed objects, and {@code looks} draws the widgets that have no appearance, or an
+     * outdated one; {@code current} has the object numbers of those that got theirs in this edit, and is
+     * null if all did. The matrix maps the appearance's box, after its own Matrix, onto the widget's rectangle, as a viewer does (12.5.5).
      */
     static List<PdfObject> flattenPage(Function<PdfObject, PdfObject> resolve, List<PdfObject> annots,
-            Function<PdfObject, PdfReference> add, FieldLooks looks, List<Draw> draws) {
+            Function<PdfObject, PdfReference> add, FieldLooks looks, Set<Integer> current, List<Draw> draws) {
         List<PdfObject> keep = new ArrayList<>();
         for (PdfObject item : annots) {
             if (!(resolve.apply(item) instanceof PdfDictionary d)
@@ -1655,9 +1656,13 @@ final class Forms {
             }
             PdfObject normalRef = resolve.apply(d.get("AP")) instanceof PdfDictionary ap ? ap.get("N") : null;
             PdfObject normal = resolve.apply(normalRef);
-            if (!(normal instanceof PdfDictionary) && !(normal instanceof PdfStream)) {
-                normalRef = looks.draw(d);
-                normal = resolve.apply(normalRef);
+            boolean isNew = current == null || item instanceof PdfReference ref && current.contains(ref.getNumber());
+            if (!isNew || !(normal instanceof PdfDictionary) && !(normal instanceof PdfStream)) {
+                FieldLooks.Drawn drawn = looks.draw(d);
+                if (drawn != null) {
+                    normalRef = drawn.look();
+                    normal = resolve.apply(normalRef);
+                }
             }
             if (normal instanceof PdfDictionary states) {
                 normalRef = resolve.apply(d.get("AS")) instanceof PdfName state ? states.get(state.getValue()) : null;

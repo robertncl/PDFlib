@@ -44,7 +44,7 @@ final class PageCopier {
     private final Map<PdfObject, PdfReference> shared = new IdentityHashMap<>();
 
     private FormCopier fields; // the form fields to copy, or null
-    FieldLooks looks; // draws the widgets that have no appearance, if they are to be flattened
+    FieldLooks looks; // draws the widgets that have no appearance, or an outdated one, if they are to be flattened
     private TagCopier tags; // the structure elements to copy, or null
 
     // The keys in the parent tree (14.7.4.4) of forms with marked content and of annotations and XObjects that
@@ -233,16 +233,16 @@ final class PageCopier {
             // Named destinations are not copied, so a link by name gets the page itself.
             String named = new PdfName("Link").equals(dict.get("Subtype")) ? "Dest"
                     : new PdfName("GoTo").equals(dict.get("S")) ? "D" : null;
+            FieldLooks.Drawn drawn = widget && looks != null ? looks.draw(dict) : null;
             for (Map.Entry<String, PdfObject> entry : dict.entries().entrySet()) {
-                if (widget && entry.getKey().equals("Parent") || KEYS.contains(entry.getKey())) {
+                if (widget && entry.getKey().equals("Parent") || drawn != null && entry.getKey().equals("AP") || KEYS.contains(entry.getKey())) {
                     continue;
                 }
                 copy.put(entry.getKey(), copyDirect(entry.getKey().equals(named)
                         ? reader.explicitDestination(entry.getValue()) : entry.getValue()));
             }
-            PdfReference look = widget && looks != null ? looks.draw(dict) : null;
-            if (look != null) {
-                copy.put("AP", new PdfDictionary().put("N", look));
+            if (drawn != null && drawn.look() != null) {
+                copy.put("AP", new PdfDictionary().put("N", drawn.look()));
             }
             return copy;
         }

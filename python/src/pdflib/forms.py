@@ -21,7 +21,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 from itertools import islice
-from typing import TYPE_CHECKING, Callable, Iterable, Sequence
+from typing import TYPE_CHECKING, Callable, Container, Iterable, Sequence
 
 from .annotations import _box, _finite
 from .content import ContentBuilder, _num
@@ -29,10 +29,11 @@ from .errors import PdfError, PdfUnsupportedError
 from .fonts import STANDARD_FONTS, StandardFont, standard_font
 from ._shaping import TextLine
 from .objects import (
-    PdfArray, PdfDictionary, PdfInteger, PdfName, PdfObject, PdfReal, PdfReference, PdfStream, PdfString,
+    PdfArray, PdfBoolean, PdfDictionary, PdfInteger, PdfName, PdfObject, PdfReal, PdfReference, PdfStream, PdfString,
     decode_name, name_text,
 )
 from .parser import Parser
+from .text import _Extractor
 
 from .truetype import TrueTypeFont
 
@@ -1272,7 +1273,9 @@ def apply_fills(reader: "PdfReader", fills: Sequence[_Fill], add: Callable[[obje
 
 class FieldLooks:
     """Draws the widgets of a document that have no appearance in it. A viewer draws those itself from the field's
-    value, so they are seen as well (12.7.3.3): text and choices, the marks of buttons and the captions of push buttons."""
+    value, so they are seen as well (12.7.3.3): text and choices, the marks of buttons and the captions of push buttons.
+    If the form has NeedAppearances, viewers do so for all text and choices: what the file has may show an old value.
+    An appearance with the text of the value is kept, as it may have a font that can show more."""
 
     def __init__(self, reader: "PdfReader", add: Callable[[object], PdfReference]) -> None:
         self._filling = _Filling(reader)
@@ -1280,13 +1283,23 @@ class FieldLooks:
         self._add = add
         self._fonts: dict[str, PdfReference] = {}
         self._total = 0
+        acro = reader.resolve(reader.catalog.get("AcroForm"))
+        self._needed = isinstance(acro, PdfDictionary) and reader.resolve(acro.get("NeedAppearances")) == PdfBoolean(True)
 
-    def draw(self, widget: PdfDictionary) -> PdfReference | None:
-        """The appearance for a widget, or None if it has one or shows nothing."""
+        # The text of the appearances, by the identity of their streams, which are kept with it.
+        self._pictures: dict[int, tuple[PdfObject, str | None]] = {}
+        self._extractor = _Extractor(reader)
+
+    def draw(self, widget: PdfDictionary) -> tuple[bool, PdfReference | None]:
+        """Whether a widget is seen otherwise than as the appearance that the file has for it, and
+        the appearance for it then, or None if it shows nothing."""
         reader = self._filling.reader
         ap = reader.resolve(widget.get("AP"))
-        if isinstance(ap, PdfDictionary) and isinstance(reader.resolve(ap.get("N")), (PdfDictionary, PdfStream)):
-            return None
+        ref = ap.get("N") if isinstance(ap, PdfDictionary) else None
+        picture = reader.resolve(ref)
+        pictured = isinstance(picture, (PdfDictionary, PdfStream))
+        if pictured and not self._needed:
+            return False, None
         inherited: dict[str, PdfObject] = {}
         d: PdfObject = widget
         for _ in range(_MAX_DEPTH):
@@ -1297,8 +1310,38 @@ class FieldLooks:
                     inherited[key] = reader.resolve(d[key])
             d = reader.resolve(d.get("Parent"))
         kind = _Node("", None, widget, inherited, []).kind(reader)
-        if kind in ("", "signature"):
-            return None
+        if pictured and (kind not in ("text", "combo", "list") or self._is_right(widget, kind, inherited, ref, picture)):
+            return False, None
+        return True, self._draw(widget, kind, inherited, pictured) if kind not in ("", "signature") else None
+
+    def _is_right(self, widget: PdfDictionary, kind: str, inherited: dict[str, PdfObject], ref: PdfObject | None,
+                  picture: PdfObject) -> bool:
+        """Whether an appearance has the text of the field's value. Which options of a list are chosen is not told
+        by its text."""
+        if kind == "list" or not isinstance(picture, PdfStream):
+            return False
+        text = self._text(widget, kind, inherited)
+        self._count(len(text) + 1)
+        if id(picture) not in self._pictures:
+            try:
+                found: str | None = self._extractor.form_text(ref).translate(_NO_SPACE)
+            except PdfError:
+                found = None
+            self._pictures[id(picture)] = picture, found
+        return self._pictures[id(picture)][1] == text.translate(_NO_SPACE)
+
+    def _text(self, widget: PdfDictionary, kind: str, inherited: dict[str, PdfObject]) -> str:
+        """The text that a field shows, if it is not a list."""
+        if kind == "button":
+            return _caption(self._filling.reader, widget)
+        text = self._values.text(inherited.get("V")) or ""
+        if kind == "combo":
+            options, chosen = self._chosen(inherited)
+            return options.shown[chosen[0]] if chosen else text
+        return "*" * len(text) if _flags(inherited.get("Ff")) & PASSWORD else text
+
+    def _draw(self, widget: PdfDictionary, kind: str, inherited: dict[str, PdfObject], pictured: bool) -> PdfReference | None:
+        reader = self._filling.reader
         font_name, size, color, font, align = _style(self._filling, inherited)
         look, matrix = _widget_look(reader, widget, font, font_name, size, color, 1 if kind == "button" else align)
         if not (look.width > 0 and look.height > 0):
@@ -1311,9 +1354,7 @@ class FieldLooks:
                 return None
             data = _check_appearance(look, on) if kind == "checkbox" else _radio_appearance(look, on)
             return self._add(_form(data, look.width, look.height, None, matrix))
-        flags = _flags(inherited.get("Ff"))
-        text = self._values.text(inherited.get("V")) or ""
-        multiline = kind == "text" and bool(flags & MULTILINE)
+        multiline = kind == "text" and bool(_flags(inherited.get("Ff")) & MULTILINE)
         shown: Sequence[str] = ()  # of a list box
         try:
             if kind == "list":
@@ -1327,20 +1368,15 @@ class FieldLooks:
                 self._count(sum(map(len, shown)) + len(shown))
                 data = _list_appearance(look, shown, [i - top for i in chosen if top <= i < top + len(shown)])
             else:
-                if kind == "button":
-                    text = _caption(reader, widget)
-                elif kind == "combo":
-                    options, chosen = self._chosen(inherited)
-                    text = options.shown[chosen[0]] if chosen else text
-                elif flags & PASSWORD:
-                    text = "*" * len(text)
+                text = self._text(widget, kind, inherited)
                 if not (text or framed):
                     return None
                 self._count((len(text) + 1) * (5 if multiline else 1))
                 text = _LINE_END.sub("\n" if multiline else " ", text).replace("\t", " ")
                 data = _text_appearance(look, text, multiline)
         except ValueError as error:
-            raise ValueError(f"field {_full_name(reader, widget)!r} has no appearance in the file and cannot be drawn: "
+            why = "has to be drawn anew (NeedAppearances)" if pictured else "has no appearance in the file"
+            raise ValueError(f"field {_full_name(reader, widget)!r} {why} and cannot be drawn: "
                              f"{error}; set_field can draw text in an embedded font") from error
         if font.name not in self._fonts:
             self._fonts[font.name] = self._add(font.to_dictionary())
@@ -1369,6 +1405,7 @@ class FieldLooks:
 
 
 _LINE_END = re.compile(r"\r\n|\r|\n")
+_NO_SPACE = dict.fromkeys([*range(0x09, 0x21), 0xA0])
 
 
 def _caption(reader: "PdfReader", widget: PdfDictionary) -> str:
@@ -1394,12 +1431,14 @@ def _full_name(reader: "PdfReader", widget: PdfDictionary) -> str:
 
 def flatten_page(resolve: Callable[[PdfObject | None], PdfObject], annots: Sequence[PdfObject],
                  add: Callable[[object], PdfReference],
-                 looks: FieldLooks) -> tuple[list[PdfObject], list[tuple[PdfReference, list[float]]]]:
+                 looks: FieldLooks, current: Container[int] | None) -> tuple[
+                     list[PdfObject], list[tuple[PdfReference, list[float]]]]:
     """Splits a page's annotations into those that stay and the widgets to draw in
     the page instead: (appearance form XObject, matrix for ``cm``) pairs, in the
     order of the page's annotations. ``resolve`` sees the edit's new and changed
     objects, so a field filled in the same edit is drawn with its new value.
-    ``looks`` draws the widgets that have no appearance.
+    ``looks`` draws the widgets that have no appearance, or an outdated one; ``current``
+    has the object numbers of those that got theirs in this edit, and is None if all did.
 
     The matrix maps the appearance's box, after its own Matrix, onto the
     widget's rectangle, as a viewer does (12.5.5)."""
@@ -1416,9 +1455,11 @@ def flatten_page(resolve: Callable[[PdfObject | None], PdfObject], annots: Seque
         ap = resolve(d.get("AP"))
         normal_ref = ap.get("N") if isinstance(ap, PdfDictionary) else None
         normal = resolve(normal_ref)
-        if not isinstance(normal, (PdfDictionary, PdfStream)):
-            normal_ref = looks.draw(d)
-            normal = resolve(normal_ref)
+        new = current is None or isinstance(item, PdfReference) and item.number in current
+        if not new or not isinstance(normal, (PdfDictionary, PdfStream)):
+            otherwise, look = looks.draw(d)
+            if otherwise:
+                normal_ref, normal = look, resolve(look)
         if isinstance(normal, PdfDictionary):
             state = resolve(d.get("AS"))
             normal_ref = normal.get(state.value) if isinstance(state, PdfName) else None
