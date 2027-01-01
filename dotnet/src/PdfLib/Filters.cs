@@ -4,8 +4,9 @@ namespace PdfLib;
 
 /// <summary>
 /// Stream filters (decoding), from ISO 32000-1:2008 section 7.4.
-/// Supported: FlateDecode and LZWDecode (both with PNG and TIFF predictors), ASCIIHexDecode,
-/// ASCII85Decode, RunLengthDecode, CCITTFaxDecode, DCTDecode, JBIG2Decode and JPXDecode; Crypt passes data
+/// Supported: FlateDecode and LZWDecode (with PNG and TIFF predictors), ASCIIHexDecode,
+/// ASCII85Decode, RunLengthDecode, CCITTFaxDecode, DCTDecode, JBIG2Decode and JPXDecode, and BrotliDecode,
+/// which the PDF Association adds to PDF 2.0; Crypt passes data
 /// through, because the reader decrypts streams before decoding them. Others throw
 /// <see cref="PdfUnsupportedException"/>: see <see cref="PageImage"/> for getting those images out as
 /// they are. <see cref="FlateEncode"/>
@@ -16,7 +17,7 @@ public static class Filters
     /// <summary>The filters this version can decode.</summary>
     public static readonly IReadOnlyList<string> SupportedFilters =
         new[] { "FlateDecode", "LZWDecode", "ASCIIHexDecode", "ASCII85Decode", "RunLengthDecode", "CCITTFaxDecode",
-            "DCTDecode", "JBIG2Decode", "JPXDecode" };
+            "DCTDecode", "JBIG2Decode", "JPXDecode", "BrotliDecode" };
 
     /// <summary>
     /// The most bytes one filter may produce (256 MiB). A few kilobytes of Flate data can expand
@@ -102,8 +103,19 @@ public static class Filters
                 ? t.Value == 0 ? 0 : t.Value == 1 ? 1 : 2 : null, maxSize), // 7.4.8, Table 13
             "JBIG2Decode" => Jbig2.Decode(data, parms is not null ? shared(parms.Get("JBIG2Globals")) : null, maxSize), // 7.4.7, Table 12
             "JPXDecode" => Jpx.Decode(data, maxSize), // 7.4.9
+            "BrotliDecode" => ApplyPredictor(BrotliData(data, parms, maxSize), parms), // with the parameters of FlateDecode
             _ => throw new PdfUnsupportedException($"the {name} filter is not supported yet"),
         };
+    }
+
+    private static byte[] BrotliData(byte[] data, PdfDictionary? parms, int maxSize)
+    {
+        if (parms is not null && parms.Any(e => e.Value is PdfReference or PdfStream
+                && e.Key is not ("Predictor" or "Colors" or "BitsPerComponent" or "Columns")))
+        {
+            throw new PdfUnsupportedException("BrotliDecode data with a dictionary of their own are not supported yet");
+        }
+        return Brotli.Decode(data, maxSize);
     }
 
     /// <summary>Compresses data for a FlateDecode stream (zlib format, RFC 1950).</summary>

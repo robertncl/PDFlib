@@ -27,7 +27,7 @@ same calls produce byte-identical files in every language.
 | Annotations: notes, markup, shapes, ink, free text, stamps (write and read) | ✅ | ✅ | ✅ |
 | Forms (AcroForm): create, read, fill, flatten | ✅ | ✅ | ✅ |
 | Form data as FDF and XFDF: read, write, export from a form, fill a form in | ✅ | ✅ | ✅ |
-| Compressed output (FlateDecode), LZWDecode reading | ✅ | ✅ | ✅ |
+| Compressed output (FlateDecode), LZWDecode and BrotliDecode reading | ✅ | ✅ | ✅ |
 | Editing: stamps, watermarks, rotation, links, info; incremental update | ✅ | ✅ | ✅ |
 | Moving, deleting, adding and copying pages of an existing document; inserting pages of others | ✅ | ✅ | ✅ |
 | Editing encrypted files (same passwords, permissions enforced) | ✅ | ✅ | ✅ |
@@ -82,14 +82,17 @@ the file shows that its object is another one.
 A file may lack its `%PDF-` header. Supported stream filters: FlateDecode and LZWDecode
 (both with PNG and TIFF predictors), ASCIIHexDecode, ASCII85Decode,
 RunLengthDecode, and the image codecs CCITTFaxDecode, DCTDecode, JBIG2Decode and
-JPXDecode. A FlateDecode stream that is damaged or cut off gives what comes before the damage,
+JPXDecode. BrotliDecode, which the PDF Association adds to PDF 2.0, is supported as well, with the same
+predictors: the decoder is written from RFC 7932, and needs no other library. Streams with a
+dictionary of their own are not, and the writer does not use Brotli, which few viewers
+can read yet. A FlateDecode or BrotliDecode stream that is damaged or cut off gives what comes before the damage,
 the same bytes in all three languages; only one that gives nothing raises `PdfSyntaxError`.
 Encrypted files are covered below.
 
 Limits for untrusted files: no filter may produce more than 256 MiB
 (`pdflib.filters.MAX_DECODED_SIZE`; pass `max_size` to `decode_filters`, or `maxSize` in Java
 and .NET, to change it), so a small, highly compressed stream cannot exhaust
-memory. A chain of indirect `/Length` or object-stream references more than 32
+memory. Brotli data may ask for 32 steps for each of its bytes, and 100,000 more. A chain of indirect `/Length` or object-stream references more than 32
 objects deep stops being followed, so a hostile file cannot overflow the stack;
 the stream is then read up to its `endstream`. Cross-reference streams and object
 streams may list no more objects than the file has bytes (or 262,144, if that is more),
