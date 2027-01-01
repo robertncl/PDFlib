@@ -43,6 +43,8 @@ jobs:
           java-version: ${{ matrix.java-version }}
           cache: maven
       - run: mvn -B test
+      # Java formats numbers in the digits of the system's language, which must not get into files.
+      - run: mvn -B surefire:test -DargLine="-Duser.language=ar -Duser.country=EG"
 
   dotnet:
     runs-on: ubuntu-latest

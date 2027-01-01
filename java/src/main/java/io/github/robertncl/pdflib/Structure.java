@@ -4,6 +4,7 @@ import java.util.ArrayList;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
@@ -264,7 +265,7 @@ final class Structure {
                     .put("S", new PdfName(element.tag))
                     .put("P", refs.get(element.parent));
             if (noteIds && element.role.equals("Note")) { // in the order of the names, as the tree must be
-                PdfString id = new PdfString(String.format("note-%08d", notes.size() / 2 + 1)
+                PdfString id = new PdfString(String.format(Locale.ROOT, "note-%08d", notes.size() / 2 + 1)
                         .getBytes(java.nio.charset.StandardCharsets.US_ASCII));
                 d.put("ID", id);
                 notes.add(id);

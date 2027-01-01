@@ -14,6 +14,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Set;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
@@ -101,7 +102,7 @@ class RedactionLimitsTest {
     @Test
     void anImageDrawnInManyPlaces() {
         int count = 3000;
-        String draws = joined(count, i -> "q 100 0 0 100 0.%04d 0 cm /Im Do Q\n".formatted(i));
+        String draws = joined(count, i -> String.format(Locale.ROOT, "q 100 0 0 100 0.%04d 0 cm /Im Do Q\n", i));
         PdfReader reader = redacted(page("/Resources<</XObject<</Im 5001 0 R/ImR2 5001 0 R>>>>")
                 .put(5000, stream("", draws + "q 100 0 0 100 0.0005 0 cm /Im Do Q q 1 0 0 1 90 0 cm /Im Do Q"))
                 .put(5001, stream(IMAGE + "/Width 2/Height 2", "abcd")));
@@ -118,7 +119,7 @@ class RedactionLimitsTest {
 
     @Test
     void anImageThatCannotBeBlankedIsLookedAtOnce() {
-        String draws = joined(200, i -> "q 100 0 0 100 0.%03d 0 cm /Im Do Q\n".formatted(i));
+        String draws = joined(200, i -> String.format(Locale.ROOT, "q 100 0 0 100 0.%03d 0 cm /Im Do Q\n", i));
         for (String filters : List.of("/FlateDecode/DCTDecode", "/FlateDecode/FlateDecode")) {
             PdfReader reader = redacted(page("/Resources<</XObject<</Im 5001 0 R>>>>").put(5000, stream("", draws))
                     .put(5001, stream(IMAGE + "/Width 2/Height 2/Filter[" + filters + "]", deflated(50_000_000))));
@@ -192,7 +193,8 @@ class RedactionLimitsTest {
         String junk = start.equals("[") ? "[" + "0 ".repeat(20_000) + "]"
                 : start.equals("(") ? "(" + "0".repeat(2_000_000) + ")" : "/" + "N".repeat(2_000_000);
         refused("copies more than 10000000 entries", page("/Resources<</XObject<</Fm 5001 0 R>>>>")
-                .put(5000, stream("", joined(1000, i -> "q 1 0 0 1 0.%03d 0 cm /Fm Do Q\n".formatted(i))))
+                .put(5000, stream("", joined(1000,
+                        i -> String.format(Locale.ROOT, "q 1 0 0 1 0.%03d 0 cm /Fm Do Q\n", i))))
                 .put(5001, stream(FORM + "/Resources<<>>/Junk" + junk, SECRET)));
     }
 

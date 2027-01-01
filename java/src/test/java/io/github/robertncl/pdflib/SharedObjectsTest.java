@@ -14,6 +14,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.TreeMap;
 import java.util.TreeSet;
@@ -86,7 +87,8 @@ class SharedObjectsTest {
             int size = parts.lastKey() + 1;
             StringBuilder table = new StringBuilder("xref\n0 " + size + "\n0000000000 65535 f\r\n");
             for (int number = 1; number < size; number++) {
-                table.append(offsets.containsKey(number) ? "%010d 00000 n\r\n".formatted(offsets.get(number))
+                table.append(offsets.containsKey(number)
+                        ? String.format(Locale.ROOT, "%010d 00000 n\r\n", offsets.get(number))
                         : "0000000000 65535 f\r\n");
             }
             out.writeBytes(b(table + "trailer\n<</Size " + size + "/Root 1 0 R>>\nstartxref\n" + start + "\n%%EOF\n"));
@@ -316,7 +318,7 @@ class SharedObjectsTest {
         StringBuilder values = new StringBuilder();
         for (int i = 0; i < count; i++) {
             numbers.append(i == 0 ? "" : " ").append(100 + i).append(' ').append(3 * i);
-            values.append("%02d ".formatted(i % 100));
+            values.append(String.format(Locale.ROOT, "%02d ", i % 100));
         }
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         out.writeBytes(b("%PDF-1.7\n"));

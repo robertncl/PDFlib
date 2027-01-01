@@ -19,6 +19,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.Locale;
 import java.util.Random;
 import org.apache.pdfbox.Loader;
 import org.apache.pdfbox.pdmodel.PDDocument;
@@ -294,7 +295,8 @@ class ComplexTextTest {
         }
         table.putShort((short) 0).putShort((short) 2000).put(new byte[4000]).putShort((short) count);
         for (int i = 0; i < count; i++) {
-            table.put(String.format("%04d", i).getBytes(StandardCharsets.US_ASCII)).putShort((short) (2 + 6 * count));
+            table.put(String.format(Locale.ROOT, "%04d", i).getBytes(StandardCharsets.US_ASCII))
+                    .putShort((short) (2 + 6 * count));
         }
         table.putShort((short) 4).putShort((short) 0).putShort((short) 0).putShort((short) 0xFFFF).putShort((short) 1000);
         for (int i = 0; i < 1000; i++) {

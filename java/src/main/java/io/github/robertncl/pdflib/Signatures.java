@@ -12,6 +12,7 @@ import java.util.HashMap;
 import java.util.HexFormat;
 import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 
 /**
@@ -46,9 +47,9 @@ final class Signatures {
         int minutes = time.getOffset().getTotalSeconds() / 60;
         char sign = minutes < 0 ? '-' : '+';
         minutes = Math.abs(minutes);
-        return String.format("D:%04d%02d%02d%02d%02d%02d%c%02d'%02d'", time.getYear(), time.getMonthValue(),
-                time.getDayOfMonth(), time.getHour(), time.getMinute(), time.getSecond(), sign, minutes / 60,
-                minutes % 60);
+        return String.format(Locale.ROOT, "D:%04d%02d%02d%02d%02d%02d%c%02d'%02d'", time.getYear(),
+                time.getMonthValue(), time.getDayOfMonth(), time.getHour(), time.getMinute(), time.getSecond(), sign,
+                minutes / 60, minutes % 60);
     }
 
     /**
