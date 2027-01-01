@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from pdflib import (EAN8, EAN13, ITF, UPCA, UPCE, Codabar, Code39, Code128, Document, LinearGradient, PdfReader,
+from pdflib import (EAN8, EAN13, ITF, MSI, UPCA, UPCE, Codabar, Code39, Code128, Document, LinearGradient, PdfReader,
                     QRCode)
 from test_structure import tree
 
@@ -32,6 +32,8 @@ def make(kind, data, options):
         if options == "-":
             return Codabar(data)
         return Codabar(data, start=given[0], stop=given[1], wide=wide)
+    if kind == "MSI":
+        return MSI(data, check_digits=0 if options == "-" else int(options))
     assert kind == "GS1"
     return Code128.gs1(data)
 
@@ -88,6 +90,7 @@ def test_what_a_barcode_says():
     assert UPCE("042100005264").text == "04252614"
     assert ITF("1540014128876", check_digit=True).text == "15400141288763"
     assert Codabar("40156").text == "40156"
+    assert MSI("1234567", check_digits=2).text == "123456741"
     assert Code128.gs1("(10)AB12(21)345").text == "(10)AB12(21)345"
 
 
@@ -132,7 +135,7 @@ def test_checks():
         page.draw_barcode(EAN13("4006381333931"), 0, 0, float("nan"), font="Helvetica")
     with pytest.raises(ValueError, match="font size"):
         page.draw_barcode(EAN13("4006381333931"), 0, 0, 95, font="Helvetica", font_size=0)
-    for kind in (EAN13, Code39, ITF, Codabar):
+    for kind in (EAN13, Code39, ITF, Codabar, MSI):
         with pytest.raises(TypeError):
             kind(5)
         with pytest.raises(ValueError, match="10,000"):

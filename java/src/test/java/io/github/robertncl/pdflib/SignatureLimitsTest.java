@@ -19,6 +19,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.Locale;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 import org.junit.jupiter.api.Test;
@@ -59,7 +60,8 @@ class SignatureLimitsTest {
         }
         out.append("trailer\n<< /Root 1 0 R /Size ").append(10 + fields).append(" >>\nstartxref\n0\n%%EOF\n");
         for (int i = 0; i < fields; i++) {
-            out.replace(lengths.get(i), lengths.get(i) + 10, String.format("%010d", out.length() - second - i));
+            out.replace(lengths.get(i), lengths.get(i) + 10,
+                    String.format(Locale.ROOT, "%010d", out.length() - second - i));
         }
         return out.toString();
     }

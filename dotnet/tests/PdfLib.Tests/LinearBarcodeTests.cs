@@ -26,6 +26,7 @@ public class LinearBarcodeTests
             "Code39" => new Code39(data, given.Contains("ascii"), given.Contains("check"), wide),
             "ITF" => new ITF(data, given.Contains("check"), wide),
             "Codabar" => addon is null ? new Codabar(data) : new Codabar(data, given[0][0], given[1][0], wide),
+            "MSI" => addon is null ? new MSI(data) : new MSI(data, int.Parse(options)),
             "GS1" => Code128.Gs1(data),
             _ => throw new InvalidOperationException(kind),
         };

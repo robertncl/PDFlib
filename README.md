@@ -27,14 +27,14 @@ same calls produce byte-identical files in every language.
 | Annotations: notes, markup, shapes, ink, free text, stamps (write and read) | ✅ | ✅ | ✅ |
 | Forms (AcroForm): create, read, fill, flatten; push buttons, comb fields, scripts for formats, limits and calculations | ✅ | ✅ | ✅ |
 | Form data as FDF and XFDF: read, write, export from a form, fill a form in | ✅ | ✅ | ✅ |
-| Compressed output (FlateDecode), LZWDecode reading | ✅ | ✅ | ✅ |
+| Compressed output (FlateDecode), LZWDecode and BrotliDecode reading | ✅ | ✅ | ✅ |
 | Editing: stamps, watermarks, rotation, links, info; incremental update | ✅ | ✅ | ✅ |
 | Moving, deleting, adding and copying pages of an existing document; inserting pages of others | ✅ | ✅ | ✅ |
 | Editing encrypted files (same passwords, permissions enforced) | ✅ | ✅ | ✅ |
 | Redaction: text, images, paths, forms, patterns, soft masks, gradients and annotations removed from areas of a page | ✅ | ✅ | ✅ |
 | Digital signatures: sign (PAdES B-B; RSA PKCS #1 v1.5, RSA-PSS, or ECDSA on P-256/P-384/P-521) and verify; RFC 3161 time stamps on signatures (B-T) and documents; validation data in a DSS (B-LT, B-LTA); certification (DocMDP) | ✅ | ✅ | ✅ |
 | Tables: wrapped cells, column and row spans, repeated headers, page breaks, rows split across pages | ✅ | ✅ | ✅ |
-| Barcodes: EAN-13, EAN-8, UPC-A, UPC-E (with add-ons), Code 128, GS1-128, Code 39, Interleaved 2 of 5, Codabar, QR Code, Data Matrix, GS1 DataMatrix, PDF417 | ✅ | ✅ | ✅ |
+| Barcodes: EAN-13, EAN-8, UPC-A, UPC-E (with add-ons), Code 128, GS1-128, Code 39, Interleaved 2 of 5, Codabar, MSI, POSTNET, PLANET, QR Code, Data Matrix, GS1 DataMatrix, PDF417 | ✅ | ✅ | ✅ |
 | Text extraction from Chinese, Japanese and Korean fonts without ToUnicode: Adobe's CMaps and character collections | ✅ | ✅ | ✅ |
 | Text extraction from embedded fonts without ToUnicode: encodings, glyph names and characters in Type 1, CFF, TrueType and OpenType programs | ✅ | ✅ | ✅ |
 | Tagged PDF: structure tree, reading order, alternate text, artifacts, language; links, annotations and form fields | ✅ | ✅ | ✅ |
@@ -82,14 +82,17 @@ the file shows that its object is another one.
 A file may lack its `%PDF-` header. Supported stream filters: FlateDecode and LZWDecode
 (both with PNG and TIFF predictors), ASCIIHexDecode, ASCII85Decode,
 RunLengthDecode, and the image codecs CCITTFaxDecode, DCTDecode, JBIG2Decode and
-JPXDecode. A FlateDecode stream that is damaged or cut off gives what comes before the damage,
+JPXDecode. BrotliDecode, which the PDF Association adds to PDF 2.0, is supported as well, with the same
+predictors: the decoder is written from RFC 7932, and needs no other library. Streams with a
+dictionary of their own are not, and the writer does not use Brotli, which few viewers
+can read yet. A FlateDecode or BrotliDecode stream that is damaged or cut off gives what comes before the damage,
 the same bytes in all three languages; only one that gives nothing raises `PdfSyntaxError`.
 Encrypted files are covered below.
 
 Limits for untrusted files: no filter may produce more than 256 MiB
 (`pdflib.filters.MAX_DECODED_SIZE`; pass `max_size` to `decode_filters`, or `maxSize` in Java
 and .NET, to change it), so a small, highly compressed stream cannot exhaust
-memory. A chain of indirect `/Length` or object-stream references more than 32
+memory. Brotli data may ask for 32 steps for each of its bytes, and 100,000 more. A chain of indirect `/Length` or object-stream references more than 32
 objects deep stops being followed, so a hostile file cannot overflow the stack;
 the stream is then read up to its `endstream`. Cross-reference streams and object
 streams may list no more objects than the file has bytes (or 262,144, if that is more),
@@ -834,7 +837,8 @@ Java: `page.drawBarcode(new QRCode("https://example.com", QRCode.Level.Q), 72, 5
 
 The encoders are written from ISO/IEC 15420 (EAN and UPC), ISO/IEC 15417 (Code 128), ISO/IEC 16388
 (Code 39), ISO/IEC 16390 (Interleaved 2 of 5), EN 798 (Codabar), ISO/IEC 18004 (QR Code),
-ISO/IEC 16022 (Data Matrix) and ISO/IEC 15438 (PDF417).
+ISO/IEC 16022 (Data Matrix), ISO/IEC 15438 (PDF417) and the Domestic Mail Manual of the United
+States Postal Service (POSTNET, PLANET). MSI has no standard.
 
 - **EAN and UPC**: `EAN13`, `EAN8`, `UPCA` and `UPCE` add the check digit, or check it if it is
   given. `UPCE` also takes a UPC-A number that has a short form. A second argument of two or five
@@ -848,6 +852,10 @@ ISO/IEC 16022 (Data Matrix) and ISO/IEC 15438 (PDF417).
 - **Code 39** (`Code39`) can encode all of ASCII (`full_ascii`) and add a check character.
   **Interleaved 2 of 5** (`ITF`) can add the GS1 check digit, for ITF-14. **Codabar** has a choice of
   start and stop characters. Wide elements are 3 modules, or 2.
+- **MSI** (`MSI`) encodes digits, with no check digit, one or two (`check_digits`, modulo 10).
+- **POSTNET** (`POSTNET`: 5, 9 or 11 digits) and **PLANET** (`PLANET`: 11 or 13) add the check digit,
+  or check it if it is given. They have bars of two heights, and their nominal proportions by default.
+  USPS has replaced both by the Intelligent Mail barcode, so they are for systems that still read them.
 - **QR Code** has the four error correction levels (`L`, `M`, `Q`, `H`) and versions 1–40; the
   smallest version that holds the data is used. Text goes in numeric, alphanumeric or byte mode,
   whichever fits all of it. Text outside ISO 8859-1 is encoded as UTF-8 with an ECI saying so.
@@ -864,8 +872,8 @@ ISO/IEC 16022 (Data Matrix) and ISO/IEC 15438 (PDF417).
   PDF417 are three times as tall as wide, EAN and UPC have their nominal proportions, and other
   linear barcodes are 15% of their width tall, and at least 18 points. Leave the quiet zone clear:
   11 modules either side of EAN and UPC, 10 beside other linear barcodes, 4 all round a QR Code, 1
-  round Data Matrix, 2 round PDF417. In a tagged document the barcode is a `Figure`, described by
-  the text it encodes unless `alt` says otherwise.
+  round Data Matrix, 2 round PDF417, 1/8 inch beside POSTNET and PLANET. In a tagged document the
+  barcode is a `Figure`, described by the text it encodes unless `alt` says otherwise.
 - With `font` (and `font_size`), the text of a linear barcode is written below its bars, in the
   arrangement usual for EAN and UPC. Java and .NET: `drawBarcode(barcode, x, y, width, font)`.
 - `code.shape(x, y, width, height)` gives the modules as a `Shape`, to draw or clip with in
@@ -876,7 +884,7 @@ modules and of a sample file, and the bars of the linear barcodes. While writing
 version, level and mode, and random data in every other kind of barcode, were checked by decoding
 with an independent reader (zxing-cpp), which is not part of the tests.
 Not yet: Code 128 beyond ASCII, bearer bars round ITF-14, mixed-mode QR segments, Kanji mode,
-structured append, Macro and compact PDF417, Micro QR and other symbologies (MSI, POSTNET).
+structured append, Macro and compact PDF417, Micro QR, and the Intelligent Mail barcode.
 
 ## Tagged PDF
 

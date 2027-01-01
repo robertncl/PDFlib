@@ -15,6 +15,7 @@ import java.util.Collections;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Random;
 import java.util.concurrent.CyclicBarrier;
@@ -479,7 +480,8 @@ class FontLimitsTest {
             pdf.put(20 + i, "<</Type/Font/Subtype/Type0/Encoding/Identity-H/DescendantFonts[<</Subtype/CIDFontType2"
                     + "/FontDescriptor<</FontFile2 1000 0 R>>>>]>>");
         }
-        PdfReader reader = page(pdf, "BT 9 TL " + join(500, " ", i -> String.format("/F%d 9 Tf <%04X> Tj T*", i, i + 0x3000))
+        PdfReader reader = page(pdf, "BT 9 TL " + join(500, " ",
+                i -> String.format(Locale.ROOT, "/F%d 9 Tf <%04X> Tj T*", i, i + 0x3000))
                 + " ET", 500);
         assertEquals(join(500, "\n", i -> Character.toString(i + 0x3020)), reader.extractText(0));
         // Once 65,537 codes, 2 for its 68 bytes, and 16,446 for 4 bytes of each of 65,536 glyphs and 1,000 more.

@@ -14,6 +14,7 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import org.apache.pdfbox.Loader;
@@ -210,7 +211,8 @@ class FormDataTest {
             // Kids that share their kids: each is read once.
             StringBuilder tree = new StringBuilder("%FDF-1.2\n1 0 obj<</FDF<</Fields[2 0 R]>>>>endobj\n");
             for (int i = 2; i < 50; i++) {
-                tree.append(String.format("%d 0 obj<</T(k)/Kids[%d 0 R %d 0 R]>>endobj\n", i, i + 1, i + 1));
+                tree.append(String.format(Locale.ROOT, "%d 0 obj<</T(k)/Kids[%d 0 R %d 0 R]>>endobj\n", i, i + 1,
+                        i + 1));
             }
             tree.append("50 0 obj<</T(z)/V(q)>>endobj trailer<</Root 1 0 R>>");
             assertEquals(1, FormData.read(bytes(tree.toString())).getValues().size());

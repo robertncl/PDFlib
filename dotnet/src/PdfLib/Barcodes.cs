@@ -4,11 +4,11 @@ namespace PdfLib;
 
 /// <summary>
 /// A barcode's modules, to draw at any size: a <see cref="LinearBarcode"/>,
-/// a <see cref="QRCode"/> (ISO/IEC 18004), a <see cref="DataMatrix"/> or a <see cref="PDF417"/>.
+/// a <see cref="QRCode"/> (ISO/IEC 18004), a <see cref="DataMatrix"/>, a <see cref="PDF417"/> or a <see cref="PostalBarcode"/>.
 /// <see cref="Shape(double, double, double, double)"/> turns them into a <see cref="PdfLib.Shape"/>
 /// of rectangles, and <see cref="Page.DrawBarcode(Barcode, double, double, double, double?, Paint?, string?)"/>
 /// fills it. Quiet zones (11 modules beside EAN and UPC, 10 beside other linear barcodes, 4 around a
-/// QR Code, 1 around Data Matrix, 2 around PDF417) are not drawn: leave them clear.
+/// QR Code, 1 around Data Matrix, 2 around PDF417, and 1/8 inch beside postal barcodes) are not drawn: leave them clear.
 /// </summary>
 public abstract class Barcode
 {
@@ -27,6 +27,10 @@ public abstract class Barcode
 
     /// <summary>The dark modules as runs: row from the top, first column, length.</summary>
     internal abstract List<(int Row, int Column, int Length)> Runs();
+
+    /// <summary>The rectangles to draw: row from the top, first column, length, height.</summary>
+    internal virtual List<(int Row, int Column, int Length, int Height)> Rectangles() =>
+        Runs().Select(r => (r.Row, r.Column, r.Length, 1)).ToList();
 
     /// <summary>The dark modules of a matrix as runs.</summary>
     private protected static List<(int Row, int Column, int Length)> ModuleRuns(bool[,] modules)
@@ -70,9 +74,9 @@ public abstract class Barcode
         var shape = new Shape();
         double moduleWidth = width / Columns;
         double moduleHeight = height / Rows;
-        foreach (var (row, column, length) in Runs())
+        foreach (var (row, column, length, rows) in Rectangles())
         {
-            shape.Rect(x + column * moduleWidth, y + (Rows - 1 - row) * moduleHeight, length * moduleWidth, moduleHeight);
+            shape.Rect(x + column * moduleWidth, y + (Rows - rows - row) * moduleHeight, length * moduleWidth, rows * moduleHeight);
         }
         return shape;
     }

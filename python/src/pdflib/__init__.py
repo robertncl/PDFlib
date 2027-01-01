@@ -4,8 +4,8 @@ from .actions import Action, ActionInfo
 from .annotations import Annotation
 from .barcodes import Barcode, Code128, LinearBarcode, QRCode
 from .data_matrix import DataMatrix
-from .linear_barcodes import EAN8, EAN13, ITF, UPCA, UPCE, Codabar, Code39
 from .field_scripts import FieldScripts
+from .linear_barcodes import EAN8, EAN13, ITF, MSI, UPCA, UPCE, Codabar, Code39
 from .form_data import FormData
 from .forms import FieldWidget, FormField
 from .signatures import CertificateInfo, Certification, SignatureInfo, Signer, TimestampAuthority, TimestampInfo
@@ -48,6 +48,7 @@ from .svg import Svg
 from .structure_reader import StructureContent, StructureElement, StructureObject
 from .layers import Layer, LayerInfo, LayerScope
 from .pdf417 import PDF417
+from .postal_barcodes import PLANET, POSTNET
 from .page_images import PageImage
 from .parser import Parser
 from .reader import PdfReader
@@ -72,7 +73,10 @@ __all__ = [
     "EAN8",
     "ITF",
     "LinearBarcode",
+    "MSI",
     "PDF417",
+    "PLANET",
+    "POSTNET",
     "QRCode",
     "UPCA",
     "UPCE",

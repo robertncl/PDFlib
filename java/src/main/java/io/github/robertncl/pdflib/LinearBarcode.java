@@ -8,7 +8,8 @@ import java.util.List;
  * Page#drawBarcode(Barcode, double, double, double, Double, Paint, String, Font, Double)} writes its
  * text below the bars.
  */
-public abstract sealed class LinearBarcode extends Barcode permits Code128, RetailBarcode, Code39, ITF, Codabar {
+public abstract sealed class LinearBarcode extends Barcode
+        permits Code128, RetailBarcode, Code39, ITF, Codabar, MSI {
 
     /** How far a bar reaches when there is text: guards go down into it. */
     static final int NORMAL = 0;

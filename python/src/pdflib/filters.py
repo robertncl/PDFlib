@@ -1,9 +1,10 @@
 """Stream filters (decoding), implemented from ISO 32000-1:2008 section 7.4.
 
-Supported: FlateDecode and LZWDecode (both with PNG and TIFF predictors),
+Supported: FlateDecode and LZWDecode (with PNG and TIFF predictors),
 ASCIIHexDecode, ASCII85Decode, RunLengthDecode, CCITTFaxDecode, DCTDecode,
-JBIG2Decode and JPXDecode; Crypt passes data through, because the reader
-decrypts streams before decoding them.
+JBIG2Decode and JPXDecode, and BrotliDecode, which the PDF Association adds to
+PDF 2.0; Crypt passes data through, because the reader decrypts streams before
+decoding them.
 :func:`flate_encode` compresses data for writing.
 """
 
@@ -13,9 +14,10 @@ import zlib
 from collections.abc import Callable, Sequence
 from functools import lru_cache
 
-from . import _ccitt, _jbig2, _jpeg, _jpx
+from . import _brotli, _ccitt, _jbig2, _jpeg, _jpx
 from .errors import PdfSyntaxError, PdfUnsupportedError
-from .objects import PdfArray, PdfBoolean, PdfDictionary, PdfInteger, PdfName, PdfNull, PdfObject, PdfStream
+from .objects import (PdfArray, PdfBoolean, PdfDictionary, PdfInteger, PdfName, PdfNull, PdfObject, PdfReference,
+                      PdfStream)
 
 __all__ = ["decode", "apply_predictor", "flate_encode", "SUPPORTED_FILTERS", "MAX_DECODED_SIZE"]
 
@@ -31,7 +33,10 @@ _ALIASES = {
 }
 
 SUPPORTED_FILTERS = ("FlateDecode", "LZWDecode", "ASCIIHexDecode", "ASCII85Decode", "RunLengthDecode",
-                     "CCITTFaxDecode", "DCTDecode", "JBIG2Decode", "JPXDecode")
+                     "CCITTFaxDecode", "DCTDecode", "JBIG2Decode", "JPXDecode",
+                     "BrotliDecode")
+
+_PREDICTOR_KEYS = ("Predictor", "Colors", "BitsPerComponent", "Columns")
 
 _WHITESPACE = b"\x00\t\n\x0c\r "
 
@@ -120,6 +125,11 @@ def _decode_one(data: bytes, name: str, parms: PdfDictionary | None, max_size: i
         return _jpeg.decode(data, transform.value if isinstance(transform, PdfInteger) else None, max_size)
     if name == "JPXDecode":  # 7.4.9
         return _jpx.decode(data, max_size)
+    if name == "BrotliDecode":  # with the parameters of FlateDecode
+        if parms is not None and any(isinstance(value, (PdfReference, PdfStream)) for key, value in parms.items()
+                                     if key not in _PREDICTOR_KEYS):
+            raise PdfUnsupportedError("BrotliDecode data with a dictionary of their own are not supported yet")
+        return apply_predictor(_brotli.decode(data, max_size), parms)
     raise PdfUnsupportedError(f"the {name} filter is not supported yet")
 
 

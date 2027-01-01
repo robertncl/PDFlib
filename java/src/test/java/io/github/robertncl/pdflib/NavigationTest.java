@@ -12,6 +12,7 @@ import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.Locale;
 import org.apache.pdfbox.Loader;
 import org.apache.pdfbox.pdmodel.PDDocument;
 import org.apache.pdfbox.pdmodel.PDDocumentNameDictionary;
@@ -237,7 +238,7 @@ class NavigationTest {
                     .put("EF", new PdfDictionary().put("F", data)));
             PdfArray names = new PdfArray();
             for (int i = 0; i < 50; i++) {
-                names.add(new PdfString(b(String.format("f%02d", i))));
+                names.add(new PdfString(b(String.format(Locale.ROOT, "f%02d", i))));
                 names.add(spec);
             }
             return new PdfDictionary().put("Names", new PdfDictionary().put("EmbeddedFiles",

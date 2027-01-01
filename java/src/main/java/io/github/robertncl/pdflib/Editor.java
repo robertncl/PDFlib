@@ -17,6 +17,7 @@ import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
@@ -1905,7 +1906,7 @@ public final class Editor implements PageOwner {
         int xref = out.size();
         PdfObject.writeAscii(out, "xref\n0 " + size + "\n0000000000 65535 f\r\n");
         for (int number = 1; number < size; number++) {
-            PdfObject.writeAscii(out, String.format("%010d 00000 n\r\n", positions[number]));
+            PdfObject.writeAscii(out, String.format(Locale.ROOT, "%010d 00000 n\r\n", positions[number]));
         }
         PdfObject.writeAscii(out, "trailer\n");
         trailer(size, c.info, renumber).writeTo(out);
@@ -1974,7 +1975,8 @@ public final class Editor implements PageOwner {
             for (int[] run : runs(entries)) {
                 PdfObject.writeAscii(out, run[0] + " " + run[1] + "\n");
                 for (XrefEntry e : entries.subList(position, position + run[1])) {
-                    PdfObject.writeAscii(out, String.format("%010d %05d n\r\n", e.offset(), e.generation()));
+                    PdfObject.writeAscii(out, String.format(Locale.ROOT, "%010d %05d n\r\n", e.offset(),
+                            e.generation()));
                 }
                 position += run[1];
             }
