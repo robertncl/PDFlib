@@ -258,31 +258,45 @@ def test_pages_stay_the_same_when_a_later_read_repairs_the_file():
 
 
 def test_per_page_calls_on_many_pages_are_quick():
-    # Each call used to copy the whole page list, so a loop over the pages took quadratic time.
+    # Each call used to copy the whole page list, so a loop over the pages took quadratic time: one
+    # file took many times as long as the same pages in 20 files. How fast the machine is does not matter.
     import time
 
     from pdflib import Assembler, Editor, PdfWriter
 
-    writer = PdfWriter()
-    pages = writer.reserve()
-    kids = [writer.add({"Type": PdfName("Page"), "Parent": pages, "MediaBox": [0, 0, 10, 10]})
-            for _ in range(20_000)]
-    writer.set(pages, {"Type": PdfName("Pages"), "Kids": kids, "Count": len(kids)})
-    data = writer.to_bytes(writer.add({"Type": PdfName("Catalog"), "Pages": pages}))
-    start = time.perf_counter()
-    reader = PdfReader(data)
-    count = len(reader.pages)
-    for i in range(count):
-        assert reader.annotations(i) == [] and reader.images(i) == []
-    assert reader.fields() == []
-    editor = Editor(PdfReader(data))
-    for i in range(count):
-        editor.page(i)
-    out = Assembler()
-    for i in range(count):
-        out.add_pages(reader, [i])
-    assert time.perf_counter() - start < 5
-    assert count == 20_000
+    def build(count):
+        writer = PdfWriter()
+        pages = writer.reserve()
+        kids = [writer.add({"Type": PdfName("Page"), "Parent": pages, "MediaBox": [0, 0, 10, 10]})
+                for _ in range(count)]
+        writer.set(pages, {"Type": PdfName("Pages"), "Kids": kids, "Count": len(kids)})
+        return writer.to_bytes(writer.add({"Type": PdfName("Catalog"), "Pages": pages}))
+
+    def seconds(data, count):
+        """How long the reader, the editor and the assembler take."""
+        reader = PdfReader(data)
+        assert len(reader.pages) == count
+        times = [time.perf_counter()]
+        for i in range(count):
+            assert reader.annotations(i) == [] and reader.images(i) == []
+        assert reader.fields() == []
+        times.append(time.perf_counter())
+        editor = Editor(PdfReader(data))
+        for i in range(count):
+            editor.page(i)
+        times.append(time.perf_counter())
+        out = Assembler()
+        for i in range(count):
+            out.add_pages(reader, [i])
+        times.append(time.perf_counter())
+        return [end - start for start, end in zip(times, times[1:])]
+
+    short = build(1000)
+    parts = [0.0, 0.0, 0.0]
+    for _ in range(20):
+        parts = [total + part for total, part in zip(parts, seconds(short, 1000))]
+    for whole, part in zip(seconds(build(20_000), 20_000), parts):
+        assert whole < 3 * part + 0.4
 
 
 def test_an_empty_page_tree_root_and_huge_image_sizes_read_as_in_java_and_net():

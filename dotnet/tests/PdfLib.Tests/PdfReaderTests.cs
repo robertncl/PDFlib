@@ -300,37 +300,59 @@ public class PdfReaderTests
     [Fact]
     public void PerPageCallsOnManyPagesAreQuick()
     {
-        // Each call used to copy the whole page list, so a loop over the pages took quadratic time.
+        // Each call used to copy the whole page list, so a loop over the pages took quadratic time: one
+        // file took many times as long as the same pages in 20 files. How fast the machine is does not matter.
+        byte[] part = EmptyPages(1000);
+        double[] parts = new double[3];
+        for (int i = 0; i < 20; i++)
+        {
+            parts = parts.Zip(PerPageCalls(part, 1000), (total, time) => total + time).ToArray();
+        }
+        double[] whole = PerPageCalls(EmptyPages(20_000), 20_000);
+        for (int k = 0; k < 3; k++)
+        {
+            Assert.True(whole[k] < 3 * parts[k] + 0.4, $"{whole[k]} s for one file, {parts[k]} for 20");
+        }
+    }
+
+    private static byte[] EmptyPages(int count)
+    {
         var writer = new PdfWriter();
         PdfReference pages = writer.Reserve();
         var kids = new List<object?>();
-        for (int i = 0; i < 20_000; i++)
+        for (int i = 0; i < count; i++)
         {
             kids.Add(writer.Add(new PdfDictionary().Set("Type", new PdfName("Page")).Set("Parent", pages)
                 .Set("MediaBox", PdfArray.Of(0, 0, 10, 10))));
         }
         writer.Set(pages, new PdfDictionary().Set("Type", new PdfName("Pages")).Set("Kids", new PdfArray(kids)).Set("Count", kids.Count));
-        byte[] data = writer.ToBytes(writer.Add(new PdfDictionary().Set("Type", new PdfName("Catalog")).Set("Pages", pages)));
-        var watch = System.Diagnostics.Stopwatch.StartNew();
+        return writer.ToBytes(writer.Add(new PdfDictionary().Set("Type", new PdfName("Catalog")).Set("Pages", pages)));
+    }
+
+    /// <summary>The seconds that the reader, the editor and the assembler take for all pages, one by one.</summary>
+    private static double[] PerPageCalls(byte[] data, int count)
+    {
         var reader = new PdfReader(data);
-        int count = reader.Pages.Count;
+        Assert.Equal(count, reader.Pages.Count);
+        var watch = System.Diagnostics.Stopwatch.StartNew();
         for (int i = 0; i < count; i++)
         {
             Assert.Empty(reader.GetAnnotations(i));
             Assert.Empty(reader.GetImages(i));
         }
         Assert.Empty(reader.GetFields());
+        double read = watch.Elapsed.TotalSeconds;
         var editor = new Editor(new PdfReader(data));
         for (int i = 0; i < count; i++)
         {
             editor.Page(i);
         }
+        double edited = watch.Elapsed.TotalSeconds;
         var output = new Assembler();
         for (int i = 0; i < count; i++)
         {
             output.AddPages(reader, i);
         }
-        Assert.True(watch.Elapsed < TimeSpan.FromSeconds(5));
-        Assert.Equal(20_000, count);
+        return new[] { read, edited - read, watch.Elapsed.TotalSeconds - edited };
     }
 }

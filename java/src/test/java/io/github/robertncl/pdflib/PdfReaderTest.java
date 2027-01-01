@@ -308,33 +308,54 @@ class PdfReaderTest {
 
     @Test
     void perPageCallsOnManyPagesAreQuick() {
-        // Each call used to copy the whole page list, so a loop over the pages took quadratic time.
+        // Each call used to copy the whole page list, so a loop over the pages took quadratic time: one
+        // file took many times as long as the same pages in 20 files. How fast the machine is does not matter.
+        byte[] part = emptyPages(1000);
+        long[] parts = new long[3];
+        for (int i = 0; i < 20; i++) {
+            long[] times = perPageCalls(part, 1000);
+            for (int k = 0; k < 3; k++) {
+                parts[k] += times[k];
+            }
+        }
+        long[] whole = perPageCalls(emptyPages(20_000), 20_000);
+        for (int k = 0; k < 3; k++) {
+            assertTrue(whole[k] < 3 * parts[k] + 400_000_000L, whole[k] + " ns for one file, " + parts[k] + " for 20");
+        }
+    }
+
+    private static byte[] emptyPages(int count) {
         PdfWriter writer = new PdfWriter();
         PdfReference pages = writer.reserve();
         PdfArray kids = new PdfArray();
-        for (int i = 0; i < 20_000; i++) {
+        for (int i = 0; i < count; i++) {
             kids.add(writer.add(new PdfDictionary().put("Type", new PdfName("Page")).put("Parent", pages)
                     .put("MediaBox", PdfArray.of(0, 0, 10, 10))));
         }
         writer.set(pages, new PdfDictionary().put("Type", new PdfName("Pages")).put("Kids", kids).put("Count", kids.size()));
-        byte[] data = writer.toBytes(writer.add(new PdfDictionary().put("Type", new PdfName("Catalog")).put("Pages", pages)), null);
-        long start = System.nanoTime();
+        return writer.toBytes(writer.add(new PdfDictionary().put("Type", new PdfName("Catalog")).put("Pages", pages)), null);
+    }
+
+    /** The nanoseconds that the reader, the editor and the assembler take for all pages, one by one. */
+    private static long[] perPageCalls(byte[] data, int count) {
         PdfReader reader = new PdfReader(data);
-        int count = reader.getPages().size();
+        assertEquals(count, reader.getPages().size());
+        long start = System.nanoTime();
         for (int i = 0; i < count; i++) {
             assertTrue(reader.getAnnotations(i).isEmpty());
             assertTrue(reader.getImages(i).isEmpty());
         }
         assertTrue(reader.getFields().isEmpty());
+        long read = System.nanoTime();
         Editor editor = new Editor(new PdfReader(data));
         for (int i = 0; i < count; i++) {
             editor.page(i);
         }
+        long edited = System.nanoTime();
         Assembler out = new Assembler();
         for (int i = 0; i < count; i++) {
             out.addPages(reader, i);
         }
-        assertTrue(System.nanoTime() - start < 5_000_000_000L);
-        assertEquals(20_000, count);
+        return new long[] {read - start, edited - read, System.nanoTime() - edited};
     }
 }
