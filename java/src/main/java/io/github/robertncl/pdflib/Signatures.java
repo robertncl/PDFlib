@@ -35,7 +35,7 @@ final class Signatures {
      * same here. A signature with a 2048-bit RSA key costs 300 and one on P-256 3,500, and each 10 MB of signed
      * bytes 5,000.
      */
-    private static final long MAX_CHECK_WORK = 10_000_000;
+    static final long MAX_CHECK_WORK = 10_000_000;
     private static final long PLACEHOLDER = 9_999_999_999L; // wide enough for any offset of a file written here
 
     private Signatures() {
@@ -135,7 +135,7 @@ final class Signatures {
                 && e.bitLength() <= (n.bitLength() <= 3072 ? 256 : 64);
     }
 
-    private static boolean rsaVerify(BigInteger n, BigInteger e, String digest, byte[] message, byte[] signature) {
+    static boolean rsaVerify(BigInteger n, BigInteger e, String digest, byte[] message, byte[] signature) {
         int size = (n.bitLength() + 7) / 8;
         if (!rsaSupported(n, e) || signature.length != size) {
             return false;
@@ -335,7 +335,7 @@ final class Signatures {
     }
 
     /** About how many microseconds a check with the key of {@code cert} takes in Python. */
-    private static long keyWork(CertificateInfo cert) {
+    static long keyWork(CertificateInfo cert) {
         if (cert != null && cert.ecCurve != null) {
             long bits = cert.ecCurve.n().bitLength();
             return bits * bits * bits / 5000;
@@ -693,6 +693,8 @@ final class Signatures {
     // -- time stamps -------------------------------------------------------------------------
 
     static final String SIGNATURE_TIME_STAMP = "1.2.840.113549.1.9.16.2.14"; // id-aa-signatureTimeStampToken
+    // What Adobe's programs keep with a signature (12.8.3.3.2).
+    private static final String REVOCATION_INFO = "1.2.840.113583.1.1.8";
     static final String TST_INFO = "1.2.840.113549.1.9.16.1.4"; // id-ct-TSTInfo
     private static final java.util.regex.Pattern GENERALIZED_TIME = java.util.regex.Pattern.compile(
             "(\\d{4})(\\d{2})(\\d{2})(\\d{2})(\\d{2})(\\d{2})(?:[.,](\\d{1,9}))?Z");
@@ -700,7 +702,7 @@ final class Signatures {
     /** A GeneralizedTime in UTC, as RFC 3161 writes it: YYYYMMDDHHMMSS[.f...]Z. */
     private static OffsetDateTime generalizedTime(Asn1.Node node) {
         java.util.regex.Matcher m = GENERALIZED_TIME.matcher(new String(node.content(), StandardCharsets.ISO_8859_1));
-        if (node.tag != 0x18 || !m.matches()) {
+        if (node.tag != 0x18 || !m.matches() || m.group(1).equals("0000")) {
             throw new Asn1.Asn1Exception("bad time");
         }
         String fraction = m.group(7) == null ? "0" : m.group(7);
@@ -712,6 +714,62 @@ final class Signatures {
         } catch (DateTimeException e) {
             throw new Asn1.Asn1Exception("bad time");
         }
+    }
+
+    /**
+     * A time as certificates have it (RFC 5280, 4.1.2.5): a UTCTime, whose years are from 1950 to 2049, or a
+     * GeneralizedTime; null if it is neither.
+     */
+    static OffsetDateTime certificateTime(Asn1.Node node) {
+        try {
+            if (node.tag == 0x17) {
+                byte[] content = node.content();
+                byte[] century = {'2', '0'};
+                if (content.length > 0 && (content[0] & 0xFF) >= '5') {
+                    century = new byte[] {'1', '9'};
+                }
+                return generalizedTime(Asn1.parse(Asn1.tlv(0x18, Asn1.concat(century, content))));
+            }
+            return generalizedTime(node);
+        } catch (Asn1.Asn1Exception e) {
+            return null;
+        }
+    }
+
+    /**
+     * The OCSP responses, and the revocation lists, that a signature itself has, in a signed attribute
+     * (12.8.3.3.2).
+     */
+    static List<List<byte[]>> optionalRevocation(PdfReader reader, SignatureInfo signature) {
+        List<List<byte[]>> found = List.of(new ArrayList<>(), new ArrayList<>());
+        for (Forms.Node node : Forms.fieldNodes(reader)) {
+            if (!node.name.equals(signature.name())
+                    || !(node.inherited.get("V") instanceof PdfDictionary value)) {
+                continue;
+            }
+            try {
+                Asn1.Node attributes = reader.resolve(value.get("Contents")) instanceof PdfString contents
+                        ? new SignedData(contents.getValue()).attributes : null;
+                if (attributes != null) {
+                    for (Asn1.Node attribute : attributes.children()) {
+                        if (!attribute.child(0, Asn1.OID).toOid().equals(REVOCATION_INFO)) {
+                            continue;
+                        }
+                        for (Asn1.Node part : attribute.child(1, Asn1.SET).child(0, Asn1.SEQUENCE).children()) {
+                            if (part.tag == 0xA0 || part.tag == 0xA1) {
+                                List<byte[]> items = part.child(0, Asn1.SEQUENCE).children().stream()
+                                        .map(Asn1.Node::raw).toList();
+                                found.get(part.tag == 0xA0 ? 1 : 0).addAll(items);
+                            }
+                        }
+                    }
+                }
+            } catch (Asn1.Asn1Exception | IndexOutOfBoundsException e) {
+                // what was found until there
+            }
+            break;
+        }
+        return found;
     }
 
     /** A time stamp token (a CMS SignedData of a TSTInfo, RFC 3161, 2.4.2), read. */

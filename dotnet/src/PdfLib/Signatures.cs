@@ -27,7 +27,7 @@ internal static class Signatures
     /// the same here. A signature with a 2048-bit RSA key costs 300 and one on P-256 3,500, and each 10 MB of
     /// signed bytes 5,000.
     /// </summary>
-    private const long MaxCheckWork = 10_000_000;
+    internal const long MaxCheckWork = 10_000_000;
 
     private const long Placeholder = 9_999_999_999L; // wide enough for any offset of a file written here
 
@@ -132,7 +132,7 @@ internal static class Signatures
     internal static bool RsaSupported(BigInteger n, BigInteger e) =>
         n.Sign > 0 && n.GetBitLength() <= MaxRsaBits && e >= 3 && e.GetBitLength() <= (n.GetBitLength() <= 3072 ? 256 : 64);
 
-    private static bool RsaVerify(BigInteger n, BigInteger e, string digest, byte[] message, byte[] signature)
+    internal static bool RsaVerify(BigInteger n, BigInteger e, string digest, byte[] message, byte[] signature)
     {
         int size = (int)((n.GetBitLength() + 7) / 8);
         if (!RsaSupported(n, e) || signature.Length != size)
@@ -357,7 +357,7 @@ internal static class Signatures
     }
 
     /// <summary>About how many microseconds a check with the key of <paramref name="cert"/> takes in Python.</summary>
-    private static long KeyWork(CertificateInfo? cert)
+    internal static long KeyWork(CertificateInfo? cert)
     {
         if (cert?.EcCurve is Ec.Curve curve)
         {
@@ -783,6 +783,7 @@ internal static class Signatures
     // -- time stamps -----------------------------------------------------------------------
 
     internal const string SignatureTimeStamp = "1.2.840.113549.1.9.16.2.14"; // id-aa-signatureTimeStampToken
+    private const string RevocationInfo = "1.2.840.113583.1.1.8"; // what Adobe's programs keep with a signature
     internal const string TstInfo = "1.2.840.113549.1.9.16.1.4"; // id-ct-TSTInfo
 
     private static readonly System.Text.RegularExpressions.Regex GeneralizedTimePattern = new(
@@ -807,6 +808,64 @@ internal static class Signatures
         {
             throw new Asn1.Asn1Exception("bad time");
         }
+    }
+
+    /// <summary>
+    /// A time as certificates have it (RFC 5280, 4.1.2.5): a UTCTime, whose years are from 1950 to 2049, or a
+    /// GeneralizedTime; null if it is neither.
+    /// </summary>
+    internal static DateTimeOffset? CertificateTime(Asn1.Node node)
+    {
+        try
+        {
+            if (node.Tag == 0x17)
+            {
+                byte[] content = node.Content;
+                string century = content.Length > 0 && content[0] >= '5' ? "19" : "20";
+                node = Asn1.Parse(Asn1.Tlv(0x18, Asn1.Concat(Encoding.ASCII.GetBytes(century), content)));
+            }
+            return GeneralizedTime(node);
+        }
+        catch (Asn1.Asn1Exception)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// The OCSP responses and revocation lists that a signature itself has, in a signed attribute (12.8.3.3.2).
+    /// </summary>
+    internal static (List<byte[]> OcspResponses, List<byte[]> Crls) OptionalRevocation(PdfReader reader, SignatureInfo signature)
+    {
+        var responses = new List<byte[]>();
+        var crls = new List<byte[]>();
+        PdfDictionary? value = Forms.FieldNodes(reader).Where(node => node.Name == signature.Name)
+            .Select(node => node.Get("V")).OfType<PdfDictionary>().FirstOrDefault();
+        try
+        {
+            Asn1.Node? attributes = reader.Resolve(value?.Get("Contents")) is PdfString contents
+                ? new SignedDataInfo(contents.Value.ToArray()).Attributes : null;
+            foreach (Asn1.Node attribute in attributes?.Children() ?? new List<Asn1.Node>())
+            {
+                if (attribute.Child(0, Asn1.Oid).ToOid() != RevocationInfo)
+                {
+                    continue;
+                }
+                foreach (Asn1.Node part in attribute.Child(1, Asn1.Set).Child(0, Asn1.Sequence).Children())
+                {
+                    if (part.Tag is 0xA0 or 0xA1)
+                    {
+                        (part.Tag == 0xA0 ? crls : responses).AddRange(
+                            part.Child(0, Asn1.Sequence).Children().Select(item => item.Raw));
+                    }
+                }
+            }
+        }
+        catch (Exception e) when (e is Asn1.Asn1Exception or ArgumentOutOfRangeException)
+        {
+            // what was found until there
+        }
+        return (responses, crls);
     }
 
     /// <summary>A time stamp token (a CMS SignedData of a TSTInfo, RFC 3161, 2.4.2), read.</summary>

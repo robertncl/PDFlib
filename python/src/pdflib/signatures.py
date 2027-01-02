@@ -10,9 +10,8 @@ attributes holding the content type, the message digest and the signing
 certificate (RFC 5035). The signing time is the dictionary's ``M`` entry.
 
 Reading checks that the signed bytes are unchanged and that the signature
-was made with the key of the certificate it names. It does not decide
-whether to trust that certificate: chains, revocation and time stamps are
-the application's business.
+was made with the key of the certificate it names. Whether that
+certificate deserves trust is for :mod:`pdflib.trust`.
 """
 
 from __future__ import annotations
@@ -45,6 +44,7 @@ _MESSAGE_DIGEST = "1.2.840.113549.1.9.4"
 _SIGNING_CERTIFICATE = "1.2.840.113549.1.9.16.2.12"
 _SIGNING_CERTIFICATE_V2 = "1.2.840.113549.1.9.16.2.47"
 _SIGNATURE_TIME_STAMP = "1.2.840.113549.1.9.16.2.14"  # id-aa-signatureTimeStampToken (RFC 3161, A)
+_REVOCATION_INFO = "1.2.840.113583.1.1.8"  # what Adobe's programs keep with a signature (12.8.3.3.2)
 _TST_INFO = "1.2.840.113549.1.9.16.1.4"  # id-ct-TSTInfo
 _RSA = "1.2.840.113549.1.1.1"
 _RSASSA_PSS = "1.2.840.113549.1.1.10"
@@ -147,6 +147,9 @@ class CertificateInfo:
     #: The subject's common name (CN), or "" if it has none.
     common_name: str
     serial_number: int
+    #: The time from which it is in force, and that until which it is; None if it does not say so readably.
+    not_before: datetime | None = field(compare=False)
+    not_after: datetime | None = field(compare=False)
     #: Where to ask whether the certificate is revoked (OCSP, RFC 6960), from its
     #: authority information access extension (RFC 5280, 4.2.2.1).
     ocsp_urls: tuple[str, ...] = field(repr=False, compare=False)
@@ -175,6 +178,7 @@ class CertificateInfo:
             i = 1 if fields and fields[0].tag == 0xA0 else 0  # [0] version, absent in version 1
             serial = tbs.child(i, asn1.INTEGER)
             issuer = tbs.child(i + 2, asn1.SEQUENCE)
+            validity = tbs.child(i + 3, asn1.SEQUENCE).children()
             subject = tbs.child(i + 4, asn1.SEQUENCE)
             spki = tbs.child(i + 5, asn1.SEQUENCE)
             rsa = ec = pss = None
@@ -215,7 +219,8 @@ class CertificateInfo:
             issuer_text, _ = _name(issuer)
             key_bits = spki.child(1, asn1.BIT_STRING).content[1:]
             return cls(der=der, subject=subject_text, issuer=issuer_text, common_name=common,
-                       serial_number=serial.to_int(), ocsp_urls=tuple(ocsp), crl_urls=tuple(crls),
+                       serial_number=serial.to_int(), not_before=certificate_time(validity[0]),
+                       not_after=certificate_time(validity[1]), ocsp_urls=tuple(ocsp), crl_urls=tuple(crls),
                        ca_issuers_urls=tuple(issuers), _issuer_raw=issuer.raw, _subject_raw=subject.raw,
                        _key_bits=key_bits, _serial_raw=serial.raw, _rsa=rsa, _ec=ec, _key_id=key_id,
                        _pss_only=key_algorithm == _RSASSA_PSS, _pss=pss)
@@ -251,6 +256,18 @@ class CertificateInfo:
                                 asn1.octets(_hash(key, issuer._key_bits)),
                                 self._serial_raw)
         return asn1.sequence(asn1.sequence(asn1.sequence(asn1.sequence(cert_id))))
+
+
+def certificate_time(node: Node) -> datetime | None:
+    """A time as certificates have it (RFC 5280, 4.1.2.5): a UTCTime, whose years are from 1950 to 2049, or a
+    GeneralizedTime."""
+    if node.tag == 0x17:
+        century = b"19" if node.content[:1] >= b"5" else b"20"
+        node = asn1.parse(asn1.tlv(0x18, century + node.content))
+    try:
+        return _generalized_time(node)
+    except Asn1Error:
+        return None
 
 
 def _uris(node: Node) -> list[str]:
@@ -764,6 +781,30 @@ def _transform(reader: "PdfReader", signature: PdfDictionary, method: str) -> Pd
     return None
 
 
+def _optional_revocation(reader: "PdfReader", signature: SignatureInfo) -> tuple[list[bytes], list[bytes]]:
+    """The OCSP responses and revocation lists that a signature itself has, in a signed attribute (12.8.3.3.2)."""
+    from .forms import _field_nodes
+
+    found: tuple[list[bytes], list[bytes]] = [], []
+    for node in _field_nodes(reader):
+        value = node.inherited.get("V")
+        if node.name != signature.name or not isinstance(value, PdfDictionary):
+            continue
+        contents = reader.resolve(value.get("Contents"))
+        try:
+            attributes = _SignedData(contents.value).attributes if isinstance(contents, PdfString) else None
+            for attribute in attributes.children() if attributes is not None else ():
+                if attribute.child(0, asn1.OID).to_oid() == _REVOCATION_INFO:
+                    for part in attribute.child(1, asn1.SET).child(0, asn1.SEQUENCE).children():
+                        if part.tag in (0xA0, 0xA1):
+                            items = [item.raw for item in part.child(0, asn1.SEQUENCE).children()]
+                            found[1 if part.tag == 0xA0 else 0].extend(items)
+        except (Asn1Error, IndexError):
+            pass
+        break
+    return found
+
+
 def signature_lock(reader: "PdfReader", signature: PdfDictionary) -> FieldLock | None:
     """The fields that a signature locks (the FieldMDP transform, 12.8.2.4)."""
     parameters = _transform(reader, signature, "FieldMDP")
@@ -815,7 +856,7 @@ class TimestampInfo:
     ``intact`` means the token is for the data it stamps (its message imprint
     matches); ``valid`` that it is intact and signed with the key of
     ``certificate``, the time stamp authority's. As for signatures, whether
-    that authority deserves trust is the application's business.
+    that authority deserves trust is for :meth:`~pdflib.PdfReader.check_trust`.
     """
 
     time: datetime | None

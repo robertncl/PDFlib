@@ -24,6 +24,7 @@ from .filters import decode as decode_filters
 from .images import Image, ImageFormatError
 from .fonts import STANDARD_FONTS, StandardFont, standard_font
 from .truetype import FontFormatError, TrueTypeFont
+from .trust import Revocation, TrustInfo
 from .objects import (
     FALSE,
     NULL,
@@ -113,6 +114,8 @@ __all__ = [
     "Certification",
     "TimestampAuthority",
     "TimestampInfo",
+    "Revocation",
+    "TrustInfo",
     "ValidationData",
     "CertificateKey",
     "FieldWidget",

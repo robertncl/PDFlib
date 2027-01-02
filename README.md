@@ -32,7 +32,7 @@ same calls produce byte-identical files in every language.
 | Moving, deleting, adding and copying pages of an existing document; inserting pages of others | ✅ | ✅ | ✅ |
 | Editing encrypted files (same passwords, permissions enforced) | ✅ | ✅ | ✅ |
 | Redaction: text, images, paths, forms, patterns, soft masks, gradients and annotations removed from areas of a page | ✅ | ✅ | ✅ |
-| Digital signatures: sign (PAdES B-B; RSA PKCS #1 v1.5, RSA-PSS, or ECDSA on P-256/P-384/P-521) and verify; RFC 3161 time stamps on signatures (B-T) and documents; validation data in a DSS (B-LT, B-LTA); certification (DocMDP) and locked fields (FieldMDP); what changed after signing | ✅ | ✅ | ✅ |
+| Digital signatures: sign (PAdES B-B; RSA PKCS #1 v1.5, RSA-PSS, or ECDSA on P-256/P-384/P-521) and verify; RFC 3161 time stamps on signatures (B-T) and documents; validation data in a DSS (B-LT, B-LTA); certification (DocMDP) and locked fields (FieldMDP); what changed after signing; trust in certificates: chains, OCSP and CRLs | ✅ | ✅ | ✅ |
 | Tables: wrapped cells, column and row spans, repeated headers, page breaks, rows split across pages | ✅ | ✅ | ✅ |
 | Barcodes: EAN-13, EAN-8, UPC-A, UPC-E (with add-ons), Code 128, GS1-128, Code 39, Interleaved 2 of 5, Codabar, QR Code, Data Matrix, GS1 DataMatrix, PDF417 | ✅ | ✅ | ✅ |
 | Text extraction from Chinese, Japanese and Korean fonts without ToUnicode: Adobe's CMaps and character collections | ✅ | ✅ | ✅ |
@@ -1650,8 +1650,8 @@ or a key service and use `Signer.external`.
 - the signature must match the signer's certificate (`valid`);
 - `covers_document` is false if anything was appended after signing.
 
-`problem` says why a signature is not valid. Whether to trust the certificate is the application's
-business: chains and revocation are not checked. A signature that names its signing certificate, as
+`problem` says why a signature is not valid. A valid signature can still be anyone's: whether its
+certificate deserves trust is another question, for `check_trust` ([below](#trust-in-certificates)). A signature that names its signing certificate, as
 PAdES ones do, must name the one it carries. `digest` says what hashed the signed bytes, so an
 application can refuse the old SHA-1. Not yet: encrypted private keys.
 
@@ -1790,8 +1790,8 @@ Reading, `signature.timestamp` is the time stamp of a signature, and for a docum
 stamp (`sub_filter == "ETSI.RFC3161"`) the time stamp itself, whose time is also the
 `signing_time`. It is a `TimestampInfo`: `time` (UTC), `authority` (the common name of the
 authority's certificate), `policy`, `serial_number`, `digest`, `intact` (the token is for that
-data), `valid` (and its signature matches its certificate) and `problem`. As for signers,
-trusting the authority is up to the application. The tests run OpenSSL (`openssl ts -reply`)
+data), `valid` (and its signature matches its certificate) and `problem`. Whether to
+trust the authority is a question for `check_trust`, as with signers. The tests run OpenSSL (`openssl ts -reply`)
 as the authority and check the tokens in pdflib's files with `openssl ts -verify`; recorded
 answers (`testdata/signing/make_timestamps.py`) make the stamped files byte-identical in all
 three languages.
@@ -1829,8 +1829,7 @@ Java: `cert.ocspUrls()`, `cert.ocspRequest(issuer)`, `editor.addValidationData(c
 
 `add_validation_data` checks that each item is what it claims to be (a certificate, a
 *successful* OCSP response, a CRL) but not what it says: whether the response is signed by
-someone you trust, says "good" and is fresh is for the application or the verifier to
-judge. It keeps what the DSS holds and adds each item once. Adding validation data needs
+someone you trust, says "good" and is fresh is what `check_trust` finds. It keeps what the DSS holds and adds each item once. Adding validation data needs
 the "fill forms" or "annotate" permission in an encrypted document, as signing does; the
 items are encrypted like every other new object. Reading caps each DSS array at 4096
 entries and decodes a stream once however often it is listed. Per-signature VRI
@@ -1838,6 +1837,55 @@ dictionaries are not written: PAdES does not require them, and verifiers look in
 arrays. The test files come from OpenSSL (`testdata/signing/make_ltv.sh`): a CA, a signer
 whose certificate names an OCSP responder, a CRL and a CA issuer, OpenSSL's own OCSP request
 for it (pdflib's is byte-identical) and its responder's answer.
+
+### Trust in certificates
+
+`valid` says that a signature was made with the key of the certificate that it carries. Anyone can
+make a certificate with any name, so the next question is whether someone you trust vouches for it:
+
+```python
+reader = PdfReader("contract-ltv.pdf")
+[signature] = [s for s in reader.signatures() if s.sub_filter != "ETSI.RFC3161"]
+trust = reader.check_trust(signature, open("roots.pem").read())   # the authorities that you trust
+
+trust.trusted            # False: see trust.problem
+trust.chain              # from the signer's certificate to the trusted one
+trust.time, trust.proven # the time that counts, and whether a trusted time stamp shows it
+trust.revocation         # Revocation.GOOD, REVOKED or UNKNOWN
+for cert in trust.unchecked:                 # not known to be good: ask, and check again
+    cert.ocsp_urls, cert.crl_urls
+```
+
+Java: `reader.checkTrust(signature, TrustOptions.ofPem(roots).ocspResponses(List.of(answer)))`. .NET:
+`reader.CheckTrust(signature, new TrustOptions(roots) { OcspResponses = new[] { answer } })`. In Python,
+`certificates`, `ocsp_responses`, `crls`, `time` and `allow_sha1` are arguments.
+
+- **You choose whom to trust.** The library has no list of authorities. Each certificate that you give is
+  trusted as it is, whatever its dates and limits, as RFC 5280 has it; give a root, an authority
+  below it, or the signer's own certificate.
+- **The chain** (RFC 5280, 6) is made of the certificates in the signature, in the document's security store
+  and those that you give. Each must be signed by the next, in force, and allowed to do what it does:
+  authorities issue certificates, with no more below them than they may have, signers sign, and time
+  stamp authorities stamp.
+- **The time** is the present, or the one you give, unless a time stamp shows that the signature is older. Its
+  authority must lead to a certificate that you trust too. So a signature outlives its certificate, and the
+  time stamp of one that was archived is checked as of the document time stamp after it. `timestamp_problem` says
+  why one was not used.
+- **Revocation** is read from the OCSP responses and lists in the signature (also Adobe's attribute for them),
+  in the security store, and those that you give. Each must be signed by the issuer, or for OCSP by
+  one that the issuer has given that task, and be recent enough for the time that counts. A certificate that was
+  revoked before then is not trusted. **If nothing is at hand, `trusted` can still be true**, and
+  `revocation` is `UNKNOWN`: if you need proof, ask for `GOOD`. For a time stamp authority it is only checked that
+  it is not known to have been revoked.
+- SHA-1 does not count, in certificates, answers and signatures, unless `allow_sha1` is set.
+
+The library never opens a connection: you fetch what is missing. Limits: a chain has up to 10 certificates, and a
+check stops after about 10 seconds of work, with a problem and no trust. Certificates with name constraints are
+refused, except those that you trust, and policies are not looked at. Lists of changes (delta CRLs) and those
+by others than the issuer are left out, and a certificate that was on hold counts as revoked. This is not a
+validation by the letter of ETSI EN 319 102-1, nor a check against the EU's trusted lists.
+The test certificates and cases are in `testdata/trust.txt` (`testdata/signing/make_trust.py`, with the
+`cryptography` package).
 
 ## Merging and splitting
 

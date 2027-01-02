@@ -9,8 +9,8 @@ import java.util.List;
  *
  * <p>{@code intact} means the token is for the data it stamps (its message imprint matches);
  * {@code valid} that it is intact and signed with the key of {@code certificate}, the time stamp
- * authority's. As for signatures, whether that authority deserves trust is the application's
- * business.
+ * authority's. As for signatures, whether that authority deserves trust is for
+ * {@link PdfReader#checkTrust}.
  *
  * @param time the time the authority stamped, in UTC, or null if the token cannot be read
  * @param authority the common name of the authority's certificate (or its subject), "" if unknown

@@ -563,6 +563,18 @@ public final class PdfReader {
         return Versions.changesSince(this, signature);
     }
 
+    /**
+     * Whether the certificate of {@code signature}, one of {@link #getSignatures()}, leads to one that the application
+     * trusts, and whether one on the way was revoked: see {@link TrustInfo}.
+     *
+     * <p>Used are the certificates, OCSP responses and revocation lists in the signature and in the document's security
+     * store, and those of {@code options}. The time is the present, or that of {@code options}; a time stamp whose
+     * authority leads to a trusted certificate too shows that the signature is older.
+     */
+    public TrustInfo checkTrust(SignatureInfo signature, TrustOptions options) {
+        return Trust.check(this, signature, options);
+    }
+
     /** The version of the document that the first {@code length} bytes of the file are, opened as this one is. */
     PdfReader version(long length) {
         return new PdfReader(Arrays.copyOf(data, (int) length), security != null ? (Object) security : "");

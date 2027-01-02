@@ -47,7 +47,8 @@ if TYPE_CHECKING:
     from .annotations import Annotation
     from .layers import LayerInfo
     from .forms import FormField
-    from .signatures import SignatureInfo
+    from .signatures import CertificateInfo, SignatureInfo
+    from .trust import TrustInfo
     from .changes import DocumentChange
 
 __all__ = ["PdfReader"]
@@ -348,6 +349,22 @@ class PdfReader:
         from .changes import changes_since
 
         return changes_since(self, signature)
+
+    def check_trust(self, signature: "SignatureInfo", anchors: "bytes | str | Sequence[bytes]", *,
+                    certificates: "Sequence[bytes | CertificateInfo]" = (), ocsp_responses: "Sequence[bytes]" = (),
+                    crls: "Sequence[bytes]" = (), time: "datetime | None" = None,
+                    allow_sha1: bool = False) -> "TrustInfo":
+        """Whether the certificate of ``signature``, one of :meth:`signatures`, leads to one of ``anchors``,
+        the certificates that the application trusts (PEM text or DER bytes, or several of them), and whether
+        one on the way was revoked: see :class:`~pdflib.trust.TrustInfo`.
+
+        Used are the certificates, OCSP responses and revocation lists in the signature and in the document's
+        security store, and those given here. ``time`` is the present by default; a time stamp whose
+        authority leads to one of ``anchors`` too shows that the signature is older. Certificates and
+        answers that are signed with SHA-1 count only with ``allow_sha1``, for old documents."""
+        from .trust import check_trust
+
+        return check_trust(self, signature, anchors, certificates, ocsp_responses, crls, time, allow_sha1)
 
     def _version_of(self, length: int) -> "PdfReader":
         """The version of the document that the first ``length`` bytes of the file are, opened as this one is."""

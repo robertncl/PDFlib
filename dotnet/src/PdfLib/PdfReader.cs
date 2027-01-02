@@ -515,6 +515,22 @@ public sealed class PdfReader
         return Versions.ChangesSince(this, signature);
     }
 
+    /// <summary>
+    /// Whether the certificate of <paramref name="signature"/>, one of <see cref="GetSignatures"/>, leads to one that
+    /// the application trusts, and whether one on the way was revoked: see <see cref="TrustInfo"/>.
+    /// </summary>
+    /// <remarks>
+    /// Used are the certificates, OCSP responses and revocation lists in the signature and in the document's security
+    /// store, and those of <paramref name="options"/>. The time is the present, or that of the options; a time stamp
+    /// whose authority leads to a trusted certificate too shows that the signature is older.
+    /// </remarks>
+    public TrustInfo CheckTrust(SignatureInfo signature, TrustOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(signature);
+        ArgumentNullException.ThrowIfNull(options);
+        return Trust.Check(this, signature, options);
+    }
+
     /// <summary>The version of the document that the first bytes of the file are, opened as this one is.</summary>
     internal PdfReader VersionOf(long length) => new(_data[..(int)length], (object?)_security ?? "", 0);
 
