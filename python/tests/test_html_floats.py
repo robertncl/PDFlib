@@ -9,8 +9,8 @@ from pdflib import Document, PdfReader, TrueTypeFont
 DATA = Path(__file__).resolve().parents[2] / "testdata"
 
 # testdata/floats.html laid out the same way in the Java and .NET suites.
-FLOATS_SHA256 = "281707ea72834b588ec4f2a726b7ec437ec86eb428627dccd420c192397c4762"
-FLOATS_TAGGED_SHA256 = "9b3f779225fcdc880dd6b0d0646b4783acb63c796b9a122ce16e9d033edcddd2"
+FLOATS_SHA256 = "b30c7ecffba5a45074a4f67b110be91432c0260d0bb63f9749dcdfe93176f755"
+FLOATS_TAGGED_SHA256 = "41ffc1706ceae8ef3dd96a4c9b19270fe8b6d40506b1d4c0f250fc6d8bf7cd2b"
 IMAGE = '<img src="gray.jpg" width="80" height="80" alt="" style="float: left">'  # 60 by 60 points
 
 
@@ -102,7 +102,7 @@ def test_drawn_over_backgrounds():
     page = doc.add_html('<div style="background: #00f"><div style="float: left; background: #f00">x</div>'
                         "<p>a</p><p>b</p></div>", width=300, height=300, margin=50)
     data = page.content.data
-    assert data[:data.index(b"1 0 0 rg")].count(b"0 0 1 rg") == 2  # the strips beside it
+    assert data[:data.index(b"1 0 0 rg")].count(b"0 0 1 rg") == 1
 
 
 def test_tagged():

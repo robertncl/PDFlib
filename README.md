@@ -49,7 +49,7 @@ same calls produce byte-identical files in every language.
 | Scripts written in syllables: Devanagari and the other scripts of India, Sinhala, Khmer, Myanmar, Thai and Lao | ✅ | ✅ | ✅ |
 | Object streams and cross-reference streams on output | ✅ | ✅ | ✅ |
 | Image extraction (JPEG and JPEG 2000 as they are, others as PNG); CCITT fax, JPEG, JPEG 2000 and JBIG2 decoding | ✅ | ✅ | ✅ |
-| HTML and CSS to PDF (basic: blocks, inline styles, lists, tables, images, links, floats, flex) | ✅ | ✅ | ✅ |
+| HTML and CSS to PDF (basic: blocks, inline styles, lists, tables, images, links, borders, floats, flex) | ✅ | ✅ | ✅ |
 | Page labels, page boxes and rotation, page layout and mode, viewer preferences | ✅ | ✅ | ✅ |
 | File attachments (embedded files; PDF/A-3 associated files) | ✅ | ✅ | ✅ |
 | Vector graphics: paths, circles, ellipses, polygons, rounded rectangles, dashes, caps, joins; gray, RGB, CMYK, spot, Lab and ICC colors; opacity, blend modes and soft masks; transforms; clipping; linear and radial gradients; tiling and gradient patterns | ✅ | ✅ | ✅ |
@@ -651,6 +651,13 @@ returns the last one. The three languages write the same bytes. What it does:
 - **Blocks.** `p`, `div` and the sectioning elements, `h1`–`h6`, `blockquote`, `pre`, `hr`, `ul`,
   `ol` (with `start`, `type` and `value`), `dl` and `table`. Vertical margins collapse as in CSS.
   `page-break-before`/`-after` (or `break-before`/`-after`) start new pages.
+- **Boxes.** Blocks have borders (`solid`, `double`, `dashed`, `dotted`; `groove`, `ridge`, `inset` and
+  `outset` are drawn as `solid`), rounded corners, padding and backgrounds, each side as it likes, and
+  `width`, `min-width`, `max-width`, `height` and `min-height`; automatic margins center them. Where a
+  page ends inside a box, its sides go on on the next page, and its lower edge is at its end. A box
+  grows with its content, whatever its `height`, and never reaches out of the page. Colors that let
+  something through (`rgba(0, 0, 0, .1)`, `#0001`) look as they do on white. `hr` can have a
+  border, a height and a color, too.
 - **Inline text.** Fonts, sizes, bold, italic, colors, underline, line-through, background colors,
   `sub`, `sup` and `br`. Lines break at spaces; a word longer than a line breaks between letters.
   `text-align: justify` stretches the spaces of every line but the last one.
@@ -681,13 +688,14 @@ returns the last one. The three languages write the same bytes. What it does:
 CSS properties: `display` (none, block, inline, list-item, flex), `color`, `background-color`,
 `font-family`, `font-size`, `font-weight`, `font-style`, `text-align` (left, center, right, start,
 end, and justify, but not in table cells), `direction`, `unicode-bidi`,
-`text-decoration`, `line-height`, `white-space` (pre or not), `margin`, `padding` (added to the
-margin; also `-inline-start` and `-inline-end`), `vertical-align` (sub, super), `list-style-type`, `width` and `height` (images and
-tables; `width` also on floats and in flex containers), `float`, `clear`, `overflow`, `box-sizing` (on floats and
-in flex containers), `border` (on tables: borders drawn or not), and for flex containers and what is in
-them `flex-direction`, `flex-wrap`, `flex-flow`, `justify-content`, `align-items`, `align-self` (`baseline`
-is as `start`), `gap`, `row-gap`, `column-gap`, `flex`, `flex-grow`, `flex-shrink`, `flex-basis`, `order`,
-`min-width` and `max-width` (lengths, not percentages).
+`text-decoration`, `line-height`, `white-space` (pre or not), `margin`, `padding`, `border` with
+`border-width`, `-style`, `-color` and those of each side (these, `margin` and `padding` also as
+`-inline-start` and `-inline-end`), `border-radius` and that of each corner, `vertical-align` (sub, super),
+`list-style-type`, `width`, `min-width`, `max-width`, `height`, `min-height` (percentages only for `width`),
+`box-sizing`, `float`, `clear`, `overflow`, and for flex containers and what is in them `flex-direction`,
+`flex-wrap`, `flex-flow`, `justify-content`, `align-items`, `align-self` (`baseline` is as `start`), `gap`,
+`row-gap`, `column-gap`, `flex`, `flex-grow`, `flex-shrink`, `flex-basis` and `order`. On tables, `border`
+says only whether borders are drawn.
 
 Font families are `Helvetica`, `Times` and `Courier` (with `sans-serif`, `serif`, `monospace`,
 `Arial`, `Georgia` and other common names mapped to them), or TrueType families you give. The
@@ -702,10 +710,11 @@ every shorter row, and header rows repeat on every page. A document whose tables
 about a million cells that are not in its markup is refused, too. Every cell in the markup allows two
 more, so a long table has room for its headers.
 
-Not supported: positioning, grid layout, `inline-flex`, `align-content`, borders and padding drawn as boxes,
-rich text inside table cells (each cell is plain text in one style),
-backgrounds behind tables, scripts, forms, and CSS selectors beyond the simple ones above. A table
-row taller than a page is split between pages, as `add_table` does.
+Not supported: positioning, grid layout, `inline-flex`, `align-content`, borders and padding of
+inline elements and of images inside text, rich text inside table cells (each cell is plain text in
+one style), the borders, padding and background of a table as CSS has them, shadows, background
+images, scripts, forms, and CSS selectors beyond the simple ones above. A table row taller than a
+page is split between pages, as `add_table` does.
 
 ## SVG
 

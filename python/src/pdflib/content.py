@@ -27,6 +27,14 @@ class ContentBuilder:
     def data(self) -> bytes:
         return bytes(self._out)
 
+    @property
+    def _size(self) -> int:
+        return len(self._out)
+
+    def _insert(self, at: int, data: bytes) -> None:
+        """Put whole operators before those from byte ``at`` on."""
+        self._out[at:at] = data
+
     def _op(self, operator: bytes, *operands: float) -> "ContentBuilder":
         for operand in operands:
             self._out += _num(operand) + b" "

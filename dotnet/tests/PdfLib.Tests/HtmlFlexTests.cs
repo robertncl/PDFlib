@@ -9,8 +9,8 @@ namespace PdfLib.Tests;
 public class HtmlFlexTests
 {
     /// <summary>testdata/flex.html laid out the same way in the Python and Java suites.</summary>
-    private const string FlexSha256 = "f629763ccbd225bd68c13990cb2d05ee547affface51a65b89eb52587005548d";
-    private const string FlexTaggedSha256 = "71ddebb08852e29bd25f68272b806618dc086640e0b733518d36e461d353c967";
+    private const string FlexSha256 = "6e14643dec96d15c8e7b00749da3a07ed150d665752af611095f42a582d912eb";
+    private const string FlexTaggedSha256 = "ef00b90407c744dc69d73796441cb59057d14858bc4ecb3cb76c2b69645e7446";
 
     private static readonly string Data = Path.GetDirectoryName(TestData("flex.html"))!;
 

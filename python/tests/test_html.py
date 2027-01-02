@@ -13,8 +13,8 @@ from pdflib.html import _color, _decode, _length, _parse, _Rule, _stylesheet
 DATA = Path(__file__).resolve().parents[2] / "testdata"
 
 # testdata/sample.html laid out the same way in the Java and .NET suites.
-HTML_SHA256 = "eac13f20b0f3de3d68906e83c3e22c90a9bcb7388d0c817649bd56143070eb55"
-HTML_TAGGED_SHA256 = "c4d27e1ca7f5393c284f50655e20b88ed781a34c74d1b7c7a1413d9073246f61"
+HTML_SHA256 = "4ec68202dc4084bc2644c467f2365360b9362adfbea07ca5d52c541c85c64078"
+HTML_TAGGED_SHA256 = "74649f5f16a0586b956a87741b44a10331020a13947d8006160f8368dfcc36c3"
 
 
 def sample(tagged: bool = False) -> bytes:

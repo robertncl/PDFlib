@@ -1,0 +1,57 @@
+<!DOCTYPE html>
+<html><head><title>Boxes</title><style>
+p { margin: 8pt 0 }
+.plain { background: #eef }
+.box { border: 3px solid #336; padding: 8px }
+.card { border: 1px solid #ccc; border-left: 7px solid #06c; padding: 11px 16px; margin: 13px 0; background: #f6f9ff }
+.round { border: 4px solid #c33; border-radius: 13px; padding: 11px; background: #fee }
+.kinds { border: solid; border-width: 3px 5px 8px 11px; border-color: red green blue orange; padding: 8px; margin: 8px 0 }
+</style></head><body>
+<h1 style="border-bottom: 2px solid #06c; padding-bottom: 4px">Boxes</h1>
+<div class="plain"><p>Margins go through a background.</p></div>
+<div class="box"><p>They stay inside a border.</p><p>Second</p></div>
+<div class="card">A card<div class="box plain">with a <b>box</b> in it</div>and more</div>
+<div class="round">Round corners</div>
+<div style="margin: 13px auto; width: 200px; border: 5px double green; padding: 7px">in the middle</div>
+<div style="margin-left: auto; max-width: 267px; border: 4px dashed orange; padding: 7px">at the right</div>
+<div style="width: 50%; box-sizing: border-box; border: 4px dotted #333; padding: 7px; height: 53px">half</div>
+<div class="kinds">four kinds</div>
+<div class="kinds" style="border-radius: 16px 0 27px/11px">four kinds, round</div>
+<div class="kinds" style="border-style: double; border-width: 10px; border-radius: 20px">four kinds, double</div>
+<div style="border: 6px solid #00f; border-top: 0; border-radius: 16px; padding: 8px; margin: 8px 0">no top</div>
+<div style="border: 6px dotted #a0a; border-radius: 30px; padding: 8px; margin: 8px 0">dots all around</div>
+<div style="border: 4px dashed #a0a; border-bottom-right-radius: 50%; padding: 8px">dashes</div>
+<div style="width: 0; height: 0; border: 13px solid transparent; border-bottom-color: #c0c; margin: 8px 0"></div>
+<hr><hr style="border: 0; border-top: 3px dashed #999"><hr style="height: 4px; border: none; background: #0a0; width: 50%">
+<ul class="box"><li>one</li><li style="border-bottom: thin solid red">two</li></ul>
+<div style="overflow: hidden; background: #efe"><p>A block of its own holds its margins</p></div>
+<div style="display: flex; gap: 8px; border: 1px solid #888; padding: 5px; margin: 8px 0"><div class="box" style="flex: 1">one</div>
+<div class="round" style="flex: 2">two<br>lines</div><div style="border: 1px solid; width: 80px">eighty</div></div>
+<div style="background: rgba(0, 0, 0, .1)"><div style="float: left; border: 3px solid red; padding: 4px; margin: 3px;
+width: 53px">float</div>Text beside the float, on gray<div style="clear: both"></div></div>
+<blockquote style="border-left: 4px solid #999; padding-left: 11px; margin: 11px 0">quoted</blockquote>
+<div style="min-height: 40px; background: #ffd; border: 1px solid #cc0; border-radius: 50%; width: 107px; text-align: center;
+padding: 11px">oval</div>
+<div dir="rtl" style="width: 200px; border-inline-start: 4px solid red; padding: 4px; background: #eee">from the right</div>
+<div class="round" style="margin-top: 8px"><p>The quick brown fox jumps over the lazy dog, and nobody in the village was surprised. The quick brown fox jumps over the lazy dog, and nobody in the village was surprised. The quick brown fox jumps over the lazy dog, and nobody in the village was surprised. The quick brown fox jumps over the lazy dog, and nobody in the village was surprised. The quick brown fox jumps over the lazy dog, and nobody in the village was surprised. The quick brown fox jumps over the lazy dog, and nobody in the village was surprised. The quick brown fox jumps over the lazy dog, and nobody in the village was surprised. The quick brown fox jumps over the lazy dog, and nobody in the village was surprised. The quick brown fox jumps over the lazy dog, and nobody in the village was surprised. The quick brown fox jumps over the lazy dog, and nobody in the village was surprised.</p>
+<div class="box" style="background: #eee">The quick brown fox jumps over the lazy dog, and nobody in the village was surprised. The quick brown fox jumps over the lazy dog, and nobody in the village was surprised. The quick brown fox jumps over the lazy dog, and nobody in the village was surprised. The quick brown fox jumps over the lazy dog, and nobody in the village was surprised. The quick brown fox jumps over the lazy dog, and nobody in the village was surprised. The quick brown fox jumps over the lazy dog, and nobody in the village was surprised. The quick brown fox jumps over the lazy dog, and nobody in the village was surprised. The quick brown fox jumps over the lazy dog, and nobody in the village was surprised. The quick brown fox jumps over the lazy dog, and nobody in the village was surprised. The quick brown fox jumps over the lazy dog, and nobody in the village was surprised. The quick brown fox jumps over the lazy dog, and nobody in the village was surprised. The quick brown fox jumps over the lazy dog, and nobody in the village was surprised. The quick brown fox jumps over the lazy dog, and nobody in the village was surprised. The quick brown fox jumps over the lazy dog, and nobody in the village was surprised. The quick brown fox jumps over the lazy dog, and nobody in the village was surprised. The quick brown fox jumps over the lazy dog, and nobody in the village was surprised. The quick brown fox jumps over the lazy dog, and nobody in the village was surprised. The quick brown fox jumps over the lazy dog, and nobody in the village was surprised. The quick brown fox jumps over the lazy dog, and nobody in the village was surprised. The quick brown fox jumps over the lazy dog, and nobody in the village was surprised. The quick brown fox jumps over the lazy dog, and nobody in the village was surprised. The quick brown fox jumps over the lazy dog, and nobody in the village was surprised.</div>
+<ul style="border-left: 4px solid #0a0"><li>item 1</li>
+<li>item 2</li>
+<li>item 3</li>
+<li>item 4</li>
+<li>item 5</li>
+<li>item 6</li>
+<li>item 7</li>
+<li>item 8</li>
+<li>item 9</li>
+<li>item 10</li>
+<li>item 11</li>
+<li>item 12</li>
+<li>item 13</li>
+<li>item 14</li>
+</ul>
+<div style="display: flex; gap: 8px; border: 2px dashed #555; padding: 4px"><div style="flex: 1; background: #ffd;
+border: 1px solid #aa0">The quick brown fox jumps over the lazy dog, and nobody in the village was surprised. The quick brown fox jumps over the lazy dog, and nobody in the village was surprised. The quick brown fox jumps over the lazy dog, and nobody in the village was surprised. The quick brown fox jumps over the lazy dog, and nobody in the village was surprised. The quick brown fox jumps over the lazy dog, and nobody in the village was surprised. The quick brown fox jumps over the lazy dog, and nobody in the village was surprised. The quick brown fox jumps over the lazy dog, and nobody in the village was surprised. The quick brown fox jumps over the lazy dog, and nobody in the village was surprised. The quick brown fox jumps over the lazy dog, and nobody in the village was surprised. The quick brown fox jumps over the lazy dog, and nobody in the village was surprised. The quick brown fox jumps over the lazy dog, and nobody in the village was surprised. The quick brown fox jumps over the lazy dog, and nobody in the village was surprised. The quick brown fox jumps over the lazy dog, and nobody in the village was surprised. The quick brown fox jumps over the lazy dog, and nobody in the village was surprised. The quick brown fox jumps over the lazy dog, and nobody in the village was surprised. The quick brown fox jumps over the lazy dog, and nobody in the village was surprised.</div><div style="flex: 1; background: #dff">The quick brown fox jumps over the lazy dog, and nobody in the village was surprised. The quick brown fox jumps over the lazy dog, and nobody in the village was surprised. The quick brown fox jumps over the lazy dog, and nobody in the village was surprised. The quick brown fox jumps over the lazy dog, and nobody in the village was surprised. The quick brown fox jumps over the lazy dog, and nobody in the village was surprised. The quick brown fox jumps over the lazy dog, and nobody in the village was surprised.</div></div>
+<table border="1"><tr><td>a table</td><td>in a box</td></tr></table></div>
+<p>After the box</p>
+</body></html>

@@ -7,7 +7,8 @@ document out on pages:
 
 - blocks: ``p``, ``div`` and the other sectioning elements, ``h1``–``h6``,
   ``blockquote``, ``pre``, ``hr``, lists (``ul``, ``ol``, ``li``, ``dl``) and
-  tables, with vertical margins that collapse as in CSS;
+  tables, with vertical margins that collapse as in CSS, and with borders,
+  rounded corners, padding and backgrounds;
 - inline text: fonts, sizes, bold, italic, colors, underline, line-through,
   background colors, ``sub`` and ``sup``, ``br``, and links (``a href``) to
   web addresses or to ``#id`` anchors in the document;
@@ -22,21 +23,22 @@ are skipped. Supported properties: ``display`` (none, block, inline,
 list-item, flex), ``color``, ``background-color``, ``font-family``, ``font-size``,
 ``font-weight``, ``font-style``, ``text-align`` (left, center, right; and
 justify, but not in table cells), ``text-decoration``, ``line-height``, ``white-space`` (pre or not),
-``margin``, ``padding`` (added to the margin), ``page-break-before`` and
+``margin``, ``padding``, ``border`` and its parts, ``border-radius``,
+``page-break-before`` and
 ``-after`` (and ``break-before``, ``break-after``), ``vertical-align`` (sub,
-super), ``list-style-type``, ``width`` and ``height`` (images, tables) and
-``border`` (tables: drawn or not), ``direction``, ``unicode-bidi`` and the
+super), ``list-style-type``, ``width``, ``height``, ``min-width``, ``max-width``,
+``min-height``, ``direction``, ``unicode-bidi`` and the
 ``-inline-start`` and ``-inline-end`` margins and paddings,
-``float``, ``clear``, ``overflow`` and ``box-sizing`` (floats), and for flex
+``float``, ``clear``, ``overflow`` and ``box-sizing``, and for flex
 containers ``flex-direction``, ``flex-wrap``, ``flex-flow``,
 ``justify-content``, ``align-items``, ``align-self``, ``gap``, ``row-gap``,
-``column-gap``, ``flex``, ``flex-grow``, ``flex-shrink``, ``flex-basis``,
-``order``, ``min-width`` and ``max-width``.
+``column-gap``, ``flex``, ``flex-grow``, ``flex-shrink``, ``flex-basis`` and
+``order``.
 
 Text is ordered as in browsers: from left to right unless the ``dir``
 attribute or ``direction`` says otherwise; ``bdi`` and ``bdo`` work too.
 
-Not supported: positioning, grid layout, borders and padding as boxes, rich
+Not supported: positioning, grid layout, borders of inline elements, rich
 text inside table cells (each cell is plain text in one style), and fetching anything over a network.
 """
 
@@ -56,7 +58,7 @@ from .errors import PdfError
 from .fonts import StandardFont, standard_font
 from ._shaping import Paragraph, TextLine, has
 from .images import Image
-from .structure import _Element, begin, begin_part, end, tagging
+from .structure import _Element, begin, begin_part, end, marked, tagging
 from .tables import Cell, Table, _Work
 from .truetype import TrueTypeFont
 
@@ -420,6 +422,18 @@ def _split(text: str) -> list[str]:
     return out
 
 
+def _values(text: str) -> list[str]:
+    """Split a CSS value at whitespace, but not inside parentheses."""
+    out: list[list[str]] = []
+    depth = 0
+    for word in _split(text):
+        if depth == 0:
+            out.append([])
+        out[-1].append(word)
+        depth = max(0, depth + word.count("(") - word.count(")"))
+    return [" ".join(words) for words in out]
+
+
 def _declarations(text: str) -> list[tuple[str, str]]:
     out: list[tuple[str, str]] = []
     for item in text.split(";"):
@@ -521,7 +535,7 @@ blockquote, figure { margin-left: 30pt; margin-right: 30pt }
 dd { margin-inline-start: 30pt }
 pre, code, kbd, samp, tt { font-family: monospace }
 pre { white-space: pre }
-hr { margin-top: 0.5em; margin-bottom: 0.5em }
+hr { margin: 0.5em auto }
 i, em, cite, var, dfn, address { font-style: italic }
 u, ins { text-decoration: underline }
 s, strike, del { text-decoration: line-through }
@@ -570,9 +584,10 @@ def _color(value: str) -> tuple[float, float, float] | None:
     if v.startswith("#") and all(c in "0123456789abcdef" for c in v[1:]):
         h = v[1:]
         if len(h) in (3, 4):
-            return (int(h[0], 16) * 17 / 255, int(h[1], 16) * 17 / 255, int(h[2], 16) * 17 / 255)
+            h = "".join(c + c for c in h)
         if len(h) in (6, 8):
-            return (int(h[0:2], 16) / 255, int(h[2:4], 16) / 255, int(h[4:6], 16) / 255)
+            return _on_white(int(h[0:2], 16) / 255, int(h[2:4], 16) / 255, int(h[4:6], 16) / 255,
+                             int(h[6:8], 16) / 255 if len(h) == 8 else 1.0)
         return None
     if (v.startswith("rgb(") or v.startswith("rgba(")) and v.endswith(")"):
         inner = v[v.index("(") + 1:-1].replace(",", " ").replace("/", " ")
@@ -588,8 +603,24 @@ def _color(value: str) -> tuple[float, float, float] | None:
             if m.group(2) == "%":
                 number = number * 255 / 100
             out.append(min(255.0, max(0.0, number)) / 255)
-        return (out[0], out[1], out[2])
+        alpha = 1.0
+        if len(parts) > 3:
+            m = _NUMBER.fullmatch(parts[3])
+            if m is None or m.group(2) not in ("", "%"):
+                return None
+            alpha = min(1.0, max(0.0, float(m.group(1)) / (100 if m.group(2) else 1)))
+        return _on_white(out[0], out[1], out[2], alpha)
     return None
+
+
+def _on_white(r: float, g: float, b: float, alpha: float) -> tuple[float, float, float]:
+    """A color that lets some of what is behind it through, as it looks on white paper."""
+    if alpha == 0:
+        return _TRANSPARENT
+    if alpha == 1:
+        return (r, g, b)
+    rest = 1 - alpha
+    return (r * alpha + rest, g * alpha + rest, b * alpha + rest)
 
 
 def _length(value: str, em: float, base: float) -> float | None:
@@ -635,7 +666,8 @@ class _Style:
                  "break_before", "break_after", "width", "width_pct", "height", "border", "rtl", "bidi",
                  "float", "clear", "contain", "border_box", "flex", "direction", "wrap", "justify", "align_items",
                  "align_self", "row_gap", "column_gap", "grow", "shrink", "basis", "basis_pct", "order", "min_width",
-                 "max_width", "auto")
+                 "max_width", "auto", "border_widths", "border_styles", "border_colors", "radii", "edges", "rule",
+                 "min_height", "in_rtl")
 
     def __init__(self) -> None:
         self.family: list[str] = []
@@ -683,6 +715,16 @@ class _Style:
         self.min_width: float | None = None
         self.max_width: float | None = None
         self.auto = (False, False)  # whether the left and right margins are auto
+        self.border_widths = [0.0] * 4  # as for margins
+        self.border_styles = ["none"] * 4
+        self.border_colors: list[tuple[float, float, float] | None] = [None] * 4  # None is the color of the text
+        # Of each corner from the top left one on, clockwise: how far it reaches across and down, and whether
+        # these are percentages.
+        self.radii = [(0.0, False, 0.0, False)] * 4
+        self.edges = [0.0, 0.0, 0.0, 0.0]  # the padding and the border of each side, when all is known
+        self.rule = False  # something says how an hr looks
+        self.min_height: float | None = None
+        self.in_rtl = False  # what it is in goes from right to left
 
     def child(self) -> "_Style":
         """A new style with this one's inherited properties."""
@@ -700,7 +742,7 @@ class _Style:
         s.pre = self.pre
         s.list_style = self.list_style
         s.rise = self.rise
-        s.rtl = self.rtl
+        s.rtl = s.in_rtl = self.rtl
         return s
 
     def side(self) -> str:
@@ -762,6 +804,103 @@ def _box(values: list[str], em: float, base: float) -> list[float] | None:
     if len(sides) == 3:
         return [sides[0], sides[1], sides[2], sides[1]]
     return sides
+
+
+_BORDER_STYLES = {"none", "hidden", "solid", "dashed", "dotted", "double", "groove", "ridge", "inset", "outset"}
+_BORDER_WIDTHS = {"thin": 0.75, "medium": 2.25, "thick": 3.75}
+
+
+def _border_width(word: str, em: float, base: float) -> float | None:
+    width = _BORDER_WIDTHS[word] if word in _BORDER_WIDTHS else _length(word, em, base)
+    return None if width is None or width < 0 else width
+
+
+def _border(s: _Style, name: str, value: str, base: float) -> None:
+    """``border`` and its relatives, for all sides or one: ``name`` is without ``border-``."""
+    sides = [0, 1, 2, 3]
+    first, _, rest = name.partition("-")
+    if first in _SIDES:
+        sides, name = [_SIDES[first]], rest
+    elif name.startswith("inline-start") or name.startswith("inline-end"):
+        start = name.startswith("inline-start")
+        sides, name = [1 if s.rtl == start else 3], name[13 if start else 11:]
+    words = _values(value)
+    if not words or len(words) > 4:
+        return
+    if name in ("width", "style", "color"):
+        found: list[Any] = []
+        for word in words:
+            one: Any
+            if name == "width":
+                one = _border_width(_lower(word), s.size, base)
+            elif name == "style":
+                one = _lower(word) if _lower(word) in _BORDER_STYLES else None
+            else:
+                one = None if _lower(word) == "currentcolor" else _color(word)
+                if one is None and _lower(word) != "currentcolor":
+                    return
+                found.append(one)
+                continue
+            if one is None:
+                return
+            found.append(one)
+        into: list[Any] = s.border_widths if name == "width" else s.border_styles if name == "style" \
+            else s.border_colors
+        for side in sides:
+            # One is for all sides, two for top and bottom and for left and right, and the left is as the right.
+            at = side if len(sides) == 4 else 0
+            into[side] = found[at if at < len(found) else at - 2 if at - 2 in range(len(found)) else 0]
+        s.rule = True
+    elif name == "":
+        width, style = 2.25, "none"
+        color: tuple[float, float, float] | None = None
+        for word in words:
+            low = _lower(word)
+            length = _border_width(low, s.size, base)
+            if low in _BORDER_STYLES:
+                style = low
+            elif length is not None:
+                width = length
+            elif low != "currentcolor":
+                color = _color(word)
+                if color is None:
+                    return
+        for side in sides:
+            s.border_widths[side], s.border_styles[side], s.border_colors[side] = width, style, color
+        s.rule = True
+
+
+def _radii(s: _Style, name: str, value: str, base: float) -> None:
+    """``border-radius``, or that of a corner."""
+    halves = []
+    for half in value.split("/"):
+        found: list[tuple[float, bool]] = []
+        for word in _split(_lower(half)):
+            m = _NUMBER.fullmatch(word)
+            percent = m is not None and m.group(2) == "%"
+            length = float(m.group(1)) if m is not None and percent else _length(word, s.size, base)
+            if length is None or length < 0:
+                return
+            found.append((length, percent))
+        if not 0 < len(found) <= 4:
+            return
+        halves.append(found)
+    if len(halves) > 2:
+        return
+    corner = _CORNERS.get(name)
+    if corner is not None:
+        across, down = halves[0][0], halves[0][-1]
+        s.radii = [(*across, *down) if i == corner else radius for i, radius in enumerate(s.radii)]
+        return
+
+    def of(half: list[tuple[float, bool]], i: int) -> tuple[float, bool]:
+        return half[i if i < len(half) else i - 2 if i - 2 in range(len(half)) else 0]
+
+    s.radii = [(*of(halves[0], i), *of(halves[-1], i)) for i in range(4)]
+
+
+_CORNERS = {"border-top-left-radius": 0, "border-top-right-radius": 1, "border-bottom-right-radius": 2,
+            "border-bottom-left-radius": 3}
 
 
 def _basis(s: _Style, v: str, base: float) -> bool:
@@ -870,10 +1009,12 @@ def _apply(s: _Style, name: str, value: str, parent: _Style, base: float) -> Non
                 s.shrink = factor
     elif name == "order":
         s.order = _int(v, s.order)
-    elif name in ("min-width", "max-width"):
+    elif name in ("min-width", "max-width", "min-height"):
         length = _length(v, s.size, base)
         if v in ("auto", "none") or (length is not None and length >= 0):
-            if name == "min-width":
+            if name == "min-height":
+                s.min_height = length
+            elif name == "min-width":
                 s.min_width = length
             else:
                 s.max_width = length
@@ -898,10 +1039,11 @@ def _apply(s: _Style, name: str, value: str, parent: _Style, base: float) -> Non
         if color is not None and color is not _TRANSPARENT:
             s.color = color
     elif name in ("background-color", "background"):
-        for word in _split(value) if name == "background" else [value]:
+        for word in _values(value) if name == "background" else [value]:
             color = _color(word)
             if color is not None:
                 s.background = None if color is _TRANSPARENT else color
+                s.rule = True
                 break
     elif name == "font-family":
         names = [_lower(f.strip(_WS + "\"'")) for f in value.split(",")]
@@ -993,13 +1135,19 @@ def _apply(s: _Style, name: str, value: str, parent: _Style, base: float) -> Non
             s.width = None
         else:
             length = _length(v, s.size, base)
-            if length is not None and length > 0:
+            if length is not None and length >= 0:
                 if name == "width":
                     s.width, s.width_pct = length, None
                 else:
                     s.height = length
+                    s.rule = True
+    elif name == "border-radius" or name in _CORNERS:
+        _radii(s, name, value, base)
+    elif name.startswith("border-"):
+        _border(s, name[7:], value, base)
     elif name == "border":
-        words = _split(v)
+        _border(s, "", value, base)
+        words = _values(v)
         s.border = bool(words) and "none" not in words and "hidden" not in words \
             and not any(_length(w, s.size, base) == 0 for w in words)
 
@@ -1158,6 +1306,213 @@ class _Beside:
         self.bottom = bottom
 
 
+class _Frame:
+    """The box of a block that has an edge or a background: where it is on the page, and the style it has.
+    One that begins on a page and ends on another has a part on each."""
+
+    __slots__ = ("style", "left", "right", "gap", "collapses", "page", "at", "top", "first", "done")
+
+    def __init__(self, style: _Style, left: float, right: float, collapses: bool) -> None:
+        self.style = style
+        self.left = left
+        self.right = right
+        self.gap = 0.0  # while it waits for its place: the margin before it
+        self.collapses = collapses  # the margins of what is first in it come before it
+        self.page: Page | None = None
+        self.at = 0  # where in the content of the page it is painted: below what is in it
+        self.top = 0.0
+        self.first = True  # the part on this page is the first one
+        self.done = 0.0  # how high its parts on other pages are
+
+    def paint(self, low: float, last: bool) -> None:
+        """Draw the part on this page, which ends at ``low``."""
+        s = self.style
+        page = self.page
+        assert page is not None
+        top, left, right = self.top, self.left, self.right
+        if top - low <= _NEAR or right - left <= _NEAR:
+            return
+        widths = [s.border_widths[0] if self.first else 0.0, s.border_widths[1],
+                  s.border_widths[2] if last else 0.0, s.border_widths[3]]
+        if s.background is None and not any(w > 0 and c is not _TRANSPARENT for w, c in zip(widths, s.border_colors)):
+            return
+        for i, room in ((0, top - low), (1, right - left)):  # borders do not reach out of the box
+            if widths[i] + widths[i + 2] > room:
+                scale = room / (widths[i] + widths[i + 2])
+                widths[i], widths[i + 2] = widths[i] * scale, widths[i + 2] * scale
+        content = page.content
+        page.content = ContentBuilder()
+        with marked(page, "Artifact"):
+            c = page.content.save_state()
+            radii = _corners(s, right - left, top - low, self.first, last)
+            if s.background is not None:
+                c.set_fill_rgb(*s.background)
+                _outline(c, left, low, right, top, radii)
+                c.fill()
+            _borders(c, s, left, low, right, top, widths, radii)
+            c.restore_state()
+        data = page.content.data
+        page.content = content
+        content._insert(self.at, data)
+
+
+_Radii = list[tuple[float, float]]
+
+
+def _corners(s: _Style, width: float, height: float, first: bool, last: bool) -> _Radii:
+    """How far each corner reaches across and down. Where the box goes on on another page, corners are square."""
+    radii = []
+    for i, (across, of_width, down, of_height) in enumerate(s.radii):
+        x = width * across / 100 if of_width else across
+        y = height * down / 100 if of_height else down
+        radii.append((x, y) if x > 0 and y > 0 and (first if i < 2 else last) else (0.0, 0.0))
+    scale = 1.0
+    for room, a, b in ((width, radii[0][0], radii[1][0]), (width, radii[3][0], radii[2][0]),
+                       (height, radii[0][1], radii[3][1]), (height, radii[1][1], radii[2][1])):
+        if a + b > room:
+            scale = min(scale, room / (a + b))
+    return [(x * scale, y * scale) for x, y in radii]
+
+
+_ARC = 0.5522847498307936  # how far the control points of a quarter of a circle are
+
+
+def _outline(c: ContentBuilder, x0: float, y0: float, x1: float, y1: float, radii: _Radii,
+             away: Sequence[float] = (0.0, 0.0, 0.0, 0.0)) -> None:
+    """Add a rectangle with rounded corners to the path. Its sides, between the corners, can be ``away``
+    from where they belong."""
+    top, right, bottom, left = away
+    if all(radius == (0.0, 0.0) for radius in radii) and not any(away):
+        c.rectangle(x0, y0, x1 - x0, y1 - y0)
+        return
+    (ax, ay), (bx, by), (cx, cy), (dx, dy) = radii
+    k = 1 - _ARC
+    c.move_to(x0 + ax, y1)
+    if top > 0:
+        c.line_to(x0 + ax, y1 + top).line_to(x1 - bx, y1 + top)
+    c.line_to(x1 - bx, y1)
+    if bx > 0:
+        c.curve_to(x1 - bx * k, y1, x1, y1 - by * k, x1, y1 - by)
+    if right > 0:
+        c.line_to(x1 + right, y1 - by).line_to(x1 + right, y0 + cy)
+    c.line_to(x1, y0 + cy)
+    if cx > 0:
+        c.curve_to(x1, y0 + cy * k, x1 - cx * k, y0, x1 - cx, y0)
+    if bottom > 0:
+        c.line_to(x1 - cx, y0 - bottom).line_to(x0 + dx, y0 - bottom)
+    c.line_to(x0 + dx, y0)
+    if dx > 0:
+        c.curve_to(x0 + dx * k, y0, x0, y0 + dy * k, x0, y0 + dy)
+    if left > 0:
+        c.line_to(x0 - left, y0 + dy).line_to(x0 - left, y1 - ay)
+    c.line_to(x0, y1 - ay)
+    if ax > 0:
+        c.curve_to(x0, y1 - ay * k, x0 + ax * k, y1, x0 + ax, y1)
+    c.close_path()
+
+
+def _inset(c: ContentBuilder, box: tuple[float, float, float, float], widths: list[float], part: float,
+           radii: _Radii, away: Sequence[float] = (0.0, 0.0, 0.0, 0.0)) -> None:
+    """Add the outline that is ``part`` of the way through the border to the path."""
+    x0, y0, x1, y1 = box
+    top, right, bottom, left = (w * part for w in widths)
+    if x1 - right - (x0 + left) <= _NEAR or y1 - top - (y0 + bottom) <= _NEAR:
+        return
+    inner = []
+    for (x, y), across, down in zip(radii, (left, right, right, left), (top, top, bottom, bottom)):
+        inner.append((x - across, y - down) if x > across and y > down else (0.0, 0.0))
+    _outline(c, x0 + left, y0 + bottom, x1 - right, y1 - top, inner, away)
+
+
+def _borders(c: ContentBuilder, s: _Style, x0: float, y0: float, x1: float, y1: float, widths: list[float],
+             radii: _Radii) -> None:
+    """Draw the borders of a box, which are ``widths`` wide."""
+    box = (x0, y0, x1, y1)
+    text = s.color if s.color is not None else (0.0, 0.0, 0.0)
+    colors = [text if color is None else color for color in s.border_colors]
+    sides = [i for i in range(4) if widths[i] > 0]
+    if not sides:
+        return
+    color, style = colors[sides[0]], s.border_styles[sides[0]]
+    alike = all(colors[i] == color and s.border_styles[i] == style for i in sides)
+    if alike and color is _TRANSPARENT:
+        return
+    broken = style in ("dashed", "dotted")
+    rounded = any(radius != (0.0, 0.0) for radius in radii)
+    if alike and not broken and len(sides) == 4:
+        c.set_fill_rgb(*color)
+        for outer, inner in ((0.0, 1 / 3), (2 / 3, 1.0)) if style == "double" else ((0.0, 1.0),):
+            _inset(c, box, widths, outer, radii)
+            _inset(c, box, widths, inner, radii)
+            c.fill_even_odd()
+        return
+    if alike and rounded and len(sides) == 4 and widths.count(widths[0]) == 4:
+        width = widths[0]
+        c.set_stroke_rgb(*color).set_line_width(width)
+        if style == "dotted":
+            c.set_line_cap(1).set_dash([0.0, 2 * width])
+        else:
+            c.set_dash([2 * width, width])
+        _inset(c, box, widths, 0.5, radii)
+        c.stroke()
+        return
+    top, right, bottom, left = widths
+    # How many times as wide the borders can be until they meet.
+    reach = min((x1 - x0) / (left + right) if left + right > 0 else math.inf,
+                (y1 - y0) / (top + bottom) if top + bottom > 0 else math.inf)
+    for i in sides:
+        color, style, width = colors[i], s.border_styles[i], widths[i]
+        if color is _TRANSPARENT:
+            continue
+        if style in ("dashed", "dotted"):
+            half = width / 2
+            length = y1 - y0 if i % 2 else x1 - x0
+            c.save_state().set_stroke_rgb(*color).set_line_width(width)
+            start = 0.0
+            if style == "dotted":  # round dots, from one corner to the other
+                start = min(half, length / 2)
+                count = max(2.0, math.floor(length / (2 * width) + 0.5))
+                c.set_line_cap(1).set_dash([0.0, max((length - 2 * start) / (count - 1), 0.01)])
+            else:  # a dash at each end
+                dash = width * (2 if width >= 2.25 else 3)
+                count = math.floor((length + dash / 2) / (1.5 * dash) + 0.5)
+                if count >= 2:
+                    c.set_dash([dash, max((length - count * dash) / (count - 1), 0.01)])
+            if i % 2:
+                x = x1 - half if i == 1 else x0 + half
+                c.move_to(x, y1 - start).line_to(x, y0 + start)
+            else:
+                y = y0 + half if i == 2 else y1 - half
+                c.move_to(x0 + start, y).line_to(x1 - start, y)
+            c.stroke().restore_state()
+            continue
+        rings = ((0.0, 1 / 3), (2 / 3, 1.0)) if style == "double" else ((0.0, 1.0),)
+        if rounded:  # all that is nearer to this side than to the others, where the border is
+            # Two outlines at the same place would leave a thin line: where there is no border, they are outside.
+            away = [3.0 if width == 0 else 0.0 for width in widths]
+            corners = [(0.0, 0.0) if away[j] > 0 and away[(j + 3) % 4] > 0 else radii[j]
+                       for j in range(4)]
+            c.save_state()
+            _outline(c, x0, y0, x1, y1, radii)
+            c.clip().end_path()
+            for ring in rings:
+                _inset(c, box, widths, ring[0], corners, away)
+                _inset(c, box, widths, ring[1], corners, away)
+            c.clip(even_odd=True).end_path()
+            rings = ((0.0, reach),)
+        c.set_fill_rgb(*color)
+        for ring in rings:
+            ends = []
+            for part in ring:
+                ends.append(((x0 + left * part, y1 - top * part), (x1 - right * part, y1 - top * part),
+                                (x1 - right * part, y0 + bottom * part), (x0 + left * part, y0 + bottom * part)))
+            j = (i + 1) % 4
+            c.move_to(*ends[0][i]).line_to(*ends[0][j]).line_to(*ends[1][j]).line_to(*ends[1][i])
+            c.close_path().fill()
+        if rounded:
+            c.restore_state()
+
+
 class _Line:
     __slots__ = ("parts", "anchors", "width", "full")
 
@@ -1192,7 +1547,11 @@ class _Layout:
         self.pending = 0.0  # a vertical margin not yet applied: margins collapse
         self.page_used = False
         self.force_break = False
-        self.backgrounds: list[tuple[tuple[float, float, float], float, float]] = []
+        self.frames: list[_Frame] = []  # the boxes that what comes now is in, each in the one before it
+        # Those that have no place yet: they get it with what is first in them, for no page to end between the
+        # two. ``lead`` is the space they take before it: their margins and upper edges.
+        self.waiting: list[_Frame] = []
+        self.lead = 0.0
         self.pending_anchors: list[str] = []
         self.pending_headings: list[tuple[int, str]] = []
         self.marker: tuple[str, _Style, float] | None = None  # its text and style, and its edge next to the item
@@ -1239,6 +1598,7 @@ class _Layout:
 
     def find_style(self, node: _Node, parent: _Style, parent_tag: str) -> _Style:
         s = parent.child()
+        s.border_widths = [_BORDER_WIDTHS["medium"]] * 4  # if they have a style
         declarations: list[tuple[str, str]] = list(_UA_RULES.get(node.tag, ()))
         if node.tag in ("ul", "ol") and parent_tag in ("li", "ul", "ol"):
             declarations += [("margin-top", "0"), ("margin-bottom", "0")]
@@ -1266,11 +1626,11 @@ class _Layout:
                 declarations.append(("font-family", a["face"]))
             if a.get("size", "") in ("1", "2", "3", "4", "5", "6", "7"):
                 declarations.append(("font-size", _FONT_TAG_SIZES[int(a["size"]) - 1]))
-        if node.tag in ("img", "table"):
+        if node.tag in ("img", "table", "hr"):
             for key in ("width", "height"):
-                if key in a:
+                if key in a and (key == "width" or node.tag != "hr"):
                     declarations.append((key, a[key]))
-            if _lower(a.get("align", "").strip(_WS)) in ("left", "right"):
+            if node.tag != "hr" and _lower(a.get("align", "").strip(_WS)) in ("left", "right"):
                 declarations.append(("float", a["align"].strip(_WS)))
         if node.tag == "br" and "clear" in a:
             clear = _lower(a["clear"].strip(_WS))
@@ -1291,6 +1651,14 @@ class _Layout:
         for name, value in declarations:
             if name != "font-size":
                 _apply(s, name, value, parent, self.base)
+        if s.display == "table" or node.tag == "table":
+            s.border_styles = ["none"] * 4  # those are its cells'
+        if node.tag in ("img", "table"):  # these do not vanish
+            s.width, s.height = s.width or None, s.height or None
+        for i in range(4):
+            if s.border_styles[i] in ("none", "hidden"):
+                s.border_widths[i] = 0.0
+            s.edges[i] = s.padding[i] + s.border_widths[i]
         return s
 
     def font(self, s: _Style) -> Font:
@@ -1354,24 +1722,45 @@ class _Layout:
 
     def new_page(self) -> None:
         self.flush(self.page)
+        self.break_frames()
         self.floats = []
         self.page = self.next_page()
+        self.resume_frames(self.page)
         self.y = self.top
         self.pending = 0.0
+        for frame in self.waiting:
+            self.lead -= frame.gap
+            frame.gap = 0.0
         self.page_used = False
 
+    def break_frames(self) -> None:
+        """Draw the parts of the boxes that are on this page: they go on on the next one."""
+        for frame in reversed(self.frames):
+            frame.paint(self.bottom, False)
+            frame.done += max(0.0, frame.top - self.bottom)
+
+    def resume_frames(self, page: Page) -> None:
+        for frame in self.frames:
+            frame.page, frame.at, frame.top, frame.first = page, page.content._size, self.top, False
+
+    def next_table_page(self) -> Page:
+        """As :meth:`next_page`, in a table."""
+        self.break_frames()
+        page = self.next_page()
+        self.resume_frames(page)
+        return page
+
+    def next_top(self) -> float:
+        """Where what comes next goes, if this page has room for it."""
+        return self.y - self.lead - self.pending
+
     def advance(self, dy: float) -> None:
-        """Move down ``dy``, painting the backgrounds of the blocks we are in."""
+        """Move down ``dy``."""
         if dy <= 0:
             return
         if self.over and self.y <= self.over_bottom + _NEAR:
             self.flush(self.page)
-        self.paint(self.page, self.y, dy)
         self.y -= dy
-
-    def paint(self, page: Page, top: float, dy: float) -> None:
-        for color, left, right in self.backgrounds:
-            page.draw_rect(left, top - dy, right - left, dy, stroke=None, fill=color)
 
     def down(self, dy: float) -> None:
         """As :meth:`advance`, but not past the end of the page."""
@@ -1380,8 +1769,89 @@ class _Layout:
 
     def settle(self) -> None:
         """Take up the pending space if there is room; if not, what comes next starts a page."""
-        if self.y - self.pending >= self.bottom:
+        if self.next_top() >= self.bottom:
             self.leave()
+
+    def wait(self, frame: _Frame) -> None:
+        """What comes next is in ``frame``."""
+        if not frame.collapses:
+            self.fix_margin()
+            frame.gap += self.pending
+            self.lead += self.pending + frame.style.edges[0]
+            self.pending = 0.0
+        self.waiting.append(frame)
+
+    def fix_margin(self) -> None:
+        """The pending margin does not grow any more: put it before the boxes that it goes through."""
+        i = len(self.waiting)
+        while i > 0 and self.waiting[i - 1].collapses:
+            i -= 1
+            self.waiting[i].collapses = False
+        if i < len(self.waiting):
+            self.waiting[i].gap += self.pending
+            self.lead += self.pending
+            self.pending = 0.0
+
+    def leave(self, height: float = 0.0) -> None:
+        """Take up the pending space, and give the boxes that wait their place: margins that follow come
+        after it. If there are ``height`` points for what is next on the page, they stay."""
+        room = math.inf if self.fixed else max(0.0, self.y - self.bottom - height)
+        self.fix_margin()
+        for frame in self.waiting:
+            gap = min(frame.gap, room)
+            self.advance(gap)
+            room -= gap
+            frame.page, frame.at, frame.top = self.page, self.page.content._size, self.y
+            self.frames.append(frame)
+            edge = min(frame.style.edges[0], room)
+            self.advance(edge)
+            room -= edge
+            if edge > 0:
+                self.page_used = True
+        self.waiting = []
+        self.lead = 0.0
+        self.advance(min(self.pending, room))
+        self.pending = 0.0
+
+    def some_lines(self, s: _Style) -> float:
+        """The room that margins leave at least, before what can go on on the next page."""
+        return min(self.tallest / 2, 4 * s.size)
+
+    def finish_frame(self, frame: _Frame, closed: bool, low: float | None) -> None:
+        """The end of a box: its lower edge, and then it is drawn. ``closed`` if margins do not go through
+        its lower edge; it reaches down to ``low`` at least."""
+        s = frame.style
+        edge = s.edges[2]
+        height = s.height if s.height is not None and s.height >= (s.min_height or 0.0) else s.min_height or 0.0
+        if s.border_box:
+            height -= s.edges[0] + edge
+        closed = closed or edge > 0 or height > 0
+        if self.waiting:  # there is nothing in it
+            if frame.collapses and not closed:
+                self.waiting.pop()
+                return
+            needed = max(height, 0.0) + edge
+            self.fit(needed if needed <= self.tallest - self.lead else 0.0)
+            self.leave(edge)
+        if closed:
+            self.down(self.pending)
+            self.pending = 0.0
+            rest = height - (frame.done + frame.top - self.y - s.edges[0])
+            if rest > 0:
+                self.advance(rest if self.fixed else min(rest, max(0.0, self.y - edge - self.bottom)))
+            if low is not None and self.y - edge > low:
+                self.advance(self.y - edge - low)
+            if not self.fixed and self.y - edge < self.bottom:  # the padding gives way, but not the border
+                if self.y - s.border_widths[2] < self.bottom - _NEAR:
+                    self.new_page()
+                    edge = s.border_widths[2]
+                else:
+                    edge = self.y - self.bottom
+            self.advance(edge)
+        frame.paint(self.y, True)
+        if frame.top - self.y > _NEAR:
+            self.page_used = True
+        self.frames.pop()
 
     def flush(self, page: Page) -> None:
         """Draw what floats have left for later."""
@@ -1392,15 +1862,14 @@ class _Layout:
     def fit(self, height: float) -> None:
         """Go on to a new page if this one does not have room for ``height`` points."""
         if self.page_used and not self.fixed \
-                and (self.force_break or self.y - self.pending - height < self.bottom):
+                and (self.force_break or self.next_top() - height < self.bottom):
             self.new_page()
         self.force_break = False
 
     def ensure(self, height: float) -> None:
         """Make room for ``height`` points, on a new page if this one is full, and apply the pending margin."""
         self.fit(height)
-        self.advance(self.pending)
-        self.pending = 0.0
+        self.leave(height)
 
     def placed(self, top: float) -> None:
         """Something is drawn from ``top`` down: anchors and headings waiting for a place get it."""
@@ -1450,35 +1919,37 @@ class _Layout:
     def block(self, node: _Node, s: _Style, parent_tag: str, boxed: bool = False) -> None:
         fill, self.fill = self.fill, 0.0
         begin_y = self.y
+        tag = node.tag
         if s.break_before:
             self.force_break = True
-        self.pending = max(self.pending, s.margin[0] + (0.0 if boxed else s.padding[0]))
+        table = s.display == "table" or tag == "table"
+        self.pending = max(self.pending, s.margin[0] + (s.padding[0] if table else 0.0))
         saved = (self.left, self.right)
-        self.left += s.margin[3]
-        self.right -= s.margin[1]
+        self.left += min(s.margin[3], max(0.0, self.right - self.left - 1))  # what is in it stays on the page
+        self.right = max(self.right - s.margin[1], self.left + 1)
         cleared = self.clear(s.clear)
-        start = (self.page, self.y, self.pending)
-        alone = s.contain or s.display == "table" or node.tag in ("table", "hr")
-        if alone and self.beside():
+        start = (self.page, self.y, self.lead, self.pending)
+        if (s.contain or table or tag == "hr") and self.beside():
             self.make_way(node, s)
+        if tag == "img" and not boxed and (s.background is not None or max(s.edges) > 0):
+            s, outer = self.sized(node, s, self.within, self.right - self.left)
+            self.narrow(s, (outer or 0.0) - s.margin[1] - s.margin[3])
+        elif not boxed and not table and tag != "img":
+            self.narrow(s, self.width_of(s, saved[1] - saved[0]))
         outside = self.floats
         first_page = self.page
         if s.contain:
             self.floats = []
-        background = s.background
-        if background is not None:
-            self.ensure(0)
-            self.backgrounds.append((background, self.left, self.right))
-        if boxed:
-            self.ensure(0)
-            self.down(s.padding[0])
-        self.left += s.padding[3]
-        self.right -= s.padding[1]
-        if self.right - self.left < 1:
-            self.right = self.left + 1
+        frame: _Frame | None = None
+        closed = boxed or s.contain
+        if not table and (closed or s.background is not None or max(s.edges[0], s.edges[2]) > 0
+                          or max(s.border_widths) > 0 or s.height is not None or s.min_height is not None):
+            frame = _Frame(s, self.left, self.right, not closed and s.edges[0] == 0)
+            self.wait(frame)
+        self.left += min(s.edges[3], max(0.0, self.right - self.left - 1))
+        self.right = max(self.right - s.edges[1], self.left + 1)
         if "id" in node.attrs:
             self.pending_anchors.append(node.attrs["id"])
-        tag = node.tag
         if tag in _HEADINGS and self.bookmarks:
             title = " ".join(_split(_plain(node)))
             if title:
@@ -1502,6 +1973,8 @@ class _Layout:
             self.list_item(node, s)
         elif s.display == "table" or tag == "table":
             self.table(node, s)
+        elif tag == "hr" and s.rule:
+            pass  # it is its box
         elif tag == "hr":
             self.ensure(1)
             top = self.y
@@ -1520,32 +1993,43 @@ class _Layout:
         if group is not None:
             group.__exit__(None, None, None)
         self.left, self.right = saved
-        if cleared and start == (self.page, self.y, self.pending):  # an empty block, there to clear floats
+        if s.contain and self.clear("both"):
+            self.leave()
+        if frame is not None:
+            self.finish_frame(frame, closed, begin_y - fill + s.margin[2] if fill > 0 else None)
+        if cleared and start == (self.page, self.y, self.lead, self.pending):  # an empty block, there to clear floats
             self.leave()
         if s.contain:
-            if self.clear("both"):
-                self.leave()
             self.floats = outside if self.page is first_page else []
-        if boxed:
-            self.down(self.pending)
-            low = begin_y - fill + s.margin[2] + s.padding[2]
-            if fill > 0 and self.y > low:
-                self.advance(self.y - low)
-            self.down(s.padding[2])
-            self.pending = s.margin[2]
-            if background is not None:
-                self.backgrounds.pop()
-            if s.break_after:
-                self.force_break = True
-            return
-        self.pending = max(self.pending, s.margin[2] + s.padding[2])
-        if background is not None:
-            if self.y - self.pending >= self.bottom:
-                self.advance(self.pending)
-            self.pending = 0.0
-            self.backgrounds.pop()
+        self.pending = max(self.pending, s.margin[2] + (s.padding[2] if table else 0.0))
         if s.break_after:
             self.force_break = True
+
+    def width_of(self, s: _Style, room: float) -> float:
+        """How wide the box of a block in ``room`` is, as it says; no limit if it says nothing."""
+        inner = s.edges[1] + s.edges[3]
+
+        def outer(width: float) -> float:
+            return max(width, inner) if s.border_box else width + inner
+
+        width = math.inf
+        if s.width is not None:
+            width = outer(s.width)
+        elif s.width_pct is not None and s.width_pct > 0:
+            width = outer(room * s.width_pct / 100)
+        if s.max_width is not None:
+            width = min(width, outer(s.max_width))
+        return width if s.min_width is None else max(width, outer(s.min_width))
+
+    def narrow(self, s: _Style, width: float) -> None:
+        """Make the block that comes now ``width`` wide, or as wide as there is room, and put it in its place."""
+        free = self.right - self.left - max(1.0, width)
+        if free <= _NEAR:
+            return
+        before, after = s.auto
+        if before or (s.in_rtl and not after):
+            self.left += free / 2 if before and after else free
+        self.right = self.left + width
 
     # -- floats
 
@@ -1554,7 +2038,7 @@ class _Layout:
 
     def beside(self) -> bool:
         """Whether there are floats next to what comes now; forgets those that end above."""
-        top = self.y - self.pending
+        top = self.next_top()
         if self.floats:
             self.floats = [f for f in self.floats if f.bottom < top - _NEAR]
         return bool(self.floats)
@@ -1589,21 +2073,16 @@ class _Layout:
     def clear(self, sides: str) -> bool:
         """What comes now goes below the floats at ``sides``; whether that moves it."""
         if sides != "none" and self.floats:
-            top = self.y - self.pending
+            top = self.next_top()
             low = self.below(sides, top)
             if low < top:
-                self.pending = self.y - low
+                self.pending = self.y - self.lead - low
                 return True
         return False
 
-    def leave(self) -> None:
-        """Take up the pending space: margins that follow come after it."""
-        self.advance(self.pending)
-        self.pending = 0.0
-
     def make_way(self, node: _Node, s: _Style) -> None:
         """Put a block that floats do not reach into beside them, or below if it is too wide."""
-        inner = s.padding[1] + s.padding[3]
+        inner = s.edges[1] + s.edges[3]
         if s.width is not None:
             need = s.width + inner
         elif s.width_pct is not None:
@@ -1611,7 +2090,7 @@ class _Layout:
         else:
             need = self.natural(node, s)[0] - s.margin[1] - s.margin[3]
         need = min(need, self.right - self.left)
-        start = top = self.y - self.pending
+        start = top = self.next_top()
         while True:
             left, right = self.band(top, math.inf)
             if need <= right - left + _NEAR or (left == self.left and right == self.right):
@@ -1621,7 +2100,7 @@ class _Layout:
                 break
             top = low
         if top < start:
-            self.pending = self.y - top
+            self.pending = self.y - self.lead - top
         self.left, self.right = left, right
 
     def natural(self, node: _Node, s: _Style) -> tuple[float, float]:
@@ -1655,13 +2134,15 @@ class _Layout:
                     a, b = self.natural_run(items, s)
                     items = []
                     c, d = self.natural(kid, ks)
+                    if kid.tag not in ("img", "table") and ks.width is not None:
+                        c = d = self.outer(ks, ks.width)
                     low, high = max(low, a, c), max(high, b, d)
                 else:
                     self.inline(kid, ks, None, items)
             a, b = self.natural_run(items, s)
             low, high = max(low, a), max(high, b)
         self.sizing = before
-        inner = s.padding[1] + s.padding[3]
+        inner = s.edges[1] + s.edges[3]
         if s.width is not None and (s.float != "none" or node.tag == "table") and node.tag != "img":
             low = high = max(0.0, s.width - inner) if s.border_box else s.width
         outer = inner + s.margin[1] + s.margin[3]
@@ -1705,7 +2186,7 @@ class _Layout:
 
     def sized(self, node: _Node, s: _Style, link: str | None, room: float) -> tuple[_Style, float | None]:
         """A style for a box in ``room``, and the width the element says it has, with its margins."""
-        inner = s.padding[1] + s.padding[3]
+        inner = s.edges[1] + s.edges[3]
         margins = s.margin[1] + s.margin[3]
         width = s.width
         if width is None and s.width_pct is not None and s.width_pct > 0:
@@ -1715,6 +2196,7 @@ class _Layout:
         s.clear = "none"
         if width is not None and s.border_box:
             width = max(1.0, width - inner)
+        s.border_box = False  # from now on
         s.width, s.width_pct = width, None
         if node.tag == "img":
             items: list[tuple[Any, ...]] = []
@@ -1751,6 +2233,7 @@ class _Layout:
         made.hold = 1
         made.lists = [list(entry) for entry in self.lists]
         made.over = []
+        made.frames, made.waiting, made.lead = [], [], 0.0
         made.links = []
         made.anchors = {}
         made.outline = []
@@ -1765,15 +2248,16 @@ class _Layout:
     def draw_box(self, box: _Box, x: float, top: float, fill: float = 0.0, marked: bool = False) -> float:
         """Draw a box with its top left corner at (x, top), margins included; returns its bottom. It is at
         least ``fill`` high. With ``marked``, the marker of the list item it is in goes with its first line."""
-        saved = (self.left, self.right, self.bottom, self.y, self.pending, self.force_break, self.backgrounds,
-                 self.marker, self.element, self.link, self.floats, self.over, self.over_bottom, self.within,
-                 self.fixed)
+        saved = (self.left, self.right, self.bottom, self.y, self.pending, self.force_break, self.frames,
+                 self.waiting, self.lead, self.marker, self.element, self.link, self.floats, self.over,
+                 self.over_bottom, self.within, self.fixed)
         page = self.page
         content = page.content
         page.content = ContentBuilder()
         self.left, self.right, self.bottom = x, x + box.width, -1e9
         self.y, self.pending, self.force_break = top, 0.0, False
-        self.backgrounds, self.element, self.link = [], None, None
+        self.frames, self.waiting, self.lead = [], [], 0.0
+        self.element = self.link = None
         if not marked:
             self.marker = None
         self.floats, self.over, self.over_bottom = [], [], top
@@ -1794,9 +2278,9 @@ class _Layout:
         bottom = self.y
         data = page.content.data
         page.content = content
-        (self.left, self.right, self.bottom, self.y, self.pending, self.force_break, self.backgrounds,
-         self.marker, self.element, self.link, self.floats, self.over, self.over_bottom, self.within,
-         self.fixed) = saved
+        (self.left, self.right, self.bottom, self.y, self.pending, self.force_break, self.frames,
+         self.waiting, self.lead, self.marker, self.element, self.link, self.floats, self.over,
+         self.over_bottom, self.within, self.fixed) = saved
         self.over_bottom = min(self.over_bottom, bottom) if self.over else bottom
         self.over.append(data)
         if marked:
@@ -1833,7 +2317,7 @@ class _Layout:
         self.beside()
         if self.force_break:
             self.fit(0)
-        top = self.y - self.pending
+        top = self.next_top()
         for f in self.floats:  # not above an earlier one
             top = min(top, f.top)
         top = self.below(box.clear, top)
@@ -1845,7 +2329,9 @@ class _Layout:
                 break
             top = self.below_next(top)
         if not self.fixed and top - box.height < self.bottom - _NEAR:
-            self.new_page()
+            if self.page_used:
+                self.new_page()
+            self.leave(box.height)
             top, left, right = self.y, self.left, self.right
         at_left = box.style.float == "left"
         bottom = self.draw_box(box, left if at_left else right - box.width, top)
@@ -1869,7 +2355,7 @@ class _Layout:
                     self.place(line, s, tag)
                 return
             self.fit(height)
-            top = self.y - self.pending
+            top = self.next_top()
             left, right = self.band(top, height)
             line = _Line()
             rest: _Atom | None = None  # what is left of a word that is too long for the line
@@ -1888,7 +2374,7 @@ class _Layout:
                         later.append(box)
                     else:
                         self.put_float(box)
-                        top = self.y - self.pending
+                        top = self.next_top()
                         left, right = self.band(top, height)
                 space = None
                 if atom.space is not None and line.parts:
@@ -1918,7 +2404,7 @@ class _Layout:
                 line.width += atom.width
                 j += 1
             if stuck:  # no room for the first word beside the floats
-                self.pending = self.y - self.below_next(top)
+                self.pending = self.y - self.lead - self.below_next(top)
                 height = least
                 continue
             if line.parts or ended is not None:
@@ -2048,7 +2534,7 @@ class _Layout:
     @staticmethod
     def outer(s: _Style, width: float) -> float:
         """The width with its margins of an element that has ``width`` in its style."""
-        inner = s.padding[1] + s.padding[3]
+        inner = s.edges[1] + s.edges[3]
         return (max(width, inner) if s.border_box else width + inner) + (s.margin[1] + s.margin[3])
 
     def flex(self, node: _Node, s: _Style) -> None:
@@ -2090,7 +2576,7 @@ class _Layout:
         low, high = self.natural(node, ks)
         if node.tag == "img" and given is not None:
             low = given
-        item.inner = ks.padding[1] + ks.padding[3] + ks.margin[1] + ks.margin[3]
+        item.inner = ks.edges[1] + ks.edges[3] + ks.margin[1] + ks.margin[3]
         item.base = high + _SLACK if given is None else given
         if ks.basis is not None:
             item.base = self.outer(ks, ks.basis)
@@ -2197,7 +2683,9 @@ class _Layout:
             boxes.append(box)
         if height <= self.tallest:
             self.fit(height)
-        if not self.fixed and (height > self.tallest or self.y - self.pending - height < self.bottom - _NEAR):
+            if not self.page_used and not self.fixed:
+                self.leave(height)  # margins that are too high give way
+        if not self.fixed and (height > self.tallest or self.next_top() - height < self.bottom - _NEAR):
             self.columns(boxes, xs)
             return
         self.ensure(height)
@@ -2216,19 +2704,20 @@ class _Layout:
 
     def columns(self, boxes: list[_Box], xs: list[float]) -> None:
         """Lay out boxes next to each other that are too high for a page: each goes on on the next pages."""
-        self.ensure(0)
+        self.fit(0)
+        self.leave(self.some_lines(boxes[0].style))
         page, at, top, used = self.page, self.at, self.y, self.page_used
         captured: dict[int, ContentBuilder] = {}
         self.captures.append(captured)
         self.capture(page)
-        saved = (self.left, self.right, self.backgrounds, self.element, self.link, self.floats, self.over,
+        saved = (self.left, self.right, self.frames, self.element, self.link, self.floats, self.over,
                  self.over_bottom, self.within)
         last, low = at, top
         for i, (box, x) in enumerate(zip(boxes, xs)):
             self.page, self.at, self.y, self.page_used = page, at, top, used
             self.pending, self.force_break = 0.0, False
             self.left, self.right = x, x + box.width
-            self.backgrounds, self.element, self.link, self.floats, self.over = [], None, None, [], []
+            self.frames, self.element, self.link, self.floats, self.over = [], None, None, [], []
             self.within = self.link_of(box.node, box.link)
             if i:
                 self.marker = None
@@ -2241,7 +2730,7 @@ class _Layout:
             self.flush(self.page)
             if self.at > last or (self.at == last and self.y < low):
                 last, low = self.at, self.y
-        (self.left, self.right, self.backgrounds, self.element, self.link, self.floats, self.over,
+        (self.left, self.right, self.frames, self.element, self.link, self.floats, self.over,
          self.over_bottom, self.within) = saved
         self.marker = None
         self.captures.pop()
@@ -2249,12 +2738,12 @@ class _Layout:
             on = self.pages[i]
             drawn = on.content.data
             on.content = captured[i]
-            upper = top if i == at else self.top
-            lower = low if i == last else self.bottom
-            if upper > lower:
-                self.paint(on, upper, upper - lower)
+            if i > at:
+                self.resume_frames(on)
             if drawn:
                 on.content.raw(drawn)
+            if i < last:
+                self.break_frames()
         if last != at:
             self.flush(page)
             self.floats = []
@@ -2436,11 +2925,12 @@ class _Layout:
                 table.add_header_row(cells, background=background)
             else:
                 table.add_row(cells, background=background)
-        self.ensure(0)
+        self.fit(0)
+        self.leave(self.some_lines(s))
         self.placed(self.y)
         page = self.page
         result = self.doc._add_table(table, self.right - width if s.rtl else self.left, self.y, width,
-                                     self.bottom, self.page, self.top, False, self.next_page)
+                                     self.bottom, self.page, self.top, False, self.next_table_page)
         if result.page is not page:
             self.flush(page)
             self.floats = []
@@ -2878,7 +3368,7 @@ class _Layout:
             x += runs[i].width
 
         for run, rx in zip(runs, xs):  # backgrounds of inline elements
-            if run.image is None and run.style.background is not None and run.width > 0:
+            if run.image is None and run.style is not s and run.style.background is not None and run.width > 0:
                 a, b = self.metrics(run.style)
                 page.draw_rect(rx, baseline - b, run.width, a + b, stroke=None, fill=run.style.background)
 
