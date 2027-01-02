@@ -126,6 +126,7 @@ def test_colors_with_alpha():
 
 def test_rules():
     plain = drawn("<hr>")[0]
+    assert drawn('<hr align="left">')[0] == plain  # and not a float
     assert sum("re" in line for line in plain) == 0 and "S" in plain
     assert "50 246 200 4 re" in drawn('<hr style="border: 0; margin: 0; height: 4pt; background: red">')[0]
     assert "100 246 100 4 re" in drawn('<hr width="50%" style="margin: 0 auto; height: 4pt; background: red">')[0]

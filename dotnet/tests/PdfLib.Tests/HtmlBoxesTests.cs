@@ -156,6 +156,7 @@ public class HtmlBoxesTests
     public void RulesAndTags()
     {
         Assert.Contains("S", Drawn("<hr>")[0]);
+        Assert.Equal(Drawn("<hr>")[0], Drawn("<hr align=\"left\">")[0]);
         Assert.Contains("100 246 100 4 re",
             Drawn("<hr width=\"50%\" style=\"margin: 0 auto; height: 4pt; background: red\">")[0]);
         string[] page = Drawn("<div style=\"border: 4pt solid; background: #eee\">b</div>", tagged: true)[0];

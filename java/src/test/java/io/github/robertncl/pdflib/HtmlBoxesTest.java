@@ -156,6 +156,7 @@ class HtmlBoxesTest {
     @Test
     void rulesAndTags() {
         assertTrue(drawn("<hr>", false).get(0).contains("S"));
+        assertEquals(drawn("<hr>", false), drawn("<hr align=\"left\">", false));
         assertTrue(drawn("<hr width=\"50%\" style=\"margin: 0 auto; height: 4pt; background: red\">", false).get(0)
                 .contains("100 246 100 4 re"));
         List<String> page = drawn("<div style=\"border: 4pt solid; background: #eee\">b</div>", true).get(0);

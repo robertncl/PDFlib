@@ -1630,7 +1630,7 @@ class _Layout:
             for key in ("width", "height"):
                 if key in a and (key == "width" or node.tag != "hr"):
                     declarations.append((key, a[key]))
-            if _lower(a.get("align", "").strip(_WS)) in ("left", "right"):
+            if node.tag != "hr" and _lower(a.get("align", "").strip(_WS)) in ("left", "right"):
                 declarations.append(("float", a["align"].strip(_WS)))
         if node.tag == "br" and "clear" in a:
             clear = _lower(a["clear"].strip(_WS))
