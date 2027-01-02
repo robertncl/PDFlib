@@ -159,7 +159,7 @@ public sealed class CertificateKey
         {
             return null;
         }
-        if (digest == mask && label.Length == 0)
+        if (digest == mask && label.Length == 0 && digest.StartsWith("SHA-", StringComparison.Ordinal))
         {
             try
             {

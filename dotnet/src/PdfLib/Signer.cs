@@ -7,11 +7,14 @@ namespace PdfLib;
 /// <summary>
 /// What makes a signature: the signer's certificate (first), the certificates of its issuers, and
 /// either the private key of the signer's certificate or a function that signs with it. The key is
-/// RSA, or EC on P-256, P-384 or P-521; the digest is SHA-256, SHA-384 or SHA-512. ECDSA signatures
-/// made from a key given here use the deterministic nonces of RFC 6979, so signing the same bytes
-/// twice gives the same file. An RSA key signs with PKCS #1 v1.5, or with RSA-PSS (RFC 8017, 8.1)
+/// RSA, EC on P-256, P-384 or P-521, ML-DSA (FIPS 204) or SLH-DSA (FIPS 205); the digest is SHA-256,
+/// SHA-384 or SHA-512, and for the last two kinds of keys SHAKE128 or SHAKE256 too. Without one it is
+/// SHA-256, or what the standards name for an ML-DSA or SLH-DSA key. ECDSA signatures made from a key
+/// given here use the deterministic nonces of RFC 6979, so signing the same bytes twice gives the
+/// same file. An RSA key signs with PKCS #1 v1.5, or with RSA-PSS (RFC 8017, 8.1)
 /// after <see cref="WithPss"/> or if the certificate says its key is for that only; RSA-PSS takes a
-/// random salt, so each signature is different.
+/// random salt, so each signature is different. So are those of ML-DSA and SLH-DSA, which are large:
+/// from 2,420 to 4,627 bytes, and from 7,856 to 49,856.
 /// </summary>
 public sealed class Signer
 {
@@ -28,6 +31,11 @@ public sealed class Signer
         ["SHA-256"] = ("2.16.840.1.101.3.4.2.1", "1.2.840.113549.1.1.11"),
         ["SHA-384"] = ("2.16.840.1.101.3.4.2.2", "1.2.840.113549.1.1.12"),
         ["SHA-512"] = ("2.16.840.1.101.3.4.2.3", "1.2.840.113549.1.1.13"),
+        ["SHA3-256"] = ("2.16.840.1.101.3.4.2.8", "2.16.840.1.101.3.4.3.14"),
+        ["SHA3-384"] = ("2.16.840.1.101.3.4.2.9", "2.16.840.1.101.3.4.3.15"),
+        ["SHA3-512"] = ("2.16.840.1.101.3.4.2.10", "2.16.840.1.101.3.4.3.16"),
+        ["SHAKE128"] = ("2.16.840.1.101.3.4.2.11", ""),
+        ["SHAKE256"] = ("2.16.840.1.101.3.4.2.12", ""),
     };
 
     private readonly Func<byte[], byte[]> _sign;
@@ -35,7 +43,7 @@ public sealed class Signer
 
     private readonly Func<byte[], byte[]> _signPss; // the same, for RSA-PSS
 
-    private Signer(IReadOnlyList<CertificateInfo> certificates, string digest, Func<byte[], byte[]> sign,
+    private Signer(IReadOnlyList<CertificateInfo> certificates, string? digest, Func<byte[], byte[]> sign,
         Func<byte[], byte[]>? signPss = null, bool pss = false)
     {
         if (certificates.Count == 0)
@@ -43,7 +51,7 @@ public sealed class Signer
             throw new ArgumentException("no certificate given");
         }
         Certificates = certificates.ToList();
-        Digest = DigestName(digest);
+        Digest = DigestFor(certificates, digest);
         CertificateInfo cert = Certificate;
         if (cert.RsaModulus is BigInteger modulus)
         {
@@ -55,9 +63,15 @@ public sealed class Signer
             _size = Ec.MaxSignatureSize(curve); // DER: the longest it can be
             _sign = data => sign(data) is byte[] signature ? Ec.NormalizeSignature(curve, signature) : null!;
         }
+        else if (cert.PqKey is PostQuantum.PublicKey pq)
+        {
+            PostQuantum.CheckDigest(pq.Scheme, Digest);
+            _size = pq.Scheme.SignatureSize;
+            _sign = sign;
+        }
         else
         {
-            throw new ArgumentException("the certificate's key is neither RSA nor EC on P-256, P-384 or P-521");
+            throw new ArgumentException("the certificate's key is not RSA, EC on P-256, P-384 or P-521, ML-DSA or SLH-DSA");
         }
         if (pss && cert.RsaModulus is null)
         {
@@ -95,14 +109,14 @@ public sealed class Signer
     /// <summary>Every certificate the signature carries, the signer's first.</summary>
     public IReadOnlyList<CertificateInfo> Certificates { get; }
 
-    /// <summary>The digest: SHA-256, SHA-384 or SHA-512.</summary>
+    /// <summary>The digest: SHA-256, SHA-384, SHA-512, SHAKE128 or SHAKE256.</summary>
     public string Digest { get; }
 
     /// <summary>
-    /// A signer from PEM text: a private key (RSA in PKCS #1, EC in SEC 1, or either in unencrypted
+    /// A signer from PEM text: a private key (RSA in PKCS #1, EC in SEC 1, or any in unencrypted
     /// PKCS #8) and the certificates, the signer's first.
     /// </summary>
-    public static Signer FromPem(string key, string certificates, string digest = "SHA-256")
+    public static Signer FromPem(string key, string certificates, string? digest = null)
     {
         byte[]? der = null;
         foreach (var (label, block) in Asn1.PemBlocks(key))
@@ -128,7 +142,7 @@ public sealed class Signer
     }
 
     /// <summary>A signer from DER: the private key and the certificates, the signer's first.</summary>
-    public static Signer FromDer(byte[] key, IEnumerable<byte[]> certificates, string digest = "SHA-256")
+    public static Signer FromDer(byte[] key, IEnumerable<byte[]> certificates, string? digest = null)
     {
         List<CertificateInfo> certs = Parse(certificates);
         if (certs.Count > 0 && certs[0].EcCurve is not null)
@@ -144,12 +158,29 @@ public sealed class Signer
             }
             return WithEcKey(ec, certs, digest);
         }
+        if (certs.Count > 0 && certs[0].PqKey is PostQuantum.PublicKey own)
+        {
+            PostQuantum.PrivateKey pq;
+            try
+            {
+                pq = PostQuantum.PrivateKey.FromDer(key);
+            }
+            catch (ArgumentException e)
+            {
+                throw new ArgumentException($"the private key does not belong to the first certificate ({e.Message})");
+            }
+            if (pq.Scheme != own.Scheme || !pq.PublicKey.AsSpan().SequenceEqual(own.Data))
+            {
+                throw new ArgumentException("the private key does not belong to the first certificate");
+            }
+            return new Signer(certs, digest, pq.Sign);
+        }
         return WithKey(RsaKey(key), certs, digest);
     }
 
-    private static Signer WithEcKey(Ec.Key key, IReadOnlyList<CertificateInfo> certificates, string digest)
+    private static Signer WithEcKey(Ec.Key key, IReadOnlyList<CertificateInfo> certificates, string? digest)
     {
-        string name = DigestName(digest);
+        string name = DigestFor(certificates, digest);
         CertificateInfo cert = certificates[0];
         if (!ReferenceEquals(key.Curve, cert.EcCurve) || key.PublicPoint() != cert.EcPoint)
         {
@@ -164,7 +195,7 @@ public sealed class Signer
     /// 6979; one that cannot (in a token, say) signs through .NET, with random nonces.
     /// </summary>
     public static Signer FromCertificate(X509Certificate2 certificate, IEnumerable<X509Certificate2>? chain = null,
-        string digest = "SHA-256")
+        string? digest = null)
     {
         var ders = new List<byte[]> { certificate.RawData };
         ders.AddRange((chain ?? Array.Empty<X509Certificate2>()).Select(c => c.RawData));
@@ -186,7 +217,7 @@ public sealed class Signer
             {
                 return WithEcKey(new Ec.Key(curve, new BigInteger(d, isUnsigned: true, isBigEndian: true)), certs, digest);
             }
-            string name = DigestName(digest);
+            string name = DigestFor(certs, digest);
             var hash = new HashAlgorithmName(name.Replace("-", ""));
             return new Signer(certs, name,
                 data => ecdsa.SignData(data, hash, DSASignatureFormat.Rfc3279DerSequence));
@@ -200,14 +231,15 @@ public sealed class Signer
     /// A signer whose key is elsewhere, such as in a hardware token: <paramref name="sign"/> gets
     /// the bytes to sign and returns their signature with <paramref name="digest"/> (it hashes them
     /// itself): RSA PKCS #1 v1.5 for an RSA certificate; for an EC certificate ECDSA, either DER or r
-    /// and s side by side (as PKCS #11 gives it). The certificates are DER-encoded, the signer's first.
+    /// and s side by side (as PKCS #11 gives it); for an ML-DSA or SLH-DSA certificate a signature of the
+    /// bytes themselves ("pure", without a context). The certificates are DER-encoded, the signer's first.
     /// </summary>
-    public static Signer External(IEnumerable<byte[]> certificates, Func<byte[], byte[]> sign, string digest = "SHA-256") =>
+    public static Signer External(IEnumerable<byte[]> certificates, Func<byte[], byte[]> sign, string? digest = null) =>
         new(Parse(certificates), digest, sign);
 
-    private static Signer WithKey(RSA key, IReadOnlyList<CertificateInfo> certificates, string digest)
+    private static Signer WithKey(RSA key, IReadOnlyList<CertificateInfo> certificates, string? digest)
     {
-        string name = DigestName(digest);
+        string name = DigestFor(certificates, digest);
         var algorithm = new HashAlgorithmName(name.Replace("-", ""));
         var signer = new Signer(certificates, digest, data => key.SignData(data, algorithm, RSASignaturePadding.Pkcs1),
             data => key.SignData(data, algorithm, RSASignaturePadding.Pss));
@@ -257,6 +289,18 @@ public sealed class Signer
         }
     }
 
+    /// <summary>The digest to sign with: what <paramref name="name"/> says, or what suits the first certificate's key.</summary>
+    private static string DigestFor(IReadOnlyList<CertificateInfo> certificates, string? name)
+    {
+        PostQuantum.PublicKey? pq = certificates.Count > 0 ? certificates[0].PqKey : null;
+        if (name is null)
+        {
+            return pq?.Scheme.Digest ?? "SHA-256";
+        }
+        string shake = name.ToUpperInvariant().Replace("-", "").Replace("_", "");
+        return pq is not null && shake is ("SHAKE128" or "SHAKE256") ? shake : DigestName(name);
+    }
+
     internal static string DigestName(string name)
     {
         string key = name.ToUpperInvariant().Replace('_', '-');
@@ -280,6 +324,14 @@ public sealed class Signer
 
     internal static byte[] Hash(string digest, params byte[][] parts)
     {
+        if (Keccak.Named(digest) is Keccak keccak)
+        {
+            foreach (byte[] part in parts)
+            {
+                keccak.Update(part);
+            }
+            return keccak.Digest();
+        }
         using IncrementalHash hash = CreateHash(digest);
         foreach (byte[] part in parts)
         {
@@ -313,7 +365,7 @@ public sealed class Signer
         {
             signature = (IsPss ? _signPss : _sign)(attributes);
             int length = signature?.Length ?? 0;
-            if (cert.RsaModulus is not null && length != _size)
+            if (cert.EcCurve is null && length != _size)
             {
                 throw new ArgumentException($"the signature is {length} bytes, not the {_size} of the key");
             }
@@ -324,6 +376,7 @@ public sealed class Signer
         }
         byte[] signatureAlgorithm = IsPss ? Pss.Algorithm(Digest) : cert.RsaModulus is not null
             ? Asn1.Seq(Asn1.ObjectId(CertificateInfo.Rsa), Asn1.Null())
+            : cert.PqKey is not null ? Asn1.Seq(Asn1.ObjectId(cert.PqKey.Scheme.Oid))
             : Asn1.Seq(Asn1.ObjectId(Ec.EcdsaWith[Digest]));
         byte[] unsigned = Array.Empty<byte>();
         if (timestamp is not null) // the authority stamps the signature value (RFC 3161, appendix A)

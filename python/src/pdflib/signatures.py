@@ -4,15 +4,15 @@ A signature covers every byte of the file except its own value: the
 signature dictionary's ``ByteRange`` lists the two parts that are signed,
 around the ``Contents`` hexadecimal string that holds the signature, a CMS
 SignedData message (RFC 5652). pdflib writes ``ETSI.CAdES.detached``
-signatures (PAdES baseline B-B): RSA PKCS #1 v1.5 (RFC 8017), or ECDSA on
-P-256, P-384 or P-521 with deterministic nonces (RFC 6979), over signed
-attributes holding the content type, the message digest and the signing
-certificate (RFC 5035). The signing time is the dictionary's ``M`` entry.
+signatures (PAdES baseline B-B): RSA PKCS #1 v1.5 (RFC 8017), ECDSA on
+P-256, P-384 or P-521 with deterministic nonces (RFC 6979), ML-DSA (RFC 9882)
+or SLH-DSA (RFC 9814), over signed attributes holding the content type, the
+message digest and the signing certificate (RFC 5035). The signing time is
+the dictionary's ``M`` entry.
 
 Reading checks that the signed bytes are unchanged and that the signature
-was made with the key of the certificate it names. It does not decide
-whether to trust that certificate: chains, revocation and time stamps are
-the application's business.
+was made with the key of the certificate it names. Whether that
+certificate deserves trust is for :mod:`pdflib.trust`.
 """
 
 from __future__ import annotations
@@ -23,12 +23,16 @@ import math
 import secrets
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
-from typing import TYPE_CHECKING, Callable, Sequence
+from functools import cached_property
+from itertools import islice
+from typing import TYPE_CHECKING, Callable, Iterable, Sequence
 
 from . import _asn1 as asn1
-from . import _ec
+from . import _ec, _pq
 from ._asn1 import Asn1Error, Node
-from .objects import NULL, PdfArray, PdfDictionary, PdfInteger, PdfName, PdfString, name_text, utf16
+from .objects import (
+    NULL, PdfArray, PdfDictionary, PdfInteger, PdfName, PdfObject, PdfReference, PdfString, name_text, utf16,
+)
 
 if TYPE_CHECKING:
     from .reader import PdfReader
@@ -41,6 +45,7 @@ _MESSAGE_DIGEST = "1.2.840.113549.1.9.4"
 _SIGNING_CERTIFICATE = "1.2.840.113549.1.9.16.2.12"
 _SIGNING_CERTIFICATE_V2 = "1.2.840.113549.1.9.16.2.47"
 _SIGNATURE_TIME_STAMP = "1.2.840.113549.1.9.16.2.14"  # id-aa-signatureTimeStampToken (RFC 3161, A)
+_REVOCATION_INFO = "1.2.840.113583.1.1.8"  # what Adobe's programs keep with a signature (12.8.3.3.2)
 _TST_INFO = "1.2.840.113549.1.9.16.1.4"  # id-ct-TSTInfo
 _RSA = "1.2.840.113549.1.1.1"
 _RSASSA_PSS = "1.2.840.113549.1.1.10"
@@ -55,12 +60,20 @@ _DIGESTS = {  # name -> (hashlib name, OID, OID of RSA with that digest)
     "SHA-256": ("sha256", "2.16.840.1.101.3.4.2.1", "1.2.840.113549.1.1.11"),
     "SHA-384": ("sha384", "2.16.840.1.101.3.4.2.2", "1.2.840.113549.1.1.12"),
     "SHA-512": ("sha512", "2.16.840.1.101.3.4.2.3", "1.2.840.113549.1.1.13"),
+    "SHA3-256": ("sha3_256", "2.16.840.1.101.3.4.2.8", "2.16.840.1.101.3.4.3.14"),
+    "SHA3-384": ("sha3_384", "2.16.840.1.101.3.4.2.9", "2.16.840.1.101.3.4.3.15"),
+    "SHA3-512": ("sha3_512", "2.16.840.1.101.3.4.2.10", "2.16.840.1.101.3.4.3.16"),
+    "SHAKE128": ("shake_128", "2.16.840.1.101.3.4.2.11", ""),  # these two with any length, here that of RFC 8702
+    "SHAKE256": ("shake_256", "2.16.840.1.101.3.4.2.12", ""),
 }
+_SHAKE_SIZES = {"SHAKE128": 32, "SHAKE256": 64}
 _SIGNING_DIGESTS = ("SHA-256", "SHA-384", "SHA-512")
 _NAMES = {"2.5.4.3": "CN", "2.5.4.6": "C", "2.5.4.7": "L", "2.5.4.8": "ST", "2.5.4.10": "O", "2.5.4.11": "OU",
           "2.5.4.5": "SERIALNUMBER", "1.2.840.113549.1.9.1": "E"}
 _MAX_RSA_BITS = 16384
 _MAX_RANGES = 100  # numbers read from a ByteRange, which has 4
+_MAX_REFERENCES = 100  # transforms read of a signature, which has one or two
+_MAX_LOCKED = 100_000  # names read of a lock
 # Checking all the signatures of a document may take about this many microseconds in Python. A signature with
 # a 2048-bit RSA key costs 300 and one on P-256 3,500, and each 10 MB of signed bytes 5,000.
 _MAX_CHECK_WORK = 10_000_000
@@ -86,7 +99,7 @@ def _hash(name: str, *parts: "bytes | memoryview") -> bytes:
     h = hashlib.new(_DIGESTS[name][0])
     for part in parts:
         h.update(part)
-    return h.digest()
+    return h.digest(_SHAKE_SIZES[name]) if name in _SHAKE_SIZES else h.digest()  # type: ignore[call-arg]
 
 
 # -- certificates ----------------------------------------------------------------
@@ -141,6 +154,9 @@ class CertificateInfo:
     #: The subject's common name (CN), or "" if it has none.
     common_name: str
     serial_number: int
+    #: The time from which it is in force, and that until which it is; None if it does not say so readably.
+    not_before: datetime | None = field(compare=False)
+    not_after: datetime | None = field(compare=False)
     #: Where to ask whether the certificate is revoked (OCSP, RFC 6960), from its
     #: authority information access extension (RFC 5280, 4.2.2.1).
     ocsp_urls: tuple[str, ...] = field(repr=False, compare=False)
@@ -154,6 +170,7 @@ class CertificateInfo:
     _serial_raw: bytes = field(repr=False, compare=False)
     _rsa: tuple[int, int] | None = field(repr=False, compare=False)  # modulus, exponent
     _ec: tuple[_ec.Curve, int, int] | None = field(repr=False, compare=False)  # curve, x, y
+    _pq: tuple[_pq.Parameters, bytes] | None = field(repr=False, compare=False)  # an ML-DSA or SLH-DSA key
     _key_id: bytes | None = field(repr=False, compare=False)
     _pss_only: bool = field(repr=False, compare=False)  # an RSA key for RSA-PSS only (RFC 4055, 1.2)
     # The digests and shortest salt it names: ("", "", 0) if none, None if they are not supported.
@@ -169,9 +186,10 @@ class CertificateInfo:
             i = 1 if fields and fields[0].tag == 0xA0 else 0  # [0] version, absent in version 1
             serial = tbs.child(i, asn1.INTEGER)
             issuer = tbs.child(i + 2, asn1.SEQUENCE)
+            validity = tbs.child(i + 3, asn1.SEQUENCE).children()
             subject = tbs.child(i + 4, asn1.SEQUENCE)
             spki = tbs.child(i + 5, asn1.SEQUENCE)
-            rsa = ec = pss = None
+            rsa = ec = pq = pss = None
             key_algorithm = spki.child(0, asn1.SEQUENCE).child(0, asn1.OID).to_oid()
             if key_algorithm in (_RSA, _RSASSA_PSS):
                 if key_algorithm == _RSASSA_PSS:  # a key for RSA-PSS only (RFC 4055, 1.2 and 3.1)
@@ -187,6 +205,8 @@ class CertificateInfo:
                     ec = _ec.public_key(spki)
                 except ValueError:
                     pass  # another curve, or a bad point: the certificate is still readable
+            else:
+                pq = _pq.public_key(spki)
             key_id = None
             ocsp: list[str] = []
             crls: list[str] = []
@@ -209,9 +229,10 @@ class CertificateInfo:
             issuer_text, _ = _name(issuer)
             key_bits = spki.child(1, asn1.BIT_STRING).content[1:]
             return cls(der=der, subject=subject_text, issuer=issuer_text, common_name=common,
-                       serial_number=serial.to_int(), ocsp_urls=tuple(ocsp), crl_urls=tuple(crls),
+                       serial_number=serial.to_int(), not_before=certificate_time(validity[0]),
+                       not_after=certificate_time(validity[1]), ocsp_urls=tuple(ocsp), crl_urls=tuple(crls),
                        ca_issuers_urls=tuple(issuers), _issuer_raw=issuer.raw, _subject_raw=subject.raw,
-                       _key_bits=key_bits, _serial_raw=serial.raw, _rsa=rsa, _ec=ec, _key_id=key_id,
+                       _key_bits=key_bits, _serial_raw=serial.raw, _rsa=rsa, _ec=ec, _pq=pq, _key_id=key_id,
                        _pss_only=key_algorithm == _RSASSA_PSS, _pss=pss)
         except (Asn1Error, IndexError) as e:
             raise ValueError(f"not an X.509 certificate: {e}") from None
@@ -236,7 +257,7 @@ class CertificateInfo:
         key = digest.upper().replace("_", "-")
         if not key.startswith("SHA-"):
             key = key.replace("SHA", "SHA-", 1)
-        if key not in _DIGESTS:
+        if key not in ("SHA-1", *_SIGNING_DIGESTS):
             raise ValueError(f"the digest is SHA-1, SHA-256, SHA-384 or SHA-512, not {digest!r}")
         if not self.is_issued_by(issuer):
             raise ValueError(f"{issuer.subject!r} did not issue this certificate (its issuer is {self.issuer!r})")
@@ -245,6 +266,18 @@ class CertificateInfo:
                                 asn1.octets(_hash(key, issuer._key_bits)),
                                 self._serial_raw)
         return asn1.sequence(asn1.sequence(asn1.sequence(asn1.sequence(cert_id))))
+
+
+def certificate_time(node: Node) -> datetime | None:
+    """A time as certificates have it (RFC 5280, 4.1.2.5): a UTCTime, whose years are from 1950 to 2049, or a
+    GeneralizedTime."""
+    if node.tag == 0x17:
+        century = b"19" if node.content[:1] >= b"5" else b"20"
+        node = asn1.parse(asn1.tlv(0x18, century + node.content))
+    try:
+        return _generalized_time(node)
+    except Asn1Error:
+        return None
 
 
 def _uris(node: Node) -> list[str]:
@@ -486,11 +519,16 @@ class Signer:
 
     ``key`` and ``certificates`` are PEM text or DER bytes; PEM text may hold
     several certificates. The key is an RSA key (PKCS #1 or unencrypted
-    PKCS #8) or an EC key on P-256, P-384 or P-521 (SEC 1 or unencrypted
-    PKCS #8), and must belong to the first certificate. ``digest`` is
-    ``"SHA-256"``, ``"SHA-384"`` or ``"SHA-512"``. ECDSA signatures use the
-    deterministic nonces of RFC 6979, so signing the same bytes twice gives
-    the same file.
+    PKCS #8), an EC key on P-256, P-384 or P-521 (SEC 1 or unencrypted
+    PKCS #8), or an ML-DSA or SLH-DSA key (unencrypted PKCS #8), and must
+    belong to the first certificate. ``digest`` is ``"SHA-256"``,
+    ``"SHA-384"`` or ``"SHA-512"``, and by default SHA-256, or what the
+    standards name for an ML-DSA or SLH-DSA key, which can also have
+    ``"SHAKE128"`` or ``"SHAKE256"``. ECDSA signatures use the deterministic
+    nonces of RFC 6979, so signing the same bytes twice gives the same file.
+
+    ML-DSA (FIPS 204) and SLH-DSA (FIPS 205) signatures are random too, and
+    large: from 2,420 to 4,627 bytes, and from 7,856 to 49,856.
 
     An RSA key signs with PKCS #1 v1.5, or with RSA-PSS (RFC 8017, 8.1) if
     ``pss`` is true or the certificate says its key is for that only. RSA-PSS
@@ -498,7 +536,7 @@ class Signer:
     """
 
     def __init__(self, key: bytes | str, certificates: bytes | str | Sequence[bytes],
-                 digest: str = "SHA-256", *, pss: bool = False) -> None:
+                 digest: str | None = None, *, pss: bool = False) -> None:
         self._setup(certificates, digest, pss)
         der = _private_key(key)
         cert = self.certificate
@@ -508,6 +546,14 @@ class Signer:
                 raise ValueError("the private key does not belong to the first certificate")
             self._sign: Callable[[bytes], bytes] = (
                 lambda data: (rsa.sign_pss if self.pss else rsa.sign)(self.digest, data))
+        elif cert._pq is not None:
+            try:
+                pq = _pq.PrivateKey(der)
+            except ValueError as e:
+                raise ValueError(f"the private key does not belong to the first certificate ({e})") from None
+            if (pq.parameters, pq.public) != cert._pq:
+                raise ValueError("the private key does not belong to the first certificate")
+            self._sign = pq.sign
         else:
             assert cert._ec is not None
             try:
@@ -520,28 +566,37 @@ class Signer:
 
     @classmethod
     def external(cls, certificates: bytes | str | Sequence[bytes], sign: Callable[[bytes], bytes],
-                 digest: str = "SHA-256", *, pss: bool = False) -> "Signer":
+                 digest: str | None = None, *, pss: bool = False) -> "Signer":
         """A signer whose key is elsewhere, such as in a hardware token: ``sign``
         gets the bytes to sign and returns their signature with ``digest`` (it
         hashes them itself): RSA PKCS #1 v1.5 for an RSA certificate, or with
         ``pss`` RSA-PSS with MGF1 of the same digest and a salt as long as the
-        digest; for an EC certificate ECDSA, either DER or r and s side by side (as PKCS #11 gives it)."""
+        digest; for an EC certificate ECDSA, either DER or r and s side by side (as PKCS #11 gives it);
+        for an ML-DSA or SLH-DSA certificate a signature of the bytes themselves ("pure", without a context)."""
         signer = cls.__new__(cls)
         signer._setup(certificates, digest, pss)
         ec = signer.certificate._ec
         signer._sign = sign if ec is None else (lambda data: _ec.normalize_signature(ec[0], sign(data)))
         return signer
 
-    def _setup(self, certificates: bytes | str | Sequence[bytes], digest: str, pss: bool) -> None:
+    def _setup(self, certificates: bytes | str | Sequence[bytes], digest: str | None, pss: bool) -> None:
         self.certificates = tuple(_certificates(certificates))
         self.certificate = self.certificates[0]
-        self.digest = _digest_name(digest)
+        pq = self.certificate._pq
+        if digest is None:
+            self.digest = _pq.default_digest(pq[0]) if pq is not None else "SHA-256"
+        else:
+            shake = digest.upper().replace("-", "").replace("_", "")
+            self.digest = shake if pq is not None and shake in _SHAKE_SIZES else _digest_name(digest)
         if self.certificate._rsa is not None:
             self._size = (self.certificate._rsa[0].bit_length() + 7) // 8
         elif self.certificate._ec is not None:
             self._size = _ec.max_signature_size(self.certificate._ec[0])  # DER: the longest it can be
+        elif pq is not None:
+            _pq.check_digest(pq[0], self.digest)
+            self._size = pq[0].signature_size
         else:
-            raise ValueError("the certificate's key is neither RSA nor EC on P-256, P-384 or P-521")
+            raise ValueError("the certificate's key is not RSA, EC on P-256, P-384 or P-521, ML-DSA or SLH-DSA")
         if pss and self.certificate._rsa is None:
             raise ValueError("RSA-PSS needs an RSA key")
         #: Whether signatures are RSA-PSS.
@@ -575,7 +630,7 @@ class Signer:
         cert = self.certificate
         if signature is None:
             signature = self._sign(attributes)
-            if cert._rsa is not None and len(signature) != self._size:
+            if cert._ec is None and len(signature) != self._size:
                 raise ValueError(f"the signature is {len(signature)} bytes, not the {self._size} of the key")
             if len(signature) > self._size:
                 raise ValueError(f"the signature is {len(signature)} bytes, more than the {self._size} allowed")
@@ -583,6 +638,8 @@ class Signer:
             signature_algorithm = _pss_algorithm(self.digest)
         elif cert._rsa is not None:
             signature_algorithm = asn1.sequence(asn1.oid(_RSA), asn1.null())
+        elif cert._pq is not None:
+            signature_algorithm = asn1.sequence(asn1.oid(cert._pq[0].oid))
         else:
             signature_algorithm = asn1.sequence(asn1.oid(_ec.ECDSA_WITH[self.digest]))
         unsigned = b""
@@ -673,6 +730,122 @@ class Certification(enum.IntEnum):
 
 
 @dataclass(frozen=True)
+class FieldLock:
+    """The form fields that a signature locks: those whose values must stay as they were signed
+    (the FieldMDP transform, 12.8.2.4, and signature field locks, 12.7.4.5). Make one with
+    :meth:`all`, :meth:`only` or :meth:`all_but`. A name stands for the fields below it too:
+    ``address`` for ``address.city``."""
+
+    #: ``"All"``, ``"Include"`` (only those of ``fields``) or ``"Exclude"`` (all but those).
+    action: str
+    fields: tuple[str, ...] = ()
+
+    @staticmethod
+    def all() -> "FieldLock":
+        """Locks every field."""
+        return FieldLock("All")
+
+    @staticmethod
+    def only(fields: Iterable[str]) -> "FieldLock":
+        """Locks the fields with these full names."""
+        return FieldLock("Include", _field_names(fields))
+
+    @staticmethod
+    def all_but(fields: Iterable[str]) -> "FieldLock":
+        """Locks every field but those with these full names."""
+        return FieldLock("Exclude", _field_names(fields))
+
+    def covers(self, name: str) -> bool:
+        """Whether the field with the full name ``name`` is locked."""
+        if self.action == "All":
+            return True
+        named = name in self._names
+        at = name.find(".")
+        while not named and at >= 0:
+            named = name[:at] in self._names
+            at = name.find(".", at + 1)
+        return named == (self.action == "Include")
+
+    @cached_property
+    def _names(self) -> frozenset[str]:
+        return frozenset(self.fields)
+
+    def _dictionary(self, kind: str) -> PdfDictionary:
+        d = PdfDictionary({"Type": PdfName(kind), "Action": PdfName(self.action)})
+        if self.action != "All":
+            d["Fields"] = PdfArray([PdfString.text(name) for name in self.fields])
+        return d
+
+
+def _field_names(fields: Iterable[str]) -> tuple[str, ...]:
+    if isinstance(fields, str):
+        raise TypeError("give a list of names")
+    names = tuple(fields)
+    if not names or any(not isinstance(name, str) or not name for name in names):
+        raise ValueError("a lock needs the names of fields")
+    return names
+
+
+def read_lock(reader: "PdfReader", d: PdfObject) -> FieldLock | None:
+    """The lock that a dictionary with an Action and Fields describes, if it does.
+    An action that means nothing is taken as the strictest."""
+    if not isinstance(d, PdfDictionary):
+        return None
+    action = reader.resolve(d.get("Action"))
+    if not isinstance(action, PdfName) or action.value not in ("Include", "Exclude"):
+        return FieldLock("All")
+    fields = reader.resolve(d.get("Fields"))
+    names = []
+    for item in islice(fields, _MAX_LOCKED) if isinstance(fields, PdfArray) else ():
+        name = reader.resolve(item)
+        if isinstance(name, PdfString):
+            names.append(name.to_text())
+    if isinstance(fields, PdfArray) and len(fields) > _MAX_LOCKED and action.value == "Include":
+        return FieldLock("All")  # more than are read
+    return FieldLock(action.value, tuple(names))
+
+
+def _transform(reader: "PdfReader", signature: PdfDictionary, method: str) -> PdfObject | None:
+    """The parameters of a transform of a signature (12.8.1, Table 253), or None if it does not have it."""
+    references = reader.resolve(signature.get("Reference"))
+    for item in islice(references, _MAX_REFERENCES) if isinstance(references, PdfArray) else ():
+        reference = reader.resolve(item)
+        if isinstance(reference, PdfDictionary) and reader.resolve(reference.get("TransformMethod")) == PdfName(method):
+            return reader.resolve(reference.get("TransformParams"))
+    return None
+
+
+def _optional_revocation(reader: "PdfReader", signature: SignatureInfo) -> tuple[list[bytes], list[bytes]]:
+    """The OCSP responses and revocation lists that a signature itself has, in a signed attribute (12.8.3.3.2)."""
+    from .forms import _field_nodes
+
+    found: tuple[list[bytes], list[bytes]] = [], []
+    for node in _field_nodes(reader):
+        value = node.inherited.get("V")
+        if node.name != signature.name or not isinstance(value, PdfDictionary):
+            continue
+        contents = reader.resolve(value.get("Contents"))
+        try:
+            attributes = _SignedData(contents.value).attributes if isinstance(contents, PdfString) else None
+            for attribute in attributes.children() if attributes is not None else ():
+                if attribute.child(0, asn1.OID).to_oid() == _REVOCATION_INFO:
+                    for part in attribute.child(1, asn1.SET).child(0, asn1.SEQUENCE).children():
+                        if part.tag in (0xA0, 0xA1):
+                            items = [item.raw for item in part.child(0, asn1.SEQUENCE).children()]
+                            found[1 if part.tag == 0xA0 else 0].extend(items)
+        except (Asn1Error, IndexError):
+            pass
+        break
+    return found
+
+
+def signature_lock(reader: "PdfReader", signature: PdfDictionary) -> FieldLock | None:
+    """The fields that a signature locks (the FieldMDP transform, 12.8.2.4)."""
+    parameters = _transform(reader, signature, "FieldMDP")
+    return None if parameters is None else read_lock(reader, parameters) or FieldLock("All")
+
+
+@dataclass(frozen=True)
 class SignatureInfo:
     """A signature of a document, and what checking it found.
 
@@ -703,6 +876,11 @@ class SignatureInfo:
     timestamp: "TimestampInfo | None" = None
     #: What the signature lets others change, if it is the document's certification signature.
     certification: Certification | None = None
+    #: What hashed the signed bytes: ``"SHA-256"``, ``"SHA-1"`` (not safe any more)...; None if it is not
+    #: supported or the signature cannot be read.
+    digest: str | None = None
+    #: The fields that the signature locks; None if it locks none.
+    lock: FieldLock | None = None
 
 
 @dataclass(frozen=True)
@@ -712,7 +890,7 @@ class TimestampInfo:
     ``intact`` means the token is for the data it stamps (its message imprint
     matches); ``valid`` that it is intact and signed with the key of
     ``certificate``, the time stamp authority's. As for signatures, whether
-    that authority deserves trust is the application's business.
+    that authority deserves trust is for :meth:`~pdflib.PdfReader.check_trust`.
     """
 
     time: datetime | None
@@ -869,23 +1047,27 @@ def read_certification(reader: "PdfReader") -> tuple[Certification, PdfDictionar
     taken as the strictest."""
     perms = reader.resolve(reader.catalog.get("Perms"))
     signature = reader.resolve(perms.get("DocMDP")) if isinstance(perms, PdfDictionary) else None
-    references = reader.resolve(signature.get("Reference")) if isinstance(signature, PdfDictionary) else None
-    if not isinstance(references, PdfArray):
+    if not isinstance(signature, PdfDictionary):
         return None
-    for item in references:
-        reference = reader.resolve(item)
-        if not (isinstance(reference, PdfDictionary)
-                and reader.resolve(reference.get("TransformMethod")) == PdfName("DocMDP")):
-            continue
-        parameters = reader.resolve(reference.get("TransformParams"))
-        p = reader.resolve(parameters.get("P")) if isinstance(parameters, PdfDictionary) else NULL
-        assert isinstance(signature, PdfDictionary)
-        if p is NULL:
-            return Certification.FORM_FILLING, signature  # the default
-        if isinstance(p, PdfInteger) and p.value in (2, 3):
-            return Certification(p.value), signature
-        return Certification.NO_CHANGES, signature
-    return None
+    parameters = _transform(reader, signature, "DocMDP")
+    if parameters is None:
+        return None
+    p = reader.resolve(parameters.get("P")) if isinstance(parameters, PdfDictionary) else NULL
+    if p is NULL:
+        return Certification.FORM_FILLING, signature  # the default
+    if isinstance(p, PdfInteger) and p.value in (2, 3):
+        return Certification(p.value), signature
+    return Certification.NO_CHANGES, signature
+
+
+def read_locks(reader: "PdfReader") -> list[FieldLock]:
+    """The locks of the document's signatures."""
+    from .forms import _field_nodes
+
+    checker = _Checker(reader)
+    signed = [node.inherited.get("V") for node in _field_nodes(reader) if node.inherited.get("FT") == PdfName("Sig")]
+    locks = {id(d): checker.lock(d) for d in signed if isinstance(d, PdfDictionary)}
+    return [lock for lock in locks.values() if lock is not None]
 
 
 class _Message:
@@ -921,6 +1103,7 @@ class _Outcome:
     cert: CertificateInfo | None = None
     timestamp: TimestampInfo | None = None
     time: datetime | None = None  # a document time stamp's
+    digest: str | None = None
 
 
 def _key_work(cert: CertificateInfo | None) -> int:
@@ -931,7 +1114,7 @@ def _key_work(cert: CertificateInfo | None) -> int:
         return cert._ec[0].n.bit_length() ** 3 // 5000
     if cert._rsa is not None and _rsa_supported(cert._rsa):
         return cert._rsa[0].bit_length() ** 2 * cert._rsa[1].bit_length() // 400_000
-    return 0
+    return _pq.work(cert._pq[0]) if cert._pq is not None else 0
 
 
 class _Checker:
@@ -947,6 +1130,7 @@ class _Checker:
         self._certified = (certified[0], value.value) if certified and isinstance(value, PdfString) else None
         self._messages: dict[int, _Message] = {}  # by the id of their Contents
         self._outcomes: dict[tuple[_Message | None, tuple[int, ...], str], _Outcome] = {}
+        self._locks: dict[int, tuple[PdfDictionary, FieldLock | None]] = {}  # by the id of the signature
         self._work = 0
 
     def _message(self, contents: PdfObject) -> _Message | None:
@@ -958,6 +1142,13 @@ class _Checker:
             message = _Message(contents, self._certified[0] if self._certified and certified else None)
             self._messages[id(contents)] = message
         return message
+
+    def lock(self, d: PdfDictionary) -> FieldLock | None:
+        """The fields that the signature ``d`` locks."""
+        found = self._locks.get(id(d))
+        if found is None:
+            found = self._locks[id(d)] = d, signature_lock(self._reader, d)
+        return found[1]
 
     def check(self, name: str, d: PdfDictionary) -> SignatureInfo:
         reader = self._reader
@@ -985,7 +1176,8 @@ class _Checker:
                              signed_length=found.signed_length, covers_document=found.covers, intact=found.intact,
                              valid=found.valid, problem=found.problem, certificates=found.certificates,
                              signer_certificate=found.cert, timestamp=found.timestamp,
-                             certification=message.certification if message else None)
+                             certification=message.certification if message else None, digest=found.digest,
+                             lock=self.lock(d))
 
     def _outcome(self, message: _Message | None, ranges: tuple[int, ...], sub: str) -> _Outcome:
         _, first, second, length = ranges
@@ -1004,7 +1196,8 @@ class _Checker:
             stamp = message.token.check(*signed)
             self._work += _key_work(stamp.certificate)
             return replace(found, problem=stamp.problem, intact=stamp.intact, valid=stamp.valid, signer=stamp.authority,
-                           certificates=stamp.certificates, cert=stamp.certificate, timestamp=stamp, time=stamp.time)
+                           certificates=stamp.certificates, cert=stamp.certificate, timestamp=stamp, time=stamp.time,
+                           digest=stamp.digest)
         if sub not in ("adbe.pkcs7.detached", "ETSI.CAdES.detached"):
             return replace(found, problem=f"signatures of the kind {sub or '(none)'} are not supported")
         message.read()
@@ -1017,7 +1210,7 @@ class _Checker:
             self._work += _key_work(sd.timestamp.certificate)
         intact, valid, problem = sd.verify(*signed)
         return replace(found, problem=problem, intact=intact, valid=valid, signer=sd.cert.common_name if sd.cert else "",
-                       certificates=sd.certificates, cert=sd.cert, timestamp=sd.timestamp)
+                       certificates=sd.certificates, cert=sd.cert, timestamp=sd.timestamp, digest=sd.digest)
 
     def _holds(self, message: _Message, first: int, second: int) -> bool:
         """Whether the message is what the file has from ``first`` to ``second``, as a string of hexadecimal digits."""
@@ -1073,6 +1266,8 @@ class _SignedData:
             self.attributes = info.child(i)
             i += 1
         self.algorithm = info.child(i).child(0, asn1.OID).to_oid()
+        if self.algorithm in _pq.SETS and self.attributes is None:
+            self.digest = None  # the message itself is signed, and this says nothing (RFC 9882, 3.3)
         given = info.child(i).children()
         self.pss = _pss_parameters(given[1]) if self.algorithm == _RSASSA_PSS and len(given) > 1 else None
         self.signature = info.child(i + 1).to_octets()
@@ -1112,7 +1307,8 @@ class _SignedData:
         """Whether ``content``, given in parts, is what was signed (intact), whether the signature
         matches the signer's certificate (valid), and the problem if not valid."""
         cert, digest, algorithm, attributes = self.cert, self.digest, self.algorithm, self.attributes
-        if digest is None:
+        pq = _pq.SETS.get(algorithm)
+        if digest is None and (pq is None or attributes is not None):
             return False, False, "the digest algorithm is not supported"
         ecdsa_digest = next((name for name, oid in _ec.ECDSA_WITH.items() if oid == algorithm), None)
         if algorithm == _ec.EC_PUBLIC_KEY:
@@ -1120,11 +1316,11 @@ class _SignedData:
         if algorithm == _RSASSA_PSS:
             if self.pss is None or self.pss[0] != digest:  # the same digest (RFC 4056, 3)
                 return False, False, "the RSA-PSS parameters are not supported"
-        elif algorithm != _RSA and algorithm != _DIGESTS[digest][2] and ecdsa_digest is None:
+        elif pq is None and ecdsa_digest is None and algorithm != _RSA and algorithm != _DIGESTS[digest][2]:
             return False, False, f"the signature algorithm {algorithm} is not supported"
-        actual = _hash(digest, *content)
         intact: bool | None
         if attributes is not None:
+            actual = _hash(digest, *content)
             found = None
             try:
                 for attribute in attributes.children():
@@ -1146,6 +1342,10 @@ class _SignedData:
                 return bool(intact), False, "the signer's key is not an EC key on P-256, P-384 or P-521"
             curve, x, y = cert._ec
             verified = _ec.verify(curve, (x, y), ecdsa_digest, message, self.signature)
+        elif pq is not None:
+            if cert._pq is None or cert._pq[0] is not pq:
+                return bool(intact), False, f"the signer's key is not an {pq.name} key"
+            verified = _pq.verify(cert._pq, message, self.signature)
         elif cert._rsa is None:
             return bool(intact), False, "the signer's key is not an RSA key"
         elif not _rsa_supported(cert._rsa):
@@ -1173,7 +1373,8 @@ _PLACEHOLDER = 9_999_999_999  # wide enough for any offset in a file pdflib can 
 
 def signature_dictionary(signer: Signer, time: datetime, reason: str | None, location: str | None,
                          contact_info: str | None, timestamp: "TimestampAuthority | None" = None,
-                         certify: Certification | None = None) -> PdfDictionary:
+                         certify: Certification | None = None, lock: FieldLock | None = None,
+                         catalog: PdfReference | None = None) -> PdfDictionary:
     """The signature dictionary (12.8.1, Table 252), with room for the byte range
     and the signature, which are filled in when the file is written."""
     d = PdfDictionary({
@@ -1187,11 +1388,20 @@ def signature_dictionary(signer: Signer, time: datetime, reason: str | None, loc
     for key, value in (("Reason", reason), ("Location", location), ("ContactInfo", contact_info)):
         if value is not None:
             d[key] = PdfString.text(value)
+    references = []
     if certify is not None:  # the DocMDP transform (12.8.2.2)
-        d["Reference"] = PdfArray([PdfDictionary({
+        references.append(PdfDictionary({
             "Type": PdfName("SigRef"), "TransformMethod": PdfName("DocMDP"),
             "TransformParams": PdfDictionary({"Type": PdfName("TransformParams"), "P": PdfInteger(int(certify)),
-                                              "V": PdfName("1.2")})})])
+                                              "V": PdfName("1.2")})}))
+    if lock is not None and catalog is not None:  # the FieldMDP transform (12.8.2.4), of the whole document
+        parameters = lock._dictionary("TransformParams")
+        parameters["V"] = PdfName("1.2")
+        references.append(PdfDictionary({
+            "Type": PdfName("SigRef"), "TransformMethod": PdfName("FieldMDP"), "TransformParams": parameters,
+            "Data": catalog}))
+    if references:
+        d["Reference"] = PdfArray(references)
     return d
 
 

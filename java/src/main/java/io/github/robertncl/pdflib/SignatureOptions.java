@@ -17,6 +17,7 @@ public final class SignatureOptions {
     OffsetDateTime time;
     TimestampAuthority timestamp;
     Certification certify;
+    FieldLock lock;
 
     /**
      * An empty signature field of the document to sign, or the new field to make; by default a new
@@ -75,6 +76,15 @@ public final class SignatureOptions {
      */
     public SignatureOptions certify(Certification changes) {
         this.certify = changes;
+        return this;
+    }
+
+    /**
+     * Names the form fields that must keep their values from then on (12.8.2.4). An empty signature
+     * field of the document can name them itself; they are then locked without it.
+     */
+    public SignatureOptions lock(FieldLock fields) {
+        this.lock = fields;
         return this;
     }
 }

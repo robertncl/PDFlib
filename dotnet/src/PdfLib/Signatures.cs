@@ -20,13 +20,14 @@ internal static class Signatures
 {
     private const int MaxRsaBits = 16384;
     private const int MaxRanges = 100; // numbers read from a ByteRange, which has 4
+    private const int MaxReferences = 100; // transforms read of a signature, which has one or two
 
     /// <summary>
     /// Checking all the signatures of a document may take about this many microseconds in Python, which counts
     /// the same here. A signature with a 2048-bit RSA key costs 300 and one on P-256 3,500, and each 10 MB of
     /// signed bytes 5,000.
     /// </summary>
-    private const long MaxCheckWork = 10_000_000;
+    internal const long MaxCheckWork = 10_000_000;
 
     private const long Placeholder = 9_999_999_999L; // wide enough for any offset of a file written here
 
@@ -131,7 +132,7 @@ internal static class Signatures
     internal static bool RsaSupported(BigInteger n, BigInteger e) =>
         n.Sign > 0 && n.GetBitLength() <= MaxRsaBits && e >= 3 && e.GetBitLength() <= (n.GetBitLength() <= 3072 ? 256 : 64);
 
-    private static bool RsaVerify(BigInteger n, BigInteger e, string digest, byte[] message, byte[] signature)
+    internal static bool RsaVerify(BigInteger n, BigInteger e, string digest, byte[] message, byte[] signature)
     {
         int size = (int)((n.GetBitLength() + 7) / 8);
         if (!RsaSupported(n, e) || signature.Length != size)
@@ -192,29 +193,54 @@ internal static class Signatures
     internal static (Certification Allowed, PdfDictionary Signature)? ReadCertification(PdfReader reader)
     {
         if (reader.Resolve(reader.Catalog.Get("Perms")) is not PdfDictionary perms
-            || reader.Resolve(perms.Get("DocMDP")) is not PdfDictionary signature
-            || reader.Resolve(signature.Get("Reference")) is not PdfArray references)
+            || reader.Resolve(perms.Get("DocMDP")) is not PdfDictionary signature)
         {
             return null;
         }
-        foreach (PdfObject item in references)
+        PdfObject? given = Transform(reader, signature, "DocMDP");
+        if (given is null)
         {
-            if (reader.Resolve(item) is not PdfDictionary reference
-                || reader.Resolve(reference.Get("TransformMethod")) is not PdfName { Value: "DocMDP" })
+            return null;
+        }
+        PdfObject? p = given is PdfDictionary parameters ? reader.Resolve(parameters.Get("P")) : null;
+        return (p switch
+        {
+            null or PdfNull => Certification.FormFilling, // the default
+            PdfInteger { Value: 2 } => Certification.FormFilling,
+            PdfInteger { Value: 3 } => Certification.Annotations,
+            _ => Certification.NoChanges,
+        }, signature);
+    }
+
+    /// <summary>The parameters of a transform of a signature (12.8.1, Table 253), or null if it does not have it.</summary>
+    private static PdfObject? Transform(PdfReader reader, PdfDictionary signature, string method)
+    {
+        if (reader.Resolve(signature.Get("Reference")) is PdfArray references)
+        {
+            for (int i = 0; i < Math.Min(references.Count, MaxReferences); i++)
             {
-                continue;
+                if (reader.Resolve(references[i]) is PdfDictionary reference
+                    && reader.Resolve(reference.Get("TransformMethod")) is PdfName name && name.Value == method)
+                {
+                    return reader.Resolve(reference.Get("TransformParams"));
+                }
             }
-            PdfObject? p = reader.Resolve(reference.Get("TransformParams")) is PdfDictionary parameters
-                ? reader.Resolve(parameters.Get("P")) : null;
-            return (p switch
-            {
-                null or PdfNull => Certification.FormFilling, // the default
-                PdfInteger { Value: 2 } => Certification.FormFilling,
-                PdfInteger { Value: 3 } => Certification.Annotations,
-                _ => Certification.NoChanges,
-            }, signature);
         }
         return null;
+    }
+
+    /// <summary>The fields that a signature locks (the FieldMDP transform, 12.8.2.4), or null.</summary>
+    internal static FieldLock? LockOf(PdfReader reader, PdfDictionary signature) =>
+        Transform(reader, signature, "FieldMDP") is PdfObject parameters
+            ? FieldLock.Read(reader, parameters) ?? FieldLock.All() : null;
+
+    /// <summary>The locks of the document's signatures.</summary>
+    internal static List<FieldLock> Locks(PdfReader reader)
+    {
+        var signatures = new HashSet<PdfDictionary>(Forms.FieldNodes(reader)
+            .Where(node => new PdfName("Sig").Equals(node.Get("FT")))
+            .Select(node => node.Get("V")).OfType<PdfDictionary>(), ReferenceEqualityComparer.Instance);
+        return signatures.Select(signature => LockOf(reader, signature)).OfType<FieldLock>().ToList();
     }
 
     /// <summary>What is signed: the data up to <c>First</c>, and from <c>Second</c> to <c>End</c>.</summary>
@@ -224,6 +250,12 @@ internal static class Signatures
 
         internal byte[] Hash(string digest)
         {
+            if (Keccak.Named(digest) is Keccak keccak)
+            {
+                keccak.Update(Data.AsSpan(0, First));
+                keccak.Update(Data.AsSpan(Second, End - Second));
+                return keccak.Digest();
+            }
             using System.Security.Cryptography.IncrementalHash hash = Signer.CreateHash(digest);
             hash.AppendData(Data, 0, First);
             hash.AppendData(Data, Second, End - Second);
@@ -326,10 +358,12 @@ internal static class Signatures
 
         /// <summary>A document time stamp's.</summary>
         internal DateTimeOffset? Time { get; init; }
+
+        internal string? Digest { get; init; }
     }
 
     /// <summary>About how many microseconds a check with the key of <paramref name="cert"/> takes in Python.</summary>
-    private static long KeyWork(CertificateInfo? cert)
+    internal static long KeyWork(CertificateInfo? cert)
     {
         if (cert?.EcCurve is Ec.Curve curve)
         {
@@ -340,7 +374,7 @@ internal static class Signatures
         {
             return n.GetBitLength() * n.GetBitLength() * e.GetBitLength() / 400_000;
         }
-        return 0;
+        return cert?.PqKey?.Scheme.Work ?? 0;
     }
 
     /// <summary>
@@ -356,6 +390,7 @@ internal static class Signatures
         private readonly PdfString? _certifying;
         private readonly Dictionary<PdfString, Message> _messages = new(ReferenceEqualityComparer.Instance);
         private readonly Dictionary<(Message?, long, long, long, string), Outcome> _outcomes = new();
+        private readonly Dictionary<PdfDictionary, FieldLock?> _locks = new(ReferenceEqualityComparer.Instance); // by the signature
         private long _work;
 
         internal Checker(PdfReader reader)
@@ -424,10 +459,14 @@ internal static class Signatures
                 }
             }
             DateTimeOffset? time = found.Time ?? (string.IsNullOrEmpty(timeText) ? null : ParsePdfDate(timeText));
+            if (!_locks.TryGetValue(d, out FieldLock? locked))
+            {
+                _locks[d] = locked = LockOf(_reader, d);
+            }
             return new SignatureInfo(name, found.Signer, time, OptionalText(_reader, d, "Reason"),
                 OptionalText(_reader, d, "Location"), OptionalText(_reader, d, "ContactInfo"), sub, ranges.ToArray(),
                 found.SignedLength, found.Covers, found.Intact, found.Valid, found.Problem, found.Certificates,
-                found.Cert, found.Timestamp, message?.Certification);
+                found.Cert, found.Timestamp, message?.Certification, found.Digest, locked);
         }
 
         private Outcome OutcomeOf(Message? message, long first, long second, long length, string sub)
@@ -459,6 +498,7 @@ internal static class Signatures
                     Cert = stamp.Certificate,
                     Timestamp = stamp,
                     Time = stamp.Time,
+                    Digest = stamp.Digest,
                 };
             }
             if (sub is not ("adbe.pkcs7.detached" or "ETSI.CAdES.detached"))
@@ -486,6 +526,7 @@ internal static class Signatures
                 Certificates = sd.Certificates,
                 Cert = sd.Cert,
                 Timestamp = sd.Timestamp,
+                Digest = sd.Digest,
             };
         }
     }
@@ -555,6 +596,10 @@ internal static class Signatures
                 i++;
             }
             Algorithm = info.Child(i).Child(0, Asn1.Oid).ToOid();
+            if (Attributes is null && PostQuantum.Schemes.ContainsKey(Algorithm))
+            {
+                Digest = null; // the message itself is signed, and this says nothing (RFC 9882, 3.3)
+            }
             if (Algorithm == CertificateInfo.RsassaPss && info.Child(i).Children().Count > 1)
             {
                 PssParameters = Pss.Read(info.Child(i).Child(1));
@@ -646,10 +691,12 @@ internal static class Signatures
         /// <summary>Whether the content is what was signed, whether the signature matches, and why not.</summary>
         internal (bool Intact, bool Valid, string? Problem) Verify(Signed signed)
         {
-            if (Digest is not string digest)
+            PostQuantum.IScheme? pq = PostQuantum.Schemes.GetValueOrDefault(Algorithm);
+            if (Digest is null && (pq is null || Attributes is not null))
             {
                 return (false, false, "the digest algorithm is not supported");
             }
+            string digest = Digest ?? ""; // none is needed then
             string? ecdsaDigest = Ec.EcdsaWith.FirstOrDefault(entry => entry.Value == Algorithm).Key;
             if (Algorithm == Ec.EcPublicKey)
             {
@@ -662,15 +709,16 @@ internal static class Signatures
                     return (false, false, "the RSA-PSS parameters are not supported");
                 }
             }
-            else if (Algorithm != CertificateInfo.Rsa && Algorithm != PdfLib.Signer.Digests[digest].RsaOid && ecdsaDigest is null)
+            else if (pq is null && ecdsaDigest is null && Algorithm != CertificateInfo.Rsa
+                && Algorithm != PdfLib.Signer.Digests[digest].RsaOid)
             {
                 return (false, false, $"the signature algorithm {Algorithm} is not supported");
             }
-            byte[] actual = signed.Hash(digest);
             bool? intact;
             byte[] message;
             if (Attributes is not null)
             {
+                byte[] actual = signed.Hash(digest);
                 byte[]? found = null;
                 try
                 {
@@ -712,6 +760,14 @@ internal static class Signatures
                 }
                 verified = Ec.Verify(curve, point, ecdsaDigest, message, Signature);
             }
+            else if (pq is not null)
+            {
+                if (cert.PqKey is not PostQuantum.PublicKey key || key.Scheme != pq)
+                {
+                    return (intact == true, false, $"the signer's key is not an {pq.Name} key");
+                }
+                verified = key.Verify(message, Signature);
+            }
             else if (cert.RsaModulus is not BigInteger modulus || cert.RsaExponent is not BigInteger exponent)
             {
                 return (intact == true, false, "the signer's key is not an RSA key");
@@ -748,6 +804,7 @@ internal static class Signatures
     // -- time stamps -----------------------------------------------------------------------
 
     internal const string SignatureTimeStamp = "1.2.840.113549.1.9.16.2.14"; // id-aa-signatureTimeStampToken
+    private const string RevocationInfo = "1.2.840.113583.1.1.8"; // what Adobe's programs keep with a signature
     internal const string TstInfo = "1.2.840.113549.1.9.16.1.4"; // id-ct-TSTInfo
 
     private static readonly System.Text.RegularExpressions.Regex GeneralizedTimePattern = new(
@@ -772,6 +829,64 @@ internal static class Signatures
         {
             throw new Asn1.Asn1Exception("bad time");
         }
+    }
+
+    /// <summary>
+    /// A time as certificates have it (RFC 5280, 4.1.2.5): a UTCTime, whose years are from 1950 to 2049, or a
+    /// GeneralizedTime; null if it is neither.
+    /// </summary>
+    internal static DateTimeOffset? CertificateTime(Asn1.Node node)
+    {
+        try
+        {
+            if (node.Tag == 0x17)
+            {
+                byte[] content = node.Content;
+                string century = content.Length > 0 && content[0] >= '5' ? "19" : "20";
+                node = Asn1.Parse(Asn1.Tlv(0x18, Asn1.Concat(Encoding.ASCII.GetBytes(century), content)));
+            }
+            return GeneralizedTime(node);
+        }
+        catch (Asn1.Asn1Exception)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// The OCSP responses and revocation lists that a signature itself has, in a signed attribute (12.8.3.3.2).
+    /// </summary>
+    internal static (List<byte[]> OcspResponses, List<byte[]> Crls) OptionalRevocation(PdfReader reader, SignatureInfo signature)
+    {
+        var responses = new List<byte[]>();
+        var crls = new List<byte[]>();
+        PdfDictionary? value = Forms.FieldNodes(reader).Where(node => node.Name == signature.Name)
+            .Select(node => node.Get("V")).OfType<PdfDictionary>().FirstOrDefault();
+        try
+        {
+            Asn1.Node? attributes = reader.Resolve(value?.Get("Contents")) is PdfString contents
+                ? new SignedDataInfo(contents.Value.ToArray()).Attributes : null;
+            foreach (Asn1.Node attribute in attributes?.Children() ?? new List<Asn1.Node>())
+            {
+                if (attribute.Child(0, Asn1.Oid).ToOid() != RevocationInfo)
+                {
+                    continue;
+                }
+                foreach (Asn1.Node part in attribute.Child(1, Asn1.Set).Child(0, Asn1.Sequence).Children())
+                {
+                    if (part.Tag is 0xA0 or 0xA1)
+                    {
+                        (part.Tag == 0xA0 ? crls : responses).AddRange(
+                            part.Child(0, Asn1.Sequence).Children().Select(item => item.Raw));
+                    }
+                }
+            }
+        }
+        catch (Exception e) when (e is Asn1.Asn1Exception or ArgumentOutOfRangeException)
+        {
+            // what was found until there
+        }
+        return (responses, crls);
     }
 
     /// <summary>A time stamp token (a CMS SignedData of a TSTInfo, RFC 3161, 2.4.2), read.</summary>
@@ -836,7 +951,8 @@ internal static class Signatures
     /// signature, which are filled in when the file is written.
     /// </summary>
     internal static PdfDictionary SignatureDictionary(Signer signer, DateTimeOffset time, string? reason,
-        string? location, string? contactInfo, TimestampAuthority? timestamp = null, Certification? certify = null)
+        string? location, string? contactInfo, TimestampAuthority? timestamp = null, Certification? certify = null,
+        FieldLock? locks = null, PdfReference? catalog = null)
     {
         PdfDictionary d = new PdfDictionary()
             .Set("Type", new PdfName("Sig"))
@@ -861,14 +977,24 @@ internal static class Signatures
         {
             d.Set("ContactInfo", PdfString.Text(contactInfo));
         }
+        var references = new PdfArray();
         if (certify is Certification changes) // the DocMDP transform (12.8.2.2)
         {
-            d.Set("Reference", new PdfArray(new object[]
-            {
-                new PdfDictionary().Set("Type", new PdfName("SigRef")).Set("TransformMethod", new PdfName("DocMDP"))
-                    .Set("TransformParams", new PdfDictionary().Set("Type", new PdfName("TransformParams"))
-                        .Set("P", (int)changes).Set("V", new PdfName("1.2"))),
-            }));
+            references.Add(new PdfDictionary().Set("Type", new PdfName("SigRef"))
+                .Set("TransformMethod", new PdfName("DocMDP"))
+                .Set("TransformParams", new PdfDictionary().Set("Type", new PdfName("TransformParams"))
+                    .Set("P", (int)changes).Set("V", new PdfName("1.2"))));
+        }
+        if (locks is not null) // the FieldMDP transform (12.8.2.4), of the whole document
+        {
+            references.Add(new PdfDictionary().Set("Type", new PdfName("SigRef"))
+                .Set("TransformMethod", new PdfName("FieldMDP"))
+                .Set("TransformParams", locks.Dictionary("TransformParams").Set("V", new PdfName("1.2")))
+                .Set("Data", catalog));
+        }
+        if (references.Count > 0)
+        {
+            d.Set("Reference", references);
         }
         return d;
     }

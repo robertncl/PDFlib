@@ -7,10 +7,13 @@ from .data_matrix import DataMatrix
 from .linear_barcodes import EAN8, EAN13, ITF, MSI, UPCA, UPCE, Codabar, Code39
 from .form_data import FormData
 from .forms import FieldWidget, FormField
-from .signatures import CertificateInfo, Certification, SignatureInfo, Signer, TimestampAuthority, TimestampInfo
+from .signatures import (
+    CertificateInfo, Certification, FieldLock, SignatureInfo, Signer, TimestampAuthority, TimestampInfo,
+)
 from .structure import MarkedContent, StructureGroup
 from .tables import Cell, Table, TableResult
 from .assembler import Assembler, merge, split
+from .changes import ChangeKind, DocumentChange
 from .colors import IccProfile, LabColors, SpaceColor, SpotColor
 from .content import ContentBuilder
 from .graphics import GraphicsScope, LinearGradient, Pattern, RadialGradient, Shape, TilingPattern
@@ -21,6 +24,7 @@ from .filters import decode as decode_filters
 from .images import Image, ImageFormatError
 from .fonts import STANDARD_FONTS, StandardFont, standard_font
 from .truetype import FontFormatError, TrueTypeFont
+from .trust import Revocation, TrustInfo
 from .objects import (
     FALSE,
     NULL,
@@ -114,6 +118,8 @@ __all__ = [
     "Certification",
     "TimestampAuthority",
     "TimestampInfo",
+    "Revocation",
+    "TrustInfo",
     "ValidationData",
     "CertificateKey",
     "FieldWidget",
@@ -125,12 +131,15 @@ __all__ = [
     "StructureGroup",
     "Table",
     "TableResult",
+    "ChangeKind",
+    "DocumentChange",
     "DocumentInfo",
     "Page",
     "PageSize",
     "STANDARD_FONTS",
     "StandardFont",
     "TrueTypeFont",
+    "FieldLock",
     "FontFormatError",
     "standard_font",
     "FALSE",

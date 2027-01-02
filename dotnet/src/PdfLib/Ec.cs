@@ -27,6 +27,9 @@ internal static class Ec
         ["SHA-256"] = "1.2.840.10045.4.3.2",
         ["SHA-384"] = "1.2.840.10045.4.3.3",
         ["SHA-512"] = "1.2.840.10045.4.3.4",
+        ["SHA3-256"] = "2.16.840.1.101.3.4.3.10",
+        ["SHA3-384"] = "2.16.840.1.101.3.4.3.11",
+        ["SHA3-512"] = "2.16.840.1.101.3.4.3.12",
     };
 
     internal sealed record Curve(string Name, string Oid, BigInteger P, BigInteger B, BigInteger Gx, BigInteger Gy,

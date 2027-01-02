@@ -27,10 +27,12 @@ final class Ec {
     }
 
     static final String EC_PUBLIC_KEY = "1.2.840.10045.2.1";
-    /** ecdsa-with-SHA1/256/384/512 (RFC 5758, 3.2) by digest name. */
+    /** ecdsa-with-SHA1/256/384/512 (RFC 5758, 3.2) and the same with SHA-3, by digest name. */
     static final Map<String, String> ECDSA_WITH = Map.of(
             "SHA-1", "1.2.840.10045.4.1", "SHA-256", "1.2.840.10045.4.3.2",
-            "SHA-384", "1.2.840.10045.4.3.3", "SHA-512", "1.2.840.10045.4.3.4");
+            "SHA-384", "1.2.840.10045.4.3.3", "SHA-512", "1.2.840.10045.4.3.4",
+            "SHA3-256", "2.16.840.1.101.3.4.3.10", "SHA3-384", "2.16.840.1.101.3.4.3.11",
+            "SHA3-512", "2.16.840.1.101.3.4.3.12");
 
     private static final BigInteger THREE = BigInteger.valueOf(3);
     private static final SecureRandom RANDOM = new SecureRandom();

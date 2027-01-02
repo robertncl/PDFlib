@@ -47,7 +47,9 @@ if TYPE_CHECKING:
     from .annotations import Annotation
     from .layers import LayerInfo
     from .forms import FormField
-    from .signatures import SignatureInfo
+    from .signatures import CertificateInfo, SignatureInfo
+    from .trust import TrustInfo
+    from .changes import DocumentChange
 
 __all__ = ["PdfReader"]
 
@@ -176,7 +178,10 @@ class PdfReader:
             raise PdfSyntaxError("the encryption dictionary is missing")
         ids = self.resolve(self.trailer.get("ID"))
         first_id = ids[0] if isinstance(ids, PdfArray) and len(ids) and isinstance(ids[0], PdfString) else None
-        self._security = SecurityHandler.open(encrypt, first_id.value if first_id else b"", password)
+        if isinstance(password, SecurityHandler):  # that of a later version
+            self._security = password
+        else:
+            self._security = SecurityHandler.open(encrypt, first_id.value if first_id else b"", password)
         # Objects read so far (to find the catalog or the encryption dictionary) were not decrypted.
         self._forget_objects()
         if self.repaired:  # nor were the object streams, so what is in them was not found
@@ -333,6 +338,37 @@ class PdfReader:
         from .signatures import read_signatures
 
         return read_signatures(self)
+
+    def changes_since(self, signature: "SignatureInfo") -> list["DocumentChange"]:
+        """What changed in the document after ``signature``, one of :meth:`signatures`, and whether
+        the signatures allow it: see :class:`~pdflib.changes.DocumentChange`. Empty if nothing did that a
+        reader of the document can notice.
+
+        ValueError if the signature is not intact: then it is not known what was signed. PdfError
+        if the versions cannot be compared, for which the document should not be trusted."""
+        from .changes import changes_since
+
+        return changes_since(self, signature)
+
+    def check_trust(self, signature: "SignatureInfo", anchors: "bytes | str | Sequence[bytes]", *,
+                    certificates: "Sequence[bytes | CertificateInfo]" = (), ocsp_responses: "Sequence[bytes]" = (),
+                    crls: "Sequence[bytes]" = (), time: "datetime | None" = None,
+                    allow_sha1: bool = False) -> "TrustInfo":
+        """Whether the certificate of ``signature``, one of :meth:`signatures`, leads to one of ``anchors``,
+        the certificates that the application trusts (PEM text or DER bytes, or several of them), and whether
+        one on the way was revoked: see :class:`~pdflib.trust.TrustInfo`.
+
+        Used are the certificates, OCSP responses and revocation lists in the signature and in the document's
+        security store, and those given here. ``time`` is the present by default; a time stamp whose
+        authority leads to one of ``anchors`` too shows that the signature is older. Certificates and
+        answers that are signed with SHA-1 count only with ``allow_sha1``, for old documents."""
+        from .trust import check_trust
+
+        return check_trust(self, signature, anchors, certificates, ocsp_responses, crls, time, allow_sha1)
+
+    def _version_of(self, length: int) -> "PdfReader":
+        """The version of the document that the first ``length`` bytes of the file are, opened as this one is."""
+        return PdfReader(self.data[:length], self._security or "")  # type: ignore[arg-type]
 
     def actions(self) -> list["ActionInfo"]:
         """What the document does when it is opened, clicked and used: its actions, those of the document first, then
