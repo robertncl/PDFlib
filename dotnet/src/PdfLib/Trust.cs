@@ -406,7 +406,8 @@ internal sealed class Trust
         Pss.Parameters? pss = isPss && algorithm.Children().Count > 1 ? Pss.Read(algorithm.Child(1)) : null;
         string? digest = isPss ? pss?.Digest : Signer.Digests.FirstOrDefault(entry => entry.Value.RsaOid == oid).Key;
         string? ecDigest = Ec.EcdsaWith.FirstOrDefault(entry => entry.Value == oid).Key;
-        if (digest is null && ecDigest is null)
+        PostQuantum.IScheme? pq = PostQuantum.Schemes.GetValueOrDefault(oid);
+        if (digest is null && ecDigest is null && pq is null)
         {
             return $"is signed in a way that is not supported ({oid})";
         }
@@ -419,6 +420,10 @@ internal sealed class Trust
         {
             good = issuer.EcCurve is Ec.Curve curve && issuer.EcPoint is Ec.Point point
                 && Ec.Verify(curve, point, ecDigest, message, signature);
+        }
+        else if (pq is not null)
+        {
+            good = issuer.PqKey is not null && issuer.PqKey.Scheme == pq && issuer.PqKey.Verify(message, signature);
         }
         else if (issuer.RsaModulus is not BigInteger n || issuer.RsaExponent is not BigInteger e)
         {

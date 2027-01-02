@@ -344,7 +344,7 @@ final class Signatures {
             long bits = cert.rsaModulus.bitLength();
             return bits * bits * cert.rsaExponent.bitLength() / 400_000;
         }
-        return 0;
+        return cert != null && cert.pq != null ? cert.pq.scheme().work() : 0;
     }
 
     /**
@@ -552,7 +552,7 @@ final class Signatures {
                 match = certificates.stream().filter(c -> Arrays.equals(c.keyId, keyId)).findFirst().orElse(null);
             }
             cert = match;
-            digest = digestByOid(info.child(2).child(0, Asn1.OID).toOid());
+            String named = digestByOid(info.child(2).child(0, Asn1.OID).toOid());
             int i = 3;
             Asn1.Node signed = null;
             if (info.child(i).tag == 0xA0) {
@@ -561,6 +561,8 @@ final class Signatures {
             }
             attributes = signed;
             algorithm = info.child(i).child(0, Asn1.OID).toOid();
+            // Without attributes the message itself is signed, and the digest says nothing (RFC 9882, 3.3).
+            digest = signed == null && PostQuantum.SCHEMES.containsKey(algorithm) ? null : named;
             List<Asn1.Node> given = info.child(i).children();
             pss = algorithm.equals(CertificateInfo.RSASSA_PSS) && given.size() > 1 ? Pss.parameters(given.get(1)) : null;
             signature = info.child(i + 1).toOctets();
@@ -609,7 +611,8 @@ final class Signatures {
         }
 
         Verdict verify(Signed signed) {
-            if (digest == null) {
+            PostQuantum.Scheme pq = PostQuantum.SCHEMES.get(algorithm);
+            if (digest == null && (pq == null || attributes != null)) {
                 return new Verdict(false, false, "the digest algorithm is not supported");
             }
             String ecdsaDigest = null;
@@ -625,14 +628,14 @@ final class Signatures {
                 if (pss == null || !pss.digest().equals(digest)) { // the same digest (RFC 4056, 3)
                     return new Verdict(false, false, "the RSA-PSS parameters are not supported");
                 }
-            } else if (!algorithm.equals(CertificateInfo.RSA) && !algorithm.equals(Signer.DIGESTS.get(digest)[1])
-                    && ecdsaDigest == null) {
+            } else if (pq == null && ecdsaDigest == null && !algorithm.equals(CertificateInfo.RSA)
+                    && !algorithm.equals(Signer.DIGESTS.get(digest)[1])) {
                 return new Verdict(false, false, "the signature algorithm " + algorithm + " is not supported");
             }
-            byte[] actual = signed.hash(digest);
             Boolean intact;
             byte[] message;
             if (attributes != null) {
+                byte[] actual = signed.hash(digest);
                 byte[] found = null;
                 try {
                     for (Asn1.Node attribute : attributes.children()) {
@@ -664,6 +667,12 @@ final class Signatures {
                             "the signer's key is not an EC key on P-256, P-384 or P-521");
                 }
                 verified = Ec.verify(cert.ecCurve, cert.ecPoint, ecdsaDigest, message, signature);
+            } else if (pq != null) {
+                if (cert.pq == null || cert.pq.scheme() != pq) {
+                    return new Verdict(Boolean.TRUE.equals(intact), false,
+                            "the signer's key is not an " + pq.name() + " key");
+                }
+                verified = cert.pq.verify(message, signature);
             } else if (cert.rsaModulus == null) {
                 return new Verdict(Boolean.TRUE.equals(intact), false, "the signer's key is not an RSA key");
             } else if (!rsaSupported(cert.rsaModulus, cert.rsaExponent)) {

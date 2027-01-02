@@ -86,6 +86,9 @@ public sealed class CertificateInfo : IEquatable<CertificateInfo>
 
     internal Ec.Point? EcPoint { get; }
 
+    /// <summary>The key, if it is an ML-DSA or SLH-DSA key.</summary>
+    internal PostQuantum.PublicKey? PqKey { get; private init; }
+
     internal byte[]? KeyId { get; }
 
     internal byte[] SubjectRaw { get; }
@@ -126,7 +129,7 @@ public sealed class CertificateInfo : IEquatable<CertificateInfo>
             int at = key.IndexOf("SHA", StringComparison.Ordinal);
             key = at < 0 ? key : key[..at] + "SHA-" + key[(at + 3)..];
         }
-        if (!Signer.Digests.ContainsKey(key))
+        if (key is not ("SHA-1" or "SHA-256" or "SHA-384" or "SHA-512"))
         {
             throw new ArgumentException($"the digest is SHA-1, SHA-256, SHA-384 or SHA-512, not '{digest}'");
         }
@@ -251,6 +254,7 @@ public sealed class CertificateInfo : IEquatable<CertificateInfo>
             {
                 NotBefore = Signatures.CertificateTime(validity[0]),
                 NotAfter = Signatures.CertificateTime(validity[1]),
+                PqKey = PostQuantum.PublicKey.Of(spki),
                 PssOnly = pssOnly,
                 PssAny = pssOnly && given.Count == 1,
                 PssParameters = pssOnly && given.Count > 1 ? Pss.Read(given[1]) : null,

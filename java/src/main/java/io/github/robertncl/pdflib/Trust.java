@@ -350,7 +350,8 @@ final class Trust {
         for (Map.Entry<String, String> entry : Ec.ECDSA_WITH.entrySet()) {
             ecDigest = entry.getValue().equals(oid) ? entry.getKey() : ecDigest;
         }
-        if (digest == null && ecDigest == null) {
+        PostQuantum.Scheme pq = PostQuantum.SCHEMES.get(oid);
+        if (digest == null && ecDigest == null && pq == null) {
             return "is signed in a way that is not supported (" + oid + ")";
         }
         if ("SHA-1".equals(digest != null ? digest : ecDigest) && !allowSha1) {
@@ -359,6 +360,8 @@ final class Trust {
         boolean good;
         if (ecDigest != null) {
             good = issuer.ecCurve != null && Ec.verify(issuer.ecCurve, issuer.ecPoint, ecDigest, message, signature);
+        } else if (pq != null) {
+            good = issuer.pq != null && issuer.pq.scheme() == pq && issuer.pq.verify(message, signature);
         } else if (issuer.rsaModulus == null) {
             good = false;
         } else if (pss != null) {

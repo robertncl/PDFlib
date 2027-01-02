@@ -24,9 +24,10 @@ from . import _asn1 as asn1
 from ._asn1 import Asn1Error
 
 EC_PUBLIC_KEY = "1.2.840.10045.2.1"
-#: ecdsa-with-SHA256/384/512 (RFC 5758, 3.2) by digest name.
+#: ecdsa-with-SHA256/384/512 (RFC 5758, 3.2) and the same with SHA-3, by digest name.
 ECDSA_WITH = {"SHA-1": "1.2.840.10045.4.1", "SHA-256": "1.2.840.10045.4.3.2", "SHA-384": "1.2.840.10045.4.3.3",
-              "SHA-512": "1.2.840.10045.4.3.4"}
+              "SHA-512": "1.2.840.10045.4.3.4", "SHA3-256": "2.16.840.1.101.3.4.3.10",
+              "SHA3-384": "2.16.840.1.101.3.4.3.11", "SHA3-512": "2.16.840.1.101.3.4.3.12"}
 
 
 @dataclass(frozen=True)
@@ -267,7 +268,8 @@ class EcKey:
         raise AssertionError("unreachable")
 
 
-_HASHLIB = {"SHA-1": "sha1", "SHA-256": "sha256", "SHA-384": "sha384", "SHA-512": "sha512"}
+_HASHLIB = {"SHA-1": "sha1", "SHA-256": "sha256", "SHA-384": "sha384", "SHA-512": "sha512",
+            "SHA3-256": "sha3_256", "SHA3-384": "sha3_384", "SHA3-512": "sha3_512"}
 
 
 def _bits2int(data: bytes, n: int) -> int:

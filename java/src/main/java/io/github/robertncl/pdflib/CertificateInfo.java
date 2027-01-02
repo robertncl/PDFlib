@@ -38,6 +38,7 @@ public final class CertificateInfo {
     final BigInteger rsaExponent;
     final Ec.Curve ecCurve; // null if the key is not an EC key on a supported curve
     final Ec.Point ecPoint;
+    PostQuantum.PublicKey pq; // null if the key is not an ML-DSA or SLH-DSA key
     final byte[] keyId;
     private OffsetDateTime notBefore;
     private OffsetDateTime notAfter;
@@ -143,6 +144,7 @@ public final class CertificateInfo {
             CertificateInfo info = new CertificateInfo(cert.raw(), subjectName[0], issuerName[0], subjectName[1],
                     serial.toBigInteger(), issuer.raw(), serial.raw(), modulus, exponent, curve, point, keyId,
                     subject.raw(), keyBits, ocsp, crls, issuers);
+            info.pq = PostQuantum.PublicKey.of(spki);
             info.notBefore = Signatures.certificateTime(validity.get(0));
             info.notAfter = Signatures.certificateTime(validity.get(1));
             if (keyAlgorithm.equals(RSASSA_PSS)) {
@@ -210,8 +212,9 @@ public final class CertificateInfo {
         if (!key.startsWith("SHA-")) {
             key = key.replaceFirst("SHA", "SHA-");
         }
-        if (!Signer.DIGESTS.containsKey(key)) {
-            throw new IllegalArgumentException("the digest is SHA-1, SHA-256, SHA-384 or SHA-512, not '" + digest + "'");
+        if (!key.equals("SHA-1") && !Signer.SIGNING_DIGESTS.contains(key)) {
+            throw new IllegalArgumentException("the digest is SHA-1, SHA-256, SHA-384 or SHA-512, not '" + digest
+                    + "'");
         }
         if (!isIssuedBy(issuer)) {
             throw new IllegalArgumentException("'" + issuer.subject + "' did not issue this certificate (its issuer is '"

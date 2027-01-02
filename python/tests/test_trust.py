@@ -7,13 +7,13 @@ import pytest
 
 from pdflib import CertificateInfo, Document, Editor, PdfReader, Revocation, Signer, TrustInfo
 
-CASES = Path(__file__).resolve().parents[2] / "testdata" / "trust.txt"
+TESTDATA = Path(__file__).resolve().parents[2] / "testdata"
 
 
 @lru_cache(maxsize=None)
-def read_cases() -> tuple[dict[str, bytes], list[tuple[str, dict[str, list[str]], str]]]:
+def read_cases(file: str = "trust.txt") -> tuple[dict[str, bytes], list[tuple[str, dict[str, list[str]], str]]]:
     items, cases = {}, []
-    for line in CASES.read_text(encoding="utf-8").splitlines():
+    for line in (TESTDATA / file).read_text(encoding="utf-8").splitlines():
         if line.startswith("item "):
             _, name, value = line.split(" ")
             items[name] = base64.b64decode(value)
@@ -37,7 +37,7 @@ def check(parts: dict[str, list[str]], items: dict[str, bytes]) -> TrustInfo:
     def given(part: str) -> list[bytes]:
         return [items[name] for name in parts.get(part, [])]
 
-    reader = PdfReader(given("file")[0] if "file" in parts else signed(items["key"], given("sign")))
+    reader = PdfReader(given("file")[0] if "file" in parts else signed(items[parts.get("key", ["key"])[0]], given("sign")))
     signature = reader.signatures()[int(parts.get("signature", ["0"])[0])]
     time = datetime.fromisoformat(parts["time"][0]).replace(tzinfo=timezone.utc)
     return reader.check_trust(signature, given("trust"), certificates=given("with"), ocsp_responses=given("ocsp"),

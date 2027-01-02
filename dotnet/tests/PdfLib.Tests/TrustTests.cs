@@ -5,21 +5,24 @@ namespace PdfLib.Tests;
 
 public class TrustTests
 {
-    private sealed record Case(Dictionary<string, string[]> Parts, string Expected);
+    internal sealed record Case(Dictionary<string, string[]> Parts, string Expected);
 
-    private static readonly Dictionary<string, byte[]> Items = new();
-    private static readonly Dictionary<string, Case> Cases = ReadCases();
+    private static readonly (Dictionary<string, byte[]> Items, Dictionary<string, Case> Cases) Shared = Read("trust.txt");
+    private static readonly Dictionary<string, byte[]> Items = Shared.Items;
+    private static readonly Dictionary<string, Case> Cases = Shared.Cases;
 
-    private static Dictionary<string, Case> ReadCases()
+    /// <summary>The items and cases of a file of shared cases.</summary>
+    internal static (Dictionary<string, byte[]> Items, Dictionary<string, Case> Cases) Read(string file)
     {
+        var items = new Dictionary<string, byte[]>();
         var cases = new Dictionary<string, Case>();
         string last = "";
-        foreach (string line in File.ReadAllLines(TestUtil.TestData("trust.txt")))
+        foreach (string line in File.ReadAllLines(TestUtil.TestData(file)))
         {
             if (line.StartsWith("item ", StringComparison.Ordinal))
             {
                 string[] parts = line.Split(' ');
-                Items[parts[1]] = Convert.FromBase64String(parts[2]);
+                items[parts[1]] = Convert.FromBase64String(parts[2]);
             }
             else if (line.StartsWith("case ", StringComparison.Ordinal))
             {
@@ -33,7 +36,7 @@ public class TrustTests
                 cases[last] = cases[last] with { Expected = line[2..] };
             }
         }
-        return cases;
+        return (items, cases);
     }
 
     public static TheoryData<string> Names()
@@ -55,11 +58,11 @@ public class TrustTests
         return editor.ToBytes(incremental: true);
     }
 
-    private static TrustInfo Check(Dictionary<string, string[]> parts)
+    internal static TrustInfo Check(Dictionary<string, string[]> parts, Dictionary<string, byte[]> items)
     {
         byte[][] Given(string part) => parts.TryGetValue(part, out string[]? names)
-            ? names.Select(name => Items[name]).ToArray() : Array.Empty<byte[]>();
-        var reader = new PdfReader(parts.ContainsKey("file") ? Given("file")[0] : Signed(Items["key"], Given("sign")));
+            ? names.Select(name => items[name]).ToArray() : Array.Empty<byte[]>();
+        var reader = new PdfReader(parts.ContainsKey("file") ? Given("file")[0] : Signed(items[parts.TryGetValue("key", out string[]? key) ? key[0] : "key"], Given("sign")));
         int index = parts.TryGetValue("signature", out string[]? at) ? int.Parse(at[0], CultureInfo.InvariantCulture) : 0;
         return reader.CheckTrust(reader.GetSignatures()[index], new TrustOptions(Given("trust"))
         {
@@ -76,13 +79,13 @@ public class TrustTests
     private static string Common(IEnumerable<CertificateInfo> certificates) =>
         Or(string.Join(", ", certificates.Select(c => c.CommonName)));
 
-    private static string Describe(TrustInfo t) => string.Join(" | ", t.Trusted ? "trusted" : "not trusted",
+    internal static string Describe(TrustInfo t) => string.Join(" | ", t.Trusted ? "trusted" : "not trusted",
         Or(t.Problem), t.Time.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture), t.Proven ? "proven" : "-",
         Or(t.TimestampProblem), Common(t.Chain), t.Revocation.ToString().ToLowerInvariant(), Common(t.Unchecked));
 
     [Theory]
     [MemberData(nameof(Names))]
-    public void SharedCases(string name) => Assert.Equal(Cases[name].Expected, Describe(Check(Cases[name].Parts)));
+    public void SharedCases(string name) => Assert.Equal(Cases[name].Expected, Describe(Check(Cases[name].Parts, Items)));
 
     private static readonly DateTimeOffset Time = new(2025, 6, 2, 0, 0, 0, TimeSpan.Zero);
 

@@ -10,6 +10,7 @@ import java.security.cert.CertificateEncodingException;
 import java.security.interfaces.RSAKey;
 import java.security.spec.PKCS8EncodedKeySpec;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -18,11 +19,14 @@ import java.util.function.Function;
 /**
  * What makes a signature: the signer's certificate (first), the certificates of its issuers, and
  * either the private key of the signer's certificate or a function that signs with it. The key is
- * RSA, or EC on P-256, P-384 or P-521; the digest is SHA-256, SHA-384 or SHA-512. ECDSA signatures
+ * RSA, EC on P-256, P-384 or P-521, ML-DSA (FIPS 204) or SLH-DSA (FIPS 205); the digest is SHA-256,
+ * SHA-384 or SHA-512, and for the last two kinds of keys SHAKE128 or SHAKE256 too. Without one (or
+ * with null) it is SHA-256, or what the standards name for an ML-DSA or SLH-DSA key. ECDSA signatures
  * made from a key given here use the deterministic nonces of RFC 6979, so signing the same bytes
  * twice gives the same file. An RSA key signs with PKCS #1 v1.5, or with RSA-PSS (RFC 8017, 8.1)
  * after {@link #withPss} or if the certificate says its key is for that only; RSA-PSS takes a
- * random salt, so each signature is different.
+ * random salt, so each signature is different. So are those of ML-DSA and SLH-DSA, which are large:
+ * from 2,420 to 4,627 bytes, and from 7,856 to 49,856.
  */
 public final class Signer {
 
@@ -31,12 +35,18 @@ public final class Signer {
     static final String CONTENT_TYPE = "1.2.840.113549.1.9.3";
     static final String MESSAGE_DIGEST = "1.2.840.113549.1.9.4";
     static final String SIGNING_CERTIFICATE_V2 = "1.2.840.113549.1.9.16.2.47";
+    static final List<String> SIGNING_DIGESTS = List.of("SHA-256", "SHA-384", "SHA-512");
     /** Digest name -> {OID, OID of RSA with that digest}. */
     static final Map<String, String[]> DIGESTS = Map.of(
             "SHA-1", new String[] {"1.3.14.3.2.26", "1.2.840.113549.1.1.5"},
             "SHA-256", new String[] {"2.16.840.1.101.3.4.2.1", "1.2.840.113549.1.1.11"},
             "SHA-384", new String[] {"2.16.840.1.101.3.4.2.2", "1.2.840.113549.1.1.12"},
-            "SHA-512", new String[] {"2.16.840.1.101.3.4.2.3", "1.2.840.113549.1.1.13"});
+            "SHA-512", new String[] {"2.16.840.1.101.3.4.2.3", "1.2.840.113549.1.1.13"},
+            "SHA3-256", new String[] {"2.16.840.1.101.3.4.2.8", "2.16.840.1.101.3.4.3.14"},
+            "SHA3-384", new String[] {"2.16.840.1.101.3.4.2.9", "2.16.840.1.101.3.4.3.15"},
+            "SHA3-512", new String[] {"2.16.840.1.101.3.4.2.10", "2.16.840.1.101.3.4.3.16"},
+            "SHAKE128", new String[] {"2.16.840.1.101.3.4.2.11", ""},
+            "SHAKE256", new String[] {"2.16.840.1.101.3.4.2.12", ""});
 
     private final List<CertificateInfo> certificates;
     private final String digest;
@@ -55,7 +65,7 @@ public final class Signer {
             throw new IllegalArgumentException("no certificate given");
         }
         this.certificates = List.copyOf(certificates);
-        this.digest = digestName(digest);
+        this.digest = digestFor(certificates, digest);
         CertificateInfo cert = certificate();
         if (cert.rsaModulus != null) {
             this.size = (cert.rsaModulus.bitLength() + 7) / 8;
@@ -66,8 +76,13 @@ public final class Signer {
                 byte[] signature = sign.apply(data);
                 return signature == null ? null : Ec.normalizeSignature(cert.ecCurve, signature);
             };
+        } else if (cert.pq != null) {
+            PostQuantum.checkDigest(cert.pq.scheme(), this.digest);
+            this.size = cert.pq.scheme().signatureSize();
+            this.sign = sign;
         } else {
-            throw new IllegalArgumentException("the certificate's key is neither RSA nor EC on P-256, P-384 or P-521");
+            throw new IllegalArgumentException(
+                    "the certificate's key is not RSA, EC on P-256, P-384 or P-521, ML-DSA or SLH-DSA");
         }
         if (pss && cert.rsaModulus == null) {
             throw new IllegalArgumentException("RSA-PSS needs an RSA key");
@@ -85,11 +100,12 @@ public final class Signer {
     }
 
     /**
-     * A signer from PEM text: a private key (RSA in PKCS #1, EC in SEC 1, or either in unencrypted
-     * PKCS #8) and the certificates, the signer's first. The digest is SHA-256.
+     * A signer from PEM text: a private key (RSA in PKCS #1, EC in SEC 1, or any in unencrypted
+     * PKCS #8) and the certificates, the signer's first. The digest is SHA-256, or what the standards
+     * name for an ML-DSA or SLH-DSA key.
      */
     public static Signer fromPem(String key, String certificates) {
-        return fromPem(key, certificates, "SHA-256");
+        return fromPem(key, certificates, null);
     }
 
     public static Signer fromPem(String key, String certificates, String digest) {
@@ -130,17 +146,35 @@ public final class Signer {
             }
             return withEcKey(ec, certs, digest);
         }
+        if (!certs.isEmpty() && certs.get(0).pq != null) {
+            return withPqKey(key, certs, digest);
+        }
         PrivateKey privateKey = rsaKey(key);
         return withKey(privateKey, certs, digest);
     }
 
     private static Signer withEcKey(Ec.Key key, List<CertificateInfo> certificates, String digest) {
-        String name = digestName(digest);
+        String name = digestFor(certificates, digest);
         CertificateInfo cert = certificates.get(0);
         if (key.curve != cert.ecCurve || !key.publicPoint().equals(cert.ecPoint)) {
             throw new IllegalArgumentException("the private key does not belong to the first certificate");
         }
         return new Signer(certificates, name, data -> key.sign(name, data));
+    }
+
+    private static Signer withPqKey(byte[] der, List<CertificateInfo> certificates, String digest) {
+        PostQuantum.PrivateKey key;
+        try {
+            key = PostQuantum.PrivateKey.fromDer(der);
+        } catch (IllegalArgumentException e) {
+            throw new IllegalArgumentException("the private key does not belong to the first certificate ("
+                    + e.getMessage() + ")");
+        }
+        PostQuantum.PublicKey own = certificates.get(0).pq;
+        if (key.scheme() != own.scheme() || !Arrays.equals(key.publicKey(), own.data())) {
+            throw new IllegalArgumentException("the private key does not belong to the first certificate");
+        }
+        return new Signer(certificates, digest, key::sign);
     }
 
     /**
@@ -160,7 +194,24 @@ public final class Signer {
     }
 
     private static Signer withKey(PrivateKey key, List<CertificateInfo> certificates, String digest) {
-        String name = digestName(digest);
+        String name = digestFor(certificates, digest);
+        if (!certificates.isEmpty() && certificates.get(0).pq != null) {
+            byte[] der = key.getEncoded();
+            if (der != null) {
+                return withPqKey(der, certificates, digest);
+            }
+            String scheme = certificates.get(0).pq.scheme().name();
+            return new Signer(certificates, digest, data -> { // in a token, say
+                try {
+                    java.security.Signature s = java.security.Signature.getInstance(scheme);
+                    s.initSign(key);
+                    s.update(data);
+                    return s.sign();
+                } catch (GeneralSecurityException e) {
+                    throw new IllegalStateException("signing failed: " + e.getMessage(), e);
+                }
+            });
+        }
         if (!certificates.isEmpty() && certificates.get(0).ecCurve != null) {
             if (key instanceof java.security.interfaces.ECPrivateKey ec && ec.getS() != null) {
                 Ec.Curve curve = certificates.get(0).ecCurve;
@@ -207,7 +258,8 @@ public final class Signer {
      * A signer whose key is elsewhere, such as in a hardware token: {@code sign} gets the bytes to
      * sign and returns their signature with {@code digest} (it hashes them itself): RSA PKCS #1 v1.5
      * for an RSA certificate; for an EC certificate ECDSA, either DER or r and s side by side (as
-     * PKCS #11 gives it). The certificates are DER-encoded, the signer's first.
+     * PKCS #11 gives it); for an ML-DSA or SLH-DSA certificate a signature of the bytes themselves
+     * ("pure", without a context). The certificates are DER-encoded, the signer's first.
      */
     public static Signer external(List<byte[]> certificates, Function<byte[], byte[]> sign, String digest) {
         return new Signer(parse(certificates), digest, sign);
@@ -263,12 +315,22 @@ public final class Signer {
         }
     }
 
+    /** The digest to sign with: what {@code name} says, or if it is null what suits the first certificate's key. */
+    private static String digestFor(List<CertificateInfo> certificates, String name) {
+        PostQuantum.PublicKey pq = certificates.isEmpty() ? null : certificates.get(0).pq;
+        if (name == null) {
+            return pq != null ? pq.scheme().digest() : "SHA-256";
+        }
+        String shake = name.toUpperCase(Locale.ROOT).replace("-", "").replace("_", "");
+        return pq != null && (shake.equals("SHAKE128") || shake.equals("SHAKE256")) ? shake : digestName(name);
+    }
+
     static String digestName(String name) {
         String key = name.toUpperCase(Locale.ROOT).replace('_', '-');
         if (!key.startsWith("SHA-")) {
             key = key.replaceFirst("SHA", "SHA-");
         }
-        if (!key.equals("SHA-256") && !key.equals("SHA-384") && !key.equals("SHA-512")) {
+        if (!SIGNING_DIGESTS.contains(key)) {
             throw new IllegalArgumentException("the digest is SHA-256, SHA-384 or SHA-512, not '" + name + "'");
         }
         return key;
@@ -276,7 +338,11 @@ public final class Signer {
 
     static MessageDigest messageDigest(String digest) {
         try {
-            return MessageDigest.getInstance(digest);
+            return switch (digest) {
+                case "SHAKE128" -> Keccak.shake128();
+                case "SHAKE256" -> Keccak.shake256();
+                default -> MessageDigest.getInstance(digest);
+            };
         } catch (NoSuchAlgorithmException e) {
             throw new IllegalStateException(e);
         }
@@ -335,7 +401,7 @@ public final class Signer {
         if (signature == null) {
             signature = (pss ? signPss : sign).apply(attributes);
             int length = signature == null ? 0 : signature.length;
-            if (cert.rsaModulus != null && length != size) {
+            if (cert.ecCurve == null && length != size) {
                 throw new IllegalArgumentException("the signature is " + length + " bytes, not the " + size
                         + " of the key");
             }
@@ -346,6 +412,7 @@ public final class Signer {
         }
         byte[] signatureAlgorithm = pss ? Pss.algorithm(digest) : cert.rsaModulus != null
                 ? Asn1.sequence(Asn1.oid(CertificateInfo.RSA), Asn1.nul())
+                : cert.pq != null ? Asn1.sequence(Asn1.oid(cert.pq.scheme().oid()))
                 : Asn1.sequence(Asn1.oid(Ec.ECDSA_WITH.get(digest)));
         byte[] unsigned = new byte[0];
         if (timestamp != null) {

@@ -250,6 +250,12 @@ internal static class Signatures
 
         internal byte[] Hash(string digest)
         {
+            if (Keccak.Named(digest) is Keccak keccak)
+            {
+                keccak.Update(Data.AsSpan(0, First));
+                keccak.Update(Data.AsSpan(Second, End - Second));
+                return keccak.Digest();
+            }
             using System.Security.Cryptography.IncrementalHash hash = Signer.CreateHash(digest);
             hash.AppendData(Data, 0, First);
             hash.AppendData(Data, Second, End - Second);
@@ -368,7 +374,7 @@ internal static class Signatures
         {
             return n.GetBitLength() * n.GetBitLength() * e.GetBitLength() / 400_000;
         }
-        return 0;
+        return cert?.PqKey?.Scheme.Work ?? 0;
     }
 
     /// <summary>
@@ -590,6 +596,10 @@ internal static class Signatures
                 i++;
             }
             Algorithm = info.Child(i).Child(0, Asn1.Oid).ToOid();
+            if (Attributes is null && PostQuantum.Schemes.ContainsKey(Algorithm))
+            {
+                Digest = null; // the message itself is signed, and this says nothing (RFC 9882, 3.3)
+            }
             if (Algorithm == CertificateInfo.RsassaPss && info.Child(i).Children().Count > 1)
             {
                 PssParameters = Pss.Read(info.Child(i).Child(1));
@@ -681,10 +691,12 @@ internal static class Signatures
         /// <summary>Whether the content is what was signed, whether the signature matches, and why not.</summary>
         internal (bool Intact, bool Valid, string? Problem) Verify(Signed signed)
         {
-            if (Digest is not string digest)
+            PostQuantum.IScheme? pq = PostQuantum.Schemes.GetValueOrDefault(Algorithm);
+            if (Digest is null && (pq is null || Attributes is not null))
             {
                 return (false, false, "the digest algorithm is not supported");
             }
+            string digest = Digest ?? ""; // none is needed then
             string? ecdsaDigest = Ec.EcdsaWith.FirstOrDefault(entry => entry.Value == Algorithm).Key;
             if (Algorithm == Ec.EcPublicKey)
             {
@@ -697,15 +709,16 @@ internal static class Signatures
                     return (false, false, "the RSA-PSS parameters are not supported");
                 }
             }
-            else if (Algorithm != CertificateInfo.Rsa && Algorithm != PdfLib.Signer.Digests[digest].RsaOid && ecdsaDigest is null)
+            else if (pq is null && ecdsaDigest is null && Algorithm != CertificateInfo.Rsa
+                && Algorithm != PdfLib.Signer.Digests[digest].RsaOid)
             {
                 return (false, false, $"the signature algorithm {Algorithm} is not supported");
             }
-            byte[] actual = signed.Hash(digest);
             bool? intact;
             byte[] message;
             if (Attributes is not null)
             {
+                byte[] actual = signed.Hash(digest);
                 byte[]? found = null;
                 try
                 {
@@ -746,6 +759,14 @@ internal static class Signatures
                     return (intact == true, false, "the signer's key is not an EC key on P-256, P-384 or P-521");
                 }
                 verified = Ec.Verify(curve, point, ecdsaDigest, message, Signature);
+            }
+            else if (pq is not null)
+            {
+                if (cert.PqKey is not PostQuantum.PublicKey key || key.Scheme != pq)
+                {
+                    return (intact == true, false, $"the signer's key is not an {pq.Name} key");
+                }
+                verified = key.Verify(message, Signature);
             }
             else if (cert.RsaModulus is not BigInteger modulus || cert.RsaExponent is not BigInteger exponent)
             {

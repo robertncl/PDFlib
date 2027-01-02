@@ -32,7 +32,7 @@ same calls produce byte-identical files in every language.
 | Moving, deleting, adding and copying pages of an existing document; inserting pages of others | ✅ | ✅ | ✅ |
 | Editing encrypted files (same passwords, permissions enforced) | ✅ | ✅ | ✅ |
 | Redaction: text, images, paths, forms, patterns, soft masks, gradients and annotations removed from areas of a page | ✅ | ✅ | ✅ |
-| Digital signatures: sign (PAdES B-B; RSA PKCS #1 v1.5, RSA-PSS, or ECDSA on P-256/P-384/P-521) and verify; RFC 3161 time stamps on signatures (B-T) and documents; validation data in a DSS (B-LT, B-LTA); certification (DocMDP) and locked fields (FieldMDP); what changed after signing; trust in certificates: chains, OCSP and CRLs | ✅ | ✅ | ✅ |
+| Digital signatures: sign (PAdES B-B; RSA PKCS #1 v1.5, RSA-PSS, ECDSA on P-256/P-384/P-521, or the post-quantum ML-DSA and SLH-DSA) and verify; RFC 3161 time stamps on signatures (B-T) and documents; validation data in a DSS (B-LT, B-LTA); certification (DocMDP) and locked fields (FieldMDP); what changed after signing; trust in certificates: chains, OCSP and CRLs | ✅ | ✅ | ✅ |
 | Tables: wrapped cells, column and row spans, repeated headers, page breaks, rows split across pages | ✅ | ✅ | ✅ |
 | Barcodes: EAN-13, EAN-8, UPC-A, UPC-E (with add-ons), Code 128, GS1-128, Code 39, Interleaved 2 of 5, Codabar, QR Code, Data Matrix, GS1 DataMatrix, PDF417 | ✅ | ✅ | ✅ |
 | Text extraction from Chinese, Japanese and Korean fonts without ToUnicode: Adobe's CMaps and character collections | ✅ | ✅ | ✅ |
@@ -1617,12 +1617,12 @@ makes a new field (invisible, or visible with a rectangle showing who signed and
 signs an empty signature field the document already has. The signature is
 `ETSI.CAdES.detached`, PAdES baseline B-B (ETSI EN 319 142-1): a CMS SignedData message
 (RFC 5652), signed over SHA-256, SHA-384 or SHA-512 with RSA PKCS #1 v1.5, RSA-PSS or ECDSA on
-P-256, P-384 or P-521 (FIPS 186-4). Its signed
+P-256, P-384 or P-521 (FIPS 186-4), or with a [post-quantum](#post-quantum-signatures) key. Its signed
 attributes are the content type, the message digest and the signing certificate (RFC 5035).
 The signing time goes in the signature dictionary. Signatures in encrypted files work too:
-their value stays unencrypted, as readers expect. Except with RSA-PSS, signing is deterministic, so all three
-languages write the same bytes: ECDSA takes its nonces from the key and the message
-(RFC 6979), not from a random source. An ECDSA signature is a few bytes shorter than the
+their value stays unencrypted, as readers expect. Except with RSA-PSS and post-quantum keys, signing
+is deterministic, so all three languages write the same bytes: ECDSA takes its nonces from the key
+and the message (RFC 6979), not from a random source. An ECDSA signature is a few bytes shorter than the
 room kept for it at times, and the rest of `Contents` is zeros. OpenSSL verifies the
 signatures in the tests; the tests also check the RFC 6979 test vector, Java's and .NET's own
 ECDSA, and (in Python) pyca/cryptography's deterministic ECDSA.
@@ -1653,7 +1653,47 @@ or a key service and use `Signer.external`.
 `problem` says why a signature is not valid. A valid signature can still be anyone's: whether its
 certificate deserves trust is another question, for `check_trust` ([below](#trust-in-certificates)). A signature that names its signing certificate, as
 PAdES ones do, must name the one it carries. `digest` says what hashed the signed bytes, so an
-application can refuse the old SHA-1. Not yet: encrypted private keys.
+application can refuse the old SHA-1. Signatures over SHA3-256, SHA3-384 and SHA3-512 are checked
+too, but not made. Not yet: encrypted private keys.
+
+### Post-quantum signatures
+
+Large quantum computers, if they come to be, could forge RSA and ECDSA signatures. Two new kinds
+are made to withstand them, and the same calls sign with them, check them and follow chains of
+certificates that use them. Only the key and the certificate are different:
+
+```python
+signer = Signer(open("ml-dsa-key.pem").read(), open("ml-dsa-cert.pem").read())
+editor.sign(signer)
+```
+
+| Kind | Sets | Size of a signature | Rests on |
+| --- | --- | --- | --- |
+| ML-DSA (FIPS 204) | 44, 65, 87 | 2,420 to 4,627 bytes | problems of lattices |
+| SLH-DSA (FIPS 205) | SHA2 and SHAKE, each 128s/f, 192s/f, 256s/f | 7,856 to 49,856 bytes | hash functions only |
+
+- Keys are read in unencrypted PKCS #8: for ML-DSA as a seed, the whole key or both (RFC 9881), and
+  for SLH-DSA as RFC 9909 has them. A whole key that is not consistent is refused, and so is one that
+  its seed does not make.
+- The digest is the one that the standards name unless you choose: SHA-512 for ML-DSA (RFC 9882), and
+  for SLH-DSA SHA-256 or SHA-512, or for its SHAKE sets SHAKE128 or SHAKE256 (RFC 9814). One that is
+  weaker than the key is refused.
+- Signatures take random bytes, as the standards advise, so each is different. Each is checked
+  before it is written.
+- `Signer.external` gets the bytes to sign, not their digest, and returns a "pure" signature without
+  a context.
+- ML-DSA takes some milliseconds (up to about 50 in Python). SLH-DSA with a set ending in `f` takes up to
+  about 0.3 seconds, and with one ending in `s`, whose signatures are smaller, up to a few seconds.
+
+**Before you use them:** these signatures follow the internet's standards for CMS, in the
+`ETSI.CAdES.detached` form that the others have too. We know of no public ISO standard that says how PDF
+files are to hold them, and many readers will call such a signature unknown or invalid, so ask who
+will check it. Not yet: signing with two keys at once (an old kind and a new one), the variants that
+hash first (HashML-DSA, HashSLH-DSA; the RFCs do not let certificates use the former), and encrypting
+files to post-quantum keys (ML-KEM).
+
+The tests have examples of NIST's ACVP server, and ML-DSA signatures and certificates that OpenSSL made
+through the cryptography package (`testdata/signing/make_post_quantum.py`).
 
 ### Certification signatures
 

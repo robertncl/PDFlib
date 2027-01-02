@@ -27,55 +27,68 @@ import org.junit.jupiter.api.TestFactory;
 
 class TrustTest {
 
-    private record Case(String name, Map<String, List<String>> parts, String expected) {
+    record Case(String name, Map<String, List<String>> parts, String expected) {
     }
 
-    private static final Map<String, byte[]> ITEMS = new HashMap<>();
-    private static final List<Case> CASES = new ArrayList<>();
-
-    static {
-        try {
-            for (String line : Files.readAllLines(Path.of("..", "testdata", "trust.txt"), StandardCharsets.UTF_8)) {
-                if (line.startsWith("item ")) {
-                    String[] parts = line.split(" ");
-                    ITEMS.put(parts[1], Base64.getDecoder().decode(parts[2]));
-                } else if (line.startsWith("case ")) {
-                    String[] parts = line.substring(5).split(" \\| ");
-                    Map<String, List<String>> given = new HashMap<>();
-                    for (String part : Arrays.asList(parts).subList(1, parts.length)) {
-                        List<String> words = Arrays.asList(part.split(" "));
-                        given.put(words.get(0), words.subList(1, words.size()));
+    /** The items and cases of a file of shared cases. */
+    record Shared(Map<String, byte[]> items, List<Case> cases) {
+        static Shared read(String file) {
+            Map<String, byte[]> items = new HashMap<>();
+            List<Case> cases = new ArrayList<>();
+            try {
+                for (String line : Files.readAllLines(Path.of("..", "testdata", file), StandardCharsets.UTF_8)) {
+                    if (line.startsWith("item ")) {
+                        String[] parts = line.split(" ");
+                        items.put(parts[1], Base64.getDecoder().decode(parts[2]));
+                    } else if (line.startsWith("case ")) {
+                        String[] parts = line.substring(5).split(" \\| ");
+                        Map<String, List<String>> given = new HashMap<>();
+                        for (String part : Arrays.asList(parts).subList(1, parts.length)) {
+                            List<String> words = Arrays.asList(part.split(" "));
+                            given.put(words.get(0), words.subList(1, words.size()));
+                        }
+                        cases.add(new Case(parts[0], given, ""));
+                    } else if (line.startsWith("= ")) {
+                        Case last = cases.remove(cases.size() - 1);
+                        cases.add(new Case(last.name(), last.parts(), line.substring(2)));
                     }
-                    CASES.add(new Case(parts[0], given, ""));
-                } else if (line.startsWith("= ")) {
-                    Case last = CASES.remove(CASES.size() - 1);
-                    CASES.add(new Case(last.name(), last.parts(), line.substring(2)));
                 }
+            } catch (IOException e) {
+                throw new java.io.UncheckedIOException(e);
             }
-        } catch (IOException e) {
-            throw new java.io.UncheckedIOException(e);
+            return new Shared(items, cases);
+        }
+
+        Stream<DynamicTest> tests() {
+            return cases.stream().map(c -> DynamicTest.dynamicTest(c.name(),
+                    () -> assertEquals(c.expected(), describe(check(c.parts(), items)))));
         }
     }
 
-    private static List<byte[]> given(Map<String, List<String>> parts, String part) {
-        return parts.getOrDefault(part, List.of()).stream().map(ITEMS::get).toList();
+    private static final Shared SHARED = Shared.read("trust.txt");
+    private static final Map<String, byte[]> ITEMS = SHARED.items();
+    private static final List<Case> CASES = SHARED.cases();
+
+    private static List<byte[]> given(Map<String, List<String>> parts, String part, Map<String, byte[]> items) {
+        return parts.getOrDefault(part, List.of()).stream().map(items::get).toList();
     }
 
     private static byte[] signed(byte[] key, List<byte[]> certificates) {
         Document doc = new Document();
         doc.addPage();
         Editor editor = new Editor(new PdfReader(doc.toBytes()));
-        editor.sign(Signer.fromDer(key, certificates, "SHA-256"), new SignatureOptions());
+        editor.sign(Signer.fromDer(key, certificates, null), new SignatureOptions());
         return editor.toBytes(true);
     }
 
-    private static TrustInfo check(Map<String, List<String>> parts) {
-        PdfReader reader = new PdfReader(parts.containsKey("file") ? given(parts, "file").get(0)
-                : signed(ITEMS.get("key"), given(parts, "sign")));
+    private static TrustInfo check(Map<String, List<String>> parts, Map<String, byte[]> items) {
+        PdfReader reader = new PdfReader(parts.containsKey("file") ? given(parts, "file", items).get(0)
+                : signed(items.get(parts.getOrDefault("key", List.of("key")).get(0)), given(parts, "sign", items)));
         SignatureInfo signature = reader.getSignatures()
                 .get(Integer.parseInt(parts.getOrDefault("signature", List.of("0")).get(0)));
-        return reader.checkTrust(signature, TrustOptions.of(given(parts, "trust")).certificates(given(parts, "with"))
-                .ocspResponses(given(parts, "ocsp")).crls(given(parts, "crls")).allowSha1(parts.containsKey("sha1"))
+        return reader.checkTrust(signature, TrustOptions.of(given(parts, "trust", items))
+                .certificates(given(parts, "with", items)).ocspResponses(given(parts, "ocsp", items))
+                .crls(given(parts, "crls", items)).allowSha1(parts.containsKey("sha1"))
                 .time(LocalDate.parse(parts.get("time").get(0)).atStartOfDay().atOffset(ZoneOffset.UTC)));
     }
 
@@ -95,8 +108,7 @@ class TrustTest {
 
     @TestFactory
     Stream<DynamicTest> sharedCases() {
-        return CASES.stream().map(c -> DynamicTest.dynamicTest(c.name(),
-                () -> assertEquals(c.expected(), describe(check(c.parts())))));
+        return SHARED.tests();
     }
 
     private static final OffsetDateTime TIME = OffsetDateTime.parse("2025-06-02T00:00:00Z");

@@ -22,7 +22,7 @@ from datetime import datetime, timezone
 from typing import TYPE_CHECKING
 
 from . import _asn1 as asn1
-from . import _ec
+from . import _ec, _pq
 from ._asn1 import Asn1Error, Node
 from .signatures import (
     _MAX_CHECK_WORK, _RSA, _RSASSA_PSS, CertificateInfo, SignatureInfo, _certificates, _DIGESTS, _digest_by_oid,
@@ -298,12 +298,15 @@ def _problem_of_signature(issuer: CertificateInfo, algorithm: Node, message: byt
     else:
         digest = next((name for name, (_, _, rsa) in _DIGESTS.items() if rsa == oid), None)
     ec_digest = next((name for name, known in _ec.ECDSA_WITH.items() if known == oid), None)
-    if digest is None and ec_digest is None:
+    pq = _pq.SETS.get(oid)
+    if digest is None and ec_digest is None and pq is None:
         return f"is signed in a way that is not supported ({oid})"
     if (digest or ec_digest) == "SHA-1" and not allow_sha1:
         return "is signed with SHA-1, which is not safe"
     if ec_digest is not None:
         good = issuer._ec is not None and _ec.verify(issuer._ec[0], issuer._ec[1:], ec_digest, message, signature)
+    elif pq is not None:
+        good = issuer._pq is not None and issuer._pq[0] is pq and _pq.verify(issuer._pq, message, signature)
     elif issuer._rsa is None:
         good = False
     elif pss is not None:
