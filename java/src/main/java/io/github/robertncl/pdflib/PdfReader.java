@@ -237,7 +237,8 @@ public final class PdfReader {
                 && ids.items().get(0) instanceof PdfString first) {
             fileId = first.getValue();
         }
-        security = SecurityHandler.open(encrypt, fileId, credential);
+        security = credential instanceof SecurityHandler later ? later // that of a later version
+                : SecurityHandler.open(encrypt, fileId, credential);
         // Objects read so far (to find the catalog or the encryption dictionary) were not decrypted.
         forgetObjects();
         if (repaired) { // nor were the object streams, so what is in them was not found
@@ -549,6 +550,39 @@ public final class PdfReader {
      */
     public List<SignatureInfo> getSignatures() {
         return Signatures.read(this);
+    }
+
+    /**
+     * What changed in the document after {@code signature}, one of {@link #getSignatures()}, and whether
+     * the signatures allow it. Empty if nothing did that a reader of the document can notice.
+     *
+     * @throws IllegalArgumentException if the signature is not intact: then it is not known what was signed
+     * @throws PdfException if the versions cannot be compared, for which the document should not be trusted
+     */
+    public List<DocumentChange> changesSince(SignatureInfo signature) {
+        return Versions.changesSince(this, signature);
+    }
+
+    /**
+     * Whether the certificate of {@code signature}, one of {@link #getSignatures()}, leads to one that the application
+     * trusts, and whether one on the way was revoked: see {@link TrustInfo}.
+     *
+     * <p>Used are the certificates, OCSP responses and revocation lists in the signature and in the document's security
+     * store, and those of {@code options}. The time is the present, or that of {@code options}; a time stamp whose
+     * authority leads to a trusted certificate too shows that the signature is older.
+     */
+    public TrustInfo checkTrust(SignatureInfo signature, TrustOptions options) {
+        return Trust.check(this, signature, options);
+    }
+
+    /** The version of the document that the first {@code length} bytes of the file are, opened as this one is. */
+    PdfReader version(long length) {
+        return new PdfReader(Arrays.copyOf(data, (int) length), security != null ? (Object) security : "");
+    }
+
+    /** Whether the object is at the same place of the file as in {@code other}. */
+    boolean sameEntry(PdfReader other, int mine, int theirs) {
+        return java.util.Objects.equals(entries.get(mine), other.entries.get(theirs));
     }
 
     /**

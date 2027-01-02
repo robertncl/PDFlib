@@ -10,9 +10,8 @@ attributes holding the content type, the message digest and the signing
 certificate (RFC 5035). The signing time is the dictionary's ``M`` entry.
 
 Reading checks that the signed bytes are unchanged and that the signature
-was made with the key of the certificate it names. It does not decide
-whether to trust that certificate: chains, revocation and time stamps are
-the application's business.
+was made with the key of the certificate it names. Whether that
+certificate deserves trust is for :mod:`pdflib.trust`.
 """
 
 from __future__ import annotations
@@ -23,12 +22,16 @@ import math
 import secrets
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
-from typing import TYPE_CHECKING, Callable, Sequence
+from functools import cached_property
+from itertools import islice
+from typing import TYPE_CHECKING, Callable, Iterable, Sequence
 
 from . import _asn1 as asn1
 from . import _ec
 from ._asn1 import Asn1Error, Node
-from .objects import NULL, PdfArray, PdfDictionary, PdfInteger, PdfName, PdfString, name_text, utf16
+from .objects import (
+    NULL, PdfArray, PdfDictionary, PdfInteger, PdfName, PdfObject, PdfReference, PdfString, name_text, utf16,
+)
 
 if TYPE_CHECKING:
     from .reader import PdfReader
@@ -41,6 +44,7 @@ _MESSAGE_DIGEST = "1.2.840.113549.1.9.4"
 _SIGNING_CERTIFICATE = "1.2.840.113549.1.9.16.2.12"
 _SIGNING_CERTIFICATE_V2 = "1.2.840.113549.1.9.16.2.47"
 _SIGNATURE_TIME_STAMP = "1.2.840.113549.1.9.16.2.14"  # id-aa-signatureTimeStampToken (RFC 3161, A)
+_REVOCATION_INFO = "1.2.840.113583.1.1.8"  # what Adobe's programs keep with a signature (12.8.3.3.2)
 _TST_INFO = "1.2.840.113549.1.9.16.1.4"  # id-ct-TSTInfo
 _RSA = "1.2.840.113549.1.1.1"
 _RSASSA_PSS = "1.2.840.113549.1.1.10"
@@ -61,6 +65,8 @@ _NAMES = {"2.5.4.3": "CN", "2.5.4.6": "C", "2.5.4.7": "L", "2.5.4.8": "ST", "2.5
           "2.5.4.5": "SERIALNUMBER", "1.2.840.113549.1.9.1": "E"}
 _MAX_RSA_BITS = 16384
 _MAX_RANGES = 100  # numbers read from a ByteRange, which has 4
+_MAX_REFERENCES = 100  # transforms read of a signature, which has one or two
+_MAX_LOCKED = 100_000  # names read of a lock
 # Checking all the signatures of a document may take about this many microseconds in Python. A signature with
 # a 2048-bit RSA key costs 300 and one on P-256 3,500, and each 10 MB of signed bytes 5,000.
 _MAX_CHECK_WORK = 10_000_000
@@ -141,6 +147,9 @@ class CertificateInfo:
     #: The subject's common name (CN), or "" if it has none.
     common_name: str
     serial_number: int
+    #: The time from which it is in force, and that until which it is; None if it does not say so readably.
+    not_before: datetime | None = field(compare=False)
+    not_after: datetime | None = field(compare=False)
     #: Where to ask whether the certificate is revoked (OCSP, RFC 6960), from its
     #: authority information access extension (RFC 5280, 4.2.2.1).
     ocsp_urls: tuple[str, ...] = field(repr=False, compare=False)
@@ -169,6 +178,7 @@ class CertificateInfo:
             i = 1 if fields and fields[0].tag == 0xA0 else 0  # [0] version, absent in version 1
             serial = tbs.child(i, asn1.INTEGER)
             issuer = tbs.child(i + 2, asn1.SEQUENCE)
+            validity = tbs.child(i + 3, asn1.SEQUENCE).children()
             subject = tbs.child(i + 4, asn1.SEQUENCE)
             spki = tbs.child(i + 5, asn1.SEQUENCE)
             rsa = ec = pss = None
@@ -209,7 +219,8 @@ class CertificateInfo:
             issuer_text, _ = _name(issuer)
             key_bits = spki.child(1, asn1.BIT_STRING).content[1:]
             return cls(der=der, subject=subject_text, issuer=issuer_text, common_name=common,
-                       serial_number=serial.to_int(), ocsp_urls=tuple(ocsp), crl_urls=tuple(crls),
+                       serial_number=serial.to_int(), not_before=certificate_time(validity[0]),
+                       not_after=certificate_time(validity[1]), ocsp_urls=tuple(ocsp), crl_urls=tuple(crls),
                        ca_issuers_urls=tuple(issuers), _issuer_raw=issuer.raw, _subject_raw=subject.raw,
                        _key_bits=key_bits, _serial_raw=serial.raw, _rsa=rsa, _ec=ec, _key_id=key_id,
                        _pss_only=key_algorithm == _RSASSA_PSS, _pss=pss)
@@ -245,6 +256,18 @@ class CertificateInfo:
                                 asn1.octets(_hash(key, issuer._key_bits)),
                                 self._serial_raw)
         return asn1.sequence(asn1.sequence(asn1.sequence(asn1.sequence(cert_id))))
+
+
+def certificate_time(node: Node) -> datetime | None:
+    """A time as certificates have it (RFC 5280, 4.1.2.5): a UTCTime, whose years are from 1950 to 2049, or a
+    GeneralizedTime."""
+    if node.tag == 0x17:
+        century = b"19" if node.content[:1] >= b"5" else b"20"
+        node = asn1.parse(asn1.tlv(0x18, century + node.content))
+    try:
+        return _generalized_time(node)
+    except Asn1Error:
+        return None
 
 
 def _uris(node: Node) -> list[str]:
@@ -673,6 +696,122 @@ class Certification(enum.IntEnum):
 
 
 @dataclass(frozen=True)
+class FieldLock:
+    """The form fields that a signature locks: those whose values must stay as they were signed
+    (the FieldMDP transform, 12.8.2.4, and signature field locks, 12.7.4.5). Make one with
+    :meth:`all`, :meth:`only` or :meth:`all_but`. A name stands for the fields below it too:
+    ``address`` for ``address.city``."""
+
+    #: ``"All"``, ``"Include"`` (only those of ``fields``) or ``"Exclude"`` (all but those).
+    action: str
+    fields: tuple[str, ...] = ()
+
+    @staticmethod
+    def all() -> "FieldLock":
+        """Locks every field."""
+        return FieldLock("All")
+
+    @staticmethod
+    def only(fields: Iterable[str]) -> "FieldLock":
+        """Locks the fields with these full names."""
+        return FieldLock("Include", _field_names(fields))
+
+    @staticmethod
+    def all_but(fields: Iterable[str]) -> "FieldLock":
+        """Locks every field but those with these full names."""
+        return FieldLock("Exclude", _field_names(fields))
+
+    def covers(self, name: str) -> bool:
+        """Whether the field with the full name ``name`` is locked."""
+        if self.action == "All":
+            return True
+        named = name in self._names
+        at = name.find(".")
+        while not named and at >= 0:
+            named = name[:at] in self._names
+            at = name.find(".", at + 1)
+        return named == (self.action == "Include")
+
+    @cached_property
+    def _names(self) -> frozenset[str]:
+        return frozenset(self.fields)
+
+    def _dictionary(self, kind: str) -> PdfDictionary:
+        d = PdfDictionary({"Type": PdfName(kind), "Action": PdfName(self.action)})
+        if self.action != "All":
+            d["Fields"] = PdfArray([PdfString.text(name) for name in self.fields])
+        return d
+
+
+def _field_names(fields: Iterable[str]) -> tuple[str, ...]:
+    if isinstance(fields, str):
+        raise TypeError("give a list of names")
+    names = tuple(fields)
+    if not names or any(not isinstance(name, str) or not name for name in names):
+        raise ValueError("a lock needs the names of fields")
+    return names
+
+
+def read_lock(reader: "PdfReader", d: PdfObject) -> FieldLock | None:
+    """The lock that a dictionary with an Action and Fields describes, if it does.
+    An action that means nothing is taken as the strictest."""
+    if not isinstance(d, PdfDictionary):
+        return None
+    action = reader.resolve(d.get("Action"))
+    if not isinstance(action, PdfName) or action.value not in ("Include", "Exclude"):
+        return FieldLock("All")
+    fields = reader.resolve(d.get("Fields"))
+    names = []
+    for item in islice(fields, _MAX_LOCKED) if isinstance(fields, PdfArray) else ():
+        name = reader.resolve(item)
+        if isinstance(name, PdfString):
+            names.append(name.to_text())
+    if isinstance(fields, PdfArray) and len(fields) > _MAX_LOCKED and action.value == "Include":
+        return FieldLock("All")  # more than are read
+    return FieldLock(action.value, tuple(names))
+
+
+def _transform(reader: "PdfReader", signature: PdfDictionary, method: str) -> PdfObject | None:
+    """The parameters of a transform of a signature (12.8.1, Table 253), or None if it does not have it."""
+    references = reader.resolve(signature.get("Reference"))
+    for item in islice(references, _MAX_REFERENCES) if isinstance(references, PdfArray) else ():
+        reference = reader.resolve(item)
+        if isinstance(reference, PdfDictionary) and reader.resolve(reference.get("TransformMethod")) == PdfName(method):
+            return reader.resolve(reference.get("TransformParams"))
+    return None
+
+
+def _optional_revocation(reader: "PdfReader", signature: SignatureInfo) -> tuple[list[bytes], list[bytes]]:
+    """The OCSP responses and revocation lists that a signature itself has, in a signed attribute (12.8.3.3.2)."""
+    from .forms import _field_nodes
+
+    found: tuple[list[bytes], list[bytes]] = [], []
+    for node in _field_nodes(reader):
+        value = node.inherited.get("V")
+        if node.name != signature.name or not isinstance(value, PdfDictionary):
+            continue
+        contents = reader.resolve(value.get("Contents"))
+        try:
+            attributes = _SignedData(contents.value).attributes if isinstance(contents, PdfString) else None
+            for attribute in attributes.children() if attributes is not None else ():
+                if attribute.child(0, asn1.OID).to_oid() == _REVOCATION_INFO:
+                    for part in attribute.child(1, asn1.SET).child(0, asn1.SEQUENCE).children():
+                        if part.tag in (0xA0, 0xA1):
+                            items = [item.raw for item in part.child(0, asn1.SEQUENCE).children()]
+                            found[1 if part.tag == 0xA0 else 0].extend(items)
+        except (Asn1Error, IndexError):
+            pass
+        break
+    return found
+
+
+def signature_lock(reader: "PdfReader", signature: PdfDictionary) -> FieldLock | None:
+    """The fields that a signature locks (the FieldMDP transform, 12.8.2.4)."""
+    parameters = _transform(reader, signature, "FieldMDP")
+    return None if parameters is None else read_lock(reader, parameters) or FieldLock("All")
+
+
+@dataclass(frozen=True)
 class SignatureInfo:
     """A signature of a document, and what checking it found.
 
@@ -703,6 +842,11 @@ class SignatureInfo:
     timestamp: "TimestampInfo | None" = None
     #: What the signature lets others change, if it is the document's certification signature.
     certification: Certification | None = None
+    #: What hashed the signed bytes: ``"SHA-256"``, ``"SHA-1"`` (not safe any more)...; None if it is not
+    #: supported or the signature cannot be read.
+    digest: str | None = None
+    #: The fields that the signature locks; None if it locks none.
+    lock: FieldLock | None = None
 
 
 @dataclass(frozen=True)
@@ -712,7 +856,7 @@ class TimestampInfo:
     ``intact`` means the token is for the data it stamps (its message imprint
     matches); ``valid`` that it is intact and signed with the key of
     ``certificate``, the time stamp authority's. As for signatures, whether
-    that authority deserves trust is the application's business.
+    that authority deserves trust is for :meth:`~pdflib.PdfReader.check_trust`.
     """
 
     time: datetime | None
@@ -869,23 +1013,27 @@ def read_certification(reader: "PdfReader") -> tuple[Certification, PdfDictionar
     taken as the strictest."""
     perms = reader.resolve(reader.catalog.get("Perms"))
     signature = reader.resolve(perms.get("DocMDP")) if isinstance(perms, PdfDictionary) else None
-    references = reader.resolve(signature.get("Reference")) if isinstance(signature, PdfDictionary) else None
-    if not isinstance(references, PdfArray):
+    if not isinstance(signature, PdfDictionary):
         return None
-    for item in references:
-        reference = reader.resolve(item)
-        if not (isinstance(reference, PdfDictionary)
-                and reader.resolve(reference.get("TransformMethod")) == PdfName("DocMDP")):
-            continue
-        parameters = reader.resolve(reference.get("TransformParams"))
-        p = reader.resolve(parameters.get("P")) if isinstance(parameters, PdfDictionary) else NULL
-        assert isinstance(signature, PdfDictionary)
-        if p is NULL:
-            return Certification.FORM_FILLING, signature  # the default
-        if isinstance(p, PdfInteger) and p.value in (2, 3):
-            return Certification(p.value), signature
-        return Certification.NO_CHANGES, signature
-    return None
+    parameters = _transform(reader, signature, "DocMDP")
+    if parameters is None:
+        return None
+    p = reader.resolve(parameters.get("P")) if isinstance(parameters, PdfDictionary) else NULL
+    if p is NULL:
+        return Certification.FORM_FILLING, signature  # the default
+    if isinstance(p, PdfInteger) and p.value in (2, 3):
+        return Certification(p.value), signature
+    return Certification.NO_CHANGES, signature
+
+
+def read_locks(reader: "PdfReader") -> list[FieldLock]:
+    """The locks of the document's signatures."""
+    from .forms import _field_nodes
+
+    checker = _Checker(reader)
+    signed = [node.inherited.get("V") for node in _field_nodes(reader) if node.inherited.get("FT") == PdfName("Sig")]
+    locks = {id(d): checker.lock(d) for d in signed if isinstance(d, PdfDictionary)}
+    return [lock for lock in locks.values() if lock is not None]
 
 
 class _Message:
@@ -921,6 +1069,7 @@ class _Outcome:
     cert: CertificateInfo | None = None
     timestamp: TimestampInfo | None = None
     time: datetime | None = None  # a document time stamp's
+    digest: str | None = None
 
 
 def _key_work(cert: CertificateInfo | None) -> int:
@@ -947,6 +1096,7 @@ class _Checker:
         self._certified = (certified[0], value.value) if certified and isinstance(value, PdfString) else None
         self._messages: dict[int, _Message] = {}  # by the id of their Contents
         self._outcomes: dict[tuple[_Message | None, tuple[int, ...], str], _Outcome] = {}
+        self._locks: dict[int, tuple[PdfDictionary, FieldLock | None]] = {}  # by the id of the signature
         self._work = 0
 
     def _message(self, contents: PdfObject) -> _Message | None:
@@ -958,6 +1108,13 @@ class _Checker:
             message = _Message(contents, self._certified[0] if self._certified and certified else None)
             self._messages[id(contents)] = message
         return message
+
+    def lock(self, d: PdfDictionary) -> FieldLock | None:
+        """The fields that the signature ``d`` locks."""
+        found = self._locks.get(id(d))
+        if found is None:
+            found = self._locks[id(d)] = d, signature_lock(self._reader, d)
+        return found[1]
 
     def check(self, name: str, d: PdfDictionary) -> SignatureInfo:
         reader = self._reader
@@ -985,7 +1142,8 @@ class _Checker:
                              signed_length=found.signed_length, covers_document=found.covers, intact=found.intact,
                              valid=found.valid, problem=found.problem, certificates=found.certificates,
                              signer_certificate=found.cert, timestamp=found.timestamp,
-                             certification=message.certification if message else None)
+                             certification=message.certification if message else None, digest=found.digest,
+                             lock=self.lock(d))
 
     def _outcome(self, message: _Message | None, ranges: tuple[int, ...], sub: str) -> _Outcome:
         _, first, second, length = ranges
@@ -1004,7 +1162,8 @@ class _Checker:
             stamp = message.token.check(*signed)
             self._work += _key_work(stamp.certificate)
             return replace(found, problem=stamp.problem, intact=stamp.intact, valid=stamp.valid, signer=stamp.authority,
-                           certificates=stamp.certificates, cert=stamp.certificate, timestamp=stamp, time=stamp.time)
+                           certificates=stamp.certificates, cert=stamp.certificate, timestamp=stamp, time=stamp.time,
+                           digest=stamp.digest)
         if sub not in ("adbe.pkcs7.detached", "ETSI.CAdES.detached"):
             return replace(found, problem=f"signatures of the kind {sub or '(none)'} are not supported")
         message.read()
@@ -1017,7 +1176,7 @@ class _Checker:
             self._work += _key_work(sd.timestamp.certificate)
         intact, valid, problem = sd.verify(*signed)
         return replace(found, problem=problem, intact=intact, valid=valid, signer=sd.cert.common_name if sd.cert else "",
-                       certificates=sd.certificates, cert=sd.cert, timestamp=sd.timestamp)
+                       certificates=sd.certificates, cert=sd.cert, timestamp=sd.timestamp, digest=sd.digest)
 
     def _holds(self, message: _Message, first: int, second: int) -> bool:
         """Whether the message is what the file has from ``first`` to ``second``, as a string of hexadecimal digits."""
@@ -1173,7 +1332,8 @@ _PLACEHOLDER = 9_999_999_999  # wide enough for any offset in a file pdflib can 
 
 def signature_dictionary(signer: Signer, time: datetime, reason: str | None, location: str | None,
                          contact_info: str | None, timestamp: "TimestampAuthority | None" = None,
-                         certify: Certification | None = None) -> PdfDictionary:
+                         certify: Certification | None = None, lock: FieldLock | None = None,
+                         catalog: PdfReference | None = None) -> PdfDictionary:
     """The signature dictionary (12.8.1, Table 252), with room for the byte range
     and the signature, which are filled in when the file is written."""
     d = PdfDictionary({
@@ -1187,11 +1347,20 @@ def signature_dictionary(signer: Signer, time: datetime, reason: str | None, loc
     for key, value in (("Reason", reason), ("Location", location), ("ContactInfo", contact_info)):
         if value is not None:
             d[key] = PdfString.text(value)
+    references = []
     if certify is not None:  # the DocMDP transform (12.8.2.2)
-        d["Reference"] = PdfArray([PdfDictionary({
+        references.append(PdfDictionary({
             "Type": PdfName("SigRef"), "TransformMethod": PdfName("DocMDP"),
             "TransformParams": PdfDictionary({"Type": PdfName("TransformParams"), "P": PdfInteger(int(certify)),
-                                              "V": PdfName("1.2")})})])
+                                              "V": PdfName("1.2")})}))
+    if lock is not None and catalog is not None:  # the FieldMDP transform (12.8.2.4), of the whole document
+        parameters = lock._dictionary("TransformParams")
+        parameters["V"] = PdfName("1.2")
+        references.append(PdfDictionary({
+            "Type": PdfName("SigRef"), "TransformMethod": PdfName("FieldMDP"), "TransformParams": parameters,
+            "Data": catalog}))
+    if references:
+        d["Reference"] = PdfArray(references)
     return d
 
 

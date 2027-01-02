@@ -74,8 +74,8 @@ from .reader import _MAX_OBJECT_NUMBER, PdfReader
 from .security import Permission
 from .text import page_content
 from .signatures import (
-    Certification, CertificateInfo, Signer, TimestampAuthority, appearance, appearance_lines, finish, finish_timestamp,
-    read_certification, signature_dictionary, timestamp_dictionary,
+    Certification, CertificateInfo, FieldLock, Signer, TimestampAuthority, appearance, appearance_lines, finish,
+    finish_timestamp, read_certification, read_lock, read_locks, signature_dictionary, timestamp_dictionary,
 )
 
 if TYPE_CHECKING:
@@ -274,6 +274,7 @@ class _Signing:
     time: datetime
     timestamp: TimestampAuthority | None = None
     certify: Certification | None = None
+    lock: FieldLock | None = None
 
 
 class Editor(Acting, Tagging):
@@ -601,7 +602,8 @@ class Editor(Acting, Tagging):
     def sign(self, signer: Signer, field: str | None = None, *, page: int = 0,
              rect: tuple[float, float, float, float] | None = None, reason: str | None = None,
              location: str | None = None, contact_info: str | None = None, time: datetime | None = None,
-             timestamp: TimestampAuthority | None = None, certify: Certification | None = None) -> None:
+             timestamp: TimestampAuthority | None = None, certify: Certification | None = None,
+             lock: FieldLock | None = None) -> None:
         """Sign the document when it is written (12.8). The signature covers the
         whole file as written, so it is the last change: sign once an edit, and
         write incrementally to keep earlier signatures valid.
@@ -617,11 +619,21 @@ class Editor(Acting, Tagging):
 
         ``certify`` makes it a certification signature (12.8.2.2), which says
         what others may change afterwards: the author's, and so the document's
-        first signature."""
+        first signature.
+
+        ``lock`` names the form fields that must keep their values from then on
+        (12.8.2.4). An empty signature field of the document can name them
+        itself; they are then locked without it."""
         if not isinstance(signer, Signer):
             raise TypeError("signer must be a Signer")
         if timestamp is not None and not isinstance(timestamp, TimestampAuthority):
             raise TypeError("timestamp must be a TimestampAuthority")
+        if lock is not None and not isinstance(lock, FieldLock):
+            raise TypeError("lock must be a FieldLock")
+        node = self._fields().get(field) if field is not None else None
+        own = read_lock(self.reader, self.reader.resolve(node.dictionary.get("Lock"))) if node is not None else None
+        if own is not None and lock is not None:
+            raise ValueError(f"the field {field!r} says itself which fields it locks: give no lock")
         if certify is not None:
             certify = Certification(certify)
             if any(node.kind(self.reader) == "signature" and node.inherited.get("V") is not None
@@ -630,6 +642,7 @@ class Editor(Acting, Tagging):
         self._new_signature(signer, field, page, rect, reason, location, contact_info, time, timestamp)
         assert self._signing is not None
         self._signing.certify = certify
+        self._signing.lock = lock or own
 
     def timestamp(self, authority: TimestampAuthority, field: str | None = None) -> None:
         """Add a document time stamp when the document is written (ISO 32000-2,
@@ -1044,7 +1057,8 @@ class Editor(Acting, Tagging):
         if signing is not None:
             if signing.signer is not None:
                 signature = add(signature_dictionary(signing.signer, signing.time, signing.reason, signing.location,
-                                                     signing.contact_info, signing.timestamp, signing.certify))
+                                                     signing.contact_info, signing.timestamp, signing.certify,
+                                                     signing.lock, catalog_ref))
                 if signing.certify is not None:
                     changed = PdfDictionary(current(catalog_ref))  # type: ignore[arg-type]
                     perms = current(changed.get("Perms"))
@@ -1071,6 +1085,8 @@ class Editor(Acting, Tagging):
                     "Type": PdfName("Annot"), "Subtype": PdfName("Widget"), "FT": PdfName("Sig"),
                     "T": PdfString.text(signing.name), "V": signature, "F": 132, "Rect": list(signing.rect),
                     "P": signing.page._ref, "AP": {"N": look(x2 - x1, y2 - y1)}}
+                if signing.lock is not None:
+                    widget_dict["Lock"] = add(signing.lock._dictionary("SigFieldLock"))  # never direct (Table 232)
                 if signature_key is not None:
                     widget_dict["StructParent"] = signature_key
                 set_new(signature_widget, widget_dict)
@@ -1261,8 +1277,18 @@ class Editor(Acting, Tagging):
                                          "open it with the owner password")
 
     def _check_certification(self) -> None:
-        """Raises PdfPermissionError if the document is certified and its signature
-        does not allow the changes (12.8.2.2): an update would make it invalid."""
+        """Raises PdfPermissionError if a signature locks a field that was filled in
+        (12.8.2.4), or the document is certified and its signature does not allow the
+        changes (12.8.2.2): an update would make it invalid."""
+        filled = [*self._fills]
+        if self._signing is not None and self._signing.node is not None:
+            filled.append(self._signing.name)
+        if filled:
+            for lock in read_locks(self.reader):
+                for name in filled:
+                    if lock.covers(name):
+                        raise PdfPermissionError(f"a signature of the document locks the field {name!r}; "
+                                                 "saved whole, the document loses its signatures")
         certified = read_certification(self.reader)
         if certified is None:
             return

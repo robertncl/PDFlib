@@ -3,6 +3,7 @@ package io.github.robertncl.pdflib;
 import java.math.BigInteger;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
+import java.time.OffsetDateTime;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HexFormat;
@@ -38,8 +39,10 @@ public final class CertificateInfo {
     final Ec.Curve ecCurve; // null if the key is not an EC key on a supported curve
     final Ec.Point ecPoint;
     final byte[] keyId;
-    private final byte[] subjectRaw;
-    private final byte[] keyBits; // the public key, as its BIT STRING holds it
+    private OffsetDateTime notBefore;
+    private OffsetDateTime notAfter;
+    final byte[] subjectRaw;
+    final byte[] keyBits; // the public key, as its BIT STRING holds it
     private final List<String> ocspUrls;
     private final List<String> crlUrls;
     private final List<String> caIssuersUrls;
@@ -76,6 +79,7 @@ public final class CertificateInfo {
             int i = !fields.isEmpty() && fields.get(0).tag == 0xA0 ? 1 : 0; // [0] version, absent in version 1
             Asn1.Node serial = tbs.child(i, Asn1.INTEGER);
             Asn1.Node issuer = tbs.child(i + 2, Asn1.SEQUENCE);
+            List<Asn1.Node> validity = tbs.child(i + 3, Asn1.SEQUENCE).children();
             Asn1.Node subject = tbs.child(i + 4, Asn1.SEQUENCE);
             Asn1.Node spki = tbs.child(i + 5, Asn1.SEQUENCE);
             BigInteger modulus = null;
@@ -139,6 +143,8 @@ public final class CertificateInfo {
             CertificateInfo info = new CertificateInfo(cert.raw(), subjectName[0], issuerName[0], subjectName[1],
                     serial.toBigInteger(), issuer.raw(), serial.raw(), modulus, exponent, curve, point, keyId,
                     subject.raw(), keyBits, ocsp, crls, issuers);
+            info.notBefore = Signatures.certificateTime(validity.get(0));
+            info.notAfter = Signatures.certificateTime(validity.get(1));
             if (keyAlgorithm.equals(RSASSA_PSS)) {
                 List<Asn1.Node> given = spki.child(0, Asn1.SEQUENCE).children();
                 info.pssOnly = true;
@@ -152,7 +158,7 @@ public final class CertificateInfo {
     }
 
     /** The URIs (GeneralName uniformResourceIdentifier, [6]) anywhere in {@code node}. */
-    private static void uris(Asn1.Node node, List<String> out) {
+    static void uris(Asn1.Node node, List<String> out) {
         if (node.tag == 0x86) {
             out.add(new String(node.content(), StandardCharsets.ISO_8859_1));
         } else if ((node.tag & 0x20) != 0) {
@@ -242,6 +248,16 @@ public final class CertificateInfo {
 
     public BigInteger serialNumber() {
         return serialNumber;
+    }
+
+    /** The time from which it is in force, in UTC; null if it does not say so readably. */
+    public OffsetDateTime notBefore() {
+        return notBefore;
+    }
+
+    /** The time until which it is in force, in UTC; null if it does not say so readably. */
+    public OffsetDateTime notAfter() {
+        return notAfter;
     }
 
     @Override

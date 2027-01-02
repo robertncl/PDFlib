@@ -14,6 +14,7 @@ import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Optional;
 
 /**
  * Digital signatures (ISO 32000-1, 12.8; PAdES, ETSI EN 319 142-1): reading and checking them, and
@@ -29,12 +30,13 @@ final class Signatures {
 
     private static final int MAX_RSA_BITS = 16384;
     private static final int MAX_RANGES = 100; // numbers read from a ByteRange, which has 4
+    private static final int MAX_REFERENCES = 100; // transforms read of a signature, which has one or two
     /**
      * Checking all the signatures of a document may take about this many microseconds in Python, which counts the
      * same here. A signature with a 2048-bit RSA key costs 300 and one on P-256 3,500, and each 10 MB of signed
      * bytes 5,000.
      */
-    private static final long MAX_CHECK_WORK = 10_000_000;
+    static final long MAX_CHECK_WORK = 10_000_000;
     private static final long PLACEHOLDER = 9_999_999_999L; // wide enough for any offset of a file written here
 
     private Signatures() {
@@ -134,7 +136,7 @@ final class Signatures {
                 && e.bitLength() <= (n.bitLength() <= 3072 ? 256 : 64);
     }
 
-    private static boolean rsaVerify(BigInteger n, BigInteger e, String digest, byte[] message, byte[] signature) {
+    static boolean rsaVerify(BigInteger n, BigInteger e, String digest, byte[] message, byte[] signature) {
         int size = (n.bitLength() + 7) / 8;
         if (!rsaSupported(n, e) || signature.length != size) {
             return false;
@@ -196,26 +198,62 @@ final class Signatures {
      */
     static Certified certification(PdfReader reader) {
         if (!(reader.resolve(reader.getCatalog().get("Perms")) instanceof PdfDictionary perms)
-                || !(reader.resolve(perms.get("DocMDP")) instanceof PdfDictionary signature)
-                || !(reader.resolve(signature.get("Reference")) instanceof PdfArray references)) {
+                || !(reader.resolve(perms.get("DocMDP")) instanceof PdfDictionary signature)) {
             return null;
         }
-        for (PdfObject item : references) {
-            if (!(reader.resolve(item) instanceof PdfDictionary reference)
-                    || !new PdfName("DocMDP").equals(reader.resolve(reference.get("TransformMethod")))) {
-                continue;
+        PdfObject given = transform(reader, signature, "DocMDP");
+        if (given == null) {
+            return null;
+        }
+        PdfObject p = given instanceof PdfDictionary parameters ? reader.resolve(parameters.get("P"))
+                : PdfNull.INSTANCE;
+        Certification allowed = Certification.NO_CHANGES;
+        if (p == PdfNull.INSTANCE || p instanceof PdfInteger two && two.getValue() == 2) {
+            allowed = Certification.FORM_FILLING; // the default
+        } else if (p instanceof PdfInteger three && three.getValue() == 3) {
+            allowed = Certification.ANNOTATIONS;
+        }
+        return new Certified(allowed, signature);
+    }
+
+    /** The parameters of a transform of a signature (12.8.1, Table 253), or null if it does not have it. */
+    private static PdfObject transform(PdfReader reader, PdfDictionary signature, String method) {
+        if (reader.resolve(signature.get("Reference")) instanceof PdfArray references) {
+            for (int i = 0; i < Math.min(references.size(), MAX_REFERENCES); i++) {
+                if (reader.resolve(references.get(i)) instanceof PdfDictionary reference
+                        && new PdfName(method).equals(reader.resolve(reference.get("TransformMethod")))) {
+                    return reader.resolve(reference.get("TransformParams"));
+                }
             }
-            PdfObject p = reader.resolve(reference.get("TransformParams")) instanceof PdfDictionary parameters
-                    ? reader.resolve(parameters.get("P")) : PdfNull.INSTANCE;
-            Certification allowed = Certification.NO_CHANGES;
-            if (p == PdfNull.INSTANCE || p instanceof PdfInteger two && two.getValue() == 2) {
-                allowed = Certification.FORM_FILLING; // the default
-            } else if (p instanceof PdfInteger three && three.getValue() == 3) {
-                allowed = Certification.ANNOTATIONS;
-            }
-            return new Certified(allowed, signature);
         }
         return null;
+    }
+
+    /** The fields that a signature locks (the FieldMDP transform, 12.8.2.4), or null. */
+    static FieldLock lock(PdfReader reader, PdfDictionary signature) {
+        PdfObject parameters = transform(reader, signature, "FieldMDP");
+        if (parameters == null) {
+            return null;
+        }
+        FieldLock lock = FieldLock.read(reader, parameters);
+        return lock != null ? lock : FieldLock.all();
+    }
+
+    /** The locks of the document's signatures. */
+    static List<FieldLock> locks(PdfReader reader) {
+        Map<PdfDictionary, Boolean> seen = new IdentityHashMap<>();
+        List<FieldLock> out = new ArrayList<>();
+        for (Forms.Node node : Forms.fieldNodes(reader)) {
+            if (new PdfName("Sig").equals(node.inherited.get("FT"))
+                    && node.inherited.get("V") instanceof PdfDictionary signature
+                    && seen.put(signature, true) == null) {
+                FieldLock lock = lock(reader, signature);
+                if (lock != null) {
+                    out.add(lock);
+                }
+            }
+        }
+        return out;
     }
 
     /** What is signed: {@code data} up to {@code first}, and from {@code second} to {@code end}. */
@@ -290,6 +328,7 @@ final class Signatures {
         CertificateInfo cert;
         TimestampInfo timestamp;
         OffsetDateTime time; // a document time stamp's
+        String digest;
 
         Outcome(String problem) {
             this.problem = problem;
@@ -297,7 +336,7 @@ final class Signatures {
     }
 
     /** About how many microseconds a check with the key of {@code cert} takes in Python. */
-    private static long keyWork(CertificateInfo cert) {
+    static long keyWork(CertificateInfo cert) {
         if (cert != null && cert.ecCurve != null) {
             long bits = cert.ecCurve.n().bitLength();
             return bits * bits * bits / 5000;
@@ -324,6 +363,7 @@ final class Signatures {
         private byte[] certifying;
         private final Map<PdfString, Message> messages = new IdentityHashMap<>();
         private final Map<Key, Outcome> outcomes = new HashMap<>();
+        private final Map<PdfDictionary, Optional<FieldLock>> locks = new IdentityHashMap<>(); // by the signature
         private long work;
 
         Checker(PdfReader reader) {
@@ -385,7 +425,8 @@ final class Signatures {
             return new SignatureInfo(name, found.signer, time, optionalText(reader, d, "Reason"),
                     optionalText(reader, d, "Location"), optionalText(reader, d, "ContactInfo"), sub, ranges,
                     found.signedLength, found.covers, found.intact, found.valid, found.problem, found.certificates,
-                    found.cert, found.timestamp, message != null ? message.certification : null);
+                    found.cert, found.timestamp, message != null ? message.certification : null, found.digest,
+                    locks.computeIfAbsent(d, key -> Optional.ofNullable(lock(reader, key))).orElse(null));
         }
 
         private Outcome outcome(Message message, List<Long> ranges, String sub) {
@@ -417,6 +458,7 @@ final class Signatures {
                 found.cert = stamp.certificate();
                 found.timestamp = stamp;
                 found.time = stamp.time();
+                found.digest = stamp.digest();
                 return found;
             }
             if (!sub.equals("adbe.pkcs7.detached") && !sub.equals("ETSI.CAdES.detached")) {
@@ -442,6 +484,7 @@ final class Signatures {
             found.certificates = sd.certificates;
             found.cert = sd.cert;
             found.timestamp = sd.timestamp;
+            found.digest = sd.digest;
             return found;
         }
     }
@@ -651,6 +694,8 @@ final class Signatures {
     // -- time stamps -------------------------------------------------------------------------
 
     static final String SIGNATURE_TIME_STAMP = "1.2.840.113549.1.9.16.2.14"; // id-aa-signatureTimeStampToken
+    // What Adobe's programs keep with a signature (12.8.3.3.2).
+    private static final String REVOCATION_INFO = "1.2.840.113583.1.1.8";
     static final String TST_INFO = "1.2.840.113549.1.9.16.1.4"; // id-ct-TSTInfo
     private static final java.util.regex.Pattern GENERALIZED_TIME = java.util.regex.Pattern.compile(
             "(\\d{4})(\\d{2})(\\d{2})(\\d{2})(\\d{2})(\\d{2})(?:[.,](\\d{1,9}))?Z");
@@ -658,7 +703,7 @@ final class Signatures {
     /** A GeneralizedTime in UTC, as RFC 3161 writes it: YYYYMMDDHHMMSS[.f...]Z. */
     private static OffsetDateTime generalizedTime(Asn1.Node node) {
         java.util.regex.Matcher m = GENERALIZED_TIME.matcher(new String(node.content(), StandardCharsets.ISO_8859_1));
-        if (node.tag != 0x18 || !m.matches()) {
+        if (node.tag != 0x18 || !m.matches() || m.group(1).equals("0000")) {
             throw new Asn1.Asn1Exception("bad time");
         }
         String fraction = m.group(7) == null ? "0" : m.group(7);
@@ -670,6 +715,62 @@ final class Signatures {
         } catch (DateTimeException e) {
             throw new Asn1.Asn1Exception("bad time");
         }
+    }
+
+    /**
+     * A time as certificates have it (RFC 5280, 4.1.2.5): a UTCTime, whose years are from 1950 to 2049, or a
+     * GeneralizedTime; null if it is neither.
+     */
+    static OffsetDateTime certificateTime(Asn1.Node node) {
+        try {
+            if (node.tag == 0x17) {
+                byte[] content = node.content();
+                byte[] century = {'2', '0'};
+                if (content.length > 0 && (content[0] & 0xFF) >= '5') {
+                    century = new byte[] {'1', '9'};
+                }
+                return generalizedTime(Asn1.parse(Asn1.tlv(0x18, Asn1.concat(century, content))));
+            }
+            return generalizedTime(node);
+        } catch (Asn1.Asn1Exception e) {
+            return null;
+        }
+    }
+
+    /**
+     * The OCSP responses, and the revocation lists, that a signature itself has, in a signed attribute
+     * (12.8.3.3.2).
+     */
+    static List<List<byte[]>> optionalRevocation(PdfReader reader, SignatureInfo signature) {
+        List<List<byte[]>> found = List.of(new ArrayList<>(), new ArrayList<>());
+        for (Forms.Node node : Forms.fieldNodes(reader)) {
+            if (!node.name.equals(signature.name())
+                    || !(node.inherited.get("V") instanceof PdfDictionary value)) {
+                continue;
+            }
+            try {
+                Asn1.Node attributes = reader.resolve(value.get("Contents")) instanceof PdfString contents
+                        ? new SignedData(contents.getValue()).attributes : null;
+                if (attributes != null) {
+                    for (Asn1.Node attribute : attributes.children()) {
+                        if (!attribute.child(0, Asn1.OID).toOid().equals(REVOCATION_INFO)) {
+                            continue;
+                        }
+                        for (Asn1.Node part : attribute.child(1, Asn1.SET).child(0, Asn1.SEQUENCE).children()) {
+                            if (part.tag == 0xA0 || part.tag == 0xA1) {
+                                List<byte[]> items = part.child(0, Asn1.SEQUENCE).children().stream()
+                                        .map(Asn1.Node::raw).toList();
+                                found.get(part.tag == 0xA0 ? 1 : 0).addAll(items);
+                            }
+                        }
+                    }
+                }
+            } catch (Asn1.Asn1Exception | IndexOutOfBoundsException e) {
+                // what was found until there
+            }
+            break;
+        }
+        return found;
     }
 
     /** A time stamp token (a CMS SignedData of a TSTInfo, RFC 3161, 2.4.2), read. */
@@ -735,7 +836,8 @@ final class Signatures {
      * signature, which are filled in when the file is written.
      */
     static PdfDictionary signatureDictionary(Signer signer, OffsetDateTime time, String reason, String location,
-            String contactInfo, TimestampAuthority timestamp, Certification certify) {
+            String contactInfo, TimestampAuthority timestamp, Certification certify, FieldLock lock,
+            PdfObject catalog) {
         PdfDictionary d = new PdfDictionary()
                 .put("Type", new PdfName("Sig"))
                 .put("Filter", new PdfName("Adobe.PPKLite"))
@@ -756,12 +858,20 @@ final class Signatures {
         if (contactInfo != null) {
             d.put("ContactInfo", PdfString.text(contactInfo));
         }
+        PdfArray references = new PdfArray();
         if (certify != null) { // the DocMDP transform (12.8.2.2)
-            PdfArray references = new PdfArray();
             references.add(new PdfDictionary().put("Type", new PdfName("SigRef"))
                     .put("TransformMethod", new PdfName("DocMDP"))
                     .put("TransformParams", new PdfDictionary().put("Type", new PdfName("TransformParams"))
                             .put("P", certify.ordinal() + 1).put("V", new PdfName("1.2"))));
+        }
+        if (lock != null) { // the FieldMDP transform (12.8.2.4), of the whole document
+            references.add(new PdfDictionary().put("Type", new PdfName("SigRef"))
+                    .put("TransformMethod", new PdfName("FieldMDP"))
+                    .put("TransformParams", lock.dictionary("TransformParams").put("V", new PdfName("1.2")))
+                    .put("Data", catalog));
+        }
+        if (references.size() > 0) {
             d.put("Reference", references);
         }
         return d;

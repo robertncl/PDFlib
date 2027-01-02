@@ -58,6 +58,12 @@ public sealed class CertificateInfo : IEquatable<CertificateInfo>
     /// <summary>The certificate's serial number.</summary>
     public BigInteger SerialNumber { get; }
 
+    /// <summary>The time from which it is in force, in UTC; null if it does not say so readably.</summary>
+    public DateTimeOffset? NotBefore { get; private init; }
+
+    /// <summary>The time until which it is in force, in UTC; null if it does not say so readably.</summary>
+    public DateTimeOffset? NotAfter { get; private init; }
+
     internal byte[] IssuerRaw { get; }
 
     internal byte[] SerialRaw { get; }
@@ -82,10 +88,10 @@ public sealed class CertificateInfo : IEquatable<CertificateInfo>
 
     internal byte[]? KeyId { get; }
 
-    private byte[] SubjectRaw { get; }
+    internal byte[] SubjectRaw { get; }
 
     /// <summary>The public key, as its BIT STRING holds it.</summary>
-    private byte[] KeyBits { get; }
+    internal byte[] KeyBits { get; }
 
     /// <summary>
     /// Where to ask whether the certificate is revoked (OCSP, RFC 6960), from its authority
@@ -134,7 +140,7 @@ public sealed class CertificateInfo : IEquatable<CertificateInfo>
     }
 
     /// <summary>The URIs (GeneralName uniformResourceIdentifier, [6]) anywhere in <paramref name="node"/>.</summary>
-    private static void Uris(Asn1.Node node, List<string> output)
+    internal static void Uris(Asn1.Node node, List<string> output)
     {
         if (node.Tag == 0x86)
         {
@@ -165,6 +171,7 @@ public sealed class CertificateInfo : IEquatable<CertificateInfo>
             int i = fields.Count > 0 && fields[0].Tag == 0xA0 ? 1 : 0; // [0] version, absent in version 1
             Asn1.Node serial = tbs.Child(i, Asn1.Integer);
             Asn1.Node issuer = tbs.Child(i + 2, Asn1.Sequence);
+            List<Asn1.Node> validity = tbs.Child(i + 3, Asn1.Sequence).Children();
             Asn1.Node subject = tbs.Child(i + 4, Asn1.Sequence);
             Asn1.Node spki = tbs.Child(i + 5, Asn1.Sequence);
             BigInteger? modulus = null;
@@ -242,6 +249,8 @@ public sealed class CertificateInfo : IEquatable<CertificateInfo>
             return new CertificateInfo(cert.Raw, subjectText, issuerText, common, serial.ToBigInteger(), issuer.Raw,
                 serial.Raw, modulus, exponent, curve, point, keyId, subject.Raw, keyBits, ocsp, crls, issuers)
             {
+                NotBefore = Signatures.CertificateTime(validity[0]),
+                NotAfter = Signatures.CertificateTime(validity[1]),
                 PssOnly = pssOnly,
                 PssAny = pssOnly && given.Count == 1,
                 PssParameters = pssOnly && given.Count > 1 ? Pss.Read(given[1]) : null,
@@ -378,17 +387,22 @@ public enum Certification
 /// <param name="Certification">
 /// What the signature lets others change, if it is the document's certification signature; or null.
 /// </param>
+/// <param name="Digest">
+/// What hashed the signed bytes: <c>"SHA-256"</c>, <c>"SHA-1"</c> (not safe any more)...; null if it is not
+/// supported or the signature cannot be read.
+/// </param>
+/// <param name="Lock">The fields that the signature locks, or null if it locks none.</param>
 public sealed record SignatureInfo(string Name, string Signer, DateTimeOffset? SigningTime, string? Reason,
     string? Location, string? ContactInfo, string SubFilter, IReadOnlyList<long> ByteRange, long SignedLength,
     bool CoversDocument, bool Intact, bool Valid, string? Problem, IReadOnlyList<CertificateInfo> Certificates,
     CertificateInfo? SignerCertificate, TimestampInfo? Timestamp = null,
-    Certification? Certification = null);
+    Certification? Certification = null, string? Digest = null, FieldLock? Lock = null);
 
 /// <summary>
 /// An RFC 3161 time stamp token, and what checking it found. <see cref="Intact"/> means the token
 /// is for the data it stamps (its message imprint matches); <see cref="Valid"/> that it is intact
 /// and signed with the key of <see cref="Certificate"/>, the time stamp authority's. As for
-/// signatures, whether that authority deserves trust is the application's business.
+/// signatures, whether that authority deserves trust is for <see cref="PdfReader.CheckTrust"/>.
 /// </summary>
 /// <param name="Time">The time the authority stamped, in UTC, or null if the token cannot be read.</param>
 /// <param name="Authority">The common name of the authority's certificate (or its subject), "" if unknown.</param>
@@ -458,4 +472,10 @@ public sealed class SignatureOptions
     /// the author's, and so the document's first signature.
     /// </summary>
     public Certification? Certify { get; init; }
+
+    /// <summary>
+    /// The form fields that must keep their values from then on (12.8.2.4). An empty signature field of
+    /// the document can name them itself; they are then locked without it.
+    /// </summary>
+    public FieldLock? Lock { get; init; }
 }
