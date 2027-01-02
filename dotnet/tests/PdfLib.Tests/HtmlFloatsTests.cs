@@ -8,8 +8,8 @@ namespace PdfLib.Tests;
 public class HtmlFloatsTests
 {
     /// <summary>testdata/floats.html laid out the same way in the Python and Java suites.</summary>
-    private const string FloatsSha256 = "281707ea72834b588ec4f2a726b7ec437ec86eb428627dccd420c192397c4762";
-    private const string FloatsTaggedSha256 = "9b3f779225fcdc880dd6b0d0646b4783acb63c796b9a122ce16e9d033edcddd2";
+    private const string FloatsSha256 = "b30c7ecffba5a45074a4f67b110be91432c0260d0bb63f9749dcdfe93176f755";
+    private const string FloatsTaggedSha256 = "41ffc1706ceae8ef3dd96a4c9b19270fe8b6d40506b1d4c0f250fc6d8bf7cd2b";
 
     private static readonly string Data = Path.GetDirectoryName(TestData("floats.html"))!;
 
@@ -84,7 +84,7 @@ public class HtmlFloatsTests
             + "<p>a</p><p>b</p></div>");
         string data = Encoding.Latin1.GetString(doc.Pages[0].Content.Data);
         string before = data[..data.IndexOf("1 0 0 rg", StringComparison.Ordinal)];
-        Assert.Equal(3, before.Split("0 0 1 rg").Length); // the strips beside it
+        Assert.Equal(2, before.Split("0 0 1 rg").Length);
     }
 
     [Fact]

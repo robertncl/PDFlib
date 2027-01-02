@@ -85,6 +85,29 @@ internal static class Html
         return output;
     }
 
+    /// <summary>Split a CSS value at whitespace, but not inside parentheses.</summary>
+    private static List<string> Values(string text)
+    {
+        var output = new List<string>();
+        var value = new StringBuilder();
+        int depth = 0;
+        foreach (string word in Split(text))
+        {
+            value.Append(value.Length == 0 ? "" : " ").Append(word);
+            depth = Math.Max(0, depth + word.Count(c => c == '(') - word.Count(c => c == ')'));
+            if (depth == 0)
+            {
+                output.Add(value.ToString());
+                value.Clear();
+            }
+        }
+        if (value.Length > 0)
+        {
+            output.Add(value.ToString());
+        }
+        return output;
+    }
+
     private static string Chars(int codePoint) => char.ConvertFromUtf32(codePoint);
 
     /// <summary>The code points of <paramref name="text"/>, each as a string; a lone surrogate as itself.</summary>
@@ -800,7 +823,7 @@ internal static class Html
         dd { margin-inline-start: 30pt }
         pre, code, kbd, samp, tt { font-family: monospace }
         pre { white-space: pre }
-        hr { margin-top: 0.5em; margin-bottom: 0.5em }
+        hr { margin: 0.5em auto }
         i, em, cite, var, dfn, address { font-style: italic }
         u, ins { text-decoration: underline }
         s, strike, del { text-decoration: line-through }
@@ -866,15 +889,12 @@ internal static class Html
             static int Nibble(char c) => c <= '9' ? c - '0' : c - 'a' + 10;
             if (h.Length is 3 or 4)
             {
-                return new[] { Nibble(h[0]) * 17 / 255.0, Nibble(h[1]) * 17 / 255.0, Nibble(h[2]) * 17 / 255.0 };
+                h = string.Concat(h.Select(c => new string(c, 2)));
             }
             if (h.Length is 6 or 8)
             {
-                return new[]
-                {
-                    (Nibble(h[0]) * 16 + Nibble(h[1])) / 255.0, (Nibble(h[2]) * 16 + Nibble(h[3])) / 255.0,
-                    (Nibble(h[4]) * 16 + Nibble(h[5])) / 255.0,
-                };
+                double Part(int i) => (Nibble(h[i]) * 16 + Nibble(h[i + 1])) / 255.0;
+                return OnWhite(Part(0), Part(2), Part(4), h.Length == 8 ? Part(6) : 1.0);
             }
             return null;
         }
@@ -902,9 +922,34 @@ internal static class Html
                 }
                 output[i] = Math.Min(255.0, Math.Max(0.0, number)) / 255;
             }
-            return output;
+            double alpha = 1.0;
+            if (parts.Count > 3)
+            {
+                Match m = Number.Match(parts[3]);
+                if (!m.Success || m.Groups[2].Value is not ("" or "%"))
+                {
+                    return null;
+                }
+                alpha = Math.Min(1.0, Math.Max(0.0, ParseNumber(m.Groups[1].Value) / (m.Groups[2].Value == "%" ? 100 : 1)));
+            }
+            return OnWhite(output[0], output[1], output[2], alpha);
         }
         return null;
+    }
+
+    /// <summary>A color that lets some of what is behind it through, as it looks on white paper.</summary>
+    private static double[] OnWhite(double r, double g, double b, double alpha)
+    {
+        if (alpha == 0)
+        {
+            return Transparent;
+        }
+        if (alpha == 1)
+        {
+            return new[] { r, g, b };
+        }
+        double rest = 1 - alpha;
+        return new[] { r * alpha + rest, g * alpha + rest, b * alpha + rest };
     }
 
     /// <summary>A CSS length in points; null if not one. Numbers without a unit are pixels.</summary>
@@ -947,6 +992,9 @@ internal static class Html
         ["1"] = "decimal", ["a"] = "lower-alpha", ["A"] = "upper-alpha", ["i"] = "lower-roman", ["I"] = "upper-roman",
         ["disc"] = "disc", ["circle"] = "circle", ["square"] = "square",
     };
+
+    /// <summary>How far a round corner reaches across and down; these can be percentages.</summary>
+    internal readonly record struct Radius(double Across, bool OfWidth, double Down, bool OfHeight);
 
     internal sealed class Style
     {
@@ -996,6 +1044,14 @@ internal static class Html
         internal double? MaxWidth;
         internal bool AutoLeft; // whether the margins are auto
         internal bool AutoRight;
+        internal double[] BorderWidths = { 0, 0, 0, 0 }; // as for margins
+        internal string[] BorderStyles = { "none", "none", "none", "none" };
+        internal double[]?[] BorderColors = new double[]?[4]; // null is the color of the text
+        internal Radius[] Radii = new Radius[4]; // from the top left corner on, clockwise
+        internal double[] Edges = { 0, 0, 0, 0 }; // the padding and the border of each side, when all is known
+        internal bool Rule; // something says how an hr looks
+        internal double? MinHeight;
+        internal bool InRtl; // what it is in goes from right to left
 
         /// <summary>A style with all the same properties.</summary>
         internal Style Copy() => (Style)MemberwiseClone();
@@ -1005,7 +1061,7 @@ internal static class Html
         {
             Family = Family, Bold = Bold, Italic = Italic, Size = Size, Color = Color, Underline = Underline,
             Strike = Strike, Align = Align, LineHeight = LineHeight, LhAbs = LhAbs, Pre = Pre, ListStyle = ListStyle,
-            Rise = Rise, Rtl = Rtl,
+            Rise = Rise, Rtl = Rtl, InRtl = Rtl,
         };
 
         /// <summary>Where lines are aligned to: left, center or right; for <c>justify</c>, where its last line is.</summary>
@@ -1079,6 +1135,188 @@ internal static class Html
     }
 
     private static readonly Dictionary<string, int> Sides = new() { ["top"] = 0, ["right"] = 1, ["bottom"] = 2, ["left"] = 3 };
+
+    private static readonly HashSet<string> BorderStyles = new()
+    {
+        "none", "hidden", "solid", "dashed", "dotted", "double", "groove", "ridge", "inset", "outset",
+    };
+    private static readonly Dictionary<string, double> BorderWidths = new()
+    {
+        ["thin"] = 0.75, ["medium"] = 2.25, ["thick"] = 3.75,
+    };
+    private static readonly Dictionary<string, int> Corners = new()
+    {
+        ["border-top-left-radius"] = 0, ["border-top-right-radius"] = 1, ["border-bottom-right-radius"] = 2,
+        ["border-bottom-left-radius"] = 3,
+    };
+
+    private static double? BorderWidth(string word, double em, double @base)
+    {
+        double? width = BorderWidths.TryGetValue(word, out double named) ? named : Length(word, em, @base);
+        return width >= 0 ? width : null;
+    }
+
+    /// <summary>One value is for all sides, two are for top and bottom and for left and right, and the left is as the right.</summary>
+    private static int Which(int side, int count) => side < count ? side : side >= 2 && side - 2 < count ? side - 2 : 0;
+
+    /// <summary><c>border</c> and its relatives, for all sides or one: <paramref name="name"/> is without <c>border-</c>.</summary>
+    private static void SetBorder(Style s, string name, string value, double @base)
+    {
+        int only = -1;
+        int dash = name.IndexOf('-');
+        if (Sides.TryGetValue(dash < 0 ? name : name[..dash], out int named))
+        {
+            only = named;
+            name = dash < 0 ? "" : name[(dash + 1)..];
+        }
+        else if (name.StartsWith("inline-start", StringComparison.Ordinal)
+            || name.StartsWith("inline-end", StringComparison.Ordinal))
+        {
+            bool start = name.StartsWith("inline-start", StringComparison.Ordinal);
+            only = s.Rtl == start ? 1 : 3;
+            name = name[Math.Min(name.Length, start ? 13 : 11)..];
+        }
+        var words = Values(value);
+        int count = words.Count;
+        if (count is 0 or > 4)
+        {
+            return;
+        }
+        if (name is "width" or "style" or "color")
+        {
+            var widths = new double[count];
+            var styles = new string[count];
+            var colors = new double[]?[count];
+            for (int i = 0; i < count; i++)
+            {
+                string low = Lower(words[i]);
+                if (name == "width")
+                {
+                    if (BorderWidth(low, s.Size, @base) is not double width)
+                    {
+                        return;
+                    }
+                    widths[i] = width;
+                }
+                else if (name == "style")
+                {
+                    if (!BorderStyles.Contains(low))
+                    {
+                        return;
+                    }
+                    styles[i] = low;
+                }
+                else
+                {
+                    colors[i] = ParseColor(words[i]);
+                    if (colors[i] is null && low != "currentcolor")
+                    {
+                        return;
+                    }
+                }
+            }
+            for (int side = 0; side < 4; side++)
+            {
+                if (only >= 0 && side != only)
+                {
+                    continue;
+                }
+                int i = only >= 0 ? 0 : Which(side, count);
+                if (name == "width")
+                {
+                    s.BorderWidths[side] = widths[i];
+                }
+                else if (name == "style")
+                {
+                    s.BorderStyles[side] = styles[i];
+                }
+                else
+                {
+                    s.BorderColors[side] = colors[i];
+                }
+            }
+            s.Rule = true;
+        }
+        else if (name.Length == 0)
+        {
+            double width = 2.25;
+            string style = "none";
+            double[]? color = null;
+            foreach (string word in words)
+            {
+                string low = Lower(word);
+                if (BorderStyles.Contains(low))
+                {
+                    style = low;
+                }
+                else if (BorderWidth(low, s.Size, @base) is double length)
+                {
+                    width = length;
+                }
+                else if (low != "currentcolor")
+                {
+                    color = ParseColor(word);
+                    if (color is null)
+                    {
+                        return;
+                    }
+                }
+            }
+            for (int side = 0; side < 4; side++)
+            {
+                if (only < 0 || side == only)
+                {
+                    s.BorderWidths[side] = width;
+                    s.BorderStyles[side] = style;
+                    s.BorderColors[side] = color;
+                }
+            }
+            s.Rule = true;
+        }
+    }
+
+    /// <summary><c>border-radius</c>, or that of a corner.</summary>
+    private static void SetRadii(Style s, string name, string value, double @base)
+    {
+        var halves = new List<List<(double Length, bool Percent)>>();
+        foreach (string half in value.Split('/'))
+        {
+            var found = new List<(double, bool)>();
+            foreach (string word in Split(Lower(half)))
+            {
+                Match m = Number.Match(word);
+                bool percent = m.Success && m.Groups[2].Value == "%";
+                double? length = percent ? ParseNumber(m.Groups[1].Value) : Length(word, s.Size, @base);
+                if (length is not double given || given < 0)
+                {
+                    return;
+                }
+                found.Add((given, percent));
+            }
+            if (found.Count is 0 or > 4)
+            {
+                return;
+            }
+            halves.Add(found);
+        }
+        if (halves.Count > 2)
+        {
+            return;
+        }
+        var across = halves[0];
+        var down = halves[^1];
+        if (Corners.TryGetValue(name, out int corner))
+        {
+            s.Radii[corner] = new Radius(across[0].Length, across[0].Percent, across[^1].Length, across[^1].Percent);
+            return;
+        }
+        for (int i = 0; i < 4; i++)
+        {
+            var x = across[Which(i, across.Count)];
+            var y = down[Which(i, down.Count)];
+            s.Radii[i] = new Radius(x.Length, x.Percent, y.Length, y.Percent);
+        }
+    }
 
     private static Color ToColor(double[] c) => new(c[0], c[1], c[2]);
 
@@ -1260,12 +1498,16 @@ internal static class Html
             case "order":
                 s.Order = Integer(v, s.Order);
                 break;
-            case "min-width" or "max-width":
+            case "min-width" or "max-width" or "min-height":
             {
                 double? limit = Length(v, s.Size, @base);
                 if (v is "auto" or "none" || limit >= 0)
                 {
-                    if (name == "min-width")
+                    if (name == "min-height")
+                    {
+                        s.MinHeight = limit;
+                    }
+                    else if (name == "min-width")
                     {
                         s.MinWidth = limit;
                     }
@@ -1312,12 +1554,13 @@ internal static class Html
                 break;
             }
             case "background-color" or "background":
-                foreach (string word in name == "background" ? Split(value) : new List<string> { value })
+                foreach (string word in name == "background" ? Values(value) : new List<string> { value })
                 {
                     double[]? c = ParseColor(word);
                     if (c is not null)
                     {
                         s.Background = ReferenceEquals(c, Transparent) ? null : ToColor(c);
+                        s.Rule = true;
                         break;
                     }
                 }
@@ -1482,7 +1725,7 @@ internal static class Html
                     s.WidthPct = Math.Max(0.0, ParseNumber(m.Groups[1].Value));
                     s.Width = null;
                 }
-                else if (Length(v, s.Size, @base) is double length && length > 0)
+                else if (Length(v, s.Size, @base) is double length && length >= 0)
                 {
                     if (name == "width")
                     {
@@ -1492,13 +1735,15 @@ internal static class Html
                     else
                     {
                         s.Height = length;
+                        s.Rule = true;
                     }
                 }
                 break;
             }
             case "border":
             {
-                var words = Split(v);
+                SetBorder(s, "", value, @base);
+                var words = Values(v);
                 bool zero = words.Any(w => Length(w, s.Size, @base) is double l && l == 0);
                 s.Border = words.Count > 0 && !words.Contains("none") && !words.Contains("hidden") && !zero;
                 break;
@@ -1516,6 +1761,14 @@ internal static class Html
                         (name[0] == 'm' ? s.Margin : s.Padding)[side] = sides[0];
                         SetAuto(s, name, side, v);
                     }
+                }
+                else if (name == "border-radius" || Corners.ContainsKey(name))
+                {
+                    SetRadii(s, name, value, @base);
+                }
+                else if (name.StartsWith("border-", StringComparison.Ordinal))
+                {
+                    SetBorder(s, name[7..], value, @base);
                 }
                 break;
             }
@@ -1727,8 +1980,6 @@ internal static class Html
         internal int Counter { get; set; }
     }
 
-    private sealed record Background(Color Color, double Left, double Right);
-
     private sealed record Anchor(Page Page, double Top);
 
     /// <summary>A link drawn: its page, rectangle and address, and in a tagged document its element and text.</summary>
@@ -1779,7 +2030,12 @@ internal static class Html
         private double _pending; // a vertical margin not yet applied: margins collapse
         private bool _pageUsed;
         private bool _forceBreak;
-        private List<Background> _backgrounds = new();
+        private List<HtmlFrame> _frames = new(); // the boxes that what comes now is in, each in the one before it
+
+        // Those that have no place yet: they get it with what is first in them, for no page to end between the
+        // two. _lead is the space they take before it: their margins and upper edges.
+        private List<HtmlFrame> _waiting = new();
+        private double _lead;
         private List<string> _pendingAnchors = new();
         private List<(int Level, string Title)> _pendingHeadings = new();
         private Marker? _marker;
@@ -1899,6 +2155,7 @@ internal static class Html
         private Style FindStyle(Node node, Style parent, string parentTag)
         {
             Style s = parent.Child();
+            Array.Fill(s.BorderWidths, BorderWidths["medium"]); // if they have a style
             var declarations = new List<Declaration>(UaRules.GetValueOrDefault(node.Tag) ?? new List<Declaration>());
             if (node.Tag is "ul" or "ol" && parentTag is "li" or "ul" or "ol")
             {
@@ -1951,11 +2208,11 @@ internal static class Html
                     declarations.Add(new("font-size", FontTagSizes[size[0] - '1']));
                 }
             }
-            if (node.Tag is "img" or "table")
+            if (node.Tag is "img" or "table" or "hr")
             {
                 foreach (string key in new[] { "width", "height" })
                 {
-                    if (a.TryGetValue(key, out string? dimension))
+                    if ((key == "width" || node.Tag != "hr") && a.TryGetValue(key, out string? dimension))
                     {
                         declarations.Add(new(key, dimension));
                     }
@@ -2004,6 +2261,23 @@ internal static class Html
                 {
                     Apply(s, d.Name, d.Value, parent, _base);
                 }
+            }
+            if (s.Display == "table" || node.Tag == "table")
+            {
+                Array.Fill(s.BorderStyles, "none"); // those are its cells'
+            }
+            if (node.Tag is "img" or "table") // these do not vanish
+            {
+                s.Width = s.Width == 0 ? null : s.Width;
+                s.Height = s.Height == 0 ? null : s.Height;
+            }
+            for (int i = 0; i < 4; i++)
+            {
+                if (s.BorderStyles[i] is "none" or "hidden")
+                {
+                    s.BorderWidths[i] = 0.0;
+                }
+                s.Edges[i] = s.Padding[i] + s.BorderWidths[i];
             }
             return s;
         }
@@ -2107,14 +2381,53 @@ internal static class Html
         private void NewPage()
         {
             Flush(Page);
+            BreakFrames();
             _floats = new();
             Page = NextPage();
+            ResumeFrames(Page);
             _y = _top;
             _pending = 0.0;
+            foreach (HtmlFrame frame in _waiting)
+            {
+                _lead -= frame.Gap;
+                frame.Gap = 0.0;
+            }
             _pageUsed = false;
         }
 
-        /// <summary>Move down <paramref name="dy"/>, painting the backgrounds of the blocks we are in.</summary>
+        /// <summary>Draw the parts of the boxes that are on this page: they go on on the next one.</summary>
+        private void BreakFrames()
+        {
+            for (int i = _frames.Count - 1; i >= 0; i--)
+            {
+                HtmlFrame frame = _frames[i];
+                frame.Paint(_bottom, false);
+                frame.Done += Math.Max(0.0, frame.Top - _bottom);
+            }
+        }
+
+        private void ResumeFrames(Page on)
+        {
+            foreach (HtmlFrame frame in _frames)
+            {
+                frame.Begin(on, _top);
+                frame.First = false;
+            }
+        }
+
+        /// <summary>As <see cref="NextPage"/>, in a table.</summary>
+        private Page NextTablePage()
+        {
+            BreakFrames();
+            Page next = NextPage();
+            ResumeFrames(next);
+            return next;
+        }
+
+        /// <summary>Where what comes next goes, if this page has room for it.</summary>
+        private double NextTop() => _y - _lead - _pending;
+
+        /// <summary>Move down <paramref name="dy"/>.</summary>
         private void Advance(double dy)
         {
             if (dy <= 0)
@@ -2125,16 +2438,7 @@ internal static class Html
             {
                 Flush(Page);
             }
-            Paint(Page, _y, dy);
             _y -= dy;
-        }
-
-        private void Paint(Page on, double from, double dy)
-        {
-            foreach (Background b in _backgrounds)
-            {
-                on.DrawRect(b.Left, from - dy, b.Right - b.Left, dy, fill: b.Color, noStroke: true);
-            }
         }
 
         /// <summary>As <see cref="Advance"/>, but not past the end of the page.</summary>
@@ -2149,10 +2453,128 @@ internal static class Html
         /// <summary>Take up the pending space if there is room; if not, what comes next starts a page.</summary>
         private void Settle()
         {
-            if (_y - _pending >= _bottom)
+            if (NextTop() >= _bottom)
             {
                 Leave();
             }
+        }
+
+        /// <summary>What comes next is in <paramref name="frame"/>.</summary>
+        private void Wait(HtmlFrame frame)
+        {
+            if (!frame.Collapses)
+            {
+                FixMargin();
+                frame.Gap += _pending;
+                _lead += _pending + frame.Style.Edges[0];
+                _pending = 0.0;
+            }
+            _waiting.Add(frame);
+        }
+
+        /// <summary>The pending margin does not grow any more: put it before the boxes that it goes through.</summary>
+        private void FixMargin()
+        {
+            int i = _waiting.Count;
+            while (i > 0 && _waiting[i - 1].Collapses)
+            {
+                i--;
+                _waiting[i].Collapses = false;
+            }
+            if (i < _waiting.Count)
+            {
+                _waiting[i].Gap += _pending;
+                _lead += _pending;
+                _pending = 0.0;
+            }
+        }
+
+        /// <summary>Take up the pending space, and give the boxes that wait their place: margins that follow come
+        /// after it. If there are <paramref name="height"/> points for what is next on the page, they stay.</summary>
+        private void Leave(double height = 0.0)
+        {
+            double room = _fixed ? double.PositiveInfinity : Math.Max(0.0, _y - _bottom - height);
+            FixMargin();
+            foreach (HtmlFrame frame in _waiting)
+            {
+                double gap = Math.Min(frame.Gap, room);
+                Advance(gap);
+                room -= gap;
+                frame.Begin(Page, _y);
+                _frames.Add(frame);
+                double edge = Math.Min(frame.Style.Edges[0], room);
+                Advance(edge);
+                room -= edge;
+                if (edge > 0)
+                {
+                    _pageUsed = true;
+                }
+            }
+            _waiting = new();
+            _lead = 0.0;
+            Advance(Math.Min(_pending, room));
+            _pending = 0.0;
+        }
+
+        /// <summary>The room that margins leave at least, before what can go on on the next page.</summary>
+        private double SomeLines(Style s) => Math.Min(_tallest / 2, 4 * s.Size);
+
+        /// <summary>The end of a box: its lower edge, and then it is drawn. <paramref name="closed"/> if margins do
+        /// not go through its lower edge; it reaches down to <paramref name="low"/> at least.</summary>
+        private void FinishFrame(HtmlFrame frame, bool closed, double low)
+        {
+            Style s = frame.Style;
+            double edge = s.Edges[2];
+            double height = Math.Max(s.Height ?? 0.0, s.MinHeight ?? 0.0);
+            if (s.BorderBox)
+            {
+                height -= s.Edges[0] + edge;
+            }
+            closed = closed || edge > 0 || height > 0;
+            if (_waiting.Count > 0) // there is nothing in it
+            {
+                if (frame.Collapses && !closed)
+                {
+                    _waiting.RemoveAt(_waiting.Count - 1);
+                    return;
+                }
+                double needed = Math.Max(height, 0.0) + edge;
+                Fit(needed <= _tallest - _lead ? needed : 0.0);
+                Leave(edge);
+            }
+            if (closed)
+            {
+                Down(_pending);
+                _pending = 0.0;
+                double rest = height - (frame.Done + frame.Top - _y - s.Edges[0]);
+                if (rest > 0)
+                {
+                    Advance(_fixed ? rest : Math.Min(rest, Math.Max(0.0, _y - edge - _bottom)));
+                }
+                if (_y - edge > low)
+                {
+                    Advance(_y - edge - low);
+                }
+                if (!_fixed && _y - edge < _bottom) // the padding gives way, but not the border
+                {
+                    if (_y - s.BorderWidths[2] < _bottom - Near)
+                    {
+                        NewPage();
+                        edge = s.BorderWidths[2];
+                    }
+                    else
+                    {
+                        edge = _y - _bottom;
+                    }
+                }
+                Advance(edge);
+            }
+            frame.Paint(_y, true);
+            if (frame.Top - _y > Near)
+            {
+                _pageUsed = true;
+            }
+            _frames.RemoveAt(_frames.Count - 1);
         }
 
         /// <summary>Draw what floats have left for later.</summary>
@@ -2168,7 +2590,7 @@ internal static class Html
         /// <summary>Go on to a new page if this one does not have room for <paramref name="height"/> points.</summary>
         private void Fit(double height)
         {
-            if (_pageUsed && !_fixed && (_forceBreak || _y - _pending - height < _bottom))
+            if (_pageUsed && !_fixed && (_forceBreak || NextTop() - height < _bottom))
             {
                 NewPage();
             }
@@ -2179,8 +2601,7 @@ internal static class Html
         private void Ensure(double height)
         {
             Fit(height);
-            Advance(_pending);
-            _pending = 0.0;
+            Leave(height);
         }
 
         /// <summary>Something is drawn from <paramref name="top"/> down: anchors and headings waiting for a place get it.</summary>
@@ -2261,47 +2682,51 @@ internal static class Html
             {
                 _forceBreak = true;
             }
-            _pending = Math.Max(_pending, s.Margin[0] + (boxed ? 0.0 : s.Padding[0]));
+            string tag = node.Tag;
+            bool table = s.Display == "table" || tag == "table";
+            _pending = Math.Max(_pending, s.Margin[0] + (table ? s.Padding[0] : 0.0));
             double savedLeft = _left;
             double savedRight = _right;
-            _left += s.Margin[3];
-            _right -= s.Margin[1];
+            _left += Math.Min(s.Margin[3], Math.Max(0.0, _right - _left - 1)); // what is in it stays on the page
+            _right = Math.Max(_right - s.Margin[1], _left + 1);
             bool cleared = Clear(s.Clear);
             Page firstPage = Page;
             double startY = _y;
+            double startLead = _lead;
             double startPending = _pending;
-            bool alone = s.Contain || s.Display == "table" || node.Tag is "table" or "hr";
-            if (alone && Beside())
+            if ((s.Contain || table || tag == "hr") && Beside())
             {
                 MakeWay(node, s);
+            }
+            if (tag == "img" && !boxed && (s.Background is not null || s.Edges.Any(e => e > 0)))
+            {
+                Sized sized = SizedOf(node, s, _within, _right - _left);
+                s = sized.Style;
+                Narrow(s, (sized.Width ?? 0.0) - s.Margin[1] - s.Margin[3]);
+            }
+            else if (!boxed && !table && tag != "img")
+            {
+                Narrow(s, WidthOf(s, savedRight - savedLeft));
             }
             List<FloatBeside> outside = _floats;
             if (s.Contain)
             {
                 _floats = new();
             }
-            Color? background = s.Background;
-            if (background is { } bg)
+            HtmlFrame? frame = null;
+            bool closed = boxed || s.Contain;
+            if (!table && (closed || s.Background is not null || s.Edges[0] > 0 || s.Edges[2] > 0
+                || s.BorderWidths[1] > 0 || s.BorderWidths[3] > 0 || s.Height is not null || s.MinHeight is not null))
             {
-                Ensure(0);
-                _backgrounds.Add(new Background(bg, _left, _right));
+                frame = new HtmlFrame(s, _left, _right, !closed && s.Edges[0] == 0);
+                Wait(frame);
             }
-            if (boxed)
-            {
-                Ensure(0);
-                Down(s.Padding[0]);
-            }
-            _left += s.Padding[3];
-            _right -= s.Padding[1];
-            if (_right - _left < 1)
-            {
-                _right = _left + 1;
-            }
+            _left += Math.Min(s.Edges[3], Math.Max(0.0, _right - _left - 1));
+            _right = Math.Max(_right - s.Edges[1], _left + 1);
             if (node.Attrs.TryGetValue("id", out string? id))
             {
                 _pendingAnchors.Add(id);
             }
-            string tag = node.Tag;
             if (Headings.Contains(tag) && _bookmarks)
             {
                 string title = string.Join(" ", Split(Plain(node)));
@@ -2342,6 +2767,10 @@ internal static class Html
             {
                 TableOf(node, s);
             }
+            else if (tag == "hr" && s.Rule)
+            {
+                // it is its box
+            }
             else if (tag == "hr")
             {
                 Ensure(1);
@@ -2368,52 +2797,62 @@ internal static class Html
             group?.Dispose();
             _left = savedLeft;
             _right = savedRight;
-            if (cleared && ReferenceEquals(Page, firstPage) && _y == startY && _pending == startPending)
+            if (s.Contain && Clear("both"))
+            {
+                Leave();
+            }
+            if (frame is not null)
+            {
+                FinishFrame(frame, closed, least > 0 ? beginY - least + s.Margin[2] : double.PositiveInfinity);
+            }
+            if (cleared && ReferenceEquals(Page, firstPage) && _y == startY && _lead == startLead
+                && _pending == startPending)
             {
                 Leave(); // an empty block, there to clear floats
             }
             if (s.Contain)
             {
-                if (Clear("both"))
-                {
-                    Leave();
-                }
                 _floats = ReferenceEquals(Page, firstPage) ? outside : new();
             }
-            if (boxed)
-            {
-                Down(_pending);
-                double low = beginY - least + s.Margin[2] + s.Padding[2];
-                if (least > 0 && _y > low)
-                {
-                    Advance(_y - low);
-                }
-                Down(s.Padding[2]);
-                _pending = s.Margin[2];
-                if (background is not null)
-                {
-                    _backgrounds.RemoveAt(_backgrounds.Count - 1);
-                }
-                if (s.BreakAfter)
-                {
-                    _forceBreak = true;
-                }
-                return;
-            }
-            _pending = Math.Max(_pending, s.Margin[2] + s.Padding[2]);
-            if (background is not null)
-            {
-                if (_y - _pending >= _bottom)
-                {
-                    Advance(_pending);
-                }
-                _pending = 0.0;
-                _backgrounds.RemoveAt(_backgrounds.Count - 1);
-            }
+            _pending = Math.Max(_pending, s.Margin[2] + (table ? s.Padding[2] : 0.0));
             if (s.BreakAfter)
             {
                 _forceBreak = true;
             }
+        }
+
+        /// <summary>How wide the box of a block in <paramref name="room"/> is, as it says; no limit if it says nothing.</summary>
+        private static double WidthOf(Style s, double room)
+        {
+            double width = double.PositiveInfinity;
+            if (s.Width is double given)
+            {
+                width = Across(s, given);
+            }
+            else if (s.WidthPct is double percent && percent > 0)
+            {
+                width = Across(s, room * percent / 100);
+            }
+            if (s.MaxWidth is double most)
+            {
+                width = Math.Min(width, Across(s, most));
+            }
+            return s.MinWidth is double least ? Math.Max(width, Across(s, least)) : width;
+        }
+
+        /// <summary>Make the block that comes now <paramref name="width"/> wide, or as wide as there is room, and put it in its place.</summary>
+        private void Narrow(Style s, double width)
+        {
+            double free = _right - _left - Math.Max(1.0, width);
+            if (free <= Near)
+            {
+                return;
+            }
+            if (s.AutoLeft || (s.InRtl && !s.AutoRight))
+            {
+                _left += s.AutoLeft && s.AutoRight ? free / 2 : free;
+            }
+            _right = _left + width;
         }
 
         // -- floats
@@ -2426,7 +2865,7 @@ internal static class Html
         /// <summary>Whether there are floats next to what comes now; forgets those that end above.</summary>
         private bool Beside()
         {
-            double at = _y - _pending;
+            double at = NextTop();
             _floats.RemoveAll(f => !(f.Bottom < at - Near));
             return _floats.Count > 0;
         }
@@ -2486,28 +2925,21 @@ internal static class Html
         {
             if (sides != "none" && _floats.Count > 0)
             {
-                double from = _y - _pending;
+                double from = NextTop();
                 double low = Below(sides, from);
                 if (low < from)
                 {
-                    _pending = _y - low;
+                    _pending = _y - _lead - low;
                     return true;
                 }
             }
             return false;
         }
 
-        /// <summary>Take up the pending space: margins that follow come after it.</summary>
-        private void Leave()
-        {
-            Advance(_pending);
-            _pending = 0.0;
-        }
-
         /// <summary>Put a block that floats do not reach into beside them, or below if it is too wide.</summary>
         private void MakeWay(Node node, Style s)
         {
-            double inner = s.Padding[1] + s.Padding[3];
+            double inner = s.Edges[1] + s.Edges[3];
             double need;
             if (s.Width is double given)
             {
@@ -2522,7 +2954,7 @@ internal static class Html
                 need = Natural(node, s).Low - s.Margin[1] - s.Margin[3];
             }
             need = Math.Min(need, _right - _left);
-            double start = _y - _pending;
+            double start = NextTop();
             double from = start;
             double[] free;
             while (true)
@@ -2541,7 +2973,7 @@ internal static class Html
             }
             if (from < start)
             {
-                _pending = _y - from;
+                _pending = _y - _lead - from;
             }
             _left = free[0];
             _right = free[1];
@@ -2602,6 +3034,10 @@ internal static class Html
                         Widths a = NaturalRun(items, s);
                         items = new();
                         Widths b = Natural(k, ks);
+                        if (ks.Width is double own && k.Tag is not ("img" or "table"))
+                        {
+                            b = new Widths(Outer(ks, own), Outer(ks, own));
+                        }
                         low = Math.Max(low, Math.Max(a.Low, b.Low));
                         high = Math.Max(high, Math.Max(a.High, b.High));
                     }
@@ -2615,7 +3051,7 @@ internal static class Html
                 high = Math.Max(high, rest.High);
             }
             _sizing = before;
-            double inner = s.Padding[1] + s.Padding[3];
+            double inner = s.Edges[1] + s.Edges[3];
             if (s.Width is double width && (s.Floats != "none" || node.Tag == "table") && node.Tag != "img")
             {
                 low = s.BorderBox ? Math.Max(0.0, width - inner) : width;
@@ -2684,7 +3120,7 @@ internal static class Html
         /// <summary>A style for a box in <paramref name="room"/>, and the width the element says it has.</summary>
         private Sized SizedOf(Node node, Style of, string? link, double room)
         {
-            double inner = of.Padding[1] + of.Padding[3];
+            double inner = of.Edges[1] + of.Edges[3];
             double margins = of.Margin[1] + of.Margin[3];
             double? width = of.Width;
             if (width is null && of.WidthPct is double percent && percent > 0)
@@ -2699,6 +3135,7 @@ internal static class Html
             {
                 width = Math.Max(1.0, given - inner);
             }
+            s.BorderBox = false; // from now on
             s.Width = width;
             s.WidthPct = null;
             if (node.Tag == "img")
@@ -2748,7 +3185,9 @@ internal static class Html
             double savedY = _y;
             double savedPending = _pending;
             bool savedBreak = _forceBreak;
-            List<Background> savedBackgrounds = _backgrounds;
+            List<HtmlFrame> savedFrames = _frames;
+            List<HtmlFrame> savedWaiting = _waiting;
+            double savedLead = _lead;
             Marker? savedMarker = _marker;
             Structure.Element? savedElement = _element;
             var savedLink = _link;
@@ -2765,7 +3204,9 @@ internal static class Html
             _y = from;
             _pending = 0.0;
             _forceBreak = false;
-            _backgrounds = new();
+            _frames = new();
+            _waiting = new();
+            _lead = 0.0;
             _marker = marked ? _marker : null;
             _element = null;
             _link = null;
@@ -2796,7 +3237,9 @@ internal static class Html
             _y = savedY;
             _pending = savedPending;
             _forceBreak = savedBreak;
-            _backgrounds = savedBackgrounds;
+            _frames = savedFrames;
+            _waiting = savedWaiting;
+            _lead = savedLead;
             _marker = marked ? null : savedMarker;
             _element = savedElement;
             _link = savedLink;
@@ -2854,7 +3297,7 @@ internal static class Html
             {
                 Fit(0);
             }
-            double from = _y - _pending;
+            double from = NextTop();
             foreach (FloatBeside f in _floats) // not above an earlier one
             {
                 from = Math.Min(from, f.Top);
@@ -2879,7 +3322,11 @@ internal static class Html
             }
             if (!_fixed && from - box.Height < _bottom - Near)
             {
-                NewPage();
+                if (_pageUsed)
+                {
+                    NewPage();
+                }
+                Leave(box.Height);
                 from = _y;
                 l = _left;
                 r = _right;
@@ -2920,7 +3367,7 @@ internal static class Html
                     return;
                 }
                 Fit(height);
-                double from = _y - _pending;
+                double from = NextTop();
                 double[] free = Band(from, height);
                 var line = new Line();
                 Atom? rest = null; // what is left of a word that is too long for the line
@@ -2947,7 +3394,7 @@ internal static class Html
                         else
                         {
                             PutFloat(box);
-                            from = _y - _pending;
+                            from = NextTop();
                             free = Band(from, height);
                         }
                     }
@@ -2995,7 +3442,7 @@ internal static class Html
                 }
                 if (stuck) // no room for the first word beside the floats
                 {
-                    _pending = _y - BelowNext(from);
+                    _pending = _y - _lead - BelowNext(from);
                     height = least;
                     continue;
                 }
@@ -3223,8 +3670,14 @@ internal static class Html
         /// <summary>The width with its margins of an element that has <c>width</c> in its style.</summary>
         private static double Outer(Style s, double width)
         {
-            double inner = s.Padding[1] + s.Padding[3];
-            return (s.BorderBox ? Math.Max(width, inner) : width + inner) + (s.Margin[1] + s.Margin[3]);
+            return Across(s, width) + (s.Margin[1] + s.Margin[3]);
+        }
+
+        /// <summary>As <see cref="Outer"/>, without the margins.</summary>
+        private static double Across(Style s, double width)
+        {
+            double inner = s.Edges[1] + s.Edges[3];
+            return s.BorderBox ? Math.Max(width, inner) : width + inner;
         }
 
         /// <summary>Lay out the children of a flex container.</summary>
@@ -3291,7 +3744,7 @@ internal static class Html
             double? given = sized.Width;
             Widths natural = Natural(child.Node, ks);
             double low = child.Node.Tag == "img" && given is double g ? g : natural.Low;
-            item.Inner = ks.Padding[1] + ks.Padding[3] + ks.Margin[1] + ks.Margin[3];
+            item.Inner = ks.Edges[1] + ks.Edges[3] + ks.Margin[1] + ks.Margin[3];
             item.Base = given ?? natural.High + Slack;
             if (ks.Basis is double basis)
             {
@@ -3451,8 +3904,12 @@ internal static class Html
             if (height <= _tallest)
             {
                 Fit(height);
+                if (!_pageUsed && !_fixed)
+                {
+                    Leave(height); // margins that are too high give way
+                }
             }
-            if (!_fixed && (height > _tallest || _y - _pending - height < _bottom - Near))
+            if (!_fixed && (height > _tallest || NextTop() - height < _bottom - Near))
             {
                 Columns(boxes, xs);
                 return;
@@ -3483,7 +3940,8 @@ internal static class Html
         /// <summary>Lay out boxes next to each other that are too high for a page: each goes on on the next pages.</summary>
         private void Columns(List<Box> boxes, double[] xs)
         {
-            Ensure(0);
+            Fit(0);
+            Leave(SomeLines(boxes[0].Style));
             Page firstPage = Page;
             int first = _at;
             double from = _y;
@@ -3493,7 +3951,7 @@ internal static class Html
             Capture(Page);
             double savedLeft = _left;
             double savedRight = _right;
-            List<Background> savedBackgrounds = _backgrounds;
+            List<HtmlFrame> savedFrames = _frames;
             Structure.Element? savedElement = _element;
             var savedLink = _link;
             List<FloatBeside> savedFloats = _floats;
@@ -3513,7 +3971,7 @@ internal static class Html
                 _forceBreak = false;
                 _left = xs[i];
                 _right = xs[i] + box.Width;
-                _backgrounds = new();
+                _frames = new();
                 _element = null;
                 _link = null;
                 _floats = new();
@@ -3539,7 +3997,7 @@ internal static class Html
             }
             _left = savedLeft;
             _right = savedRight;
-            _backgrounds = savedBackgrounds;
+            _frames = savedFrames;
             _element = savedElement;
             _link = savedLink;
             _floats = savedFloats;
@@ -3553,15 +4011,17 @@ internal static class Html
                 Page on = _pages[i];
                 byte[] drawn = on.Content.Data;
                 on.Content = captured[i];
-                double upper = i == first ? from : _top;
-                double lower = i == last ? low : _bottom;
-                if (upper > lower)
+                if (i > first)
                 {
-                    Paint(on, upper, upper - lower);
+                    ResumeFrames(on);
                 }
                 if (drawn.Length > 0)
                 {
                     on.Content.Raw(drawn);
+                }
+                if (i < last)
+                {
+                    BreakFrames();
                 }
             }
             if (last != first)
@@ -3872,9 +4332,10 @@ internal static class Html
                     table.AddRow(cells, row.Background);
                 }
             }
-            Ensure(0);
+            Fit(0);
+            Leave(SomeLines(s));
             Placed(_y);
-            TableResult result = _doc.AddTableOn(table, s.Rtl ? _right - width : _left, _y, width, _bottom, Page, _top, false, NextPage);
+            TableResult result = _doc.AddTableOn(table, s.Rtl ? _right - width : _left, _y, width, _bottom, Page, _top, false, NextTablePage);
             if (!ReferenceEquals(result.Page, Page))
             {
                 Flush(Page);
@@ -4645,7 +5106,7 @@ internal static class Html
             for (int i = 0; i < runs.Count; i++) // backgrounds of inline elements
             {
                 Part run = runs[i];
-                if (run.Image is null && run.Style.Background is { } bg && run.Width > 0)
+                if (run.Image is null && !ReferenceEquals(run.Style, s) && run.Style.Background is { } bg && run.Width > 0)
                 {
                     var (a, b) = Metrics(run.Style);
                     pg.DrawRect(xs[i], baseline - b, run.Width, a + b, fill: bg, noStroke: true);

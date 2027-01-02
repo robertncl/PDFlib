@@ -10,10 +10,29 @@ import java.io.ByteArrayOutputStream;
  */
 public final class ContentBuilder {
 
-    private final ByteArrayOutputStream out = new ByteArrayOutputStream();
+    /** A stream of bytes that others can be put into. */
+    private static final class Output extends ByteArrayOutputStream {
+        void insert(int at, byte[] bytes) {
+            int end = count;
+            write(bytes, 0, bytes.length); // for the room
+            System.arraycopy(buf, at, buf, at + bytes.length, end - at);
+            System.arraycopy(bytes, 0, buf, at, bytes.length);
+        }
+    }
+
+    private final Output out = new Output();
 
     public byte[] getData() {
         return out.toByteArray();
+    }
+
+    int size() {
+        return out.size();
+    }
+
+    /** Put whole operators before those from byte {@code at} on. */
+    void insert(int at, byte[] bytes) {
+        out.insert(at, bytes);
     }
 
     ContentBuilder op(String operator, double... operands) {

@@ -13,6 +13,19 @@ public sealed class ContentBuilder
     /// <summary>The content stream so far.</summary>
     public byte[] Data => _output.ToArray();
 
+    internal int Size => (int)_output.Length;
+
+    /// <summary>Put whole operators before those from byte <paramref name="at"/> on.</summary>
+    internal void Insert(int at, byte[] bytes)
+    {
+        int end = Size;
+        _output.SetLength(end + bytes.Length);
+        byte[] buffer = _output.GetBuffer();
+        Buffer.BlockCopy(buffer, at, buffer, at + bytes.Length, end - at);
+        Buffer.BlockCopy(bytes, 0, buffer, at, bytes.Length);
+        _output.Position = _output.Length;
+    }
+
     internal ContentBuilder Op(string op, params double[] operands)
     {
         foreach (double operand in operands)

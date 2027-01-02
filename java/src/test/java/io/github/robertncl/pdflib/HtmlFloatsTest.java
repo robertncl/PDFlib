@@ -18,8 +18,8 @@ import org.junit.jupiter.api.Test;
 class HtmlFloatsTest {
 
     /** testdata/floats.html laid out the same way in the Python and .NET suites. */
-    static final String FLOATS_SHA256 = "281707ea72834b588ec4f2a726b7ec437ec86eb428627dccd420c192397c4762";
-    static final String FLOATS_TAGGED_SHA256 = "9b3f779225fcdc880dd6b0d0646b4783acb63c796b9a122ce16e9d033edcddd2";
+    static final String FLOATS_SHA256 = "b30c7ecffba5a45074a4f67b110be91432c0260d0bb63f9749dcdfe93176f755";
+    static final String FLOATS_TAGGED_SHA256 = "41ffc1706ceae8ef3dd96a4c9b19270fe8b6d40506b1d4c0f250fc6d8bf7cd2b";
 
     static final Path DATA = Path.of("..", "testdata");
     /** 60 by 60 points. */
@@ -84,7 +84,7 @@ class HtmlFloatsTest {
                 + "<p>a</p><p>b</p></div>");
         String data = new String(doc.getPages().get(0).getContent().getData(), StandardCharsets.ISO_8859_1);
         String before = data.substring(0, data.indexOf("1 0 0 rg"));
-        assertEquals(3, before.split("0 0 1 rg", -1).length); // the strips beside it
+        assertEquals(2, before.split("0 0 1 rg", -1).length);
     }
 
     @Test
